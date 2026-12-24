@@ -133,9 +133,19 @@ func readPlanes(dst []int64, src []byte, d *decodeScratch, base, factor uint64) 
 	if len(src) < count*low {
 		return nil, nil, ErrCorrupt
 	}
-	if low == 0 {
+	switch low {
+	case 0:
 		clear(dst)
-	} else {
+	case 1:
+		unpackBytes8(dst, src[:count], 0, 1)
+		src = src[count:]
+	case 2:
+		unpackBytes16(dst, src[:2*count], 0, 1)
+		src = src[2*count:]
+	case 4:
+		unpackBytes32(dst, src[:4*count], 0, 1)
+		src = src[4*count:]
+	default:
 		// A word read at every value holds its low bytes; the last few
 		// values read from a copy padded with zeros.
 		mask := ^uint64(0) >> (64 - 8*low)
@@ -167,9 +177,13 @@ func readPlanes(dst []int64, src []byte, d *decodeScratch, base, factor uint64) 
 			if len(src) == 0 {
 				return nil, nil, ErrCorrupt
 			}
-			same := int64(uint64(src[0]) << shift)
-			for i := range dst {
-				dst[i] |= same
+			same := uint64(src[0]) << shift
+			if same != 0 {
+				i := orConstWide(dst, same)
+				sameI := int64(same)
+				for ; i < len(dst); i++ {
+					dst[i] |= sameI
+				}
 			}
 			src = src[1:]
 
@@ -192,12 +206,21 @@ func readPlanes(dst []int64, src []byte, d *decodeScratch, base, factor uint64) 
 		default:
 			return nil, nil, ErrCorrupt
 		}
-		for i, b := range plane[:count] {
-			dst[i] |= int64(uint64(b) << shift)
+		i := orPlaneBytesWide(dst, plane[:count], shift)
+		for ; i < count; i++ {
+			dst[i] |= int64(uint64(plane[i]) << shift)
 		}
 	}
-	for i, x := range dst {
-		dst[i] = int64(base + factor*uint64(center+unzigzag(uint64(x))))
+	i := finishPlanesWide(dst, base, factor, center)
+	if factor == 1 {
+		offset := base + uint64(center)
+		for ; i < count; i++ {
+			dst[i] = int64(offset + uint64(unzigzag(uint64(dst[i]))))
+		}
+	} else {
+		for ; i < count; i++ {
+			dst[i] = int64(base + factor*uint64(center+unzigzag(uint64(dst[i]))))
+		}
 	}
 
 	return dst, src, nil

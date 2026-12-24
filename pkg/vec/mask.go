@@ -23,9 +23,23 @@ func MaskEq8(dst, src []uint8, c uint8) {
 // MaskEq16 writes into dst which elements of src equal c.
 func MaskEq16(dst []uint8, src []uint16, c uint16) {
 	dst = dst[:len(src)]
-	for i, v := range src {
+	i := maskEq16Wide(dst, src, c)
+	for ; i < len(src); i++ {
 		var m uint8
-		if v == c {
+		if src[i] == c {
+			m = 0xFF
+		}
+		dst[i] = m
+	}
+}
+
+// MaskEq32 writes into dst which elements of src equal c.
+func MaskEq32(dst []uint8, src []uint32, c uint32) {
+	dst = dst[:len(src)]
+	i := maskEq32Wide(dst, src, c)
+	for ; i < len(src); i++ {
+		var m uint8
+		if src[i] == c {
 			m = 0xFF
 		}
 		dst[i] = m
@@ -35,11 +49,12 @@ func MaskEq16(dst []uint8, src []uint16, c uint16) {
 // MaskRangeInt64 writes into dst which elements of src lie in [lo, hi].
 func MaskRangeInt64(dst []uint8, src []int64, lo, hi int64) {
 	dst = dst[:len(src)]
+	i := maskRangeInt64Wide(dst, src, lo, hi)
 	// One unsigned compare covers both bounds.
 	span := uint64(hi) - uint64(lo)
-	for i, v := range src {
+	for ; i < len(src); i++ {
 		var m uint8
-		if uint64(v)-uint64(lo) <= span {
+		if uint64(src[i])-uint64(lo) <= span {
 			m = 0xFF
 		}
 		dst[i] = m
@@ -63,7 +78,7 @@ func MaskAnd(dst, a, b []uint8) {
 func MaskOr(dst, a, b []uint8) {
 	n := len(a)
 	dst, b = dst[:n], b[:n]
-	i := 0
+	i := maskOrWide(dst, a, b)
 	for ; i+8 <= n; i += 8 {
 		binary.LittleEndian.PutUint64(dst[i:], binary.LittleEndian.Uint64(a[i:])|binary.LittleEndian.Uint64(b[i:]))
 	}
@@ -114,7 +129,7 @@ func MaskCount(mask []uint8) int {
 
 // MaskIndexes appends the positions of the selected rows to dst.
 func MaskIndexes(dst []uint32, mask []uint8) []uint32 {
-	i := 0
+	dst, i := maskIndexesWide(dst, mask)
 	for ; i+8 <= len(mask); i += 8 {
 		w := binary.LittleEndian.Uint64(mask[i:])
 		if w == 0 {
@@ -138,8 +153,8 @@ func MaskIndexes(dst []uint32, mask []uint8) []uint32 {
 
 // SumInt64 returns the sum of src.
 func SumInt64(src []int64) int64 {
-	var s0, s1, s2, s3 int64
-	i := 0
+	s0, i := sumInt64Wide(src)
+	var s1, s2, s3 int64
 	for ; i+4 <= len(src); i += 4 {
 		s0 += src[i]
 		s1 += src[i+1]
@@ -155,6 +170,15 @@ func SumInt64(src []int64) int64 {
 
 // MinInt64 returns the smallest element of a non-empty src.
 func MinInt64(src []int64) int64 {
+	if lo, consumed := minInt64Wide(src); consumed > 0 {
+		for _, v := range src[consumed:] {
+			if v < lo {
+				lo = v
+			}
+		}
+
+		return lo
+	}
 	lo0 := src[0]
 	if len(src) < 4 {
 		for _, v := range src[1:] {
@@ -194,6 +218,15 @@ func MinInt64(src []int64) int64 {
 
 // MaxInt64 returns the largest element of a non-empty src.
 func MaxInt64(src []int64) int64 {
+	if hi, consumed := maxInt64Wide(src); consumed > 0 {
+		for _, v := range src[consumed:] {
+			if v > hi {
+				hi = v
+			}
+		}
+
+		return hi
+	}
 	hi0 := src[0]
 	if len(src) < 4 {
 		for _, v := range src[1:] {
@@ -233,6 +266,18 @@ func MaxInt64(src []int64) int64 {
 
 // MinMaxInt64 returns the smallest and largest element of a non-empty src.
 func MinMaxInt64(src []int64) (lo, hi int64) {
+	if lo, hi, consumed := minMaxInt64Wide(src); consumed > 0 {
+		for _, v := range src[consumed:] {
+			if v < lo {
+				lo = v
+			}
+			if v > hi {
+				hi = v
+			}
+		}
+
+		return lo, hi
+	}
 	lo0, hi0 := src[0], src[0]
 	if len(src) < 4 {
 		for _, v := range src[1:] {
@@ -288,6 +333,43 @@ func MinMaxInt64(src []int64) (lo, hi int64) {
 	}
 
 	return min(min(lo0, lo1), min(lo2, lo3)), max(max(hi0, hi1), max(hi2, hi3))
+}
+
+// SumFloat64 returns the sum of src.
+func SumFloat64(src []float64) float64 {
+	s0, i := sumFloat64Wide(src)
+	var s1, s2, s3 float64
+	for ; i+4 <= len(src); i += 4 {
+		s0 += src[i]
+		s1 += src[i+1]
+		s2 += src[i+2]
+		s3 += src[i+3]
+	}
+	for ; i < len(src); i++ {
+		s0 += src[i]
+	}
+
+	return (s0 + s1) + (s2 + s3)
+}
+
+// MinMaxFloat64 returns the smallest and largest element of a non-empty src,
+// matching Go's built-in min and max semantics for NaN and signed zero.
+func MinMaxFloat64(src []float64) (lo, hi float64) {
+	if lo, hi, consumed := minMaxFloat64Wide(src); consumed > 0 {
+		for _, v := range src[consumed:] {
+			lo = min(lo, v)
+			hi = max(hi, v)
+		}
+
+		return lo, hi
+	}
+	lo, hi = src[0], src[0]
+	for _, v := range src[1:] {
+		lo = min(lo, v)
+		hi = max(hi, v)
+	}
+
+	return lo, hi
 }
 
 // Histogram8 adds the number of occurrences of each code to counts.

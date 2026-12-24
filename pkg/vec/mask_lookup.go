@@ -6,7 +6,7 @@ import "encoding/binary"
 func MaskNot(dst, src []uint8) {
 	n := len(src)
 	dst = dst[:n]
-	i := 0
+	i := maskNotWide(dst, src)
 	for ; i+8 <= n; i += 8 {
 		binary.LittleEndian.PutUint64(dst[i:], ^binary.LittleEndian.Uint64(src[i:]))
 	}
@@ -18,25 +18,64 @@ func MaskNot(dst, src []uint8) {
 // MaskLookup8 stores table[codes[i]] into dst[i]; table holds a mask byte
 // per code and must cover every code.
 func MaskLookup8(dst, codes, table []uint8) {
-	dst = dst[:len(codes)]
+	n := len(codes)
+	dst = dst[:n]
+	i := maskLookup8Wide(dst, codes, table)
+	if i == n {
+		return
+	}
 	if len(table) >= 256 {
 		t := (*[256]uint8)(table)
-		for i, c := range codes {
-			dst[i] = t[c]
+		for ; i+4 <= n; i += 4 {
+			dst[i] = t[codes[i]]
+			dst[i+1] = t[codes[i+1]]
+			dst[i+2] = t[codes[i+2]]
+			dst[i+3] = t[codes[i+3]]
+		}
+		for ; i < n; i++ {
+			dst[i] = t[codes[i]]
 		}
 
 		return
 	}
-	for i, c := range codes {
-		dst[i] = table[c]
+	for ; i+4 <= n; i += 4 {
+		dst[i] = table[codes[i]]
+		dst[i+1] = table[codes[i+1]]
+		dst[i+2] = table[codes[i+2]]
+		dst[i+3] = table[codes[i+3]]
+	}
+	for ; i < n; i++ {
+		dst[i] = table[codes[i]]
 	}
 }
 
 // MaskLookup16 is MaskLookup8 for 16-bit codes.
 func MaskLookup16(dst []uint8, codes []uint16, table []uint8) {
-	dst = dst[:len(codes)]
-	for i, c := range codes {
-		dst[i] = table[c]
+	n := len(codes)
+	dst = dst[:n]
+	i := 0
+	if len(table) >= 65536 {
+		t := (*[65536]uint8)(table)
+		for ; i+4 <= n; i += 4 {
+			dst[i] = t[codes[i]]
+			dst[i+1] = t[codes[i+1]]
+			dst[i+2] = t[codes[i+2]]
+			dst[i+3] = t[codes[i+3]]
+		}
+		for ; i < n; i++ {
+			dst[i] = t[codes[i]]
+		}
+
+		return
+	}
+	for ; i+4 <= n; i += 4 {
+		dst[i] = table[codes[i]]
+		dst[i+1] = table[codes[i+1]]
+		dst[i+2] = table[codes[i+2]]
+		dst[i+3] = table[codes[i+3]]
+	}
+	for ; i < n; i++ {
+		dst[i] = table[codes[i]]
 	}
 }
 

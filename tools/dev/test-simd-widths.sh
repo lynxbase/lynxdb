@@ -6,7 +6,7 @@ set -eu
 
 cd "$(dirname -- "$0")/../.."
 
-[ $# -gt 0 ] || set -- ./pkg/vec/... ./pkg/colstore/tokenfilter/... ./internal/buildinfo/...
+[ $# -gt 0 ] || set -- ./pkg/vec/... ./pkg/colstore/tokenfilter/... ./pkg/colstore/part/... ./internal/buildinfo/...
 
 export GOEXPERIMENT=simd
 widths="0"

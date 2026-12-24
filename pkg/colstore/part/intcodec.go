@@ -282,16 +282,12 @@ func readSection(dst []int64, src []byte, d *decodeScratch, base, factor uint64)
 			if len(raw) != count {
 				return nil, nil, ErrCorrupt
 			}
-			for i, b := range raw {
-				dst[i] = int64(lo + factor*uint64(b))
-			}
+			unpackBytes8(dst, raw, lo, factor)
 		} else {
 			if len(raw) != 2*count {
 				return nil, nil, ErrCorrupt
 			}
-			for i := range dst {
-				dst[i] = int64(lo + factor*uint64(binary.LittleEndian.Uint16(raw[2*i:])))
-			}
+			unpackBytes16(dst, raw, lo, factor)
 		}
 
 		return dst, rest, nil
@@ -323,10 +319,7 @@ func readSection(dst []int64, src []byte, d *decodeScratch, base, factor uint64)
 			}
 			unpack(frame, src[:need], width, lo, 1)
 			src = src[need:]
-			for i, x := range frame {
-				prev += x
-				frame[i] = int64(base + factor*uint64(prev))
-			}
+			prev = deltaPrefix(frame, prev, base, factor)
 		}
 
 		return dst, src, nil
@@ -335,31 +328,181 @@ func readSection(dst []int64, src []byte, d *decodeScratch, base, factor uint64)
 	return nil, nil, ErrCorrupt
 }
 
-// unpack reads len(dst) values of width bits from src and stores each times
-// factor and above base.
-func unpack(dst []int64, src []byte, width uint, base, factor uint64) {
-	if width == 0 {
-		for i := range dst {
-			dst[i] = int64(base)
+func unpackBytes8(dst []int64, src []byte, base, factor uint64) {
+	i := unpackWidth8Wide(dst, src, base, factor)
+	if factor == 1 {
+		for ; i < len(dst); i++ {
+			dst[i] = int64(base + uint64(src[i]))
 		}
 
 		return
 	}
-	mask := ^uint64(0) >> (64 - width)
-	i := 0
-	// Two unaligned 8-byte loads cover any value while 16 bytes remain.
 	for ; i < len(dst); i++ {
-		bit := uint(i) * width
-		pos := bit >> 3
-		if pos+16 > uint(len(src)) {
-			break
+		dst[i] = int64(base + factor*uint64(src[i]))
+	}
+}
+
+func unpackBytes16(dst []int64, src []byte, base, factor uint64) {
+	i := unpackWidth16Wide(dst, src, base, factor)
+	if factor == 1 {
+		for ; i < len(dst); i++ {
+			dst[i] = int64(base + uint64(binary.LittleEndian.Uint16(src[2*i:])))
 		}
-		shift := bit & 7
-		v := binary.LittleEndian.Uint64(src[pos:]) >> shift
-		if shift+width > 64 {
-			v |= binary.LittleEndian.Uint64(src[pos+8:]) << (64 - shift)
+
+		return
+	}
+	for ; i < len(dst); i++ {
+		dst[i] = int64(base + factor*uint64(binary.LittleEndian.Uint16(src[2*i:])))
+	}
+}
+
+func unpackBytes32(dst []int64, src []byte, base, factor uint64) {
+	i := unpackWidth32Wide(dst, src, base, factor)
+	if factor == 1 {
+		for ; i < len(dst); i++ {
+			dst[i] = int64(base + uint64(binary.LittleEndian.Uint32(src[4*i:])))
 		}
-		dst[i] = int64(base + factor*(v&mask))
+
+		return
+	}
+	for ; i < len(dst); i++ {
+		dst[i] = int64(base + factor*uint64(binary.LittleEndian.Uint32(src[4*i:])))
+	}
+}
+
+func deltaPrefix(frame []int64, prev int64, base, factor uint64) int64 {
+	prev, i := deltaPrefixWide(frame, prev, base, factor)
+	if factor == 1 {
+		for ; i < len(frame); i++ {
+			prev += frame[i]
+			frame[i] = int64(base + uint64(prev))
+		}
+
+		return prev
+	}
+	for ; i < len(frame); i++ {
+		prev += frame[i]
+		frame[i] = int64(base + factor*uint64(prev))
+	}
+
+	return prev
+}
+
+// unpack reads len(dst) values of width bits from src and stores each times
+// factor and above base.
+func unpack(dst []int64, src []byte, width uint, base, factor uint64) {
+	switch width {
+	case 0:
+		v := int64(base)
+		for i := range dst {
+			dst[i] = v
+		}
+
+		return
+	case 4:
+		i := unpackWidth4Wide(dst, src, base, factor)
+		if i < len(dst) {
+			unpackScalar(dst, src, i, 4, base, factor)
+		}
+
+		return
+	case 8:
+		unpackBytes8(dst, src, base, factor)
+
+		return
+	case 16:
+		unpackBytes16(dst, src, base, factor)
+
+		return
+	case 32:
+		unpackBytes32(dst, src, base, factor)
+
+		return
+	case 64:
+		if factor == 1 {
+			for i := range dst {
+				dst[i] = int64(base + binary.LittleEndian.Uint64(src[8*i:]))
+			}
+		} else {
+			for i := range dst {
+				dst[i] = int64(base + factor*binary.LittleEndian.Uint64(src[8*i:]))
+			}
+		}
+
+		return
+	}
+	if width <= 25 {
+		if i := unpackWidth1To25Wide(dst, src, width, base, factor); i > 0 {
+			if i < len(dst) {
+				unpackScalar(dst, src, i, width, base, factor)
+			}
+
+			return
+		}
+	}
+	unpackScalar(dst, src, 0, width, base, factor)
+}
+
+func unpackScalar(dst []int64, src []byte, i int, width uint, base, factor uint64) {
+	mask := ^uint64(0) >> (64 - width)
+	if width <= 57 {
+		// For width <= 57, bit&7 + width <= 64, so a single unaligned 8-byte
+		// load covers the entire value while 8 bytes remain in src.
+		if len(src) >= 8 {
+			limit := int(((uint(len(src)-8) << 3) + 7) / width)
+			if limit >= len(dst) {
+				limit = len(dst) - 1
+			}
+			// Verify the last element at limit has pos+8 <= len(src).
+			for limit >= i && ((uint(limit)*width)>>3)+8 > uint(len(src)) {
+				limit--
+			}
+			safe := limit + 1
+			bit := uint(i) * width
+			if factor == 1 {
+				for ; i+4 <= safe; i += 4 {
+					b0 := bit
+					b1 := bit + width
+					b2 := bit + 2*width
+					b3 := bit + 3*width
+					bit += 4 * width
+					v0 := (binary.LittleEndian.Uint64(src[b0>>3:]) >> (b0 & 7)) & mask
+					v1 := (binary.LittleEndian.Uint64(src[b1>>3:]) >> (b1 & 7)) & mask
+					v2 := (binary.LittleEndian.Uint64(src[b2>>3:]) >> (b2 & 7)) & mask
+					v3 := (binary.LittleEndian.Uint64(src[b3>>3:]) >> (b3 & 7)) & mask
+					dst[i] = int64(base + v0)
+					dst[i+1] = int64(base + v1)
+					dst[i+2] = int64(base + v2)
+					dst[i+3] = int64(base + v3)
+				}
+				for ; i < safe; i++ {
+					v := (binary.LittleEndian.Uint64(src[bit>>3:]) >> (bit & 7)) & mask
+					dst[i] = int64(base + v)
+					bit += width
+				}
+			} else {
+				for ; i < safe; i++ {
+					v := (binary.LittleEndian.Uint64(src[bit>>3:]) >> (bit & 7)) & mask
+					dst[i] = int64(base + factor*v)
+					bit += width
+				}
+			}
+		}
+	} else {
+		// Two unaligned 8-byte loads cover any value while 16 bytes remain.
+		for ; i < len(dst); i++ {
+			bit := uint(i) * width
+			pos := bit >> 3
+			if pos+16 > uint(len(src)) {
+				break
+			}
+			shift := bit & 7
+			v := binary.LittleEndian.Uint64(src[pos:]) >> shift
+			if shift+width > 64 {
+				v |= binary.LittleEndian.Uint64(src[pos+8:]) << (64 - shift)
+			}
+			dst[i] = int64(base + factor*(v&mask))
+		}
 	}
 	if i == len(dst) {
 		return

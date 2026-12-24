@@ -3,6 +3,8 @@ package vec
 import (
 	"encoding/binary"
 	"math/bits"
+	"sync"
+	"unsafe"
 
 	"github.com/lynxbase/lynxdb/pkg/mem"
 )
@@ -20,11 +22,13 @@ const (
 	// tableWideSlots is the number of slots from which a table grows by
 	// doubling.
 	tableWideSlots = 1 << 18
-	// tableFingerprint is the most bits of a hash that a slot keeps beside
-	// an id, and tablePartition the bits below them that PartitionOf reads;
-	// the bits that pick a slot are the lowest.
+	// tableFingerprint and tablePartition carve out the middle hash bits that
+	// KeyPartitions.PartitionOf reads; ByteTable probes with the low bits and
+	// stores the top 7 bits as SwissTable H2 control tags.
 	tableFingerprint = 16
 	tablePartition   = 16
+	// ctrlGroupSize is the 16-slot SIMD probe width and mirror-tail length.
+	ctrlGroupSize = 16
 	// tableMaxKeys is the number of keys a ByteTable holds at most.
 	tableMaxKeys = 1 << 30
 	// tableMaxPages is the number of pages that the place of a key can
@@ -32,27 +36,62 @@ const (
 	tableMaxPages = 1 << (32 - tablePageBits)
 )
 
-// tableSlots holds the slots of tables between their uses, and tableRows the
+// tableSlots holds the entry arrays of tables between their uses, tableCtrl
+// holds their 16-byte-mirrored control-byte arrays, and tableRows holds the
 // buffers of their lookups by batch.
 var (
 	tableSlots mem.Sized[uint64]
+	tableCtrl  ctrlPool
 	tableRows  mem.Sized[uint32]
 )
+
+// ctrlPool pools control-byte slices of exact length (1<<k)+ctrlGroupSize so
+// power-of-two slot tables do not round up to 2x capacity for the 16-byte
+// mirror tail.
+type ctrlPool struct {
+	classes [bits.UintSize]sync.Pool
+}
+
+func (p *ctrlPool) Get(slots int) []uint8 {
+	class := bits.TrailingZeros(uint(slots))
+	size := slots + ctrlGroupSize
+	if v, ok := p.classes[class].Get().(*uint8); ok {
+		return unsafe.Slice(v, size)
+	}
+
+	return make([]uint8, size)
+}
+
+func (p *ctrlPool) Put(s []uint8) {
+	c := cap(s)
+	if c <= ctrlGroupSize {
+		return
+	}
+	slots := c - ctrlGroupSize
+	if slots&(slots-1) != 0 {
+		return
+	}
+	p.classes[bits.TrailingZeros(uint(slots))].Put(unsafe.SliceData(s[:c]))
+}
+
+// ctrlH2 returns the occupied-slot control byte for hash h: bit 7 is always
+// set so occupied slots never collide with the 0x00 empty sentinel.
+func ctrlH2(h uint64) uint8 { return uint8(0x80 | (h >> 57)) }
 
 // ByteTable assigns dense ids, in insertion order, to distinct byte keys, so
 // per-group state can live in caller-owned slices indexed by id. Keys,
 // their hashes and their places come from an arena in chunks that stay
-// where they are; the slots come from a pool that Release returns them to.
-// Nothing in it holds a pointer.
+// where they are; the control bytes and entry slots come from pools that
+// Release returns them to. Nothing in it holds a pointer.
 type ByteTable struct {
 	arena *mem.Arena
-	// A slot holds the place of a key in its high half, and in the low one
-	// the id of the key plus one in idBits bits with the top bits of the
-	// key's hash above them; zero is an empty slot. The place beside the
-	// id lets a lookup go from the slot to the key.
-	slots   []uint64
-	idBits  uint
-	fpShift uint
+	// ctrl holds one SwissTable control byte per slot plus a 16-byte mirror
+	// of ctrl[0:16] so unaligned 16-byte SIMD loads at any i & mask never
+	// wrap out of bounds. 0x00 is empty; 0x80|h2(7b) is occupied.
+	ctrl []uint8
+	// entries holds, per occupied slot, the arena key location in the high
+	// 32 bits and the full 32-bit (id + 1) in the low 32 bits.
+	entries []uint64
 	n       int
 	// hashes and locs hold, per id, the hash of the key and its place: the
 	// page in the bits above tablePageBits and the offset in it below.
@@ -80,11 +119,21 @@ func NewByteTable(a *mem.Arena) *ByteTable {
 }
 
 func (t *ByteTable) setSlots(n int) {
-	tableSlots.Put(t.slots)
-	t.slots = tableSlots.Get(n)
-	clear(t.slots)
-	t.idBits = uint(bits.TrailingZeros(uint(n)))
-	t.fpShift = 64 - min(tableFingerprint, 32-t.idBits)
+	tableSlots.Put(t.entries)
+	tableCtrl.Put(t.ctrl)
+	t.entries = tableSlots.Get(n)
+	t.ctrl = tableCtrl.Get(n)
+	// Clearing only ctrl suffices because entries[slot] is never read unless
+	// ctrl[slot] holds a non-zero H2 tag.
+	clear(t.ctrl)
+}
+
+// setCtrl writes h2 at slot and mirrors it into the 16-byte tail when slot < 16.
+func setCtrl(ctrl []uint8, numSlots, slot uint64, h2 uint8) {
+	ctrl[slot] = h2
+	if slot < ctrlGroupSize {
+		ctrl[slot+numSlots] = h2
+	}
 }
 
 // SetArena makes a the arena that the table allocates from, for a table
@@ -95,22 +144,23 @@ func (t *ByteTable) SetArena(a *mem.Arena) { t.arena = a }
 
 // Clear removes every key and keeps the table's memory.
 func (t *ByteTable) Clear() {
-	clear(t.slots)
+	clear(t.ctrl)
 	t.n, t.page, t.at = 0, 0, 0
 }
 
 // Release returns the memory that does not belong to the arena; the table
 // must not be used afterwards.
 func (t *ByteTable) Release() {
-	tableSlots.Put(t.slots)
+	tableSlots.Put(t.entries)
+	tableCtrl.Put(t.ctrl)
 	tableSlots.Put(t.cand)
 	tableRows.Put(t.pending)
-	t.slots, t.cand, t.pending = nil, nil, nil
+	t.entries, t.ctrl, t.cand, t.pending = nil, nil, nil, nil
 }
 
 // Retained returns the bytes the table holds outside its arena.
 func (t *ByteTable) Retained() int {
-	return 8*(cap(t.slots)+cap(t.cand)) + 4*cap(t.pending)
+	return 8*(cap(t.entries)+cap(t.cand)) + cap(t.ctrl) + 4*cap(t.pending)
 }
 
 // Len returns the number of distinct keys.
@@ -151,37 +201,101 @@ func (t *ByteTable) ID(key []byte) int { return t.IDHashed(key, Hash(key)) }
 
 // IDHashed is ID for a caller that already has Hash(key).
 func (t *ByteTable) IDHashed(key []byte, h uint64) int {
-	mask := uint64(len(t.slots) - 1)
-	idMask := uint32(1)<<t.idBits - 1
-	want := uint32(h>>t.fpShift) << t.idBits
+	h2 := ctrlH2(h)
+	entries := t.entries
+	mask := uint64(len(entries) - 1)
 	i := h & mask
-	for ; ; i = (i + 1) & mask {
-		s := t.slots[i]
-		if s == 0 {
-			break
-		}
-		if uint32(s)&^idMask != want {
-			continue
-		}
-		p := t.pages[s>>(32+tablePageBits)][s>>32&(tablePage-1):]
-		switch n := int(p[0]); {
+	// Fast direct-slot check avoids SIMD domain-crossing overhead on uncollided
+	// lookups and empty-slot inserts; ByteTable has no tombstones, so ctrl[i]==0
+	// guarantees absence.
+	switch t.ctrl[i] {
+	case h2:
+		s := entries[i]
+		kp := t.pages[s>>(32+tablePageBits)][s>>32&(tablePage-1):]
+		switch n := int(kp[0]); {
 		case n >= 0x80:
-			if string(longKey(p)) != string(key) {
+			if string(longKey(kp)) == string(key) {
+				return int(uint32(s)) - 1
+			}
+		case n == len(key) && string(kp[1:1+n]) == string(key):
+			return int(uint32(s)) - 1
+		}
+	case 0:
+		return t.add(i, h, h2, key)
+	}
+	if !SIMD {
+		return t.idHashedScalar(key, h)
+	}
+	ctrlBase := unsafe.Pointer(unsafe.SliceData(t.ctrl))
+	stride := uint64(0)
+	for {
+		p := unsafe.Add(ctrlBase, i)
+		eqMask := matchCtrlByte16SIMD(p, h2)
+		for eqMask != 0 {
+			b := uint64(bits.TrailingZeros64(eqMask) >> ctrlBitShift)
+			eqMask &= eqMask - 1
+			s := entries[(i+b)&mask]
+			kp := t.pages[s>>(32+tablePageBits)][s>>32&(tablePage-1):]
+			switch n := int(kp[0]); {
+			case n >= 0x80:
+				if string(longKey(kp)) != string(key) {
+					continue
+				}
+			case n != len(key) || string(kp[1:1+n]) != string(key):
 				continue
 			}
-		case n != len(key) || string(p[1:1+n]) != string(key):
-			continue
+
+			return int(uint32(s)) - 1
 		}
+		if emptyMask := matchCtrlEmpty16SIMD(p); emptyMask != 0 {
+			slot := (i + uint64(bits.TrailingZeros64(emptyMask)>>ctrlBitShift)) & mask
 
-		return int(uint32(s)&idMask) - 1
+			return t.add(slot, h, h2, key)
+		}
+		stride += ctrlGroupSize
+		i = (i + stride) & mask
 	}
+}
 
-	return t.add(i, h, key)
+func (t *ByteTable) idHashedScalar(key []byte, h uint64) int {
+	h2 := ctrlH2(h)
+	ctrlBase := unsafe.Pointer(unsafe.SliceData(t.ctrl))
+	entries := t.entries
+	mask := uint64(len(entries) - 1)
+	i := h & mask
+	stride := uint64(0)
+	for {
+		p := unsafe.Add(ctrlBase, i)
+		eqMask := matchCtrlByte16Scalar(p, h2)
+		for eqMask != 0 {
+			b := uint64(bits.TrailingZeros64(eqMask) >> ctrlBitShift)
+			eqMask &= eqMask - 1
+			s := entries[(i+b)&mask]
+			kp := t.pages[s>>(32+tablePageBits)][s>>32&(tablePage-1):]
+			switch n := int(kp[0]); {
+			case n >= 0x80:
+				if string(longKey(kp)) != string(key) {
+					continue
+				}
+			case n != len(key) || string(kp[1:1+n]) != string(key):
+				continue
+			}
+
+			return int(uint32(s)) - 1
+		}
+		if emptyMask := matchCtrlByte16Scalar(p, 0); emptyMask != 0 {
+			slot := (i + uint64(bits.TrailingZeros64(emptyMask)>>ctrlBitShift)) & mask
+
+			return t.add(slot, h, h2, key)
+		}
+		stride += ctrlGroupSize
+		i = (i + stride) & mask
+	}
 }
 
 // add stores a key that the table does not hold, whose probe ended at the
-// empty slot i, and returns its id.
-func (t *ByteTable) add(i, h uint64, key []byte) int {
+// empty slot, and returns its id.
+func (t *ByteTable) add(slot, h uint64, h2 uint8, key []byte) int {
 	size := len(key)
 	need := size + 1
 	if size >= 0x80 {
@@ -210,17 +324,14 @@ func (t *ByteTable) add(i, h uint64, key []byte) int {
 		t.locs = append(t.locs, mem.Raw[uint32](t.arena, tableChunk, tableChunk))
 	}
 	t.hashes[chunk][in], t.locs[chunk][in] = h, loc
-	t.slots[i] = t.slot(h, loc, id)
+	setCtrl(t.ctrl, uint64(len(t.entries)), slot, h2)
+	t.entries[slot] = uint64(loc)<<32 | uint64(uint32(id)+1)
 	t.n++
-	if 2*t.n > len(t.slots) {
+	if 4*t.n > 3*len(t.entries) {
 		t.grow()
 	}
 
 	return id
-}
-
-func (t *ByteTable) slot(h uint64, loc uint32, id int) uint64 {
-	return uint64(loc)<<32 | uint64(uint32(h>>t.fpShift)<<t.idBits|uint32(id+1))
 }
 
 // nextPage makes the page being filled one with room for need bytes: one
@@ -247,27 +358,43 @@ func (t *ByteTable) nextPage(need int) {
 	t.pages[t.page], t.pages[last] = t.pages[last], t.pages[t.page]
 }
 
-// grow gives the keys more slots once they take half of them, and tells
-// every key its new one: four times the slots while those are few, which
-// keeps most keys in the slot their hash starts at, and twice as many once
-// the slots are most of the table's memory.
+// grow gives the keys more slots once they exceed 75% load, and tells every
+// key its new one: four times the slots while those are few, and twice as
+// many once the slots are most of the table's memory.
 func (t *ByteTable) grow() {
-	if len(t.slots) < tableWideSlots {
-		t.setSlots(4 * len(t.slots))
+	if len(t.entries) < tableWideSlots {
+		t.setSlots(4 * len(t.entries))
 	} else {
-		t.setSlots(2 * len(t.slots))
+		t.setSlots(2 * len(t.entries))
 	}
-	slots := t.slots
-	mask := uint64(len(slots) - 1)
+	ctrl := t.ctrl
+	ctrlBase := unsafe.Pointer(unsafe.SliceData(ctrl))
+	entries := t.entries
+	numSlots := uint64(len(entries))
+	mask := numSlots - 1
 	id := 0
 	for c, chunk := range t.hashes {
 		locs := t.locs[c]
 		for in, h := range chunk[:min(tableChunk, t.n-id)] {
 			i := h & mask
-			for slots[i] != 0 {
-				i = (i + 1) & mask
+			stride := uint64(0)
+			for {
+				var emptyMask uint64
+				if SIMD {
+					emptyMask = matchCtrlEmpty16SIMD(unsafe.Add(ctrlBase, i))
+				} else {
+					emptyMask = matchCtrlByte16Scalar(unsafe.Add(ctrlBase, i), 0)
+				}
+				if emptyMask != 0 {
+					slot := (i + uint64(bits.TrailingZeros64(emptyMask)>>ctrlBitShift)) & mask
+					setCtrl(ctrl, numSlots, slot, ctrlH2(h))
+					entries[slot] = uint64(locs[in])<<32 | uint64(uint32(id)+1)
+
+					break
+				}
+				stride += ctrlGroupSize
+				i = (i + stride) & mask
 			}
-			slots[i] = t.slot(h, locs[in], id)
 			id++
 		}
 		if id == t.n {
@@ -308,40 +435,89 @@ func (t *ByteTable) IDs(ids []uint32, hashes []uint64, keys *Keys, warm []int64,
 		tableRows.Put(t.pending)
 		t.cand, t.pending = tableSlots.Get(n), tableRows.Get(n)
 	}
-	cand, pending := t.cand[:n], t.pending[:0]
+	cand := t.cand[:n]
+	candSlots := t.pending[:n]
 	hashes = hashes[:n]
-	slots := t.slots
-	mask := uint64(len(slots) - 1)
-	// Each pass reads what the one before made known: the slot that a hash
-	// starts at, then the key that the slots name for the hash and the
-	// caller's state of it. Within a pass no read waits for another.
-	for j, h := range hashes {
-		cand[j] = slots[h&mask]
-	}
-	idMask := uint32(1)<<t.idBits - 1
-	idBits, fpShift := t.idBits, t.fpShift
-	touched := t.touched
-	for j, h := range hashes {
-		s, want := cand[j], uint32(h>>fpShift)<<idBits
-		for i := h & mask; s != 0 && uint32(s)&^idMask != want; s = slots[i] {
-			i = (i + 1) & mask
+	ctrlBase := unsafe.Pointer(unsafe.SliceData(t.ctrl))
+	entries := t.entries
+	mask := uint64(len(entries) - 1)
+	const noSlot = ^uint32(0)
+	// Pass 1A probes only the 16-slot control-byte groups (8x smaller than
+	// entries) so ctrl stays cache-resident without eviction from entry reads.
+	if SIMD {
+		for j, h := range hashes {
+			h2 := ctrlH2(h)
+			i := h & mask
+			probeStride := uint64(0)
+			sl := noSlot
+			for {
+				p := unsafe.Add(ctrlBase, i)
+				if eqMask := matchCtrlByte16SIMD(p, h2); eqMask != 0 {
+					b := uint64(bits.TrailingZeros64(eqMask) >> ctrlBitShift)
+					sl = uint32((i + b) & mask)
+
+					break
+				}
+				if matchCtrlEmpty16SIMD(p) != 0 {
+					break
+				}
+				probeStride += ctrlGroupSize
+				i = (i + probeStride) & mask
+			}
+			candSlots[j] = sl
 		}
-		cand[j] = s
+	} else {
+		for j, h := range hashes {
+			h2 := ctrlH2(h)
+			i := h & mask
+			probeStride := uint64(0)
+			sl := noSlot
+			for {
+				p := unsafe.Add(ctrlBase, i)
+				if eqMask := matchCtrlByte16Scalar(p, h2); eqMask != 0 {
+					b := uint64(bits.TrailingZeros64(eqMask) >> ctrlBitShift)
+					sl = uint32((i + b) & mask)
+
+					break
+				}
+				if matchCtrlByte16Scalar(p, 0) != 0 {
+					break
+				}
+				probeStride += ctrlGroupSize
+				i = (i + probeStride) & mask
+			}
+			candSlots[j] = sl
+		}
+	}
+	// Pass 1B streams entry reads independently across the batch for full MLP.
+	for j, sl := range candSlots {
+		if sl == noSlot {
+			cand[j] = 0
+
+			continue
+		}
+		cand[j] = entries[sl]
+	}
+	pending := t.pending[:0]
+	// Pass 2 touches the key page and optional caller state for each matched
+	// candidate before Pass 3 verifies key bytes.
+	touched := t.touched
+	for _, s := range cand {
 		if s == 0 {
 			continue
 		}
 		loc := uint32(s >> 32)
 		touched ^= uint64(t.pages[loc>>tablePageBits][loc&(tablePage-1)])
 		if stride > 0 && len(warm) > 0 {
-			touched ^= uint64(warm[int(uint32(s)&idMask-1)*stride])
+			touched ^= uint64(warm[int(uint32(s)-1)*stride])
 		}
 	}
 	t.touched = touched
-	// A key that the table lacks, or whose hash names another key first, is
-	// left to the lookup one by one.
+	// A key that the table lacks, or whose H2 tag collides with another key
+	// first in the group, is left to the single-key lookup in batch order.
 	for j, s := range cand {
 		if s != 0 && string(t.keyAt(uint32(s>>32))) == string(keys.at(j)) {
-			ids[j] = uint32(s)&idMask - 1
+			ids[j] = uint32(s) - 1
 
 			continue
 		}
