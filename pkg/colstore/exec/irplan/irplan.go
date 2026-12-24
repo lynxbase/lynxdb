@@ -754,6 +754,11 @@ func (t *translator) chartSeries(n *ir.ChartSeries) error {
 	if n.Limit < 0 || n.Limit > math.MaxInt {
 		return unsupported("%s limit %d out of range", n.Label(), n.Limit)
 	}
+	for _, a := range t.agg.Aggs {
+		if a.Func == exec.List || a.Func == exec.Take {
+			return unsupported("%s does not support %s", n.Label(), a.Name)
+		}
+	}
 	seriesKey := -1
 	for i, k := range t.agg.Keys {
 		if k.Name == n.Series {
@@ -799,8 +804,8 @@ func (t *translator) aggCall(a ir.NamedAgg) (exec.Agg, error) {
 	call := a.Agg
 	refused := unsupported("the aggregate %s", call)
 	fn, ok := aggFuncs[call.Func.Name]
-	if !ok || fn == exec.List || fn == exec.Take || fn == exec.Values {
-		// The arrays of values are an Accumulator's.
+	if !ok || fn == exec.Values {
+		// Values runs via the two-stage distinct rewrite in engine/columnar.
 		return exec.Agg{}, refused
 	}
 	out := exec.Agg{Name: a.Name, Func: fn}
@@ -808,6 +813,29 @@ func (t *translator) aggCall(a ir.NamedAgg) (exec.Agg, error) {
 	switch {
 	case fn == exec.Count && len(args) > 1:
 		return exec.Agg{}, refused
+	case fn == exec.Take:
+		if len(args) != 2 {
+			return exec.Agg{}, refused
+		}
+		lit, isLit := args[1].(*ir.Literal)
+		if !isLit {
+			return exec.Agg{}, refused
+		}
+		switch v := lit.V.(type) {
+		case int64:
+			if v < 0 || v > math.MaxInt {
+				return exec.Agg{}, refused
+			}
+			out.Size = int(v)
+		case float64:
+			if v < 0 || v > math.MaxInt || math.IsNaN(v) {
+				return exec.Agg{}, refused
+			}
+			out.Size = int(v)
+		default:
+			return exec.Agg{}, refused
+		}
+		args = args[:1]
 	case fn == exec.Percentile:
 		if len(args) != 2 {
 			return exec.Agg{}, refused

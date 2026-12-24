@@ -8,6 +8,7 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -27,15 +28,19 @@ const (
 	// them out.
 	stateSketchPos
 	stateSketchNeg
+	// stateList holds up to limit non-null values ordered by ascending
+	// snapshot location (loc) for List and Take aggregates.
+	stateList
 )
 
 // stateSpec is one state of variable size per group. The group's row of
 // words holds its stateRef at word; the bytes live in the stateHeap of
 // whoever owns the row, and travel in spill records after the words.
 type stateSpec struct {
-	op   stateOp
-	word int
-	arg  int
+	op    stateOp
+	word  int
+	arg   int
+	limit int
 }
 
 // state adds a state of op fed by argument arg, or returns the one there is.
@@ -51,13 +56,24 @@ func (ap *aggPlan) state(op stateOp, arg int) int {
 	switch op {
 	case stateMinBytes, stateMaxBytes:
 		ap.args[arg].stateKinds |= kindBit(vec.KindString)
-	case stateHLL:
+	case stateHLL, stateList:
 		ap.args[arg].stateKinds |= allKinds
 	case stateSketchPos, stateSketchNeg:
 		ap.args[arg].stateKinds |= numericKinds
 	}
 
 	return len(ap.states) - 1
+}
+
+// listState adds or widens the stateList state for argument arg so it retains
+// at least limit values per group.
+func (ap *aggPlan) listState(arg, limit int) int {
+	i := ap.state(stateList, arg)
+	if limit > ap.states[i].limit {
+		ap.states[i].limit = limit
+	}
+
+	return i
 }
 
 // stateSource reads the states of a group that is merged into another: from
@@ -137,6 +153,8 @@ func (ap *aggPlan) mergeStates(h *stateHeap, dst []int64, src *stateSource) {
 			}
 		case stateHLL:
 			dst[st.word] = int64(hllMerge(h, ref, b))
+		case stateList:
+			dst[st.word] = int64(listMerge(h, ref, st.limit, b))
 		}
 	}
 }
@@ -837,4 +855,338 @@ func (ap *aggPlan) hllWord(arg int) int {
 	}
 
 	return -1
+}
+
+// stateList binary layout:
+//
+//	[0:4]  uint32 count (number of stored entries, <= limit)
+//	[4:12] int64  maxLoc (loc of the last entry)
+//	[12:]  count entries in ascending loc order, each:
+//	       [8B int64 loc][appendExecValue(v)]
+const listHeaderSize = 12
+
+// skipListEntry returns the byte offset immediately after the list entry
+// starting at at (8-byte loc followed by appendExecValue).
+func skipListEntry(b []byte, at int) int {
+	at += 8 // loc
+	if at >= len(b) {
+		return len(b)
+	}
+	kind := vec.Kind(b[at])
+	at++
+	switch kind {
+	case KindAny, vec.KindNull:
+		return at
+	case vec.KindBool:
+		return at + 1
+	case vec.KindInt, vec.KindFloat:
+		return at + 8
+	case vec.KindString, vec.KindVariant:
+		ln, sz := binary.Uvarint(b[at:])
+		if sz <= 0 {
+			return len(b)
+		}
+
+		return at + sz + int(ln)
+	default:
+		return at
+	}
+}
+
+func appendListEntry(dst []byte, loc int64, v Value) []byte {
+	dst = binary.LittleEndian.AppendUint64(dst, uint64(loc))
+
+	return appendExecValue(dst, v)
+}
+
+// listInsert inserts (loc, v) into the stateList at ref while keeping at most
+// limit entries with the smallest loc values.
+func listInsert(h *stateHeap, ref stateRef, limit int, loc int64, v Value) stateRef {
+	if limit <= 0 {
+		return ref
+	}
+	cur := h.get(ref)
+	if len(cur) < listHeaderSize {
+		var stack [128]byte
+		buf := stack[:listHeaderSize]
+		binary.LittleEndian.PutUint32(buf[0:4], 1)
+		binary.LittleEndian.PutUint64(buf[4:12], uint64(loc))
+		buf = appendListEntry(buf, loc, v)
+
+		return h.set(ref, buf)
+	}
+	cnt := int(binary.LittleEndian.Uint32(cur[0:4]))
+	maxLoc := int64(binary.LittleEndian.Uint64(cur[4:12]))
+	if cnt >= limit && loc >= maxLoc {
+		return ref
+	}
+	// Fast append path: ascending loc order within a block.
+	if cnt < limit && loc > maxLoc {
+		var stack [128]byte
+		entry := appendListEntry(stack[:0], loc, v)
+		oldLen := len(cur)
+		newRef, dst := h.resize(ref, oldLen+len(entry))
+		binary.LittleEndian.PutUint32(dst[0:4], uint32(cnt+1))
+		binary.LittleEndian.PutUint64(dst[4:12], uint64(loc))
+		copy(dst[oldLen:], entry)
+
+		return newRef
+	}
+	// Out-of-order insertion (worker scanned an earlier block after a later one).
+	var stack [128]byte
+	entry := appendListEntry(stack[:0], loc, v)
+	insOff := len(cur)
+	insIdx := cnt
+	dropOff := len(cur)
+	var prevLastLoc int64
+	at := listHeaderSize
+	for i := 0; i < cnt && at < len(cur); i++ {
+		eLoc := int64(binary.LittleEndian.Uint64(cur[at : at+8]))
+		if insIdx == cnt && loc < eLoc {
+			insOff, insIdx = at, i
+		}
+		if i == cnt-2 {
+			prevLastLoc = eLoc
+		}
+		if i == cnt-1 {
+			dropOff = at
+		}
+		at = skipListEntry(cur, at)
+	}
+	newCnt := cnt + 1
+	copyEnd := len(cur)
+	newMaxLoc := maxLoc
+	if newCnt > limit {
+		newCnt = limit
+		copyEnd = dropOff
+		if insIdx >= limit {
+			return ref
+		}
+		if insIdx == limit-1 {
+			newMaxLoc = loc
+		} else {
+			newMaxLoc = prevLastLoc
+		}
+	} else if loc > newMaxLoc {
+		newMaxLoc = loc
+	}
+	merged := make([]byte, listHeaderSize, copyEnd+len(entry))
+	binary.LittleEndian.PutUint32(merged[0:4], uint32(newCnt))
+	binary.LittleEndian.PutUint64(merged[4:12], uint64(newMaxLoc))
+	merged = append(merged, cur[listHeaderSize:insOff]...)
+	merged = append(merged, entry...)
+	if insOff < copyEnd {
+		merged = append(merged, cur[insOff:copyEnd]...)
+	}
+
+	return h.set(ref, merged)
+}
+
+// listMerge merges two sorted stateList payloads, keeping at most limit
+// entries with the smallest loc values.
+func listMerge(h *stateHeap, ref stateRef, limit int, src []byte) stateRef {
+	if limit <= 0 || len(src) < listHeaderSize {
+		return ref
+	}
+	cntB := int(binary.LittleEndian.Uint32(src[0:4]))
+	if cntB == 0 {
+		return ref
+	}
+	cur := h.get(ref)
+	if len(cur) < listHeaderSize || binary.LittleEndian.Uint32(cur[0:4]) == 0 {
+		if cntB <= limit {
+			return h.set(ref, src)
+		}
+		return listTruncate(h, ref, limit, src)
+	}
+	cntA := int(binary.LittleEndian.Uint32(cur[0:4]))
+	maxLocA := int64(binary.LittleEndian.Uint64(cur[4:12]))
+	minLocB := int64(binary.LittleEndian.Uint64(src[listHeaderSize : listHeaderSize+8]))
+	if cntA >= limit && minLocB >= maxLocA {
+		return ref
+	}
+	maxLocB := int64(binary.LittleEndian.Uint64(src[4:12]))
+	minLocA := int64(binary.LittleEndian.Uint64(cur[listHeaderSize : listHeaderSize+8]))
+	if cntB >= limit && minLocA >= maxLocB {
+		if cntB <= limit {
+			return h.set(ref, src)
+		}
+		return listTruncate(h, ref, limit, src)
+	}
+	// Two-pointer merge of sorted byte streams without decoding values.
+	merged := make([]byte, listHeaderSize, len(cur)+len(src))
+	iA, offA := 0, listHeaderSize
+	iB, offB := 0, listHeaderSize
+	outCnt := 0
+	var lastLoc int64
+	for outCnt < limit && (iA < cntA || iB < cntB) {
+		takeA := false
+		switch {
+		case iA >= cntA:
+			takeA = false
+		case iB >= cntB:
+			takeA = true
+		default:
+			locA := int64(binary.LittleEndian.Uint64(cur[offA : offA+8]))
+			locB := int64(binary.LittleEndian.Uint64(src[offB : offB+8]))
+			takeA = locA <= locB
+		}
+		if takeA {
+			nextA := skipListEntry(cur, offA)
+			lastLoc = int64(binary.LittleEndian.Uint64(cur[offA : offA+8]))
+			merged = append(merged, cur[offA:nextA]...)
+			offA = nextA
+			iA++
+		} else {
+			nextB := skipListEntry(src, offB)
+			lastLoc = int64(binary.LittleEndian.Uint64(src[offB : offB+8]))
+			merged = append(merged, src[offB:nextB]...)
+			offB = nextB
+			iB++
+		}
+		outCnt++
+	}
+	binary.LittleEndian.PutUint32(merged[0:4], uint32(outCnt))
+	binary.LittleEndian.PutUint64(merged[4:12], uint64(lastLoc))
+
+	return h.set(ref, merged)
+}
+
+func listTruncate(h *stateHeap, ref stateRef, limit int, src []byte) stateRef {
+	cnt := int(binary.LittleEndian.Uint32(src[0:4]))
+	take := min(cnt, limit)
+	at := listHeaderSize
+	var lastLoc int64
+	for i := 0; i < take && at < len(src); i++ {
+		lastLoc = int64(binary.LittleEndian.Uint64(src[at : at+8]))
+		at = skipListEntry(src, at)
+	}
+	out := make([]byte, at)
+	copy(out, src[:at])
+	binary.LittleEndian.PutUint32(out[0:4], uint32(take))
+	binary.LittleEndian.PutUint64(out[4:12], uint64(lastLoc))
+
+	return h.set(ref, out)
+}
+
+// emitListColumn encodes each group's stateList into a variant array column,
+// capping each array at limit entries.
+func (ap *aggPlan) emitListColumn(o *aggOut, words []int64, h *stateHeap, n int, dst *colVec) {
+	stride := len(ap.words)
+	at := ap.states[o.state].word
+	limit := o.limit
+	dst.reset()
+	var buf []byte
+	for g := 0; g < n; g++ {
+		arr, mark := variant.BeginArray(buf[:0])
+		if limit > 0 {
+			raw := h.get(stateRef(words[g*stride+at]))
+			if len(raw) >= listHeaderSize {
+				cnt := min(int(binary.LittleEndian.Uint32(raw[0:4])), limit)
+				off := listHeaderSize
+				for i := 0; i < cnt && off < len(raw); i++ {
+					off += 8 // skip loc
+					v, next, err := decodeExecValue(raw, off)
+					if err != nil {
+						break
+					}
+					off = next
+					arr = appendVariantValue(arr, v)
+				}
+			}
+		}
+		arr = variant.End(arr, mark)
+		buf = arr
+		dst.appendBytes(vec.KindVariant, arr)
+	}
+}
+
+// feedLists adds the non-null values of one kind in n rows to any stateList
+// states on arg. valRows indexes into c/ints/floats (nil means 0..n-1), while
+// locRows maps each position j to the original block row index (nil means
+// valRows[j] or j).
+func (a *aggWorker) feedLists(arg *aggArg, t *target, kind vec.Kind, c *vec.Column, ints []int64, floats []float64, gid, valRows, locRows []uint32, n int) {
+	if n == 0 {
+		return
+	}
+	place := a.w.place
+	stride := a.stride
+	for _, si := range arg.states {
+		st := &a.plan.states[si]
+		if st.op != stateList || st.limit <= 0 {
+			continue
+		}
+		limit := st.limit
+		wordIdx := st.word
+		if t.gid == nil {
+			// Ungrouped fast path: skip the entire block when already full with
+			// earlier snapshot locations.
+			word := &t.words[t.one*stride+wordIdx]
+			if cur := a.heap.get(stateRef(*word)); len(cur) >= listHeaderSize {
+				if int(binary.LittleEndian.Uint32(cur[0:4])) >= limit {
+					maxLoc := int64(binary.LittleEndian.Uint64(cur[4:12]))
+					if place >= maxLoc {
+						continue
+					}
+				}
+			}
+		}
+		lastG := -1
+		lastFull := false
+		var lastMaxLoc int64
+		for j := 0; j < n; j++ {
+			g := t.one
+			if t.gid != nil {
+				g = int(gid[j])
+			}
+			lr := j
+			if locRows != nil {
+				lr = int(locRows[j])
+			} else if valRows != nil {
+				lr = int(valRows[j])
+			}
+			loc := place + int64(lr)
+			if g == lastG && lastFull && loc >= lastMaxLoc {
+				continue
+			}
+			word := &t.words[g*stride+wordIdx]
+			if g != lastG {
+				lastG, lastFull, lastMaxLoc = g, false, 0
+				if cur := a.heap.get(stateRef(*word)); len(cur) >= listHeaderSize {
+					if int(binary.LittleEndian.Uint32(cur[0:4])) >= limit {
+						lastFull = true
+						lastMaxLoc = int64(binary.LittleEndian.Uint64(cur[4:12]))
+						if loc >= lastMaxLoc {
+							continue
+						}
+					}
+				}
+			}
+			vr := j
+			if valRows != nil {
+				vr = int(valRows[j])
+			}
+			var v Value
+			switch {
+			case ints != nil:
+				v = Value{Kind: vec.KindInt, Int: ints[vr]}
+			case floats != nil:
+				v = Value{Kind: vec.KindFloat, Float: floats[vr]}
+			case c != nil && kind == vec.KindInt:
+				v = Value{Kind: vec.KindInt, Int: c.Int(vr)}
+			case c != nil && kind == vec.KindFloat:
+				v = Value{Kind: vec.KindFloat, Float: c.Float(vr)}
+			case kind == vec.KindBool:
+				v = Value{Kind: vec.KindBool, Bool: c.Bool(vr)}
+			default:
+				v = Value{Kind: kind, Bytes: columnBytes(c, vr)}
+			}
+			newRef := listInsert(&a.heap, stateRef(*word), limit, loc, v)
+			*word = int64(newRef)
+			if cur := a.heap.get(newRef); len(cur) >= listHeaderSize && int(binary.LittleEndian.Uint32(cur[0:4])) >= limit {
+				lastFull = true
+				lastMaxLoc = int64(binary.LittleEndian.Uint64(cur[4:12]))
+			}
+		}
+	}
 }

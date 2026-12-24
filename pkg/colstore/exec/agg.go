@@ -100,10 +100,11 @@ type keyPart struct {
 type aggScratch struct {
 	parts []keyPart
 	time  timeScratch
-	gid   []uint32
-	gid2  []uint32
-	idx2  []uint32
-	codes []uint16
+	gid     []uint32
+	gid2    []uint32
+	idx2    []uint32
+	locRows []uint32
+	codes   []uint16
 	tmp   []uint16
 	hist  []uint32
 	cache []int32
@@ -153,7 +154,7 @@ type aggScratch struct {
 
 // empty truncates every buffer, so that held counts the ones a query fills.
 func (s *aggScratch) empty() {
-	s.gid, s.gid2, s.idx2, s.hist, s.cache = s.gid[:0], s.gid2[:0], s.idx2[:0], s.hist[:0], s.cache[:0]
+	s.gid, s.gid2, s.idx2, s.locRows, s.hist, s.cache = s.gid[:0], s.gid2[:0], s.idx2[:0], s.locRows[:0], s.hist[:0], s.cache[:0]
 	s.codes, s.tmp, s.key, s.rec, s.dense = s.codes[:0], s.tmp[:0], s.key[:0], s.rec[:0], s.dense[:0]
 	s.lstarts = s.lstarts[:0]
 	s.hashes = s.hashes[:0]
@@ -168,7 +169,7 @@ func (s *aggScratch) empty() {
 }
 
 func (s *aggScratch) held() int {
-	n := 4*(used(s.gid)+used(s.gid2)+used(s.idx2)+used(s.hist)+used(s.cache)+used(s.lends)+used(s.lrows)+used(s.lglobal)+used(s.lstarts)) +
+	n := 4*(used(s.gid)+used(s.gid2)+used(s.idx2)+used(s.locRows)+used(s.hist)+used(s.cache)+used(s.lends)+used(s.lrows)+used(s.lglobal)+used(s.lstarts)) +
 		2*(used(s.codes)+used(s.tmp)) + used(s.key) + used(s.rec) + used(s.lkeys) +
 		8*(used(s.dense)+used(s.lhash)+used(s.lwords)+used(s.hashes)) + s.lookup.held() + 4*cap(s.busy) +
 		4*used(s.picked) + 8*used(s.ckeys) + used(s.value)
@@ -1493,12 +1494,13 @@ func (a *aggWorker) feedArg(i int, t *target, n int, idx []uint32) error {
 		if err != nil {
 			return err
 		}
+		origIdx := idx
 		if o.dense {
 			idx = nil
 		}
 		for kind := vec.KindBool; kind <= vec.KindVariant; kind++ {
 			if c := o.cols[kind]; c != nil && arg.kinds&kindBit(kind) != 0 {
-				a.feedValues(i, kind, c, t, n, idx, intRange{})
+				a.feedValues(i, kind, c, t, n, idx, origIdx, o.dense, intRange{})
 			}
 		}
 
@@ -1510,10 +1512,11 @@ func (a *aggWorker) feedArg(i int, t *target, n int, idx []uint32) error {
 			return err
 		}
 		gid := t.gid
+		locRows := idx
 		if valid != nil {
-			vals, gid = a.compactDense(vals[:n], valid, t.gid)
+			vals, gid, locRows = a.compactDenseWithRows(vals[:n], valid, t.gid, idx)
 		}
-		a.feedInts(arg, t, gid, vals, nil, len(vals), intRange{})
+		a.feedInts(arg, t, gid, vals, nil, locRows, len(vals), intRange{})
 
 		return nil
 	}
@@ -1621,7 +1624,7 @@ func (a *aggWorker) feedColumn(i int, kind vec.Kind, t *target, n int, idx []uin
 	if err != nil {
 		return err
 	}
-	a.feedValues(i, kind, c, t, n, idx, rng)
+	a.feedValues(i, kind, c, t, n, idx, idx, false, rng)
 
 	return nil
 }
@@ -1731,10 +1734,11 @@ func (a *aggWorker) pick(arg *aggArg, t *target, gid, rows []uint32, n int) {
 }
 
 // feedValues adds the values that column c of an argument holds in the
-// selected rows.
-func (a *aggWorker) feedValues(i int, kind vec.Kind, c *vec.Column, t *target, n int, idx []uint32, rng intRange) {
+// selected rows. When dense is true, c holds n values corresponding to
+// origIdx[0..n-1] (or 0..n-1 when origIdx is nil).
+func (a *aggWorker) feedValues(i int, kind vec.Kind, c *vec.Column, t *target, n int, idx, origIdx []uint32, dense bool, rng intRange) {
 	arg := &a.plan.args[i]
-	if !arg.picks && c.Layout == vec.Const && (kind == vec.KindInt || kind == vec.KindFloat) {
+	if !arg.picks && len(arg.states) == 0 && c.Layout == vec.Const && (kind == vec.KindInt || kind == vec.KindFloat) {
 		if kind == vec.KindInt {
 			a.feedConstIntColumn(arg, t, c.Ints[0], c.Valid, n, n, idx)
 		} else {
@@ -1748,6 +1752,18 @@ func (a *aggWorker) feedValues(i int, kind vec.Kind, c *vec.Column, t *target, n
 		gid, rows = a.compactValid(c.Valid, t.gid, n, idx)
 		count = len(rows)
 	}
+	locRows := rows
+	if dense && origIdx != nil {
+		if rows == nil {
+			locRows = origIdx
+		} else {
+			a.s.locRows = a.s.locRows[:0]
+			for _, j := range rows {
+				a.s.locRows = append(a.s.locRows, origIdx[j])
+			}
+			locRows = a.s.locRows
+		}
+	}
 	if arg.picks {
 		a.pick(arg, t, gid, rows, count)
 	}
@@ -1755,18 +1771,24 @@ func (a *aggWorker) feedValues(i int, kind vec.Kind, c *vec.Column, t *target, n
 	case vec.KindInt:
 		if c.Layout == vec.Const {
 			a.feedConstIntValues(arg, t, c.Ints[0], gid, count)
+			if len(arg.states) != 0 {
+				a.feedLists(arg, t, vec.KindInt, c, nil, nil, gid, rows, locRows, count)
+			}
 
 			return
 		}
-		a.feedInts(arg, t, gid, c.Ints, rows, count, rng)
+		a.feedInts(arg, t, gid, c.Ints, rows, locRows, count, rng)
 	case vec.KindFloat:
 		if c.Layout == vec.Const {
 			a.feedConstFloatValues(i, arg, t, c.Floats[0], gid, count)
+			if len(arg.states) != 0 {
+				a.feedLists(arg, t, vec.KindFloat, c, nil, nil, gid, rows, locRows, count)
+			}
 
 			return
 		}
 		a.floats[i] = a.floats[i] || count > 0
-		a.feedFloats(arg, t, gid, c.Floats, rows, count)
+		a.feedFloats(arg, t, gid, c.Floats, rows, locRows, count)
 	default:
 		a.count(arg, t, gid, count)
 		for _, d := range arg.distinct {
@@ -1783,6 +1805,7 @@ func (a *aggWorker) feedValues(i int, kind vec.Kind, c *vec.Column, t *target, n
 				a.feedStrings(arg, t, c, gid, rows, count)
 			}
 			a.feedHashes(arg, t, kind, c, nil, nil, gid, rows, count)
+			a.feedLists(arg, t, kind, c, nil, nil, gid, rows, locRows, count)
 		}
 	}
 }
@@ -1820,11 +1843,13 @@ func (a *aggWorker) compactValid(valid vec.Bitmap, gid []uint32, n int, idx []ui
 	return s.gid2, s.idx2
 }
 
-// compactDense returns the values that valid marks and their groups.
-func (a *aggWorker) compactDense(vals []int64, valid []uint8, gid []uint32) ([]int64, []uint32) {
+// compactDenseWithRows returns the values that valid marks, their groups, and
+// their original block row indices when origIdx is non-nil (or dense indices).
+func (a *aggWorker) compactDenseWithRows(vals []int64, valid []uint8, gid, origIdx []uint32) ([]int64, []uint32, []uint32) {
 	s := a.s
 	s.dense = s.dense[:0]
 	s.gid2 = s.gid2[:0]
+	s.locRows = s.locRows[:0]
 	for j, v := range vals {
 		if valid[j] == 0 {
 			continue
@@ -1833,12 +1858,17 @@ func (a *aggWorker) compactDense(vals []int64, valid []uint8, gid []uint32) ([]i
 		if gid != nil {
 			s.gid2 = append(s.gid2, gid[j])
 		}
+		if origIdx != nil {
+			s.locRows = append(s.locRows, origIdx[j])
+		} else {
+			s.locRows = append(s.locRows, uint32(j))
+		}
 	}
 	if gid == nil {
-		return s.dense, nil
+		return s.dense, nil, s.locRows
 	}
 
-	return s.dense, s.gid2
+	return s.dense, s.gid2, s.locRows
 }
 
 // count adds n values to the argument's count words.
@@ -1925,7 +1955,7 @@ func (a *aggWorker) feedText(i int, t *target, c *vec.Column, gid, rows []uint32
 
 // feedInts adds n integers to the argument's words: vals[rows[j]], or
 // vals[j] when rows is nil, belongs to group gid[j].
-func (a *aggWorker) feedInts(arg *aggArg, t *target, gid []uint32, vals []int64, rows []uint32, n int, rng intRange) {
+func (a *aggWorker) feedInts(arg *aggArg, t *target, gid []uint32, vals []int64, rows, locRows []uint32, n int, rng intRange) {
 	if n == 0 {
 		return
 	}
@@ -1938,6 +1968,9 @@ func (a *aggWorker) feedInts(arg *aggArg, t *target, gid []uint32, vals []int64,
 	}
 	if arg.hll >= 0 {
 		a.feedHashes(arg, t, vec.KindInt, nil, vals, nil, gid, rows, n)
+	}
+	if len(arg.states) != 0 {
+		a.feedLists(arg, t, vec.KindInt, nil, vals, nil, gid, rows, locRows, n)
 	}
 	if arg.sketched {
 		a.feedSketchInts(arg, t, vals, gid, rows, n, rng)
@@ -2002,9 +2035,12 @@ func (a *aggWorker) intWords(arg *aggArg, t *target, gid []uint32, vals []int64,
 	}
 }
 
-func (a *aggWorker) feedFloats(arg *aggArg, t *target, gid []uint32, vals []float64, rows []uint32, n int) {
+func (a *aggWorker) feedFloats(arg *aggArg, t *target, gid []uint32, vals []float64, rows, locRows []uint32, n int) {
 	if arg.hll >= 0 {
 		a.feedHashes(arg, t, vec.KindFloat, nil, nil, vals, gid, rows, n)
+	}
+	if len(arg.states) != 0 {
+		a.feedLists(arg, t, vec.KindFloat, nil, nil, vals, gid, rows, locRows, n)
 	}
 	if arg.sketched {
 		a.feedSketchFloats(arg, t, vals, gid, rows, n)
