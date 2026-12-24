@@ -206,24 +206,24 @@ func PrepareServer(cfg Config) (*Server, error) {
 
 	s := &Server{
 		dbCfg: database.Config{
-			Dir:                 indexDir(cfg.DataDir),
-			DataDir:             cfg.DataDir,
-			Retention:           cfg.Retention,
-			MaxBytes:            cfg.Storage.MaxBytes.Int64(),
-			MinFreeSpace:        cfg.Storage.MinFreeSpace.Int64(),
-			MergeMemory:         cfg.Storage.MergeMemory.Int64(),
-			Partition:           cfg.Storage.Partition.Duration(),
-			FlushInterval:       cfg.Storage.FlushInterval.Duration(),
-			TimeFields:          cfg.Storage.TimeFields,
-			SortKey:             cfg.Storage.SortKey,
-			PartDictionary:      cfg.Storage.PartDictionary,
-			NoWordIndex:         !cfg.Storage.WordIndexOn(),
-			NoNgramFilter:       !cfg.Storage.NgramFilterOn(),
-			MaxConcurrent:       cfg.Query.MaxConcurrent,
-			MaxConcurrentPerKey: maxPerKey,
-			MaxQueued:           cfg.Query.MaxQueued,
-			QueueTimeout:        cfg.Query.QueueTimeout.Duration(),
-			KeyQuota:            keyQuota,
+			Dir:                     indexDir(cfg.DataDir),
+			DataDir:                 cfg.DataDir,
+			Retention:               cfg.Retention,
+			MaxBytes:                cfg.Storage.MaxBytes.Int64(),
+			MinFreeSpace:            cfg.Storage.MinFreeSpace.Int64(),
+			MergeMemory:             cfg.Storage.MergeMemory.Int64(),
+			Partition:               cfg.Storage.Partition.Duration(),
+			FlushInterval:           cfg.Storage.FlushInterval.Duration(),
+			TimeFields:              cfg.Storage.TimeFields,
+			SortKey:                 cfg.Storage.SortKey,
+			PartDictionary:          cfg.Storage.PartDictionary,
+			NoWordIndex:             !cfg.Storage.WordIndexOn(),
+			NoNgramFilter:           !cfg.Storage.NgramFilterOn(),
+			MaxConcurrent:           cfg.Query.MaxConcurrent,
+			MaxConcurrentPerKey:     maxPerKey,
+			MaxQueued:               cfg.Query.MaxQueued,
+			QueueTimeout:            cfg.Query.QueueTimeout.Duration(),
+			KeyQuota:                keyQuota,
 			JobTTL:                  cfg.Query.JobTTL,
 			RootPool:                rootPool,
 			IngestBufferWaitTimeout: ingestWaitTimeout,
@@ -795,7 +795,9 @@ func (s *Server) splunkHECHandler() *splunkhec.Handler {
 		AckFlush:           func(context.Context) error { return s.db.Sync() },
 		RespondIngestError: func(w http.ResponseWriter, err error) { respondIngestError(w, err) },
 		RecordRefused:      func(n int) { s.recordRefused("hec", database.DefaultSource, n) },
-	}, func(ctx context.Context, events []*event.Event) error { return s.submitPipelineEvents(ctx, "hec", events) })
+	}, func(ctx context.Context, events []*event.Event) error {
+		return s.submitPipelineEvents(ctx, "hec", events)
+	})
 }
 
 func (s *Server) handleSplunkHECEvent(w http.ResponseWriter, r *http.Request) {

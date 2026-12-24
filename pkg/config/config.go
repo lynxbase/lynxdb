@@ -186,9 +186,9 @@ type IngestConfig struct {
 	BufferWaitTimeout Duration           `yaml:"buffer_wait_timeout" json:"buffer_wait_timeout"`
 	MaxIndexes        int                `yaml:"max_indexes"         json:"max_indexes"`
 	ESCompat          ESCompatConfig     `yaml:"es_compat" json:"es_compat"`
-	OTLP         OTLPConfig         `yaml:"otlp" json:"otlp"`
-	SplunkHEC    SplunkHECConfig    `yaml:"splunk_hec" json:"splunk_hec"`
-	Limits       IngestLimitsConfig `yaml:"limits" json:"limits"`
+	OTLP              OTLPConfig         `yaml:"otlp" json:"otlp"`
+	SplunkHEC         SplunkHECConfig    `yaml:"splunk_hec" json:"splunk_hec"`
+	Limits            IngestLimitsConfig `yaml:"limits" json:"limits"`
 
 	// Mode controls how much parsing happens at ingest time.
 	// "full" (default): extract all JSON fields into columns.

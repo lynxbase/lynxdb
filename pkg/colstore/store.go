@@ -924,8 +924,8 @@ type spareEntry struct {
 // pool lets go of what a collection finds in it, and a batch that grew to
 // the size of its use is costly to grow again.
 type spareBatches struct {
-	mu    sync.Mutex
-	held  []spareEntry
+	mu   sync.Mutex
+	held []spareEntry
 	// used is when a batch was last asked for.
 	used  time.Time
 	bytes atomic.Int64 // bytes currently reserved in IngestBudget for held batches

@@ -26,13 +26,13 @@ var hotReloadableExactFields = map[string]struct{}{
 	"ingest.max_indexes":         {},
 	"ingest.es_compat.enabled":   {},
 	"ingest.splunk_hec.enabled":  {},
-	"http.shutdown_timeout":     {},
-	"syslog.index":              {},
-	"syslog.sourcetype":         {},
-	"syslog.default_timezone":   {},
-	"syslog.default_hostname":   {},
-	"syslog.batch_size":         {},
-	"syslog.batch_timeout":      {},
+	"http.shutdown_timeout":      {},
+	"syslog.index":               {},
+	"syslog.sourcetype":          {},
+	"syslog.default_timezone":    {},
+	"syslog.default_hostname":    {},
+	"syslog.batch_size":          {},
+	"syslog.batch_timeout":       {},
 }
 
 var hotReloadablePrefixes = []string{
