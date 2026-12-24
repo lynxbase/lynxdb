@@ -224,6 +224,9 @@ func (l *Loader) Put(b *shred.Batch) error {
 
 		return nil
 	}
+	if spilled := b.TakeRestSpilled(); spilled > 0 {
+		l.s.recordRestSpill(spilled)
+	}
 	for l.failed() == nil && l.writing >= l.slots && l.groupBytes >= budget {
 		l.cond.Wait()
 	}

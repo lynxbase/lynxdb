@@ -9,6 +9,7 @@ import (
 	"path"
 	"strings"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/event"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 )
@@ -103,7 +104,56 @@ func (p *ProjectIterator) applyKeep(batch *Batch) *Batch {
 			}
 		}
 	}
+	if restCol, hasRest := batch.Columns[shred.RestPath]; hasRest {
+		p.applyKeepFromRest(batch, out, restCol)
+	}
 	return out
+}
+
+// applyKeepFromRest projects fields kept by p that live inside _rest when a
+// row does not already carry them in a native column.
+func (p *ProjectIterator) applyKeepFromRest(batch, out *Batch, restCol []event.Value) {
+	rowMap := map[string]event.Value{}
+	for _, f := range p.fields {
+		if f == shred.RestPath || strings.ContainsAny(f, "*?") {
+			continue
+		}
+		var dst []event.Value
+		var pres []bool
+		existing, hasExisting := out.Columns[f]
+		for i := 0; i < batch.Len; i++ {
+			if hasExisting && batch.IsPresent(f, i) {
+				continue
+			}
+			if !batch.IsPresent(shred.RestPath, i) {
+				continue
+			}
+			rowMap[shred.RestPath] = restCol[i]
+			v, ok := restMember(rowMap, f)
+			if !ok {
+				continue
+			}
+			if dst == nil {
+				dst = make([]event.Value, batch.Len)
+				pres = make([]bool, batch.Len)
+				if hasExisting {
+					copy(dst, existing)
+					for j := 0; j < batch.Len; j++ {
+						pres[j] = batch.IsPresent(f, j)
+					}
+				}
+			}
+			dst[i] = v
+			pres[i] = true
+		}
+		if dst != nil {
+			out.Columns[f] = dst
+			if out.Present == nil {
+				out.Present = make(map[string][]bool, 1)
+			}
+			out.Present[f] = pres
+		}
+	}
 }
 
 func (p *ProjectIterator) applyRemove(batch *Batch) *Batch {

@@ -1,13 +1,98 @@
 package columnar
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
+	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
+	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
 	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/vec"
 )
+
+type maxColumnsTables interface {
+	MaxColumns(name string) int
+}
+
+func (r *run) maxColumnsOf(name string) int {
+	if mt, ok := r.tables.(maxColumnsTables); ok {
+		if n := mt.MaxColumns(name); n > 0 {
+			return n
+		}
+	}
+
+	return shred.DefaultMaxColumns
+}
+
+// snapshotRestHasKeys checks whether any field in want (exact key or object
+// prefix) appears in the _rest overflow column of snap. It returns the subset
+// of want keys found and stops scanning as soon as every key in want is found.
+func snapshotRestHasKeys(ctx context.Context, snap *colstore.Snapshot, want []string) map[string]bool {
+	if len(want) == 0 || snap == nil {
+		return nil
+	}
+	found := make(map[string]bool, len(want))
+	remaining := len(want)
+	var b part.Block
+	b.SetContext(ctx)
+	defer b.Release()
+	var col vec.Column
+	for _, h := range snap.Parts() {
+		if !h.IsOpen() || remaining == 0 {
+			continue
+		}
+		restID, ok := h.PathID(shred.RestPath)
+		if !ok {
+			continue
+		}
+		n := h.NumBlocks()
+		for i := 0; i < n && remaining > 0; i++ {
+			if ctx != nil && ctx.Err() != nil {
+				return found
+			}
+			has, err := h.HasColumnKindContext(ctx, i, restID, vec.KindVariant)
+			if err != nil || !has {
+				continue
+			}
+			if err := h.OpenBlock(i, &b); err != nil {
+				continue
+			}
+			ref, ok := b.Column(restID, vec.KindVariant)
+			if !ok || ref.Count == 0 {
+				continue
+			}
+			if err := b.Decode(ref, &col); err != nil {
+				continue
+			}
+			for row := 0; row < col.Rows && remaining > 0; row++ {
+				if !col.IsValid(row) {
+					continue
+				}
+				variant.ForEachObjectKey(col.Bytes(row), func(k []byte, _ byte) bool {
+					ks := string(k)
+					for _, w := range want {
+						if found[w] {
+							continue
+						}
+						if ks == w || (len(ks) > len(w) && ks[len(w)] == '.' && strings.HasPrefix(ks, w)) {
+							found[w] = true
+							remaining--
+						}
+					}
+
+					return remaining > 0
+				})
+			}
+		}
+	}
+
+	return found
+}
 
 // absentFields returns a warning for every field that the plan under n
 // reads from a scan whose indexes hold events but none of which holds the
@@ -146,26 +231,54 @@ func (r *run) absentFrom(scan *ir.Scan, read []string) []string {
 	}
 	names, _ := r.sources(scan)
 	held := make([]bool, len(read))
+	fromRest := make([]bool, len(read))
 	events := false
 	hasUnopened := false
+	hasRest := false
 	var indexes []string
+	maxCols := shred.DefaultMaxColumns
 	for _, name := range names {
 		snap, ok := r.tables.Snapshot(name)
 		if !ok {
 			continue
 		}
 		indexes = append(indexes, name)
+		if len(indexes) == 1 {
+			maxCols = r.maxColumnsOf(name)
+		}
 		func() {
 			defer snap.Release()
+			partHasRest := false
 			for _, h := range snap.Parts() {
 				if !h.IsOpen() {
 					hasUnopened = true
 					continue
 				}
 				events = events || h.Rows > 0
+				if _, ok := h.PathID(shred.RestPath); ok {
+					partHasRest = true
+					hasRest = true
+				}
 				for i, f := range read {
 					if _, ok := h.PathID(f); ok || h.HasObject(f) {
 						held[i] = true
+					}
+				}
+			}
+			if partHasRest {
+				var missing []string
+				for i, f := range read {
+					if !held[i] && f != shred.RestPath {
+						missing = append(missing, f)
+					}
+				}
+				if len(missing) > 0 {
+					found := snapshotRestHasKeys(r.ctx, snap, missing)
+					for i, f := range read {
+						if found[f] {
+							held[i] = true
+							fromRest[i] = true
+						}
 					}
 				}
 			}
@@ -176,6 +289,10 @@ func (r *run) absentFrom(scan *ir.Scan, read []string) []string {
 	}
 	var out []string
 	for i, f := range read {
+		if fromRest[i] {
+			out = append(out, fmt.Sprintf("field %s resolved from _rest overflow (max_columns=%d)", f, maxCols))
+			continue
+		}
 		if held[i] {
 			continue
 		}
@@ -185,6 +302,7 @@ func (r *run) absentFrom(scan *ir.Scan, read []string) []string {
 		}
 		out = append(out, fmt.Sprintf("no event of %s holds the field %s", which, f))
 	}
+	_ = hasRest
 
 	return out
 }

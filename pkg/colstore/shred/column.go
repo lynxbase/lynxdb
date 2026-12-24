@@ -4,9 +4,16 @@ package shred
 
 import "github.com/lynxbase/lynxdb/pkg/vec"
 
+const defaultEnds64Threshold = uint64(1 << 31)
+
+// ends64Threshold is the byte-offset ceiling at which Column.Ends lazily
+// promotes to Column.Ends64. Overridden only by internal tests.
+var ends64Threshold = defaultEnds64Threshold
+
 // Column accumulates the values of one path that share a kind: value i
 // belongs to row i, or to row RowIDs[i] when Sparse is set, and string and
-// variant payloads live in Data with value i ending at Ends[i].
+// variant payloads live in Data with value i ending at Ends[i] (or Ends64[i]
+// once Data exceeds 2 GiB).
 type Column struct {
 	Path   string
 	Kind   vec.Kind
@@ -18,6 +25,7 @@ type Column struct {
 	Floats []float64
 	Bools  []uint8
 	Ends   []uint32
+	Ends64 []uint64 // nil until len(Data) > 1<<31 (2 GiB)
 	Data   []byte
 
 	lastRow int32
@@ -51,7 +59,11 @@ func (c *Column) pop() {
 	case vec.KindBool:
 		c.Bools = c.Bools[:n]
 	case vec.KindString, vec.KindVariant:
-		c.Ends = c.Ends[:n]
+		if c.Ends64 == nil {
+			c.Ends = c.Ends[:n]
+		} else {
+			c.Ends64 = c.Ends64[:n]
+		}
 		c.Data = c.Data[:c.start(n)]
 	}
 	if c.Sparse {
@@ -60,16 +72,102 @@ func (c *Column) pop() {
 	c.lastRow = -1
 }
 
-func (c *Column) start(i int) uint32 {
-	if i == 0 {
+// appendEnd records the byte end offset in Data for a newly appended value,
+// promoting Ends to Ends64 once the offset exceeds ends64Threshold.
+func (c *Column) appendEnd(n int) {
+	if c.Ends64 == nil && uint64(n) <= ends64Threshold {
+		c.Ends = append(c.Ends, uint32(n))
+
+		return
+	}
+	c.appendEnd64(uint64(n))
+}
+
+//go:noinline
+func (c *Column) appendEnd64(n uint64) {
+	if c.Ends64 == nil {
+		c.promoteEnds()
+	}
+	c.Ends64 = append(c.Ends64, n)
+}
+
+func (c *Column) setLastEnd(n int) {
+	last := c.Count - 1
+	if c.Ends64 == nil && uint64(n) <= ends64Threshold {
+		c.Ends[last] = uint32(n)
+
+		return
+	}
+	c.setEnd64(last, uint64(n))
+}
+
+//go:noinline
+func (c *Column) setEnd64(i int, n uint64) {
+	if c.Ends64 == nil {
+		c.promoteEnds()
+	}
+	c.Ends64[i] = n
+}
+
+func (c *Column) promoteEnds() {
+	e64 := make([]uint64, len(c.Ends), cap(c.Ends)+1)
+	for i, v := range c.Ends {
+		e64[i] = uint64(v)
+	}
+	c.Ends = nil
+	c.Ends64 = e64
+}
+
+// HasPayloads reports whether the string or variant column carries inline
+// payload offsets rather than AppendPlaces-only row markers.
+func (c *Column) HasPayloads() bool { return len(c.Ends) > 0 || len(c.Ends64) > 0 }
+
+// End returns the byte end offset in Data for string or variant value i.
+func (c *Column) End(i int) uint64 {
+	if c.Ends64 == nil {
+		return uint64(c.Ends[i])
+	}
+
+	return c.Ends64[i]
+}
+
+// DataEnd returns the total payload byte length of all values in c.
+func (c *Column) DataEnd() uint64 {
+	if c.Count == 0 {
 		return 0
 	}
 
-	return c.Ends[i-1]
+	return c.End(c.Count - 1)
+}
+
+func (c *Column) start(i int) uint64 {
+	if i == 0 {
+		return 0
+	}
+	if c.Ends64 == nil {
+		return uint64(c.Ends[i-1])
+	}
+
+	return c.Ends64[i-1]
 }
 
 // Bytes returns the payload of string or variant value i.
-func (c *Column) Bytes(i int) []byte { return c.Data[c.start(i):c.Ends[i]] }
+func (c *Column) Bytes(i int) []byte {
+	if c.Ends64 == nil {
+		var lo uint32
+		if i > 0 {
+			lo = c.Ends[i-1]
+		}
+
+		return c.Data[lo:c.Ends[i]]
+	}
+	var lo uint64
+	if i > 0 {
+		lo = c.Ends64[i-1]
+	}
+
+	return c.Data[lo:c.Ends64[i]]
+}
 
 // ValueAt returns the index of the value that row holds, if it holds one.
 func (c *Column) ValueAt(row int) (int, bool) {
@@ -98,10 +196,11 @@ func (c *Column) reset() {
 	c.Floats = c.Floats[:0]
 	c.Bools = c.Bools[:0]
 	c.Ends = c.Ends[:0]
+	c.Ends64 = nil
 	c.Data = c.Data[:0]
 	c.lastRow = -1
 }
 
 func (c *Column) retained() int {
-	return cap(c.RowIDs)*4 + cap(c.Ints)*8 + cap(c.Floats)*8 + cap(c.Bools) + cap(c.Ends)*4 + cap(c.Data)
+	return cap(c.RowIDs)*4 + cap(c.Ints)*8 + cap(c.Floats)*8 + cap(c.Bools) + cap(c.Ends)*4 + cap(c.Ends64)*8 + cap(c.Data)
 }

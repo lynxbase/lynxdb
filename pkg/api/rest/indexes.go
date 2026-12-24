@@ -19,15 +19,17 @@ import (
 // indexSettingsRequest is the body of PUT /api/v1/indexes/{index}; a field
 // left out takes the server's storage setting.
 type indexSettingsRequest struct {
-	Retention      json.RawMessage  `json:"retention"`
-	RetentionSize  *config.ByteSize `json:"retention_size"`
-	MaxTimeRange   json.RawMessage  `json:"max_time_range"`
-	SortKey        []string         `json:"sort_key"`
-	TimeFields     []string         `json:"time_fields"`
-	Partition      *string          `json:"partition"`
-	PartDictionary *bool            `json:"part_dictionary"`
-	WordIndex      *bool            `json:"word_index"`
-	NgramFilter    *bool            `json:"ngram_filter"`
+	Retention             json.RawMessage  `json:"retention"`
+	RetentionSize         *config.ByteSize `json:"retention_size"`
+	MaxTimeRange          json.RawMessage  `json:"max_time_range"`
+	SortKey               []string         `json:"sort_key"`
+	TimeFields            []string         `json:"time_fields"`
+	Partition             *string          `json:"partition"`
+	PartDictionary        *bool            `json:"part_dictionary"`
+	WordIndex             *bool            `json:"word_index"`
+	NgramFilter           *bool            `json:"ngram_filter"`
+	MaxColumns            *int             `json:"max_columns"`
+	FoldIndexedAttributes *bool            `json:"fold_indexed_attributes"`
 }
 
 // PUT also accepts an empty body to create an index with server defaults.
@@ -99,7 +101,7 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	want := columnar.Settings{Retention: retention, MaxTimeRange: maxTimeRange, SortKey: req.SortKey, TimeFields: req.TimeFields, PartDictionary: req.PartDictionary,
-		WordIndex: req.WordIndex, NgramFilter: req.NgramFilter}
+		WordIndex: req.WordIndex, NgramFilter: req.NgramFilter, MaxColumns: req.MaxColumns, FoldIndexedAttributes: req.FoldIndexedAttributes}
 	if req.RetentionSize != nil {
 		size := req.RetentionSize.Int64()
 		want.RetentionSize = &size
