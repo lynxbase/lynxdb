@@ -107,7 +107,8 @@ func (c *Column) Bool(i int) bool {
 }
 
 // DictFind returns the code of want in the sorted dictionary of a Dict or
-// Const column.
+// Const column. When ok is false, code is the insertion index (the first entry
+// strictly greater than want, or DictLen() if all entries are smaller).
 func (c *Column) DictFind(want []byte) (code int, ok bool) {
 	lo, hi := 0, c.DictLen()
 	for lo < hi {

@@ -410,11 +410,28 @@ func (w *worker) decide(p *pred) verdict {
 
 				return v
 			}
-			if !w.x.scanText && p.op == OpMatch && ref.SingleToken() && !ref.MayHoldMatch(p.tokenWords, p.prefix, p.exactSub) {
-				return none
-			}
-			if w.filtersRuleOut(p) {
-				return none
+			if !w.x.scanText {
+				switch {
+				case p.kind == predStrEq:
+					if !ref.MayEqualBytes(p.lit.Bytes) {
+						return none
+					}
+				case p.op == OpNe && p.lit.Kind == vec.KindString:
+					if !ref.MayEqualBytes(p.lit.Bytes) || w.filtersRuleOut(p) {
+						if ref.Count == w.rows {
+							return all
+						}
+
+						return some
+					}
+
+					return some
+				case p.op == OpMatch && ref.SingleToken() && !ref.MayHoldMatch(p.tokenWords, p.prefix, p.exactSub):
+					return none
+				}
+				if w.filtersRuleOut(p) {
+					return none
+				}
 			}
 
 			return w.listedDecide(p)
@@ -714,7 +731,11 @@ func (w *worker) markEntryRows(c *vec.Column, entries int, matched []uint32, m [
 	}
 	other := w.mask(depth + 1)
 	if len(c.Codes8) != 0 {
-		vec.MaskLookup8(other, c.Codes8, w.table)
+		tbl := w.table
+		if entries <= 64 {
+			tbl = tbl[:entries]
+		}
+		vec.MaskLookup8(other, c.Codes8, tbl)
 	} else {
 		vec.MaskLookup16(other, c.Codes16, w.table)
 	}
@@ -763,7 +784,7 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 				}
 				if !inside && ref.Shared() {
 					if !(p.exact && ref.SingleTokenLower()) {
-						if d, ok := w.p.Dictionary(ref.PathID); ok && w.verdictsOf(p, d).none {
+						if d, ok := w.p.Dictionary(ref.PathID); ok && w.verdictsOf(p, d).layoutNone {
 							w.ruledOut++
 
 							continue
@@ -838,7 +859,7 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 					}
 					if !inside && ref.Shared() {
 						if !(p.exact && ref.SingleTokenLower()) {
-							if d, ok := w.p.Dictionary(ref.PathID); ok && w.verdictsOf(p, d).none {
+							if d, ok := w.p.Dictionary(ref.PathID); ok && w.verdictsOf(p, d).layoutNone {
 								w.ruledOut++
 
 								continue
@@ -880,7 +901,7 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 			}
 			if !inside && ref.Shared() {
 				if !(!w.x.scanText && p.exact && ref.SingleTokenLower()) {
-					if d, ok := w.p.Dictionary(ref.PathID); ok && w.verdictsOf(p, d).none {
+					if d, ok := w.p.Dictionary(ref.PathID); ok && w.verdictsOf(p, d).layoutNone {
 						w.ruledOut++
 
 						continue
@@ -1489,34 +1510,35 @@ func (w *worker) evalBlock() (v verdict, floor int64, err error) {
 			return some, math.MinInt64, nil
 		}
 	}
-	if w.decide(p) == some {
-		if w.q.byTime < 0 && w.x.first != nil && (p.kind == predAnd || p.kind == predStr && p.op == OpMatch) {
-			floor = w.x.first.bound.Load()
-			if floor > w.b.MinTime {
-				// What a probe of decide met goes with each of these
-				// returns, as with the one below.
-				s := &w.sels[0]
-				ok, err := w.timeCandidates(floor, s)
-				switch {
-				case err != nil:
-					return none, floor, w.faulted(err)
-				case ok && len(s.list) == 0:
-					return none, floor, w.faulted(nil)
-				case ok && p.kind == predAnd:
-					v, err = w.evalAnd(p, 0, true)
-					return v, floor, w.faulted(err)
-				case ok:
-					if used, err := w.matchSelected(p, s, 8); used || err != nil {
-						if len(s.list) == 0 {
-							return none, floor, w.faulted(err)
-						}
-						return some, floor, w.faulted(err)
+	if v = w.decide(p); v != some {
+		return v, math.MinInt64, w.faulted(nil)
+	}
+	if w.q.byTime < 0 && w.x.first != nil && (p.kind == predAnd || p.kind == predStr && p.op == OpMatch) {
+		floor = w.x.first.bound.Load()
+		if floor > w.b.MinTime {
+			// What a probe of decide met goes with each of these
+			// returns, as with the one below.
+			s := &w.sels[0]
+			ok, err := w.timeCandidates(floor, s)
+			switch {
+			case err != nil:
+				return none, floor, w.faulted(err)
+			case ok && len(s.list) == 0:
+				return none, floor, w.faulted(nil)
+			case ok && p.kind == predAnd:
+				v, err = w.evalAnd(p, 0, true)
+				return v, floor, w.faulted(err)
+			case ok:
+				if used, err := w.matchSelected(p, s, 8); used || err != nil {
+					if len(s.list) == 0 {
+						return none, floor, w.faulted(err)
 					}
+					return some, floor, w.faulted(err)
 				}
 			}
 		}
-		w.aheadOpen(p)
 	}
+	w.aheadOpen(p)
 	v, err = w.eval(p, 0)
 	return v, math.MinInt64, w.faulted(err)
 }
@@ -2395,7 +2417,11 @@ func (w *worker) entryBitsRows(c *vec.Column, n int, entries vec.Bitmap, depth i
 	}
 	m := w.mask(depth)
 	if len(c.Codes8) != 0 {
-		vec.MaskLookup8(m, c.Codes8, table)
+		tbl := table
+		if n <= 64 {
+			tbl = table[:n]
+		}
+		vec.MaskLookup8(m, c.Codes8, tbl)
 	} else {
 		vec.MaskLookup16(m, c.Codes16, table)
 	}
@@ -2424,7 +2450,11 @@ func (w *worker) entryRows(c *vec.Column, n int, entries []uint32, depth int) ve
 	}
 	m := w.mask(depth)
 	if len(c.Codes8) != 0 {
-		vec.MaskLookup8(m, c.Codes8, table)
+		tbl := table
+		if n <= 64 {
+			tbl = table[:n]
+		}
+		vec.MaskLookup8(m, c.Codes8, tbl)
 	} else {
 		vec.MaskLookup16(m, c.Codes16, table)
 	}
@@ -2634,6 +2664,9 @@ func (w *worker) evalStrEq(p *pred, depth int) (verdict, error) {
 
 				return some, nil
 			}
+			if !w.x.scanText && !ref.MayEqualBytes(p.lit.Bytes) {
+				return none, nil
+			}
 		}
 	}
 	want := p.lit.Bytes
@@ -2710,6 +2743,21 @@ func (w *worker) evalStr(p *pred, depth int) (verdict, error) {
 			if v := p.decideStrBounds(ref); v != some {
 				if v == none || ref.Count == w.rows {
 					return v, nil
+				}
+				valid, err := w.presence(p.path, vec.KindString)
+				if err != nil {
+					return none, err
+				}
+				if valid == nil {
+					return all, nil
+				}
+				vec.MaskFromBitmap(w.mask(depth), valid)
+
+				return some, nil
+			}
+			if !w.x.scanText && p.op == OpNe && p.lit.Kind == vec.KindString && (!ref.MayEqualBytes(p.lit.Bytes) || w.filtersRuleOut(p)) {
+				if ref.Count == w.rows {
+					return all, nil
 				}
 				valid, err := w.presence(p.path, vec.KindString)
 				if err != nil {
@@ -2855,8 +2903,10 @@ func (w *worker) evalStr(p *pred, depth int) (verdict, error) {
 
 		return w.present(c, depth), nil
 	case vec.Dict:
-		// A window shorter than the dictionary has fewer rows than entries.
-		if c.DictLen() <= w.rows {
+		// Binary-searchable string comparisons run in O(log DictLen) even on
+		// windows shorter than the dictionary; other predicates fall back to
+		// per-row evaluation when fewer rows than entries exist.
+		if c.DictLen() <= w.rows || p.isBinarySearchStr() {
 			return w.evalDict(p, c, depth), nil
 		}
 		m := w.mask(depth)
@@ -2913,10 +2963,105 @@ func (w *worker) evalStr(p *pred, depth int) (verdict, error) {
 	return some, nil
 }
 
+// isBinarySearchStr reports whether p compares strings directly against a
+// string literal using an operator solvable by binary search on a sorted
+// dictionary (OpNe, OpLt, OpLe, OpGt, OpGe).
+func (p *pred) isBinarySearchStr() bool {
+	if p.lit.Kind != vec.KindString {
+		return false
+	}
+	switch p.op {
+	case OpNe, OpLt, OpLe, OpGt, OpGe:
+		return true
+	}
+
+	return false
+}
+
+// evalDictOrdered evaluates OpNe and ordered string comparisons (<, <=, >, >=)
+// against a sorted block dictionary via O(log DictLen) binary search and SIMD
+// code masks.
+func (w *worker) evalDictOrdered(p *pred, c *vec.Column, n, depth int) verdict {
+	if p.op == OpNe {
+		code, ok := c.DictFind(p.lit.Bytes)
+		if !ok {
+			return w.present(c, depth)
+		}
+		// Guard single-entry blocks (e.g. all-"" ScopeName != '') so they
+		// settle directly to none instead of allocating a zero mask.
+		if n == 1 {
+			return none
+		}
+		m := w.mask(depth)
+		if len(c.Codes8) != 0 {
+			vec.MaskNe8(m, c.Codes8, uint8(code))
+		} else {
+			vec.MaskNe16(m, c.Codes16, uint16(code))
+		}
+		// Rows without a value are decoded as code 0; when code == 0,
+		// MaskNe already cleared them.
+		if c.Valid != nil && code != 0 {
+			vec.MaskAndBitmap(m, c.Valid)
+		}
+
+		return some
+	}
+	idx, eq := c.DictFind(p.lit.Bytes)
+	var lo, hi int
+	switch p.op {
+	case OpLt:
+		lo, hi = 0, idx
+	case OpLe:
+		lo, hi = 0, idx
+		if eq {
+			hi++
+		}
+	case OpGt:
+		lo, hi = idx, n
+		if eq {
+			lo++
+		}
+	default: // OpGe
+		lo, hi = idx, n
+	}
+	if lo >= hi {
+		return none
+	}
+	if lo == 0 && hi == n {
+		return w.present(c, depth)
+	}
+	m := w.mask(depth)
+	if hi-lo == 1 {
+		if len(c.Codes8) != 0 {
+			vec.MaskEq8(m, c.Codes8, uint8(lo))
+		} else {
+			vec.MaskEq16(m, c.Codes16, uint16(lo))
+		}
+	} else {
+		if len(c.Codes8) != 0 {
+			vec.MaskRangeUint8(m, c.Codes8, uint8(lo), uint8(hi-1))
+		} else {
+			vec.MaskRangeUint16(m, c.Codes16, uint16(lo), uint16(hi-1))
+		}
+	}
+	// Rows without a value are decoded as code 0, which enters [lo, hi) iff lo == 0.
+	if c.Valid != nil && lo == 0 {
+		vec.MaskAndBitmap(m, c.Valid)
+	}
+
+	return some
+}
+
 // evalDict applies a string predicate to each dictionary entry once and
 // maps the outcome through the codes.
 func (w *worker) evalDict(p *pred, c *vec.Column, depth int) verdict {
 	n := c.DictLen()
+	if n == 0 {
+		return none
+	}
+	if p.isBinarySearchStr() {
+		return w.evalDictOrdered(p, c, n, depth)
+	}
 	w.table = sized(w.table, max(n, 256))
 	table := w.table
 	clear(table)
@@ -2967,7 +3112,11 @@ func (w *worker) evalDict(p *pred, c *vec.Column, depth int) verdict {
 	}
 	m := w.mask(depth)
 	if len(c.Codes8) != 0 {
-		vec.MaskLookup8(m, c.Codes8, table)
+		tbl := table
+		if n <= 64 {
+			tbl = table[:n]
+		}
+		vec.MaskLookup8(m, c.Codes8, tbl)
 	} else {
 		vec.MaskLookup16(m, c.Codes16, table)
 	}
@@ -3172,7 +3321,11 @@ func (w *worker) evalHex16InSet(p *pred, ref *part.ColumnRef, depth int) (verdic
 		}
 		m := w.mask(depth)
 		if len(hc.Codes8) != 0 {
-			vec.MaskLookup8(m, hc.Codes8, table)
+			tbl := table
+			if n <= 64 {
+				tbl = table[:n]
+			}
+			vec.MaskLookup8(m, hc.Codes8, tbl)
 		} else {
 			vec.MaskLookup16(m, hc.Codes16, table)
 		}

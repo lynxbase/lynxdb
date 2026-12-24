@@ -61,6 +61,122 @@ func maskEq32SIMD(dst []uint8, src []uint32, c uint32) int {
 	return len(src) - len(s)
 }
 
+func maskNe16SIMD(dst []uint8, src []uint16, c uint16) int {
+	bc := archsimd.BroadcastUint16x8(c)
+	s := src
+	o := dst[:len(src)]
+	for len(s) >= 32 {
+		m0 := archsimd.LoadUint16x8(s).NotEqual(bc).ToInt16x8().ToBits().ReshapeToUint8s()
+		m1 := archsimd.LoadUint16x8(s[8:]).NotEqual(bc).ToInt16x8().ToBits().ReshapeToUint8s()
+		m2 := archsimd.LoadUint16x8(s[16:]).NotEqual(bc).ToInt16x8().ToBits().ReshapeToUint8s()
+		m3 := archsimd.LoadUint16x8(s[24:]).NotEqual(bc).ToInt16x8().ToBits().ReshapeToUint8s()
+		m0.ConcatEven(m1).Store(o)
+		m2.ConcatEven(m3).Store(o[16:])
+		s = s[32:]
+		o = o[32:]
+	}
+	for len(s) >= 16 {
+		m0 := archsimd.LoadUint16x8(s).NotEqual(bc).ToInt16x8().ToBits().ReshapeToUint8s()
+		m1 := archsimd.LoadUint16x8(s[8:]).NotEqual(bc).ToInt16x8().ToBits().ReshapeToUint8s()
+		m0.ConcatEven(m1).Store(o)
+		s = s[16:]
+		o = o[16:]
+	}
+
+	return len(src) - len(s)
+}
+
+func maskNe32SIMD(dst []uint8, src []uint32, c uint32) int {
+	bc := archsimd.BroadcastUint32x4(c)
+	s := src
+	o := dst[:len(src)]
+	for len(s) >= 16 {
+		m0 := archsimd.LoadUint32x4(s).NotEqual(bc).ToInt32x4().ToBits().ReshapeToUint16s()
+		m1 := archsimd.LoadUint32x4(s[4:]).NotEqual(bc).ToInt32x4().ToBits().ReshapeToUint16s()
+		m2 := archsimd.LoadUint32x4(s[8:]).NotEqual(bc).ToInt32x4().ToBits().ReshapeToUint16s()
+		m3 := archsimd.LoadUint32x4(s[12:]).NotEqual(bc).ToInt32x4().ToBits().ReshapeToUint16s()
+		p0 := m0.ConcatEven(m1).ReshapeToUint8s()
+		p1 := m2.ConcatEven(m3).ReshapeToUint8s()
+		p0.ConcatEven(p1).Store(o)
+		s = s[16:]
+		o = o[16:]
+	}
+
+	return len(src) - len(s)
+}
+
+func maskRangeUint8SIMD(dst, src []uint8, lo, hi uint8) int {
+	loVec := archsimd.BroadcastUint8x16(lo)
+	spanVec := archsimd.BroadcastUint8x16(hi - lo)
+	s := src
+	o := asInt8(dst[:len(src)])
+	for len(s) >= 64 {
+		v0 := archsimd.LoadUint8x16(s).Sub(loVec).LessEqual(spanVec).ToInt8x16()
+		v1 := archsimd.LoadUint8x16(s[16:]).Sub(loVec).LessEqual(spanVec).ToInt8x16()
+		v2 := archsimd.LoadUint8x16(s[32:]).Sub(loVec).LessEqual(spanVec).ToInt8x16()
+		v3 := archsimd.LoadUint8x16(s[48:]).Sub(loVec).LessEqual(spanVec).ToInt8x16()
+		v0.Store(o)
+		v1.Store(o[16:])
+		v2.Store(o[32:])
+		v3.Store(o[48:])
+		s = s[64:]
+		o = o[64:]
+	}
+	for len(s) >= 16 {
+		archsimd.LoadUint8x16(s).Sub(loVec).LessEqual(spanVec).ToInt8x16().Store(o)
+		s = s[16:]
+		o = o[16:]
+	}
+
+	return len(src) - len(s)
+}
+
+func maskRangeUint16SIMD(dst []uint8, src []uint16, lo, hi uint16) int {
+	loVec := archsimd.BroadcastUint16x8(lo)
+	spanVec := archsimd.BroadcastUint16x8(hi - lo)
+	s := src
+	o := dst[:len(src)]
+	for len(s) >= 32 {
+		m0 := archsimd.LoadUint16x8(s).Sub(loVec).LessEqual(spanVec).ToInt16x8().ToBits().ReshapeToUint8s()
+		m1 := archsimd.LoadUint16x8(s[8:]).Sub(loVec).LessEqual(spanVec).ToInt16x8().ToBits().ReshapeToUint8s()
+		m2 := archsimd.LoadUint16x8(s[16:]).Sub(loVec).LessEqual(spanVec).ToInt16x8().ToBits().ReshapeToUint8s()
+		m3 := archsimd.LoadUint16x8(s[24:]).Sub(loVec).LessEqual(spanVec).ToInt16x8().ToBits().ReshapeToUint8s()
+		m0.ConcatEven(m1).Store(o)
+		m2.ConcatEven(m3).Store(o[16:])
+		s = s[32:]
+		o = o[32:]
+	}
+	for len(s) >= 16 {
+		m0 := archsimd.LoadUint16x8(s).Sub(loVec).LessEqual(spanVec).ToInt16x8().ToBits().ReshapeToUint8s()
+		m1 := archsimd.LoadUint16x8(s[8:]).Sub(loVec).LessEqual(spanVec).ToInt16x8().ToBits().ReshapeToUint8s()
+		m0.ConcatEven(m1).Store(o)
+		s = s[16:]
+		o = o[16:]
+	}
+
+	return len(src) - len(s)
+}
+
+func maskRangeUint32SIMD(dst []uint8, src []uint32, lo, hi uint32) int {
+	loVec := archsimd.BroadcastUint32x4(lo)
+	spanVec := archsimd.BroadcastUint32x4(hi - lo)
+	s := src
+	o := dst[:len(src)]
+	for len(s) >= 16 {
+		m0 := archsimd.LoadUint32x4(s).Sub(loVec).LessEqual(spanVec).ToInt32x4().ToBits().ReshapeToUint16s()
+		m1 := archsimd.LoadUint32x4(s[4:]).Sub(loVec).LessEqual(spanVec).ToInt32x4().ToBits().ReshapeToUint16s()
+		m2 := archsimd.LoadUint32x4(s[8:]).Sub(loVec).LessEqual(spanVec).ToInt32x4().ToBits().ReshapeToUint16s()
+		m3 := archsimd.LoadUint32x4(s[12:]).Sub(loVec).LessEqual(spanVec).ToInt32x4().ToBits().ReshapeToUint16s()
+		p0 := m0.ConcatEven(m1).ReshapeToUint8s()
+		p1 := m2.ConcatEven(m3).ReshapeToUint8s()
+		p0.ConcatEven(p1).Store(o)
+		s = s[16:]
+		o = o[16:]
+	}
+
+	return len(src) - len(s)
+}
+
 func maskRangeInt64SIMD(dst []uint8, src []int64, lo, hi int64) int {
 	loVec := archsimd.BroadcastUint64x2(uint64(lo))
 	spanVec := archsimd.BroadcastUint64x2(uint64(hi) - uint64(lo))
@@ -279,6 +395,99 @@ func maskLookup8SIMD(dst, codes, table []uint8) int {
 				Or(v2.LookupOrZero(c.Sub(b32))).
 				Or(v3.LookupOrZero(c.Sub(b48)))
 			r.Store(d)
+			s = s[16:]
+			d = d[16:]
+		}
+
+		return n - len(s)
+	}
+}
+
+func loadNarrow32To8x16(s []uint32) archsimd.Uint8x16 {
+	p0 := archsimd.LoadUint32x4(s).ReshapeToUint16s().ConcatEven(archsimd.LoadUint32x4(s[4:]).ReshapeToUint16s())
+	p1 := archsimd.LoadUint32x4(s[8:]).ReshapeToUint16s().ConcatEven(archsimd.LoadUint32x4(s[12:]).ReshapeToUint16s())
+
+	return p0.ReshapeToUint8s().ConcatEven(p1.ReshapeToUint8s())
+}
+
+func maskLookup32SIMD(dst []uint8, codes []uint32, table []uint8) int {
+	n := len(codes)
+	s := codes
+	d := dst[:n]
+	switch {
+	case len(table) <= 16:
+		var t [16]uint8
+		copy(t[:], table)
+		tbl := archsimd.LoadUint8x16Array(&t)
+		for len(s) >= 32 {
+			v0 := tbl.LookupOrZero(loadNarrow32To8x16(s))
+			v1 := tbl.LookupOrZero(loadNarrow32To8x16(s[16:]))
+			v0.Store(d)
+			v1.Store(d[16:])
+			s = s[32:]
+			d = d[32:]
+		}
+		for len(s) >= 16 {
+			tbl.LookupOrZero(loadNarrow32To8x16(s)).Store(d)
+			s = s[16:]
+			d = d[16:]
+		}
+
+		return n - len(s)
+	case len(table) <= 32:
+		var t0, t1 [16]uint8
+		copy(t0[:], table[:16])
+		copy(t1[:], table[16:])
+		v0 := archsimd.LoadUint8x16Array(&t0)
+		v1 := archsimd.LoadUint8x16Array(&t1)
+		b16 := archsimd.BroadcastUint8x16(16)
+		for len(s) >= 16 {
+			c := loadNarrow32To8x16(s)
+			v0.LookupOrZero(c).Or(v1.LookupOrZero(c.Sub(b16))).Store(d)
+			s = s[16:]
+			d = d[16:]
+		}
+
+		return n - len(s)
+	case len(table) <= 48:
+		var t0, t1, t2 [16]uint8
+		copy(t0[:], table[:16])
+		copy(t1[:], table[16:32])
+		copy(t2[:], table[32:])
+		v0 := archsimd.LoadUint8x16Array(&t0)
+		v1 := archsimd.LoadUint8x16Array(&t1)
+		v2 := archsimd.LoadUint8x16Array(&t2)
+		b16 := archsimd.BroadcastUint8x16(16)
+		b32 := archsimd.BroadcastUint8x16(32)
+		for len(s) >= 16 {
+			c := loadNarrow32To8x16(s)
+			v0.LookupOrZero(c).
+				Or(v1.LookupOrZero(c.Sub(b16))).
+				Or(v2.LookupOrZero(c.Sub(b32))).Store(d)
+			s = s[16:]
+			d = d[16:]
+		}
+
+		return n - len(s)
+	default: // len(table) <= 64
+		var t0, t1, t2, t3 [16]uint8
+		copy(t0[:], table[:16])
+		copy(t1[:], table[16:32])
+		copy(t2[:], table[32:48])
+		copy(t3[:], table[48:])
+		v0 := archsimd.LoadUint8x16Array(&t0)
+		v1 := archsimd.LoadUint8x16Array(&t1)
+		v2 := archsimd.LoadUint8x16Array(&t2)
+		v3 := archsimd.LoadUint8x16Array(&t3)
+		b16 := archsimd.BroadcastUint8x16(16)
+		b32 := archsimd.BroadcastUint8x16(32)
+		b48 := archsimd.BroadcastUint8x16(48)
+		for len(s) >= 16 {
+			c := loadNarrow32To8x16(s)
+			v0.LookupOrZero(c).
+				Or(v1.LookupOrZero(c.Sub(b16))).
+				Or(v2.LookupOrZero(c.Sub(b32))).
+				Or(v3.LookupOrZero(c.Sub(b48))).Store(d)
 			s = s[16:]
 			d = d[16:]
 		}

@@ -198,8 +198,9 @@ type execution struct {
 	others *otherGroups
 	// verdicts holds what the predicates of the filter give for the
 	// strings of part dictionaries.
-	verdictMu sync.Mutex
-	verdicts  map[verdictKey]*verdicts
+	verdictMu   sync.Mutex
+	verdicts    map[verdictKey]*verdicts
+	verdictAcct mem.Account
 	// streaming is set while the aggregation runs in key order.
 	streaming bool
 	// rows is the number of rows the workers aggregated.
@@ -555,6 +556,9 @@ func (x *execution) held() int64 {
 	}
 	for _, v := range x.verdicts {
 		n += 8 * cap(v.bits)
+		if sv := v.settled.Load(); sv != nil {
+			n += cap(sv.lut) + 8*cap(sv.bits)
+		}
 	}
 	for i := range x.parts {
 		n += x.parts[i].held()

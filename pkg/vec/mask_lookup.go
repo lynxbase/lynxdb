@@ -79,6 +79,40 @@ func MaskLookup16(dst []uint8, codes []uint16, table []uint8) {
 	}
 }
 
+// MaskLookup32 is MaskLookup8 for 32-bit codes; table holds a mask byte per
+// code and must cover every code in codes.
+func MaskLookup32(dst []uint8, codes []uint32, table []uint8) {
+	n := len(codes)
+	dst = dst[:n]
+	i := maskLookup32Wide(dst, codes, table)
+	if i == n {
+		return
+	}
+	if len(table) == 256 {
+		t := (*[256]uint8)(table)
+		for ; i+4 <= n; i += 4 {
+			dst[i] = t[uint8(codes[i])]
+			dst[i+1] = t[uint8(codes[i+1])]
+			dst[i+2] = t[uint8(codes[i+2])]
+			dst[i+3] = t[uint8(codes[i+3])]
+		}
+		for ; i < n; i++ {
+			dst[i] = t[uint8(codes[i])]
+		}
+
+		return
+	}
+	for ; i+4 <= n; i += 4 {
+		dst[i] = table[codes[i]]
+		dst[i+1] = table[codes[i+1]]
+		dst[i+2] = table[codes[i+2]]
+		dst[i+3] = table[codes[i+3]]
+	}
+	for ; i < n; i++ {
+		dst[i] = table[codes[i]]
+	}
+}
+
 // MaskFromBitmap selects in mask the rows whose bit in b is set.
 func MaskFromBitmap(mask []uint8, b Bitmap) {
 	for i := range mask {

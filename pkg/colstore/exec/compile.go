@@ -1829,6 +1829,11 @@ func (q *query) comparison(op Op, a, b *Expr, depth int) (*pred, error) {
 			p = &pred{kind: predStr, op: op, path: path, lit: b.Value, cost: 4}
 			if op == OpEq {
 				p.kind, p.cost = predStrEq, 1
+			} else if op == OpNe && len(b.Value.Bytes) > 0 {
+				if hashes := tokenfilter.AppendHashesLongestFirst(nil, b.Value.Bytes); len(hashes) != 0 {
+					p.tokens = hashes
+					p.probe = q.newProbe()
+				}
 			}
 		}
 		// The numbers of the column compare with the number the string

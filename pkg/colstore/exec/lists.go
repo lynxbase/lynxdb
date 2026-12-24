@@ -518,6 +518,42 @@ func (w *worker) dictCountStr(p *pred) (int, bool, error) {
 
 		return sum, true, nil
 	default:
+		if p.isBinarySearchStr() {
+			if p.op == OpNe {
+				code, ok := c.DictFind(p.lit.Bytes)
+				sum := ref.Count
+				if ok {
+					sum -= int(counts[code])
+				}
+
+				return sum, true, nil
+			}
+			idx, eq := c.DictFind(p.lit.Bytes)
+			n := len(counts)
+			var lo, hi int
+			switch p.op {
+			case OpLt:
+				lo, hi = 0, idx
+			case OpLe:
+				lo, hi = 0, idx
+				if eq {
+					hi++
+				}
+			case OpGt:
+				lo, hi = idx, n
+				if eq {
+					lo++
+				}
+			default: // OpGe
+				lo, hi = idx, n
+			}
+			sum := 0
+			for code := lo; code < hi; code++ {
+				sum += int(counts[code])
+			}
+
+			return sum, true, nil
+		}
 		sum := 0
 		for code, cnt := range counts {
 			if p.test(c.DictValue(code)) {
@@ -1030,7 +1066,7 @@ func (w *worker) anyDirectoryCount(p *pred) (int, bool, error) {
 			}
 		}
 		if !inside && ref.Shared() && !(p.exact && ref.SingleTokenLower()) {
-			if d, ok := w.p.Dictionary(ref.PathID); ok && w.verdictsOf(p, d).none {
+			if d, ok := w.p.Dictionary(ref.PathID); ok && w.verdictsOf(p, d).layoutNone {
 				continue
 			}
 		}
