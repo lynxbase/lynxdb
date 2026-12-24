@@ -155,7 +155,7 @@ func withChildren(e Expr, f func(Expr) Expr) Expr {
 		}
 	case *Lookup:
 		if keys, ok := mapExprs(x.Keys, f); ok {
-			return &Lookup{Keys: keys, Table: x.Table, Col: x.Col, T: x.T}
+			return &Lookup{Keys: keys, Table: x.Table, Col: x.Col, Field: x.Field, T: x.T}
 		}
 	case *Subquery:
 		if args, ok := mapExprs(x.Args, f); ok {

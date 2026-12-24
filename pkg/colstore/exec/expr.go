@@ -239,10 +239,11 @@ type Expr struct {
 	Replace *ReplaceSpec
 	// JSON configures an OpJSONExtract node.
 	JSON *JSONSpec
-	// Lookup and LookupCol configure an OpLookup node.
-	Lookup    *LookupTable
-	LookupCol int
-	Args      []*Expr
+	// Lookup, LookupCol, and LookupField configure an OpLookup node.
+	Lookup      *LookupTable
+	LookupCol   int
+	LookupField bool
+	Args        []*Expr
 }
 
 // Func computes a value from the values of its arguments in one row; an
@@ -527,6 +528,12 @@ func Substr(args ...*Expr) *Expr { return call(OpSubstr, args...) }
 // Lookup probes table by keys and returns column col (or LookupMatchCol).
 func Lookup(table *LookupTable, col int, keys ...*Expr) *Expr {
 	return &Expr{Op: OpLookup, Lookup: table, LookupCol: col, Args: keys}
+}
+
+// LookupField returns an OpLookup node whose unmatched rows are treated as
+// absent fields rather than explicit nulls (matching joinIterator semantics).
+func LookupField(table *LookupTable, col int, keys ...*Expr) *Expr {
+	return &Expr{Op: OpLookup, Lookup: table, LookupCol: col, LookupField: true, Args: keys}
 }
 
 // Total is the sum of the numbers that a column of an aggregate holds over

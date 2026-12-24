@@ -390,7 +390,7 @@ func (n *rowNode) value(row Row, gen uint64) Value {
 		for i, a := range n.args {
 			n.vals[i] = a.value(row, gen)
 		}
-		v, n.buf = e.Lookup.EvalValue(e.LookupCol, n.vals, n.buf[:0])
+		v, n.buf = e.Lookup.EvalValueField(e.LookupCol, n.vals, e.LookupField, n.buf[:0])
 	case OpInSet:
 		arg := n.args[0].value(row, gen)
 		if arg.Kind != vec.KindString {

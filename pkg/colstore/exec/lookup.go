@@ -60,9 +60,10 @@ type LookupTable struct {
 }
 
 type lookupCol struct {
-	kind      vec.Kind // single non-null kind, KindNull if all null, or KindAny if mixed
-	kindsMask uint8
-	valid     vec.Bitmap // nil when every entry 0..Entries-1 is non-null
+	kind         vec.Kind // single non-null kind, KindNull if all null, or KindAny if mixed
+	kindsMask    uint8
+	valid        vec.Bitmap // nil when every entry 0..Entries-1 is non-null
+	explicitNull vec.Bitmap // non-nil only when at least one row holds explicit JSON null
 
 	ints   []int64
 	floats []float64
@@ -148,6 +149,7 @@ func (t *LookupTable) heldBytes() int64 {
 	for i := range t.cols {
 		c := &t.cols[i]
 		n += int64(cap(c.valid))*8 +
+			int64(cap(c.explicitNull))*8 +
 			int64(cap(c.ints))*8 +
 			int64(cap(c.floats))*8 +
 			int64(cap(c.bools))*8 +
@@ -296,6 +298,33 @@ func (c *lookupCol) valueAt(row int) Value {
 	return Value{Kind: vec.KindNull}
 }
 
+func (c *lookupCol) valueAtField(row int, field bool) Value {
+	if c.valid != nil && !c.valid.Get(row) {
+		if field {
+			if c.explicitNull != nil && c.explicitNull.Get(row) {
+				return Value{Kind: vec.KindNull}
+			}
+
+			return Value{}
+		}
+
+		return Value{Kind: vec.KindNull}
+	}
+	if c.kind == vec.KindNull {
+		if field {
+			if c.explicitNull != nil && c.explicitNull.Get(row) {
+				return Value{Kind: vec.KindNull}
+			}
+
+			return Value{}
+		}
+
+		return Value{Kind: vec.KindNull}
+	}
+
+	return c.valueAt(row)
+}
+
 func (t *LookupTable) valueAt(col, row int) Value {
 	if row < 0 {
 		return Value{Kind: vec.KindNull}
@@ -308,6 +337,60 @@ func (t *LookupTable) valueAt(col, row int) Value {
 	}
 
 	return t.cols[col].valueAt(row)
+}
+
+// EvalValueField probes t with vals and preserves the absent-vs-null
+// distinction when field is true.
+func (t *LookupTable) EvalValueField(col int, vals []Value, field bool, buf []byte) (Value, []byte) {
+	if !field || col == LookupMatchCol {
+		return t.EvalValue(col, vals, buf)
+	}
+	if t == nil || t.Entries == 0 || len(vals) != t.numKeys || col < 0 || col >= len(t.cols) {
+		return Value{}, buf
+	}
+	row := t.probeValues(vals)
+	if row < 0 {
+		return Value{}, buf
+	}
+
+	return t.cols[col].valueAtField(row, true), buf
+}
+
+func (t *LookupTable) probeValues(vals []Value) int {
+	switch t.keyMode {
+	case lookupKeyString:
+		v := vals[0]
+		if v.Kind != vec.KindString {
+			return -1
+		}
+
+		return t.probeString(v.Bytes)
+	case lookupKeyInt:
+		v := vals[0]
+		switch v.Kind {
+		case vec.KindInt:
+			return t.probeInt(v.Int)
+		case vec.KindFloat:
+			if iv, ok := whole(v.Float); ok {
+				return t.probeInt(iv)
+			}
+		}
+
+		return -1
+	case lookupKeyEncoded:
+		var stack [64]byte
+		key := stack[:0]
+		for _, v := range vals {
+			if v.IsNull() {
+				return -1
+			}
+			key = AppendKey(key, v)
+		}
+
+		return t.probeEncoded(key)
+	}
+
+	return -1
 }
 
 // LookupString probes a single-key table with raw string bytes b and returns
@@ -406,10 +489,11 @@ type LookupBuilder struct {
 }
 
 type lookupColBuilder struct {
-	kindsMask uint8
-	hasNull   bool
-	rowKinds  []vec.Kind
-	rowSlots  []uint32
+	kindsMask       uint8
+	hasNull         bool
+	hasExplicitNull bool
+	rowKinds        []vec.Kind
+	rowSlots        []uint32
 	ints      []int64
 	floats    []float64
 	bools     vec.Bitmap
@@ -608,7 +692,12 @@ func (b *LookupBuilder) AddRow(keys, vals []Value) error {
 		}
 		if v.IsNull() {
 			c.hasNull = true
-			c.rowKinds = append(c.rowKinds, vec.KindNull)
+			if v.Kind == vec.KindNull {
+				c.hasExplicitNull = true
+				c.rowKinds = append(c.rowKinds, vec.KindNull)
+			} else {
+				c.rowKinds = append(c.rowKinds, KindAny)
+			}
 			c.rowSlots = append(c.rowSlots, 0)
 
 			continue
@@ -756,6 +845,14 @@ func (b *LookupBuilder) Freeze() (*LookupTable, error) {
 		dst.kindsMask = cb.kindsMask
 		n := b.entries
 
+		if cb.hasExplicitNull {
+			dst.explicitNull = make(vec.Bitmap, vec.BitmapWords(n))
+			for row := 0; row < n; row++ {
+				if cb.rowKinds[row] == vec.KindNull {
+					dst.explicitNull.Set(row)
+				}
+			}
+		}
 		switch {
 		case cb.kindsMask == 0:
 			dst.kind = vec.KindNull
@@ -819,7 +916,7 @@ func (b *LookupBuilder) Freeze() (*LookupTable, error) {
 			if cb.hasNull {
 				dst.valid = make(vec.Bitmap, vec.BitmapWords(n))
 				for row := 0; row < n; row++ {
-					if cb.rowKinds[row] != vec.KindNull {
+					if cb.rowKinds[row] != vec.KindNull && cb.rowKinds[row] != KindAny {
 						dst.valid.Set(row)
 					}
 				}
@@ -991,11 +1088,20 @@ func BuildLookupTableFromResult(
 func (w *worker) evalLookup(e *sexpr, n int, idx []uint32) (operand, error) {
 	lt := e.lookup
 	if n == 0 || lt == nil || lt.Entries == 0 {
-		return operand{dense: true, computed: true}, nil
+		return operand{dense: true, computed: !e.lookupField}, nil
 	}
 	colIdx := e.lookupCol
-	if colIdx >= 0 && (colIdx >= len(lt.cols) || lt.cols[colIdx].kind == vec.KindNull) {
-		return operand{dense: true, computed: true}, nil
+	if colIdx >= 0 && colIdx >= len(lt.cols) {
+		return operand{dense: true, computed: !e.lookupField}, nil
+	}
+	// When lookupField is set and the column holds explicit JSON null values,
+	// evaluate through the explicit-null-aware path so matched explicit nulls
+	// keep KindNull while unmatched rows remain absent.
+	if e.lookupField && colIdx >= 0 && lt.cols[colIdx].explicitNull != nil {
+		return w.evalLookupFieldWithNulls(e, n, idx)
+	}
+	if colIdx >= 0 && lt.cols[colIdx].kind == vec.KindNull {
+		return operand{dense: true, computed: !e.lookupField}, nil
 	}
 
 	if len(e.args) == 1 {
@@ -1004,31 +1110,43 @@ func (w *worker) evalLookup(e *sexpr, n int, idx []uint32) (operand, error) {
 			return operand{}, err
 		}
 		if keyOp.emptyNonNull() {
-			return operand{dense: true, computed: true}, nil
+			return operand{dense: true, computed: !e.lookupField}, nil
 		}
 		if only := keyOp.onlyNonNull(); only != nil {
 			switch only.Kind {
 			case vec.KindString:
 				if lt.keyMode == lookupKeyInt {
-					return operand{dense: true, computed: true}, nil
+					return operand{dense: true, computed: !e.lookupField}, nil
 				}
 				if only.Layout == vec.Const {
-					return w.evalLookupConstString(e, only, keyOp.dense, n, idx), nil
+					o := w.evalLookupConstString(e, only, keyOp.dense, n, idx)
+					o.computed = !e.lookupField
+
+					return o, nil
 				}
 				if only.Layout == vec.Dict && only.DictLen() > 0 && only.DictLen() < n {
 					if o, handled, err := w.evalLookupDictString(e, only, keyOp.dense, n, idx); handled || err != nil {
+						o.computed = !e.lookupField
+
 						return o, err
 					}
 				}
 				if o, handled := w.evalLookupFlatString(e, only, keyOp.dense, n, idx); handled {
+					o.computed = !e.lookupField
+
 					return o, nil
 				}
 			case vec.KindInt:
 				if lt.keyMode == lookupKeyInt {
 					if only.Layout == vec.Const {
-						return w.evalLookupConstInt(e, only, keyOp.dense, n, idx), nil
+						o := w.evalLookupConstInt(e, only, keyOp.dense, n, idx)
+						o.computed = !e.lookupField
+
+						return o, nil
 					}
 					if o, handled := w.evalLookupFlatInt(e, only, keyOp.dense, n, idx); handled {
+						o.computed = !e.lookupField
+
 						return o, nil
 					}
 				}
@@ -1040,10 +1158,15 @@ func (w *worker) evalLookup(e *sexpr, n int, idx []uint32) (operand, error) {
 		defer func() { w.opers = w.opers[:base] }()
 		args := w.opers[base:]
 		if k := loneDictionary(e, args, n); k >= 0 {
-			return w.overEntries(e, args, k, n, idx)
-		}
+			o, err := w.overEntries(e, args, k, n, idx)
+			o.computed = !e.lookupField
 
-		return w.byRow(e, args, n, idx, &w.outs[e.slot].row)
+			return o, err
+		}
+		o, err := w.byRow(e, args, n, idx, &w.outs[e.slot].row)
+		o.computed = !e.lookupField
+
+		return o, err
 	}
 
 	// Multi-key lookup: evaluate all key arguments and use pairDictionary or byRow.
@@ -1058,13 +1181,72 @@ func (w *worker) evalLookup(e *sexpr, n int, idx []uint32) (operand, error) {
 	}
 	args := w.opers[base:]
 	if k := loneDictionary(e, args, n); k >= 0 {
-		return w.overEntries(e, args, k, n, idx)
+		o, err := w.overEntries(e, args, k, n, idx)
+		o.computed = !e.lookupField
+
+		return o, err
 	}
 	if k0, k1 := pairDictionary(e, args, n); k0 >= 0 {
-		return w.overPairEntries(e, args, k0, k1, n, idx)
-	}
+		o, err := w.overPairEntries(e, args, k0, k1, n, idx)
+		o.computed = !e.lookupField
 
-	return w.byRow(e, args, n, idx, &w.outs[e.slot].row)
+		return o, err
+	}
+	o, err := w.byRow(e, args, n, idx, &w.outs[e.slot].row)
+	o.computed = !e.lookupField
+
+	return o, err
+}
+
+func (w *worker) evalLookupFieldWithNulls(e *sexpr, n int, idx []uint32) (operand, error) {
+	base := len(w.opers)
+	defer func() { w.opers = w.opers[:base] }()
+	for _, a := range e.args {
+		o, err := w.operand(a, n, idx)
+		if err != nil {
+			return operand{}, err
+		}
+		w.opers = append(w.opers, o)
+	}
+	args := w.opers[base:]
+	s := &w.outs[e.slot]
+	b := &s.row
+	b.begin(n)
+	vbase := len(w.vals)
+	vals := w.values(len(args))
+	defer func() { w.vals = w.vals[:vbase] }()
+	lt, colIdx := e.lookup, e.lookupCol
+	buf := s.buf
+	for j := 0; j < n; j++ {
+		if j&1023 == 0 {
+			if err := w.x.check(); err != nil {
+				return operand{}, err
+			}
+		}
+		r := j
+		if idx != nil {
+			r = int(idx[j])
+		}
+		for i := range args {
+			if args[i].dense {
+				vals[i] = args[i].at(j)
+			} else {
+				vals[i] = args[i].at(r)
+			}
+		}
+		var v Value
+		v, buf = lt.EvalValueField(colIdx, vals, true, buf[:0])
+		if v.Kind == vec.KindNull {
+			b.putNull(j)
+		} else if v.Kind != KindAny {
+			b.put(j, v)
+		}
+	}
+	s.buf = buf
+	o, err := b.finish()
+	o.computed = false
+
+	return o, err
 }
 
 func (w *worker) constLookupOperand(s *scalarOut, v Value, srcRows int, srcValid vec.Bitmap, dense bool, n int, idx []uint32) operand {

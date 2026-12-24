@@ -1273,6 +1273,10 @@ func (t *translator) operations(e ir.Expr) (*exec.Expr, error) {
 			keys[i] = ke
 		}
 
+		if e.Field {
+			return exec.LookupField(lt, e.Col, keys...), nil
+		}
+
 		return exec.Lookup(lt, e.Col, keys...), nil
 	case *ir.Call:
 		return t.call(e)

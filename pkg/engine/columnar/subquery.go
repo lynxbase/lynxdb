@@ -115,6 +115,11 @@ func resolveWith(r *run, w *ir.With) (ir.Node, []string, error) {
 			return nil, nil, err
 		}
 		warnings = append(warnings, w1...)
+		ctePlan, lw, err := r.resolveLookups(ctePlan, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		warnings = append(warnings, lw...)
 		warnings = append(warnings, r.absentFields(ctePlan)...)
 		r.recordColdWarnings(ctePlan)
 

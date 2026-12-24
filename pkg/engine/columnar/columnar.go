@@ -166,6 +166,11 @@ func runPlan(ctx context.Context, plan *ir.Plan, tables Tables, opts Options, in
 	if err != nil {
 		return nil, budget.Check(err)
 	}
+	root, lookupWarnings, err := r.resolveLookups(root, nil)
+	if err != nil {
+		return nil, budget.Check(err)
+	}
+	warnings = append(warnings, lookupWarnings...)
 	warnings = append(warnings, r.absentFields(root)...)
 	coldWarnings, coldIncomplete := r.missingColdWarnings(root)
 	unavailWarnings, unavailIncomplete := r.unavailableWarnings()
@@ -303,6 +308,8 @@ type run struct {
 	extClosers []io.Closer
 	// sets are the IN-subquery ValueSets held alive until the outer query ends.
 	sets []*exec.ValueSet
+	// lookups are small-join LookupTables held alive until the outer query ends.
+	lookups []*exec.LookupTable
 	// coldWarnings and coldIncomplete carry missing-cold diagnostics from
 	// scans replaced during subquery resolution (e.g. partitioned semi-joins).
 	coldWarnings   []string
@@ -324,6 +331,10 @@ type pushed struct {
 }
 
 func (r *run) release() {
+	for _, lt := range r.lookups {
+		lt.Release()
+	}
+	r.lookups = nil
 	for _, vs := range r.sets {
 		vs.Release()
 	}

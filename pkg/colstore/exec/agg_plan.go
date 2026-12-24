@@ -266,7 +266,7 @@ func sameExpr(a, b *sexpr) bool {
 		a.shred.targetKey != b.shred.targetKey || a.json.Key != b.json.Key) {
 		return false
 	}
-	if a.op == OpLookup && (a.lookup != b.lookup || a.lookupCol != b.lookupCol) {
+	if a.op == OpLookup && (a.lookup != b.lookup || a.lookupCol != b.lookupCol || a.lookupField != b.lookupField) {
 		return false
 	}
 	for i := range a.args {

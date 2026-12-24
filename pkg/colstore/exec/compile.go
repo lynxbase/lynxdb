@@ -187,9 +187,10 @@ type sexpr struct {
 	jsonGroup int
 	jsonOut   int
 	shred     *shredJSONPlan
-	// lookup and lookupCol configure an OpLookup node.
-	lookup    *LookupTable
-	lookupCol int
+	// lookup, lookupCol, and lookupField configure an OpLookup node.
+	lookup      *LookupTable
+	lookupCol   int
+	lookupField bool
 	// Packed small fields to avoid alignment padding on every scalar node.
 	op   Op
 	kind vec.Kind
@@ -337,7 +338,7 @@ func compilePlanWithExt(ctx context.Context, snap *colstore.Snapshot, plan Node,
 				return nil, err
 			}
 			q.rowExprs = append(q.rowExprs, s)
-			isField := e.Expr.Op == OpColumn || (e.Expr.Op == OpJSONExtract && e.Expr.JSON != nil && e.Expr.JSON.AsVariant)
+			isField := e.Expr.Op == OpColumn || (e.Expr.Op == OpLookup && e.Expr.LookupField) || (e.Expr.Op == OpJSONExtract && e.Expr.JSON != nil && e.Expr.JSON.AsVariant)
 			q.names, q.fields = append(q.names, e.Name), append(q.fields, isField)
 		}
 	default:
@@ -1192,13 +1193,14 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 			return nil, unsupported("invalid lookup column %d", e.LookupCol)
 		}
 		s := &sexpr{
-			op:        OpLookup,
-			lookup:    e.Lookup,
-			lookupCol: e.LookupCol,
-			strict:    true,
-			depth:     depth,
-			slot:      q.slots,
-			kinds:     e.Lookup.ColKinds(e.LookupCol),
+			op:          OpLookup,
+			lookup:      e.Lookup,
+			lookupCol:   e.LookupCol,
+			lookupField: e.LookupField,
+			strict:      true,
+			depth:       depth,
+			slot:        q.slots,
+			kinds:       e.Lookup.ColKinds(e.LookupCol),
 		}
 		q.slots++
 		for i, a := range e.Args {

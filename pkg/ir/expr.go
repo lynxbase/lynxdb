@@ -370,11 +370,13 @@ type LookupTable interface {
 }
 
 // Lookup probes Table by Keys and returns column Col (or a boolean match flag
-// when Col < 0). NULL in any key or an unmatched key yields NULL.
+// when Col < 0). NULL in any key or an unmatched key yields NULL (or absent
+// when Field is set, preserving joinIterator's NULL-vs-absent distinction).
 type Lookup struct {
 	Keys  []Expr
 	Table LookupTable
 	Col   int
+	Field bool
 	T     Type
 }
 
