@@ -198,7 +198,7 @@ func TestTLVForwardCompatAndTypedErrors(t *testing.T) {
 	}
 
 	// 3. Unknown incompatFlags bits (including reserved IncompatFoldRuleV2) return ErrUnsupportedFeature.
-	for _, bit := range []uint64{IncompatFoldRuleV2, 1 << 9, 1 << 63} {
+	for _, bit := range []uint64{IncompatFoldRuleV2, 1 << 10, 1 << 63} {
 		mut := bytes.Clone(base)
 		rewriteV1Trailer(mut, func(tr *trailerV1) {
 			tr.incompatFlags |= bit
