@@ -141,7 +141,7 @@ func (s *Server) handleLakeIndex(w http.ResponseWriter, r *http.Request) {
 
 		return
 	}
-	if req.VBlockRows != 0 && (req.VBlockRows < lxidx.MinVBlockRows || req.VBlockRows > lxidx.MaxVBlockRows) {
+	if req.VBlockRows > lxidx.MaxVBlockRows || (req.VBlockRows != 0 && req.VBlockRows < lxidx.MinVBlockRows) {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest,
 			fmt.Sprintf("vblock_rows must be in [%d..%d]", lxidx.MinVBlockRows, lxidx.MaxVBlockRows))
 

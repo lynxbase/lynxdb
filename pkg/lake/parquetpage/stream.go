@@ -151,8 +151,8 @@ func StreamColumnChunk(
 		sc = NewStreamScratch(nil)
 		defer sc.Close()
 	}
-	if onVBlock != nil && (leaf.MaxRepLevel > 0 || vblockRows == 0) {
-		return ChunkMeta{}, fmt.Errorf("%w: streaming value decode requires flat leaf and positive vblockRows", ErrInvalidArgs)
+	if onVBlock != nil && (leaf.MaxRepLevel > 0 || vblockRows == 0 || vblockRows > lxidx.MaxVBlockRows) {
+		return ChunkMeta{}, fmt.Errorf("%w: streaming value decode requires flat leaf and vblockRows in [1..%d]", ErrInvalidArgs, lxidx.MaxVBlockRows)
 	}
 
 	synth := NewSynthesizer(colMeta, leaf.MaxRepLevel, nil)
@@ -175,7 +175,9 @@ func StreamColumnChunk(
 		acc  vblockColAcc
 	)
 	if onVBlock != nil {
-		acc.init(sc, leaf, vblockRows, colID, extractTimes)
+		if err := acc.init(sc, leaf, vblockRows, colID, extractTimes); err != nil {
+			return ChunkMeta{}, err
+		}
 	}
 	defer func() {
 		sc.dictOwned = 0
@@ -452,7 +454,11 @@ type vblockColAcc struct {
 	dictRaw   *rawPage
 }
 
-func (a *vblockColAcc) init(sc *StreamScratch, leaf *Leaf, vblockRows uint32, colID uint32, extractTimes bool) {
+func (a *vblockColAcc) init(sc *StreamScratch, leaf *Leaf, vblockRows uint32, colID uint32, extractTimes bool) error {
+	n := int(vblockRows)
+	if n <= 0 || n > lxidx.MaxVBlockRows {
+		return fmt.Errorf("%w: vblockRows %d out of [1..%d]", ErrInvalidArgs, vblockRows, lxidx.MaxVBlockRows)
+	}
 	a.sc = sc
 	a.leaf = leaf
 	a.kind = leaf.Kind()
@@ -463,7 +469,6 @@ func (a *vblockColAcc) init(sc *StreamScratch, leaf *Leaf, vblockRows uint32, co
 	a.dictMode = false
 	a.dictRaw = nil
 
-	n := int(vblockRows)
 	switch a.kind {
 	case vec.KindString:
 		if cap(sc.strOffs) < n+1 {
@@ -482,6 +487,18 @@ func (a *vblockColAcc) init(sc *StreamScratch, leaf *Leaf, vblockRows uint32, co
 		sc.timeVals = make([]int64, 0, n)
 	}
 	a.resetVB()
+
+	return nil
+}
+
+func (a *vblockColAcc) ensureDictCodes() {
+	n := int(a.vblockRows)
+	if n <= 0 || n > lxidx.MaxVBlockRows {
+		return
+	}
+	if cap(a.sc.dictCodes) < n {
+		a.sc.dictCodes = make([]int32, 0, n)
+	}
 }
 
 func (a *vblockColAcc) resetVB() {
@@ -626,9 +643,7 @@ func (a *vblockColAcc) addDictCode(dict *rawPage, code int32) {
 		}
 		a.dictMode = true
 		a.dictRaw = dict
-		if cap(a.sc.dictCodes) < int(a.vblockRows) {
-			a.sc.dictCodes = make([]int32, 0, a.vblockRows)
-		}
+		a.ensureDictCodes()
 	}
 	if a.hasNulls {
 		a.sc.strRows = append(a.sc.strRows, uint16(a.rowInVB))
@@ -914,9 +929,7 @@ func streamDictByteArrayStrings(
 			if !acc.dictMode {
 				acc.dictMode = true
 				acc.dictRaw = dict
-				if cap(acc.sc.dictCodes) < int(acc.vblockRows) {
-					acc.sc.dictCodes = make([]int32, 0, acc.vblockRows)
-				}
+				acc.ensureDictCodes()
 			}
 			space := int(acc.vblockRows - acc.rowInVB)
 			take := min(numValues-pos, space)
