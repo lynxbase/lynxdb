@@ -2,8 +2,10 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -54,7 +56,7 @@ func (c *Config) Validate() error {
 		return validationErr("", "log_level", c.LogLevel, "must be debug, info, warn, or error")
 	}
 
-	if err := c.Storage.validate(); err != nil {
+	if err := c.Storage.validate(c.DataDir); err != nil {
 		return err
 	}
 	if err := c.Query.validate(); err != nil {
@@ -91,7 +93,7 @@ func (c *Config) ValidateWarnings(effectiveMemory int64) []string {
 	return warnings
 }
 
-func (s *StorageConfig) validate() error {
+func (s *StorageConfig) validate(dataDir string) error {
 	if s.MaxBytes < 0 {
 		return validationErr("storage", "max_bytes", s.MaxBytes.String(), "must not be negative")
 	}
@@ -106,6 +108,28 @@ func (s *StorageConfig) validate() error {
 	}
 	if s.MaxSpillBytes < 0 {
 		return validationErr("storage", "max_spill_bytes", s.MaxSpillBytes.String(), "must not be negative (0 = automatic)")
+	}
+	if s.ColdLocalAfter < 0 {
+		return validationErr("storage", "cold_local_after", s.ColdLocalAfter.String(), "must not be negative")
+	}
+	switch strings.ToLower(strings.TrimSpace(s.ColdLocalOnMissing)) {
+	case "", "fail", "set_aside":
+	default:
+		return validationErr("storage", "cold_local_on_missing", s.ColdLocalOnMissing, "must be fail or set_aside")
+	}
+	if s.HotMaxBytes < 0 {
+		return validationErr("storage", "hot_max_bytes", s.HotMaxBytes.String(), "must not be negative")
+	}
+	if math.IsNaN(s.MoveFactor) || math.IsInf(s.MoveFactor, 0) || s.MoveFactor < 0 || s.MoveFactor >= 1 {
+		return validationErr("storage", "move_factor", fmt.Sprintf("%g", s.MoveFactor), "must be >= 0 and < 1")
+	}
+	if s.TierBandwidthLimit < 0 {
+		return validationErr("storage", "tier_bandwidth_limit", s.TierBandwidthLimit.String(), "must not be negative")
+	}
+	if coldDir := strings.TrimSpace(s.ColdLocalDir); coldDir != "" && strings.TrimSpace(dataDir) != "" {
+		if pathsOverlap(dataDir, coldDir) {
+			return validationErr("storage", "cold_local_dir", s.ColdLocalDir, "must not overlap or nest with data_dir")
+		}
 	}
 	if s.Partition < 0 {
 		return validationErr("storage", "partition", s.Partition.String(), "must not be negative")
@@ -397,4 +421,52 @@ func (h *HTTPConfig) validate() error {
 	}
 
 	return nil
+}
+
+// pathsOverlap reports whether a and b refer to the same directory or one is
+// nested inside the other. Resolves symlinks for any existing prefix so
+// symlinked aliases (e.g. /var -> /private/var) are caught reliably.
+func pathsOverlap(a, b string) bool {
+	ca := canonicalPath(a)
+	cb := canonicalPath(b)
+	if ca == "" || cb == "" {
+		return false
+	}
+	if ca == cb {
+		return true
+	}
+	return isSubpath(ca, cb) || isSubpath(cb, ca)
+}
+
+func canonicalPath(p string) string {
+	abs, err := filepath.Abs(strings.TrimSpace(p))
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	// Resolve existing prefix symlinks even when the leaf directory does not exist yet.
+	cur := abs
+	var tail []string
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(abs)
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func isSubpath(base, target string) bool {
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }

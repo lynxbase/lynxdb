@@ -21,6 +21,12 @@
 #   merge_workers: 0                # Server-wide concurrent merge worker cap (0 = auto)
 #   spill_dir: ""                   # Scratch directory for out-of-core spill files (empty = <data_dir>/spill)
 #   max_spill_bytes: 0              # Max disk bytes for out-of-core spill files (0 = auto: min(64gb, 50% of free space))
+#   cold_local_dir: ""              # Second local volume for older partitions (empty = disabled)
+#   cold_local_after: 0s            # Move closed partitions older than this to cold_local_dir (0 = disabled)
+#   cold_local_on_missing: fail     # Behavior if cold_local_dir is missing at startup: fail or set_aside
+#   hot_max_bytes: 0                # Trigger hot-to-cold offload above hot_max_bytes*(1-move_factor) (0 = disabled)
+#   move_factor: 0.2                # Free-space headroom fraction for hot_max_bytes (0.0 <= move_factor < 1.0)
+#   tier_bandwidth_limit: 0         # Optional copy throughput limit in bytes/sec during partition moves (0 = unlimited)
 #   partition: 24h                   # Span of time whose events are kept apart
 #   flush_interval: 0s               # Longest wait before ingested events are written (0 = store default)
 #   time_fields: [_time, timestamp, "@timestamp", time, ts]  # Fields that set the event time, in order

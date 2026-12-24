@@ -75,6 +75,18 @@ type StorageConfig struct {
 	SpillDir string `yaml:"spill_dir" json:"spill_dir"`
 	// MaxSpillBytes caps disk bytes used by out-of-core spill files. Zero auto-sizes to min(64gb, 50% of free space on spill_dir).
 	MaxSpillBytes ByteSize `yaml:"max_spill_bytes" json:"max_spill_bytes"`
+	// ColdLocalDir is an optional second local volume for older partitions (empty = disabled).
+	ColdLocalDir string `yaml:"cold_local_dir" json:"cold_local_dir"`
+	// ColdLocalAfter moves closed partitions older than this duration to ColdLocalDir (0 = disabled).
+	ColdLocalAfter Duration `yaml:"cold_local_after" json:"cold_local_after"`
+	// ColdLocalOnMissing controls startup behavior when ColdLocalDir is missing: "fail" (default) or "set_aside".
+	ColdLocalOnMissing string `yaml:"cold_local_on_missing" json:"cold_local_on_missing"`
+	// HotMaxBytes triggers automatic hot-to-cold moves when hot volume usage exceeds HotMaxBytes*(1-MoveFactor) (0 = disabled).
+	HotMaxBytes ByteSize `yaml:"hot_max_bytes" json:"hot_max_bytes"`
+	// MoveFactor sets the free-space headroom fraction on HotMaxBytes before hot-to-cold moves start (default 0.2).
+	MoveFactor float64 `yaml:"move_factor" json:"move_factor"`
+	// TierBandwidthLimit optionally caps partition copy throughput in bytes/sec (0 = unlimited).
+	TierBandwidthLimit ByteSize `yaml:"tier_bandwidth_limit" json:"tier_bandwidth_limit"`
 	// Partition is the span of time whose events are kept apart; retention drops whole spans.
 	Partition Duration `yaml:"partition" json:"partition"`
 	// FlushInterval bounds how long ingested events wait in memory; zero means the store's default.
@@ -275,11 +287,13 @@ func DefaultConfig() *Config {
 		LogLevel:  "info",
 
 		Storage: StorageConfig{
-			Partition:   Duration(24 * time.Hour),
-			TimeFields:  []string{"_time", "timestamp", "@timestamp", "time", "ts"},
-			SortKey:     []string{},
-			WordIndex:   &wordIndex,
-			NgramFilter: &ngramFilter,
+			ColdLocalOnMissing: "fail",
+			MoveFactor:         0.2,
+			Partition:          Duration(24 * time.Hour),
+			TimeFields:         []string{"_time", "timestamp", "@timestamp", "time", "ts"},
+			SortKey:            []string{},
+			WordIndex:          &wordIndex,
+			NgramFilter:        &ngramFilter,
 			ObjectStore: ObjectStoreConfig{
 				PerQueryMaxInflightGets: 64,
 				HedgeEnabled:            true,
