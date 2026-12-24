@@ -36,6 +36,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlphttp"
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/splunkhec"
 	syslogrecv "github.com/lynxbase/lynxdb/pkg/ingest/receiver/syslog"
+	"github.com/lynxbase/lynxdb/pkg/load"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
 	"github.com/lynxbase/lynxdb/pkg/objstore/cache"
@@ -90,6 +91,9 @@ type Server struct {
 	extraRoutes            []func(*http.ServeMux, *Server)
 	extraMiddleware        []func(http.Handler) http.Handler
 	restrictionAwareRoutes map[string]struct{}
+	loadManager            *load.Manager
+	loadPolicyGuard        load.PolicyGuard
+	loadS3Factory          load.S3ClientFactory
 	beforeQuery            func(*query.Compiled) // tests can inject a fault into a private plan
 	beforeSubmit           func(*compiledQuery)  // tests can inspect or exercise per-query options
 }
@@ -529,6 +533,11 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 
 	mux.HandleFunc("POST /api/v1/ingest", s.handleIngestEvents)
 	mux.HandleFunc("POST /api/v1/ingest/raw", s.handleIngestRaw)
+	mux.HandleFunc("POST /api/v1/load", s.handleCreateLoad)
+	mux.HandleFunc("GET /api/v1/load/{id}", s.handleGetLoad)
+	mux.HandleFunc("DELETE /api/v1/load/{id}", s.handleCancelLoad)
+	mux.HandleFunc("GET /api/v1/loads", s.handleListLoads)
+	mux.HandleFunc("POST /api/v1/indexes/{index}/load-ledger/prune", s.handlePruneLoadLedger)
 	mux.HandleFunc("POST /services/collector/event", s.handleSplunkHECEvent)
 	mux.HandleFunc("POST /services/collector", s.handleSplunkHECEvent)
 	mux.HandleFunc("POST /services/collector/event/1.0", s.handleSplunkHECEvent)
@@ -884,12 +893,20 @@ func (s *Server) openDatabase() error {
 	s.dbCfg.QueryTimeout = s.queryCfg.Timeout.Duration()
 	s.dbCfg.MaxTimeRange = s.queryCfg.MaxTimeRange.Duration()
 	s.dbCfg.MaxQueryWorkers = s.queryCfg.MaxWorkers
+	s.dbCfg.LedgerRetention = s.ingestCfg.Load.LedgerRetention.Duration()
 	db, err := database.Open(s.dbCfg)
 	if err != nil {
 		s.closeRemoteStorage()
 		return fmt.Errorf("open database: %w", err)
 	}
 	s.db = db
+	s.loadManager = load.NewManager(load.ManagerOptions{
+		Config:      s.ingestCfg.Load,
+		Target:      db,
+		PolicyGuard: s.loadPolicyGuard,
+		S3Factory:   s.loadS3Factory,
+		Logger:      s.logger,
+	})
 	s.promMetrics.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Name: "lynxdb_queries_running",
 		Help: "Queries holding an execution slot, including jobs and streams.",
@@ -1062,6 +1079,11 @@ func (s *Server) syncForRead() {
 }
 
 func (s *Server) closeDB() {
+	if s.loadManager != nil {
+		if err := s.loadManager.Close(); err != nil {
+			s.logger.Error("load manager close error", "error", err)
+		}
+	}
 	if s.db != nil {
 		if err := s.db.Close(); err != nil {
 			s.logger.Error("database close error", "error", err)

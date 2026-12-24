@@ -3,6 +3,7 @@ package rest
 import (
 	"net/http"
 
+	"github.com/lynxbase/lynxdb/pkg/load"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
 )
 
@@ -63,6 +64,25 @@ func WithObjectStore(st objstore.Store) ServerOption {
 	return func(s *Server) error {
 		s.objStore = st
 		s.ownsObjStore = false
+		return nil
+	}
+}
+
+// WithLoadPolicyGuard replaces the default allowlist PolicyGuard for
+// server-side loads (/api/v1/load). Downstream editions use this to enforce
+// per-tenant bucket RBAC or custom URI authorization.
+func WithLoadPolicyGuard(g load.PolicyGuard) ServerOption {
+	return func(s *Server) error {
+		s.loadPolicyGuard = g
+		return nil
+	}
+}
+
+// WithLoadS3Factory overrides S3 client construction for server-side loads
+// (/api/v1/load), supporting custom IAM/KMS brokers and deterministic tests.
+func WithLoadS3Factory(fn load.S3ClientFactory) ServerOption {
+	return func(s *Server) error {
+		s.loadS3Factory = fn
 		return nil
 	}
 }
