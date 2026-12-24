@@ -784,7 +784,7 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 				}
 				if !inside && ref.Shared() {
 					if !(p.exact && ref.SingleTokenLower()) {
-						if d, ok := w.p.Dictionary(ref.PathID); ok && w.verdictsOf(p, d).none {
+						if d, ok := w.p.Dictionary(ref.PathID); ok && w.verdictsOf(p, d).layoutNone {
 							w.ruledOut++
 
 							continue
@@ -859,7 +859,7 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 					}
 					if !inside && ref.Shared() {
 						if !(p.exact && ref.SingleTokenLower()) {
-							if d, ok := w.p.Dictionary(ref.PathID); ok && w.verdictsOf(p, d).none {
+							if d, ok := w.p.Dictionary(ref.PathID); ok && w.verdictsOf(p, d).layoutNone {
 								w.ruledOut++
 
 								continue
@@ -901,7 +901,7 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 			}
 			if !inside && ref.Shared() {
 				if !(!w.x.scanText && p.exact && ref.SingleTokenLower()) {
-					if d, ok := w.p.Dictionary(ref.PathID); ok && w.verdictsOf(p, d).none {
+					if d, ok := w.p.Dictionary(ref.PathID); ok && w.verdictsOf(p, d).layoutNone {
 						w.ruledOut++
 
 						continue
@@ -2978,6 +2978,80 @@ func (p *pred) isBinarySearchStr() bool {
 	return false
 }
 
+// evalDictOrdered evaluates OpNe and ordered string comparisons (<, <=, >, >=)
+// against a sorted block dictionary via O(log DictLen) binary search and SIMD
+// code masks.
+func (w *worker) evalDictOrdered(p *pred, c *vec.Column, n, depth int) verdict {
+	if p.op == OpNe {
+		code, ok := c.DictFind(p.lit.Bytes)
+		if !ok {
+			return w.present(c, depth)
+		}
+		// Guard single-entry blocks (e.g. all-"" ScopeName != '') so they
+		// settle directly to none instead of allocating a zero mask.
+		if n == 1 {
+			return none
+		}
+		m := w.mask(depth)
+		if len(c.Codes8) != 0 {
+			vec.MaskNe8(m, c.Codes8, uint8(code))
+		} else {
+			vec.MaskNe16(m, c.Codes16, uint16(code))
+		}
+		// Rows without a value are decoded as code 0; when code == 0,
+		// MaskNe already cleared them.
+		if c.Valid != nil && code != 0 {
+			vec.MaskAndBitmap(m, c.Valid)
+		}
+
+		return some
+	}
+	idx, eq := c.DictFind(p.lit.Bytes)
+	var lo, hi int
+	switch p.op {
+	case OpLt:
+		lo, hi = 0, idx
+	case OpLe:
+		lo, hi = 0, idx
+		if eq {
+			hi++
+		}
+	case OpGt:
+		lo, hi = idx, n
+		if eq {
+			lo++
+		}
+	default: // OpGe
+		lo, hi = idx, n
+	}
+	if lo >= hi {
+		return none
+	}
+	if lo == 0 && hi == n {
+		return w.present(c, depth)
+	}
+	m := w.mask(depth)
+	if hi-lo == 1 {
+		if len(c.Codes8) != 0 {
+			vec.MaskEq8(m, c.Codes8, uint8(lo))
+		} else {
+			vec.MaskEq16(m, c.Codes16, uint16(lo))
+		}
+	} else {
+		if len(c.Codes8) != 0 {
+			vec.MaskRangeUint8(m, c.Codes8, uint8(lo), uint8(hi-1))
+		} else {
+			vec.MaskRangeUint16(m, c.Codes16, uint16(lo), uint16(hi-1))
+		}
+	}
+	// Rows without a value are decoded as code 0, which enters [lo, hi) iff lo == 0.
+	if c.Valid != nil && lo == 0 {
+		vec.MaskAndBitmap(m, c.Valid)
+	}
+
+	return some
+}
+
 // evalDict applies a string predicate to each dictionary entry once and
 // maps the outcome through the codes.
 func (w *worker) evalDict(p *pred, c *vec.Column, depth int) verdict {
@@ -2986,74 +3060,7 @@ func (w *worker) evalDict(p *pred, c *vec.Column, depth int) verdict {
 		return none
 	}
 	if p.isBinarySearchStr() {
-		if p.op == OpNe {
-			code, ok := c.DictFind(p.lit.Bytes)
-			if !ok {
-				return w.present(c, depth)
-			}
-			// Guard single-entry blocks (e.g. all-"" ScopeName != '') so they
-			// settle directly to none instead of allocating a zero mask.
-			if n == 1 {
-				return none
-			}
-			m := w.mask(depth)
-			if len(c.Codes8) != 0 {
-				vec.MaskNe8(m, c.Codes8, uint8(code))
-			} else {
-				vec.MaskNe16(m, c.Codes16, uint16(code))
-			}
-			// Rows without a value are decoded as code 0; when code == 0,
-			// MaskNe already cleared them.
-			if c.Valid != nil && code != 0 {
-				vec.MaskAndBitmap(m, c.Valid)
-			}
-
-			return some
-		}
-		idx, eq := c.DictFind(p.lit.Bytes)
-		var lo, hi int
-		switch p.op {
-		case OpLt:
-			lo, hi = 0, idx
-		case OpLe:
-			lo, hi = 0, idx
-			if eq {
-				hi++
-			}
-		case OpGt:
-			lo, hi = idx, n
-			if eq {
-				lo++
-			}
-		default: // OpGe
-			lo, hi = idx, n
-		}
-		if lo >= hi {
-			return none
-		}
-		if lo == 0 && hi == n {
-			return w.present(c, depth)
-		}
-		m := w.mask(depth)
-		if hi-lo == 1 {
-			if len(c.Codes8) != 0 {
-				vec.MaskEq8(m, c.Codes8, uint8(lo))
-			} else {
-				vec.MaskEq16(m, c.Codes16, uint16(lo))
-			}
-		} else {
-			if len(c.Codes8) != 0 {
-				vec.MaskRangeUint8(m, c.Codes8, uint8(lo), uint8(hi-1))
-			} else {
-				vec.MaskRangeUint16(m, c.Codes16, uint16(lo), uint16(hi-1))
-			}
-		}
-		// Rows without a value are decoded as code 0, which enters [lo, hi) iff lo == 0.
-		if c.Valid != nil && lo == 0 {
-			vec.MaskAndBitmap(m, c.Valid)
-		}
-
-		return some
+		return w.evalDictOrdered(p, c, n, depth)
 	}
 	w.table = sized(w.table, max(n, 256))
 	table := w.table

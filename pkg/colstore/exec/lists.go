@@ -1066,7 +1066,7 @@ func (w *worker) anyDirectoryCount(p *pred) (int, bool, error) {
 			}
 		}
 		if !inside && ref.Shared() && !(p.exact && ref.SingleTokenLower()) {
-			if d, ok := w.p.Dictionary(ref.PathID); ok && w.verdictsOf(p, d).none {
+			if d, ok := w.p.Dictionary(ref.PathID); ok && w.verdictsOf(p, d).layoutNone {
 				continue
 			}
 		}

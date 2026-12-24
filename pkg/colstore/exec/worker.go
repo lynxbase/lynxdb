@@ -179,10 +179,13 @@ type scratch struct {
 	selGen      uint64
 	nextSelGen  uint64
 
-	agg   aggScratch
-	row   rowScratch
-	ord   orderedScratch
-	dedup dedupWorkerScratch
+	agg              aggScratch
+	row              rowScratch
+	ord              orderedScratch
+	dedup            dedupWorkerScratch
+	anyMask          []uint8
+	verdictWordCache *[1024]verdictWordSlot
+	verdictCacheGen  uint64
 }
 
 // worker is the state one scan goroutine owns for one query.
@@ -226,10 +229,14 @@ type worker struct {
 	// some rows of a column decoded and those it left.
 	pagesRead, pagesSkipped int64
 	// judged holds what the predicates of the query give for the strings of
-	// the part dictionaries that the worker met; judgedColumns counts the
-	// columns of blocks that it filtered by their codes, and ruledOut those
-	// that the layout of their dictionary spared it.
+	// the part dictionaries that the worker met; verdictLUTs caches per-worker
+	// 1-byte LUTs for unsettled small/medium dictionaries (charged to
+	// verdictAcct); judgedColumns counts the columns of blocks that it filtered
+	// by their codes, and ruledOut those that the layout of their dictionary
+	// spared it.
 	judged                  map[verdictKey]*verdicts
+	verdictLUTs             map[verdictKey][]uint8
+	verdictAcct             mem.Account
 	judgedColumns, ruledOut int64
 	// byTime counts the blocks whose rows were counted from their rows by
 	// bucket of time, and timeMissed by reason those of a count by buckets
@@ -307,7 +314,7 @@ func newWorker(x *execution) *worker {
 		s.sels[i].mask, s.sels[i].list, s.sels[i].bits = s.sels[i].mask[:0], s.sels[i].list[:0], s.sels[i].bits[:0]
 		s.ints[i], s.valids[i] = s.ints[i][:0], s.valids[i][:0]
 	}
-	s.table, s.idx, s.entryBits = s.table[:0], s.idx[:0], s.entryBits[:0]
+	s.table, s.idx, s.entryBits, s.anyMask = s.table[:0], s.idx[:0], s.entryBits[:0], s.anyMask[:0]
 	s.agg.empty()
 	s.dedup.empty()
 	for i := range s.row.batch {
@@ -316,6 +323,7 @@ func newWorker(x *execution) *worker {
 	s.row.topIdx = s.row.topIdx[:0]
 	s.row.topMask = s.row.topMask[:0]
 	w := &worker{scratch: s, q: q, x: x, arena: mem.NewArenaWithBudget(x.budget, x.op)}
+	w.verdictAcct.Init(x.budget, x.op)
 	if s.anyString == nil {
 		s.anyString = func(v []byte) { s.anyHit = s.anyHit || s.anyMatcher.Match(v) }
 	}
@@ -346,6 +354,7 @@ func (w *worker) release() {
 	w.agg.coded.release()
 	w.agg.acct.ReleaseAll()
 	w.sink.release()
+	w.releaseVerdictLUTs()
 	w.arena.Free()
 	clear(w.refs)
 	clear(w.anyRefs[:cap(w.anyRefs)])
@@ -435,7 +444,13 @@ func (w *worker) held() int {
 	for i := range w.codes {
 		n += 4 * used(w.codes[i])
 	}
-	n += 4*used(w.packed) + 4*cap(w.fresh) + 4*cap(w.odd) + w.spelled.Retained()
+	n += 4*used(w.packed) + 4*cap(w.fresh) + 4*cap(w.odd) + w.spelled.Retained() + used(w.anyMask)
+	if w.verdictWordCache != nil {
+		n += int(unsafe.Sizeof(*w.verdictWordCache))
+	}
+	for _, lut := range w.verdictLUTs {
+		n += cap(lut)
+	}
 	for i := range w.outs {
 		n += w.outs[i].held()
 	}
