@@ -52,6 +52,15 @@ type QueuedTask struct {
 	Offset      int64
 	ReleaseSlot func()
 	Settle      func(ctx context.Context, disp AckDisposition, cause error) error
+
+	sqsEnv *sqsEnvelope
+	sqsIdx int
+}
+
+// BatchAckQueue is an optional extension of EventWorkQueue supporting batched
+// task settlement (such as SQS DeleteMessageBatch after a manifest flush).
+type BatchAckQueue interface {
+	SettleBatch(ctx context.Context, tasks []QueuedTask, disp AckDisposition) error
 }
 
 // EventWorkQueue extends WorkQueue with backpressure pause/resume, health
@@ -93,6 +102,21 @@ type SQSClient interface {
 	GetQueueDepth(ctx context.Context, queueURL string) (visible int64, notVisible int64, err error)
 }
 
+// SQSBatchDeleteClient is an optional extension of SQSClient supporting batched
+// AmazonSQS.DeleteMessageBatch requests (up to 10 messages per call).
+type SQSBatchDeleteClient interface {
+	SQSClient
+	DeleteMessageBatch(ctx context.Context, queueURL string, receiptHandles []string) error
+}
+
+const (
+	sqsMaxBatchSize         = 10
+	maxConcurrentSQSPollers = 4
+	maxConcurrentSQSDeletes = 4
+)
+
+var sqsBatchEntryIDs = [sqsMaxBatchSize]string{"0", "1", "2", "3", "4", "5", "6", "7", "8", "9"}
+
 // HTTPSQSClientConfig configures the AWS SigV4 JSON 1.0 SQS HTTP client.
 type HTTPSQSClientConfig struct {
 	QueueURL        string
@@ -119,7 +143,10 @@ type HTTPSQSClient struct {
 	nowFn       func() time.Time
 }
 
-var _ SQSClient = (*HTTPSQSClient)(nil)
+var (
+	_ SQSClient            = (*HTTPSQSClient)(nil)
+	_ SQSBatchDeleteClient = (*HTTPSQSClient)(nil)
+)
 
 // NewHTTPSQSClient creates an AWS SigV4-authenticated SQS HTTP client.
 func NewHTTPSQSClient(cfg HTTPSQSClientConfig) (*HTTPSQSClient, error) {
@@ -172,8 +199,8 @@ func NewHTTPSQSClient(cfg HTTPSQSClientConfig) (*HTTPSQSClient, error) {
 		hc = &http.Client{
 			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
-				MaxIdleConns:        32,
-				MaxIdleConnsPerHost: 16,
+				MaxIdleConns:        64,
+				MaxIdleConnsPerHost: 64,
 				IdleConnTimeout:     90 * time.Second,
 			},
 		}
@@ -364,6 +391,74 @@ func (c *HTTPSQSClient) DeleteMessage(ctx context.Context, queueURL, receiptHand
 	}, nil)
 }
 
+type sqsDeleteBatchEntry struct {
+	ID            string `json:"Id"`
+	ReceiptHandle string `json:"ReceiptHandle"`
+}
+
+type sqsDeleteBatchRequest struct {
+	QueueURL string                `json:"QueueUrl"`
+	Entries  []sqsDeleteBatchEntry `json:"Entries"`
+}
+
+type sqsDeleteBatchResponse struct {
+	Successful []struct {
+		ID string `json:"Id"`
+	} `json:"Successful"`
+	Failed []struct {
+		ID          string `json:"Id"`
+		Code        string `json:"Code"`
+		Message     string `json:"Message"`
+		SenderFault bool   `json:"SenderFault"`
+	} `json:"Failed"`
+}
+
+// DeleteMessageBatch deletes receiptHandles in chunks of up to 10 via
+// AmazonSQS.DeleteMessageBatch and returns an error if any request or partial
+// batch entry fails.
+func (c *HTTPSQSClient) DeleteMessageBatch(ctx context.Context, queueURL string, receiptHandles []string) error {
+	if len(receiptHandles) == 0 {
+		return nil
+	}
+	var errs []error
+	for start := 0; start < len(receiptHandles); start += sqsMaxBatchSize {
+		chunk := receiptHandles[start:min(start+sqsMaxBatchSize, len(receiptHandles))]
+		var entriesBuf [sqsMaxBatchSize]sqsDeleteBatchEntry
+		entries := entriesBuf[:len(chunk)]
+		for idx, rh := range chunk {
+			entries[idx] = sqsDeleteBatchEntry{
+				ID:            sqsBatchEntryIDs[idx],
+				ReceiptHandle: rh,
+			}
+		}
+		var resp sqsDeleteBatchResponse
+		if err := c.callJSON(ctx, "DeleteMessageBatch", sqsDeleteBatchRequest{
+			QueueURL: queueURL,
+			Entries:  entries,
+		}, &resp); err != nil {
+			errs = append(errs, err)
+
+			continue
+		}
+		if len(resp.Failed) > 0 {
+			first := resp.Failed[0]
+			ferr := fmt.Errorf("sqs DeleteMessageBatch: %d/%d entries failed (first id=%s code=%s: %s)",
+				len(resp.Failed), len(chunk), first.ID, first.Code, first.Message)
+			switch {
+			case strings.Contains(first.Code, "AccessDenied"):
+				ferr = fmt.Errorf("%w: %w", objstore.ErrAccessDenied, ferr)
+			case strings.Contains(first.Code, "Throttling") || strings.Contains(first.Code, "RequestThrottled"):
+				ferr = fmt.Errorf("%w: %w", objstore.ErrThrottled, ferr)
+			case !first.SenderFault || first.Code == "InternalError" || first.Code == "ServiceUnavailable":
+				ferr = fmt.Errorf("%w: %w", objstore.ErrUnavailable, ferr)
+			}
+			errs = append(errs, ferr)
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
 func (c *HTTPSQSClient) ChangeMessageVisibility(ctx context.Context, queueURL, receiptHandle string, visibilityTimeoutSec int) error {
 	return c.callJSON(ctx, "ChangeMessageVisibility", map[string]any{
 		"QueueUrl":          queueURL,
@@ -437,17 +532,22 @@ type SQSWorkQueue struct {
 	approxDepth atomic.Int64
 	lastDepthNs atomic.Int64
 
-	wakeCh  chan struct{}
-	mu      sync.Mutex
-	pending []QueuedTask
-	pollMu  sync.Mutex // serializes ReceiveMessages calls when pending is empty
+	wakeCh        chan struct{}
+	mu            sync.Mutex
+	pending       []QueuedTask
+	activePollers int
+	reservedSlots int
+	lastBatchFull bool
 
 	closeOnce sync.Once
 	closed    chan struct{}
 	leasesWG  sync.WaitGroup
 }
 
-var _ EventWorkQueue = (*SQSWorkQueue)(nil)
+var (
+	_ EventWorkQueue = (*SQSWorkQueue)(nil)
+	_ BatchAckQueue  = (*SQSWorkQueue)(nil)
+)
 
 // NewSQSWorkQueue constructs an SQSWorkQueue.
 func NewSQSWorkQueue(opts SQSWorkQueueOptions) (*SQSWorkQueue, error) {
@@ -573,26 +673,83 @@ func (q *SQSWorkQueue) Next(ctx context.Context) (Task, AckFunc, error) {
 	return qt.Task, ack, nil
 }
 
+func (q *SQSWorkQueue) availableSlotsLocked() int {
+	return int(q.maxInflight.Load()-q.inFlight.Load()) - q.reservedSlots
+}
+
+func (q *SQSWorkQueue) desiredPollersLocked(avail int) int {
+	if avail <= 0 {
+		return 0
+	}
+	if !q.lastBatchFull {
+		return 1
+	}
+	totalFree := int(q.maxInflight.Load() - q.inFlight.Load())
+	if totalFree < 2*sqsMaxBatchSize {
+		return 1
+	}
+
+	return min(maxConcurrentSQSPollers, totalFree/sqsMaxBatchSize)
+}
+
 func (q *SQSWorkQueue) popPending() (QueuedTask, bool) {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	if len(q.pending) == 0 {
+		q.mu.Unlock()
+
 		return QueuedTask{}, false
 	}
 	qt := q.pending[0]
 	copy(q.pending, q.pending[1:])
 	q.pending[len(q.pending)-1] = QueuedTask{}
 	q.pending = q.pending[:len(q.pending)-1]
+	rem := len(q.pending)
+	needPollWake := false
+	if rem == 0 && !q.paused.Load() {
+		avail := q.availableSlotsLocked()
+		limit := q.desiredPollersLocked(avail)
+		needPollWake = q.activePollers < limit && (q.activePollers == 0 || avail >= sqsMaxBatchSize)
+	}
+	q.mu.Unlock()
+
+	if rem > 0 || needPollWake {
+		q.signalWake()
+	}
 
 	return qt, true
 }
 
-func (q *SQSWorkQueue) hasPending() bool {
+func (q *SQSWorkQueue) tryAcquirePollSlot() (batchMax int, wakeAnother bool) {
+	if q.paused.Load() {
+		return 0, false
+	}
 	q.mu.Lock()
-	n := len(q.pending)
+	if len(q.pending) > 0 {
+		wake := len(q.pending) > 1
+		q.mu.Unlock()
+
+		return 0, wake
+	}
+	avail := q.availableSlotsLocked()
+	limit := q.desiredPollersLocked(avail)
+	if q.activePollers >= limit || avail <= 0 {
+		q.mu.Unlock()
+
+		return 0, false
+	}
+	if q.activePollers > 0 && avail < sqsMaxBatchSize {
+		q.mu.Unlock()
+
+		return 0, false
+	}
+	batchMax = min(sqsMaxBatchSize, avail)
+	q.activePollers++
+	q.reservedSlots += batchMax
+	remAvail := avail - batchMax
+	wakeAnother = q.activePollers < limit && remAvail >= sqsMaxBatchSize
 	q.mu.Unlock()
 
-	return n > 0
+	return batchMax, wakeAnother
 }
 
 // NextEvent blocks until an indexable Parquet task is available, respecting
@@ -608,15 +765,25 @@ func (q *SQSWorkQueue) NextEvent(ctx context.Context) (QueuedTask, error) {
 		default:
 		}
 
-		// Fast path: buffered multi-record tasks from an already-received batch.
+		// Fast path: buffered tasks from an already-received batch.
 		if !q.paused.Load() {
 			if qt, ok := q.popPending(); ok {
 				return qt, nil
 			}
 		}
 
-		freeSlots := int(q.maxInflight.Load() - q.inFlight.Load())
-		if q.paused.Load() || freeSlots <= 0 {
+		batchMax, wakeAnother := q.tryAcquirePollSlot()
+		if wakeAnother {
+			q.signalWake()
+		}
+		if batchMax == 0 {
+			// Re-check pending once before parking in case a poller deposited
+			// tasks between popPending and tryAcquirePollSlot.
+			if !q.paused.Load() {
+				if qt, ok := q.popPending(); ok {
+					return qt, nil
+				}
+			}
 			select {
 			case <-ctx.Done():
 				return QueuedTask{}, ctx.Err()
@@ -627,20 +794,7 @@ func (q *SQSWorkQueue) NextEvent(ctx context.Context) (QueuedTask, error) {
 			}
 		}
 
-		// Only one caller polls SQS at a time; concurrent workers wait on wakeCh.
-		if !q.pollMu.TryLock() {
-			select {
-			case <-q.wakeCh:
-				continue
-			case <-ctx.Done():
-				return QueuedTask{}, ctx.Err()
-			case <-q.closed:
-				return QueuedTask{}, io.EOF
-			}
-		}
-
-		batchErr := q.pollOnceLocked(ctx)
-		q.pollMu.Unlock()
+		batchErr := q.pollOnce(ctx, batchMax)
 		q.signalWake()
 
 		if batchErr != nil {
@@ -655,29 +809,31 @@ func (q *SQSWorkQueue) NextEvent(ctx context.Context) (QueuedTask, error) {
 	}
 }
 
-func (q *SQSWorkQueue) pollOnceLocked(ctx context.Context) error {
-	// Re-check buffered items after acquiring pollMu.
-	if q.hasPending() || q.paused.Load() {
-		return nil
-	}
-	freeSlots := int(q.maxInflight.Load() - q.inFlight.Load())
-	if freeSlots <= 0 {
-		return nil
-	}
+func (q *SQSWorkQueue) pollOnce(ctx context.Context, batchMax int) error {
+	released := false
+	defer func() {
+		if !released {
+			q.mu.Lock()
+			q.activePollers--
+			q.reservedSlots -= batchMax
+			q.lastBatchFull = false
+			q.mu.Unlock()
+		}
+	}()
 
-	// Periodically refresh approximate SQS queue depth.
+	// Periodically refresh approximate SQS queue depth (at most one poller per interval).
 	nowNs := time.Now().UnixNano()
-	if nowNs-q.lastDepthNs.Load() >= int64(q.depthPollInterval) {
+	prevDepthNs := q.lastDepthNs.Load()
+	if nowNs-prevDepthNs >= int64(q.depthPollInterval) && q.lastDepthNs.CompareAndSwap(prevDepthNs, nowNs) {
 		if vis, notVis, derr := q.client.GetQueueDepth(ctx, q.queueURL); derr == nil {
 			q.approxDepth.Store(max(int64(0), vis+notVis))
-			q.lastDepthNs.Store(nowNs)
 		}
 	}
 
 	visSec := max(int(q.visibilityTimeout.Seconds()), 1)
 	msgs, err := q.client.ReceiveMessages(ctx, SQSReceiveRequest{
 		QueueURL:          q.queueURL,
-		MaxNumberOfMsgs:   min(10, freeSlots),
+		MaxNumberOfMsgs:   batchMax,
 		WaitTimeSeconds:   q.waitTimeSec,
 		VisibilityTimeout: visSec,
 	})
@@ -685,6 +841,7 @@ func (q *SQSWorkQueue) pollOnceLocked(ctx context.Context) error {
 		return err
 	}
 
+	ready := make([]QueuedTask, 0, len(msgs))
 	for _, msg := range msgs {
 		events, derr := DecodeEventPayload([]byte(msg.Body), q.format)
 		if derr != nil {
@@ -712,9 +869,7 @@ func (q *SQSWorkQueue) pollOnceLocked(ctx context.Context) error {
 		}
 
 		env := q.newEnvelope(msg, len(tasks))
-		q.mu.Lock()
 		for i := range tasks {
-			q.inFlight.Add(1)
 			idx := i
 			var slotOnce sync.Once
 			releaseSlot := func() {
@@ -734,11 +889,23 @@ func (q *SQSWorkQueue) pollOnceLocked(ctx context.Context) error {
 
 					return env.settleOne(sctx, idx, disp, cause)
 				},
+				sqsEnv: env,
+				sqsIdx: idx,
 			}
-			q.pending = append(q.pending, qt)
+			ready = append(ready, qt)
 		}
-		q.mu.Unlock()
 	}
+
+	q.mu.Lock()
+	if len(ready) > 0 {
+		q.inFlight.Add(int64(len(ready)))
+		q.pending = append(q.pending, ready...)
+	}
+	q.activePollers--
+	q.reservedSlots -= batchMax
+	q.lastBatchFull = len(msgs) >= sqsMaxBatchSize
+	released = true
+	q.mu.Unlock()
 
 	return nil
 }
@@ -803,12 +970,12 @@ func (e *sqsEnvelope) runLeaseExtender() {
 	}
 }
 
-func (e *sqsEnvelope) settleOne(ctx context.Context, idx int, disp AckDisposition, _ error) error {
+func (e *sqsEnvelope) markSettled(idx int, disp AckDisposition) (done bool, hadFailure bool) {
 	e.mu.Lock()
 	if idx < 0 || idx >= len(e.settled) || e.settled[idx] {
 		e.mu.Unlock()
 
-		return nil
+		return false, false
 	}
 	e.settled[idx] = true
 	e.remaining--
@@ -818,15 +985,22 @@ func (e *sqsEnvelope) settleOne(ctx context.Context, idx int, disp AckDispositio
 	case AckDLQ:
 		e.hadDLQ = true
 	}
-	done := e.remaining == 0
-	hadFailure := e.hadRetry || e.hadDLQ
+	done = e.remaining == 0
+	hadFailure = e.hadRetry || e.hadDLQ
 	e.mu.Unlock()
 
+	if done {
+		e.stopLease()
+	}
+
+	return done, hadFailure
+}
+
+func (e *sqsEnvelope) settleOne(ctx context.Context, idx int, disp AckDisposition, _ error) error {
+	done, hadFailure := e.markSettled(idx, disp)
 	if !done {
 		return nil
 	}
-
-	e.stopLease()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -838,6 +1012,92 @@ func (e *sqsEnvelope) settleOne(ctx context.Context, idx int, disp AckDispositio
 	_ = e.q.client.ChangeMessageVisibility(ctx, e.q.queueURL, e.msg.ReceiptHandle, 0)
 
 	return nil
+}
+
+// SettleBatch settles tasks across envelopes and dispatches batched SQS
+// DeleteMessageBatch requests (up to 10 receipt handles per request, up to 4
+// concurrent batch requests) for all envelopes that completed without failure.
+func (q *SQSWorkQueue) SettleBatch(ctx context.Context, tasks []QueuedTask, disp AckDisposition) error {
+	if len(tasks) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	toDelete := make([]string, 0, len(tasks))
+	var errs []error
+	for i := range tasks {
+		qt := &tasks[i]
+		if qt.sqsEnv == nil || qt.sqsEnv.q != q {
+			if qt.Settle != nil {
+				if err := qt.Settle(ctx, disp, nil); err != nil {
+					errs = append(errs, err)
+				}
+			}
+
+			continue
+		}
+		if qt.ReleaseSlot != nil {
+			qt.ReleaseSlot()
+		}
+		done, hadFailure := qt.sqsEnv.markSettled(qt.sqsIdx, disp)
+		if !done {
+			continue
+		}
+		if !hadFailure {
+			toDelete = append(toDelete, qt.sqsEnv.msg.ReceiptHandle)
+		} else {
+			_ = q.client.ChangeMessageVisibility(ctx, q.queueURL, qt.sqsEnv.msg.ReceiptHandle, 0)
+		}
+	}
+
+	if len(toDelete) == 0 {
+		return errors.Join(errs...)
+	}
+
+	batchClient, ok := q.client.(SQSBatchDeleteClient)
+	if !ok {
+		for _, rh := range toDelete {
+			if err := q.client.DeleteMessage(ctx, q.queueURL, rh); err != nil {
+				errs = append(errs, err)
+			}
+		}
+
+		return errors.Join(errs...)
+	}
+
+	if len(toDelete) <= sqsMaxBatchSize {
+		if err := batchClient.DeleteMessageBatch(ctx, q.queueURL, toDelete); err != nil {
+			errs = append(errs, err)
+		}
+
+		return errors.Join(errs...)
+	}
+
+	numChunks := (len(toDelete) + sqsMaxBatchSize - 1) / sqsMaxBatchSize
+	chunkErrs := make([]error, numChunks)
+	var nextChunk atomic.Int64
+	workers := min(numChunks, maxConcurrentSQSDeletes)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				idx := int(nextChunk.Add(1) - 1)
+				if idx >= numChunks {
+					return
+				}
+				start := idx * sqsMaxBatchSize
+				end := min(start+sqsMaxBatchSize, len(toDelete))
+				chunkErrs[idx] = batchClient.DeleteMessageBatch(ctx, q.queueURL, toDelete[start:end])
+			}
+		}()
+	}
+	wg.Wait()
+
+	return errors.Join(append(errs, chunkErrs...)...)
 }
 
 // Close stops background visibility lease extenders and unblocks NextEvent.
