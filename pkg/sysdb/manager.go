@@ -22,6 +22,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
+	"github.com/lynxbase/lynxdb/pkg/objstore/cache"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -48,13 +49,21 @@ type ManagerOptions struct {
 	DataDir string
 	Config  config.SystemTablesConfig
 
-	RootPool     *mem.RootPool
-	IngestBudget *colstore.IngestBudget
-	MergeBudget  *colstore.MergeBudget
-	StorageMode  colstore.StorageMode
-	ObjStore     objstore.Store
-	ObjPrefix    string
-	Logger       *slog.Logger
+	RootPool         *mem.RootPool
+	IngestBudget     *colstore.IngestBudget
+	MergeBudget      *colstore.MergeBudget
+	StorageMode      colstore.StorageMode
+	ObjStore         objstore.Store
+	ObjPrefix        string
+	L1Cache          *cache.L1Cache
+	NVMeCache        *cache.NVMeCache
+	WriteThrough     bool
+	StagingMaxBytes  int64
+	GCGracePeriod    time.Duration
+	UploadPool       *mem.BytePool
+	UploadFile       colstore.UploadFileFunc
+	OpenRemoteSource func(entry manifest.PartEntry) part.PartSource
+	Logger           *slog.Logger
 
 	// OnDrop is invoked whenever a log sink drops a row due to buffer saturation.
 	OnDrop func(table string)
@@ -450,8 +459,13 @@ func (m *Manager) openOrRecoverPersistedStore(ctx context.Context, spec TableSpe
 func (m *Manager) openPersistedStoreOnce(spec TableSpec, prof *PersistedProfile, tableDir string) (*colstore.Store, *manifest.S3Store, error) {
 	storeSortKey := normalizeColstoreSortKey(prof.SortKey)
 	mode := m.opts.StorageMode
-	var s3MStore *manifest.S3Store
-	var objPrefix string
+	var (
+		s3MStore   *manifest.S3Store
+		objPrefix  string
+		uploadPool *mem.BytePool
+		openRemote func(manifest.PartEntry) part.PartSource
+		warmCache  func(context.Context, objstore.ObjectMeta, string)
+	)
 	if (mode == colstore.StorageModeHybrid || mode == colstore.StorageModeS3Primary) && m.opts.ObjStore != nil {
 		base := strings.Trim(m.opts.ObjPrefix, "/")
 		if base != "" {
@@ -459,26 +473,58 @@ func (m *Manager) openPersistedStoreOnce(spec TableSpec, prof *PersistedProfile,
 		} else {
 			objPrefix = "system/" + spec.Name
 		}
+		uploadPool = m.opts.UploadPool
+		if uploadPool == nil && m.opts.RootPool != nil {
+			uploadPool = m.opts.RootPool.Merge
+		}
 		s3MStore = manifest.NewS3Store(manifest.S3Options{
-			Store:  m.opts.ObjStore,
-			Prefix: objPrefix,
+			Store:             m.opts.ObjStore,
+			Prefix:            objPrefix,
+			GCGracePeriod:     m.opts.GCGracePeriod,
+			StartBackgroundGC: true,
+			MemPool:           uploadPool,
 		})
+		openRemote = m.opts.OpenRemoteSource
+		if openRemote == nil {
+			objStore := m.opts.ObjStore
+			l1 := m.opts.L1Cache
+			l2 := m.opts.NVMeCache
+			openRemote = func(entry manifest.PartEntry) part.PartSource {
+				return cache.NewTieredReader(objStore, l1, l2, objstore.ObjectMeta{
+					Key:  entry.Key,
+					Size: int64(entry.Size),
+					ETag: entry.ETag,
+				})
+			}
+		}
+		if m.opts.WriteThrough && (m.opts.L1Cache != nil || m.opts.NVMeCache != nil) {
+			l1 := m.opts.L1Cache
+			l2 := m.opts.NVMeCache
+			warmCache = func(ctx context.Context, meta objstore.ObjectMeta, localPath string) {
+				cache.AdmitLocalFile(ctx, l1, l2, meta, localPath, nil)
+			}
+		}
 	} else {
 		mode = colstore.StorageModeLocal
 	}
 
 	opts := colstore.StoreOptions{
-		StoreID:       spec.FullName(),
-		Partition:     prof.Partition,
-		SortKey:       storeSortKey,
-		FlushInterval: -1, // LogSink controls batching and Sync timing explicitly
-		IngestBudget:  m.opts.IngestBudget,
-		MergeBudget:   m.opts.MergeBudget,
-		Logger:        m.log,
-		Mode:          mode,
-		ObjStore:      m.opts.ObjStore,
-		ObjPrefix:     objPrefix,
-		S3Manifest:    s3MStore,
+		StoreID:          spec.FullName(),
+		Partition:        prof.Partition,
+		SortKey:          storeSortKey,
+		FlushInterval:    -1, // LogSink controls batching and Sync timing explicitly
+		IngestBudget:     m.opts.IngestBudget,
+		MergeBudget:      m.opts.MergeBudget,
+		Logger:           m.log,
+		Mode:             mode,
+		ObjStore:         m.opts.ObjStore,
+		ObjPrefix:        objPrefix,
+		S3Manifest:       s3MStore,
+		StagingMaxBytes:  m.opts.StagingMaxBytes,
+		UploadPool:       uploadPool,
+		UploadFile:       m.opts.UploadFile,
+		OpenRemoteSource: openRemote,
+		WarmCache:        warmCache,
 		Part: part.Options{
 			Dictionary:    true,
 			NoWordIndex:   !prof.WordIndex,

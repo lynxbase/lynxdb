@@ -21,6 +21,7 @@ const (
 	DefaultLeaseTTL = 30 * time.Second
 	// DefaultLeaseRefreshInterval is how often the active writer renews lease.json.
 	DefaultLeaseRefreshInterval = 10 * time.Second
+	defaultLeaseReleaseTimeout  = 2 * time.Second
 )
 
 // LeaseDocument is the JSON payload stored in _catalog/lease.json.
@@ -52,6 +53,7 @@ type LeaseManager struct {
 	ttl             time.Duration
 	refreshInterval time.Duration
 	clock           func() time.Time
+	catalogOwned    bool
 
 	mu     sync.Mutex
 	etag   string
@@ -240,21 +242,39 @@ func (m *LeaseManager) refreshOnce() bool {
 		HasCRC32C:     true,
 	})
 	if err != nil {
+		if errors.Is(err, objstore.ErrPreconditionFailed) {
+			m.mu.Lock()
+			if m.etag == etag {
+				m.etag = ""
+			}
+			m.mu.Unlock()
+		}
 		// Another writer took over the lease; stop refreshing and let manifest
 		// CAS enforce hard epoch fencing.
 		return !errors.Is(err, objstore.ErrPreconditionFailed) && !errors.Is(err, objstore.ErrClosed)
 	}
 	m.mu.Lock()
-	if !m.closed {
-		m.etag = meta.ETag
-	}
+	m.etag = meta.ETag
 	m.mu.Unlock()
 
 	return true
 }
 
-// Stop halts background lease refreshes and waits for the goroutine to exit.
+// Stop halts background lease refreshes, waits for the goroutine to exit, and
+// best-effort expires the held lease via conditional PutIfMatch so a clean
+// restart can immediately acquire leadership without ForceTakeover.
 func (m *LeaseManager) Stop() {
+	m.stop(true)
+}
+
+func (m *LeaseManager) stopWithoutRelease() {
+	m.stop(false)
+}
+
+func (m *LeaseManager) stop(release bool) {
+	if m == nil {
+		return
+	}
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -267,4 +287,35 @@ func (m *LeaseManager) Stop() {
 	}
 	m.mu.Unlock()
 	m.wg.Wait()
+
+	if !release || m.store == nil {
+		return
+	}
+	m.mu.Lock()
+	etag := m.etag
+	epoch := m.epoch
+	m.etag = ""
+	m.mu.Unlock()
+	if etag == "" {
+		return
+	}
+
+	nowMs := m.clock().UTC().UnixMilli()
+	doc := LeaseDocument{
+		WriterID:    m.writerIDHex,
+		Epoch:       epoch,
+		ExpiresAtMs: nowMs,
+	}
+	payload, err := json.Marshal(doc)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultLeaseReleaseTimeout)
+	defer cancel()
+	_, _ = m.store.PutIfMatch(ctx, m.key, etag, bytes.NewReader(payload), objstore.PutOptions{
+		ContentType:   "application/json",
+		ContentLength: int64(len(payload)),
+		CRC32C:        crc32.Checksum(payload, castagnoli),
+		HasCRC32C:     true,
+	})
 }

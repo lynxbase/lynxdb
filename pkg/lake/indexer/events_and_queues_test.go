@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/lake/indexer/kafkaproto"
+	"github.com/lynxbase/lynxdb/pkg/objstore"
 )
 
 func TestDecodeAndFilterEvents(t *testing.T) {
@@ -570,5 +572,417 @@ func TestKafkaWorkQueueContiguousOffsetsBackpressureDLQAndRebalance(t *testing.T
 	wq.OnPartitionsRevoked(ctx, []int32{0})
 	if !revokeCalled || len(wq.Partitions()) != 0 {
 		t.Fatalf("OnPartitionsRevoked: revokeCalled=%v partitions=%+v", revokeCalled, wq.Partitions())
+	}
+}
+
+type gatedBatchSQSClient struct {
+	firstPollEntered chan struct{}
+	releaseBatch     chan struct{}
+	enterOnce        sync.Once
+
+	mu           sync.Mutex
+	batches      [][]SQSMessage
+	pollDelay    time.Duration
+	activePolls  atomic.Int64
+	maxObserved  atomic.Int64
+	receiveCalls atomic.Int64
+	deleted      []string
+}
+
+func (c *gatedBatchSQSClient) ReceiveMessages(ctx context.Context, req SQSReceiveRequest) ([]SQSMessage, error) {
+	c.receiveCalls.Add(1)
+	cur := c.activePolls.Add(1)
+	for {
+		prev := c.maxObserved.Load()
+		if cur <= prev || c.maxObserved.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer c.activePolls.Add(-1)
+
+	if c.firstPollEntered != nil {
+		c.enterOnce.Do(func() { close(c.firstPollEntered) })
+	}
+	if c.releaseBatch != nil {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-c.releaseBatch:
+		}
+	}
+	if c.pollDelay > 0 {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(c.pollDelay):
+		}
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.batches) == 0 {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+			return nil, nil
+		}
+	}
+	batch := c.batches[0]
+	if len(batch) <= req.MaxNumberOfMsgs {
+		c.batches = c.batches[1:]
+
+		return batch, nil
+	}
+	out := slices.Clone(batch[:req.MaxNumberOfMsgs])
+	c.batches[0] = batch[req.MaxNumberOfMsgs:]
+
+	return out, nil
+}
+
+func (c *gatedBatchSQSClient) DeleteMessage(_ context.Context, _, receiptHandle string) error {
+	c.mu.Lock()
+	c.deleted = append(c.deleted, receiptHandle)
+	c.mu.Unlock()
+
+	return nil
+}
+
+func (c *gatedBatchSQSClient) ChangeMessageVisibility(_ context.Context, _, _ string, _ int) error {
+	return nil
+}
+
+func (c *gatedBatchSQSClient) GetQueueDepth(_ context.Context, _ string) (int64, int64, error) {
+	return 0, 0, nil
+}
+
+func makeSQSObjectBatch(startIdx, count int) []SQSMessage {
+	out := make([]SQSMessage, count)
+	for i := range count {
+		id := startIdx + i
+		out[i] = SQSMessage{
+			MessageID:     fmt.Sprintf("msg-%d", id),
+			ReceiptHandle: fmt.Sprintf("rh-%d", id),
+			ReceiveCount:  1,
+			Body:          fmt.Sprintf(`{"schema":"lynxdb.lake.object.v1","event":"object_created","source_uri":"s3://my-lake/otel/part-%04d.parquet","size":65536,"etag":"etag-%d"}`, id, id),
+		}
+	}
+
+	return out
+}
+
+func TestSQSWorkQueueCascadesWakeupsAndBoundedConcurrentPolling(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Deterministic 8-worker wakeup test: all 8 workers block on NextEvent
+	// before a 10-message SQS batch arrives, and each worker holds its task for
+	// 300ms. Every worker must wake and receive a task within < 50ms.
+	client := &gatedBatchSQSClient{
+		firstPollEntered: make(chan struct{}),
+		releaseBatch:     make(chan struct{}),
+		batches:          [][]SQSMessage{makeSQSObjectBatch(0, 10)},
+	}
+	wq, err := NewSQSWorkQueue(SQSWorkQueueOptions{
+		Client:            client,
+		QueueURL:          "https://sqs.us-east-1.amazonaws.com/123456789012/events",
+		SourceBucket:      "my-lake",
+		SourcePrefix:      "otel/",
+		MaxInflight:       16,
+		WaitTime:          time.Second,
+		VisibilityTimeout: 30 * time.Second,
+		HeartbeatInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewSQSWorkQueue: %v", err)
+	}
+	defer wq.Close()
+
+	const numWorkers = 8
+	gotCh := make(chan time.Time, numWorkers)
+	errCh := make(chan error, numWorkers)
+	var workersReady sync.WaitGroup
+	workersReady.Add(numWorkers)
+	var workersDone sync.WaitGroup
+	workersDone.Add(numWorkers)
+
+	for range numWorkers {
+		go func() {
+			defer workersDone.Done()
+			workersReady.Done()
+			qt, nerr := wq.NextEvent(ctx)
+			if nerr != nil {
+				errCh <- nerr
+
+				return
+			}
+			gotCh <- time.Now()
+			time.Sleep(300 * time.Millisecond)
+			_ = qt.Settle(ctx, AckSuccess, nil)
+		}()
+	}
+
+	workersReady.Wait()
+	<-client.firstPollEntered
+	// Give remaining 7 workers a moment to park on wakeCh; verify idle poll count stays 1.
+	time.Sleep(15 * time.Millisecond)
+	if calls := client.receiveCalls.Load(); calls != 1 {
+		t.Fatalf("idle ReceiveMessages calls = %d, want 1", calls)
+	}
+
+	releasedAt := time.Now()
+	close(client.releaseBatch)
+
+	for idx := range numWorkers {
+		select {
+		case nerr := <-errCh:
+			t.Fatalf("worker %d NextEvent failed: %v", idx, nerr)
+		case ts := <-gotCh:
+			if lag := ts.Sub(releasedAt); lag >= 50*time.Millisecond {
+				t.Fatalf("worker %d starved for %v after 10-msg batch arrived (want < 50ms)", idx, lag)
+			}
+		case <-time.After(200 * time.Millisecond):
+			t.Fatalf("timed out waiting for worker %d wakeup (starvation regression)", idx)
+		}
+	}
+	workersDone.Wait()
+
+	// 2. Deep backlog drain: after an initial full 10-message batch, concurrent
+	// pollers scale above 1 and remain bounded by <= 4.
+	backlogClient := &gatedBatchSQSClient{
+		pollDelay: 25 * time.Millisecond,
+		batches: [][]SQSMessage{
+			makeSQSObjectBatch(100, 10),
+			makeSQSObjectBatch(110, 10),
+			makeSQSObjectBatch(120, 10),
+			makeSQSObjectBatch(130, 10),
+			makeSQSObjectBatch(140, 10),
+		},
+	}
+	wqBacklog, err := NewSQSWorkQueue(SQSWorkQueueOptions{
+		Client:            backlogClient,
+		QueueURL:          "https://sqs.us-east-1.amazonaws.com/123456789012/events",
+		SourceBucket:      "my-lake",
+		SourcePrefix:      "otel/",
+		MaxInflight:       60,
+		WaitTime:          time.Second,
+		VisibilityTimeout: 30 * time.Second,
+		HeartbeatInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewSQSWorkQueue backlog: %v", err)
+	}
+	defer wqBacklog.Close()
+
+	var consumed atomic.Int64
+	bctx, bcancel := context.WithCancel(ctx)
+	defer bcancel()
+	var bwg sync.WaitGroup
+	for range 20 {
+		bwg.Add(1)
+		go func() {
+			defer bwg.Done()
+			for {
+				qt, nerr := wqBacklog.NextEvent(bctx)
+				if nerr != nil {
+					return
+				}
+				if consumed.Add(1) >= 50 {
+					bcancel()
+				}
+				time.Sleep(40 * time.Millisecond)
+				_ = qt.Settle(context.Background(), AckSuccess, nil)
+			}
+		}()
+	}
+	bwg.Wait()
+
+	maxPolls := backlogClient.maxObserved.Load()
+	if maxPolls < 2 || maxPolls > maxConcurrentSQSPollers {
+		t.Fatalf("max concurrent ReceiveMessages = %d, want in [2, %d]", maxPolls, maxConcurrentSQSPollers)
+	}
+}
+
+func TestSQSWorkQueueBatchDeleteSigV4MultiRecordAndPartialFailure(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	var (
+		mu                sync.Mutex
+		queueMsgs         []SQSMessage
+		batchDeleteCalls  int
+		singleDeleteCalls int
+		deletedHandles    []string
+		visZeroHandles    []string
+		failHandle        string
+	)
+
+	// Enqueue 12 single-record messages + 1 two-record message (14 tasks total).
+	queueMsgs = append(queueMsgs, makeSQSObjectBatch(0, 12)...)
+	queueMsgs = append(queueMsgs, SQSMessage{
+		MessageID:     "msg-multi",
+		ReceiptHandle: "rh-multi",
+		ReceiveCount:  1,
+		Body: `{
+			"Records": [
+				{"eventSource":"aws:s3","eventName":"ObjectCreated:Put","s3":{"bucket":{"name":"my-lake"},"object":{"key":"otel/m1.parquet","size":1024,"eTag":"e1"}}},
+				{"eventSource":"aws:s3","eventName":"ObjectCreated:Put","s3":{"bucket":{"name":"my-lake"},"object":{"key":"otel/m2.parquet","size":1024,"eTag":"e2"}}}
+			]
+		}`,
+	})
+
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if authHdr := r.Header.Get("Authorization"); !strings.HasPrefix(authHdr, "AWS4-HMAC-SHA256 Credential=AKIA123/") || !strings.Contains(authHdr, "/us-east-1/sqs/aws4_request") {
+				t.Errorf("invalid SigV4 Authorization header: %q", authHdr)
+			}
+			target := r.Header.Get("X-Amz-Target")
+			bodyBytes, _ := io.ReadAll(r.Body)
+
+			mu.Lock()
+			defer mu.Unlock()
+
+			respJSON := `{}`
+			switch target {
+			case "AmazonSQS.ReceiveMessage":
+				var req struct {
+					MaxNumberOfMessages int `json:"MaxNumberOfMessages"`
+				}
+				_ = json.Unmarshal(bodyBytes, &req)
+				n := min(req.MaxNumberOfMessages, len(queueMsgs))
+				out := make([]map[string]any, n)
+				for idx := range n {
+					m := queueMsgs[idx]
+					out[idx] = map[string]any{
+						"MessageId":     m.MessageID,
+						"ReceiptHandle": m.ReceiptHandle,
+						"Body":          m.Body,
+					}
+				}
+				queueMsgs = queueMsgs[n:]
+				b, _ := json.Marshal(map[string]any{"Messages": out})
+				respJSON = string(b)
+			case "AmazonSQS.DeleteMessage":
+				singleDeleteCalls++
+			case "AmazonSQS.DeleteMessageBatch":
+				batchDeleteCalls++
+				var req sqsDeleteBatchRequest
+				if err := json.Unmarshal(bodyBytes, &req); err != nil {
+					t.Errorf("unmarshal DeleteMessageBatch: %v", err)
+				}
+				if len(req.Entries) == 0 || len(req.Entries) > 10 {
+					t.Errorf("DeleteMessageBatch entry count = %d, want 1..10", len(req.Entries))
+				}
+				var resp sqsDeleteBatchResponse
+				for _, entry := range req.Entries {
+					if failHandle != "" && entry.ReceiptHandle == failHandle {
+						resp.Failed = append(resp.Failed, struct {
+							ID          string `json:"Id"`
+							Code        string `json:"Code"`
+							Message     string `json:"Message"`
+							SenderFault bool   `json:"SenderFault"`
+						}{
+							ID:          entry.ID,
+							Code:        "InternalError",
+							Message:     "simulated sqs internal error",
+							SenderFault: false,
+						})
+					} else {
+						deletedHandles = append(deletedHandles, entry.ReceiptHandle)
+						resp.Successful = append(resp.Successful, struct {
+							ID string `json:"Id"`
+						}{ID: entry.ID})
+					}
+				}
+				b, _ := json.Marshal(resp)
+				respJSON = string(b)
+			case "AmazonSQS.ChangeMessageVisibility":
+				var req struct {
+					ReceiptHandle     string `json:"ReceiptHandle"`
+					VisibilityTimeout int    `json:"VisibilityTimeout"`
+				}
+				_ = json.Unmarshal(bodyBytes, &req)
+				if req.VisibilityTimeout == 0 {
+					visZeroHandles = append(visZeroHandles, req.ReceiptHandle)
+				}
+			}
+
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(respJSON)),
+			}, nil
+		}),
+	}
+
+	sqsClient, err := NewHTTPSQSClient(HTTPSQSClientConfig{
+		QueueURL:        "https://sqs.us-east-1.amazonaws.com/123456789012/lynx-events",
+		AccessKeyID:     "AKIA123",
+		SecretAccessKey: "secret456",
+		HTTPClient:      httpClient,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPSQSClient: %v", err)
+	}
+
+	wq, err := NewSQSWorkQueue(SQSWorkQueueOptions{
+		Client:            sqsClient,
+		QueueURL:          "https://sqs.us-east-1.amazonaws.com/123456789012/lynx-events",
+		SourceBucket:      "my-lake",
+		SourcePrefix:      "otel/",
+		MaxInflight:       32,
+		WaitTime:          time.Second,
+		VisibilityTimeout: 30 * time.Second,
+		HeartbeatInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewSQSWorkQueue: %v", err)
+	}
+	defer wq.Close()
+
+	tasks := make([]QueuedTask, 14)
+	for i := range 14 {
+		qt, nerr := wq.NextEvent(ctx)
+		if nerr != nil {
+			t.Fatalf("NextEvent %d: %v", i, nerr)
+		}
+		tasks[i] = qt
+	}
+
+	// Mark task[0] ("rh-0") as AckRetry individually before batch-settling tasks[1..12]
+	// (where task[12] is only record 1 of 2 in "rh-multi", so "rh-multi" must NOT delete yet).
+	if err := tasks[0].Settle(ctx, AckRetry, errors.New("transient")); err != nil {
+		t.Fatalf("tasks[0] AckRetry: %v", err)
+	}
+	if err := wq.SettleBatch(ctx, tasks[1:13], AckSuccess); err != nil {
+		t.Fatalf("SettleBatch 1..12: %v", err)
+	}
+
+	mu.Lock()
+	if singleDeleteCalls != 0 || batchDeleteCalls != 2 || len(deletedHandles) != 11 {
+		mu.Unlock()
+		t.Fatalf("after first SettleBatch: single=%d batch=%d deleted=%d, want single=0 batch=2 deleted=11",
+			singleDeleteCalls, batchDeleteCalls, len(deletedHandles))
+	}
+	if slices.Contains(deletedHandles, "rh-multi") || !slices.Contains(visZeroHandles, "rh-0") {
+		mu.Unlock()
+		t.Fatalf("unexpected multi/retry handling: deleted=%v visZero=%v", deletedHandles, visZeroHandles)
+	}
+	// Inject partial failure on "rh-multi" when settling its final record!
+	failHandle = "rh-multi"
+	mu.Unlock()
+
+	err = wq.SettleBatch(ctx, tasks[13:14], AckSuccess)
+	if err == nil || !errors.Is(err, objstore.ErrUnavailable) {
+		t.Fatalf("SettleBatch partial failure err = %v, want objstore.ErrUnavailable", err)
+	}
+
+	// Clear fault and verify direct DeleteMessageBatch succeeds for rh-multi.
+	mu.Lock()
+	failHandle = ""
+	mu.Unlock()
+	if err := sqsClient.DeleteMessageBatch(ctx, "https://sqs.us-east-1.amazonaws.com/123456789012/lynx-events", []string{"rh-multi"}); err != nil {
+		t.Fatalf("DeleteMessageBatch retry: %v", err)
 	}
 }

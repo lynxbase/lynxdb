@@ -173,10 +173,7 @@ func newWorker(opts WorkerRuntimeOptions) *Worker {
 	cfg := opts.Config.Clone()
 	workers := cfg.Options.EffectiveWorkers()
 	maxMem := int64(cfg.Options.EffectiveMaxMemory())
-	workerBudget := int64(DefaultWorkerBudgetBytes)
-	if share := maxMem / int64(workers); share > 0 && share < workerBudget {
-		workerBudget = share
-	}
+	workerBudget := effectiveWorkerBudget(0, maxMem, workers)
 
 	maxDelivery := config.DefaultLakeMaxDeliveryAttempts
 	isKafka := strings.EqualFold(cfg.Queue.Type, "kafka")
@@ -362,6 +359,7 @@ func (w *Worker) Backfill(ctx context.Context) (*Summary, error) {
 		idxKeyPrefix = idxPrefix
 	}
 
+	epochBefore := w.registry.Epoch()
 	sum, err := IndexLake(ctx, IndexLakeConfig{
 		SourceStore:        w.srcStore,
 		IndexStore:         w.idxStore,
@@ -383,6 +381,14 @@ func (w *Worker) Backfill(ctx context.Context) (*Summary, error) {
 		Observer:           w.fileObserver,
 		Logger:             w.logger,
 	})
+	if w.registry.Epoch() > epochBefore {
+		now := time.Now().UTC()
+		w.stateMu.Lock()
+		if now.After(w.lastFlushAt) {
+			w.lastFlushAt = now
+		}
+		w.stateMu.Unlock()
+	}
 	if sum != nil {
 		if sum.FilesIndexed > 0 {
 			w.filesIndexed.Add(sum.FilesIndexed)
@@ -681,6 +687,14 @@ func (w *Worker) probeHealth(ctx context.Context) error {
 	return nil
 }
 
+func (w *Worker) pendingFlushCount() int {
+	w.ackMu.Lock()
+	ackLen := len(w.pendingAcks)
+	w.ackMu.Unlock()
+
+	return max(ackLen, w.registry.PendingCount())
+}
+
 func (w *Worker) runManifestFlushLoop(ctx context.Context) {
 	defer w.wg.Done()
 	ticker := time.NewTicker(w.manifestFlushInterval)
@@ -693,7 +707,11 @@ func (w *Worker) runManifestFlushLoop(ctx context.Context) {
 		case <-ticker.C:
 			_ = w.flushManifestNow(ctx)
 		case <-w.flushTriggerCh:
-			_ = w.flushManifestNow(ctx)
+			for w.pendingFlushCount() >= w.manifestFlushEvery && ctx.Err() == nil {
+				if err := w.flushManifestNow(ctx); err != nil {
+					break
+				}
+			}
 		}
 	}
 }
@@ -751,9 +769,15 @@ func (w *Worker) flushManifestNow(ctx context.Context) error {
 		w.pendingAcks = w.pendingAcks[:len(w.pendingAcks)-n]
 		w.ackMu.Unlock()
 
-		for _, qt := range acks {
-			if serr := qt.Settle(ctx, AckSuccess, nil); serr != nil {
+		if bq, ok := w.queue.(BatchAckQueue); ok {
+			if serr := bq.SettleBatch(ctx, acks, AckSuccess); serr != nil {
 				w.noteOutageFailure(serr)
+			}
+		} else {
+			for _, qt := range acks {
+				if serr := qt.Settle(ctx, AckSuccess, nil); serr != nil {
+					w.noteOutageFailure(serr)
+				}
 			}
 		}
 	}
@@ -948,6 +972,9 @@ func (w *Worker) processQueuedTask(runCtx context.Context, qt QueuedTask) {
 			w.fileObserver.ObserveFile(ResultSkipped, task.SourceSize, 0, time.Since(fileStart))
 		}
 		_ = qt.Settle(tctx, AckSuccess, nil)
+		if w.pendingFlushCount() >= w.manifestFlushEvery {
+			w.triggerManifestFlush()
+		}
 
 		return
 	}
@@ -1100,14 +1127,16 @@ func (w *Worker) processQueuedTask(runCtx context.Context, qt QueuedTask) {
 		return
 	}
 
-	// Default ack_mode == "manifest": hold message ack/offset commit until Flush.
+	// Default ack_mode == "manifest": hold message ack/offset commit until Flush
+	// and wake the background manifest flusher asynchronously without stalling
+	// indexing workers on w.flushSerialize.
 	w.ackMu.Lock()
 	w.pendingAcks = append(w.pendingAcks, qt)
-	pendingN := max(len(w.pendingAcks), w.registry.PendingCount())
+	ackLen := len(w.pendingAcks)
 	w.ackMu.Unlock()
 
-	if pendingN >= w.manifestFlushEvery {
-		_ = w.flushManifestNow(tctx)
+	if max(ackLen, w.registry.PendingCount()) >= w.manifestFlushEvery {
+		w.triggerManifestFlush()
 	}
 }
 

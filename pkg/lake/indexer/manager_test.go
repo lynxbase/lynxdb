@@ -722,6 +722,7 @@ func TestAckModeManifestCrashDurabilityAndDynamicPersistence(t *testing.T) {
 	sqsBroker.mu.Lock()
 	for _, m := range sqsBroker.queue {
 		m.visibleAt = time.Time{} // simulate visibility timeout expiry after SIGKILL
+		m.handle = ""
 	}
 	sqsBroker.mu.Unlock()
 

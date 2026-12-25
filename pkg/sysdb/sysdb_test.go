@@ -10,12 +10,15 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
+	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec/irplan"
 	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/mem"
+	"github.com/lynxbase/lynxdb/pkg/objstore"
+	"github.com/lynxbase/lynxdb/pkg/objstore/cache"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -412,5 +415,86 @@ func TestVirtualSecretMaskingPushdownAndMemoryBudget(t *testing.T) {
 	fullExec, _ := irplan.Plan(&ir.Plan{Root: &ir.Project{Input: fullScan, Names: []string{"key", "payload"}}}, irplan.Options{})
 	if _, err := exec.RunExternal(mem.WithBudget(ctx, smallBudget), extFull, fullExec, exec.Options{Budget: smallBudget}); err == nil {
 		t.Fatal("expected tiny 512B budget to reject 2KiB virtual scan")
+	}
+}
+
+func TestPersistedStoreS3PrimaryFlushAndReopen(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	ms := objstore.NewMemStore()
+	l1, err := cache.NewL1(cache.L1Config{MaxBytes: 8 << 20})
+	if err != nil {
+		t.Fatalf("NewL1: %v", err)
+	}
+	defer l1.Close()
+
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	spec := testLogSpec(1)
+
+	openMgr := func(dataDir string) *Manager {
+		reg := NewRegistry()
+		reg.MustRegister(spec)
+		mgr := NewManager(reg, ManagerOptions{
+			DataDir:      dataDir,
+			Config:       config.DefaultConfig().SystemTables,
+			StorageMode:  colstore.StorageModeS3Primary,
+			ObjStore:     ms,
+			ObjPrefix:    "cluster-a",
+			L1Cache:      l1,
+			WriteThrough: true,
+		})
+		if berr := mgr.Bootstrap(ctx); berr != nil {
+			t.Fatalf("Bootstrap(%s): %v", dataDir, berr)
+		}
+
+		return mgr
+	}
+
+	readRows := func(mgr *Manager) int {
+		snap, hasSnap, serr := mgr.Snapshot(ctx, "system.query_log")
+		if serr != nil || !hasSnap {
+			t.Fatalf("Snapshot: has=%v err=%v", hasSnap, serr)
+		}
+		defer snap.Release()
+		scan := &ir.Scan{Sources: []ir.Source{{Name: "system.query_log"}}, Out: spec.IRSchema()}
+		planNode, perr := irplan.Plan(&ir.Plan{Root: &ir.Project{Input: scan, Names: []string{"query", "duration_ms"}}}, irplan.Options{})
+		if perr != nil {
+			t.Fatalf("irplan.Plan: %v", perr)
+		}
+		res, rerr := exec.Run(ctx, snap, planNode, exec.Options{})
+		if rerr != nil {
+			t.Fatalf("exec.Run: %v", rerr)
+		}
+
+		return res.Rows
+	}
+
+	mgr1 := openMgr(t.TempDir())
+	sink := mgr1.LogSink("system.query_log")
+	for idx := range 3 {
+		if !sink.Append(LogRowFunc(func(w *RowWriter) {
+			w.PutTimestamp(0, now.Add(time.Duration(idx)*time.Second))
+			w.PutString(1, "finish")
+			w.PutString(2, "SELECT count(*) FROM logs")
+			w.PutInt(3, int64(10+idx))
+		})) {
+			t.Fatalf("Append %d returned false", idx)
+		}
+	}
+	if err := mgr1.Flush(ctx); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if got := readRows(mgr1); got != 3 {
+		t.Fatalf("rows after Flush in s3_primary = %d, want 3", got)
+	}
+	if err := mgr1.Close(ctx); err != nil {
+		t.Fatalf("Close mgr1: %v", err)
+	}
+
+	// Reopen on a brand-new stateless DataDir backed by the same object store.
+	mgr2 := openMgr(t.TempDir())
+	defer mgr2.Close(ctx)
+	if got := readRows(mgr2); got != 3 {
+		t.Fatalf("rows after stateless reopen in s3_primary = %d, want 3", got)
 	}
 }

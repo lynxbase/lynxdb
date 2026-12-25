@@ -269,17 +269,20 @@ func (m *S3TierManager) OffloadPartition(
 	hooks *colstore.MoveTestHooks,
 ) (colstore.PartitionStats, error) {
 	started := time.Now()
+	var movedBytes int64
 	st, err := store.MovePartition(ctx, start, manifest.LocationS3, colstore.MoveOptions{
 		UploadFile: m.budget.UploadPartFile,
-		Hooks:      hooks,
+		OnMoved: func(moved colstore.PartitionStats) {
+			movedBytes = moved.Bytes
+		},
+		Hooks: hooks,
 	})
 	if m != nil && m.cfg.Observer != nil {
 		if direction == "" {
 			direction = DirectionHotToS3
 		}
-		var movedBytes int64
-		if err == nil {
-			movedBytes = st.S3Bytes
+		if err != nil {
+			movedBytes = 0
 		}
 		m.cfg.Observer.ObserveTierMove(direction, time.Since(started), movedBytes, err)
 	}

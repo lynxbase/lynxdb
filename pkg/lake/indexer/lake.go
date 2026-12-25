@@ -78,6 +78,29 @@ type IndexLakeConfig struct {
 	Logger   *slog.Logger
 }
 
+func effectiveWorkerBudget(explicitBudget, maxMemory int64, workers int) int64 {
+	if explicitBudget > 0 {
+		if maxMemory > 0 && explicitBudget > maxMemory {
+			return maxMemory
+		}
+
+		return explicitBudget
+	}
+	workers = max(workers, 1)
+	share := maxMemory / int64(workers)
+	var budget int64
+	if maxMemory > 0 && maxMemory < DefaultWorkerBudgetBytes && share > 0 {
+		budget = share
+	} else {
+		budget = max(int64(DefaultWorkerBudgetBytes), share)
+	}
+	if maxMemory > 0 && budget > maxMemory {
+		budget = maxMemory
+	}
+
+	return budget
+}
+
 // IndexLake runs the single-pass streaming lake indexer across a bounded worker
 // pool with per-worker mem.Budget caps, AIMD 503/429 backoff, lock-free
 // If-None-Match publishing, and Zstd Sidecar Manifest compaction.
@@ -100,13 +123,7 @@ func IndexLake(ctx context.Context, cfg IndexLakeConfig) (*Summary, error) {
 	if maxMemory <= 0 {
 		maxMemory = defaultMaxMemoryBytes
 	}
-	workerBudget := cfg.WorkerBudgetBytes
-	if workerBudget <= 0 {
-		workerBudget = DefaultWorkerBudgetBytes
-	}
-	if perWorkerShare := maxMemory / int64(workers); perWorkerShare > 0 && perWorkerShare < workerBudget {
-		workerBudget = perWorkerShare
-	}
+	workerBudget := effectiveWorkerBudget(cfg.WorkerBudgetBytes, maxMemory, workers)
 
 	vbRows := cfg.VBlockRows
 	if vbRows == 0 {
@@ -285,6 +302,9 @@ func IndexLake(ctx context.Context, cfg IndexLakeConfig) (*Summary, error) {
 					filesSkippedExisting.Add(1)
 					observe(ResultSkipped, task.SourceSize, 0, time.Since(fileStart))
 					ack(ctx, nil)
+					if shadowReg != nil && shadowReg.PendingCount() >= flushEvery {
+						maybeFlushManifest(ctx)
+					}
 
 					continue
 				}

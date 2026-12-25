@@ -822,6 +822,7 @@ func (m *LakeIndexerManager) buildWorker(ctx context.Context, rawCfg config.Lake
 		KeyPrefix:          idxKeyPrefix,
 		DeferManifestFlush: true,
 		FallbackHeadProbe:  exp.Options.EffectiveAckMode() == "sidecar",
+		FallbackPuffin:     exp.Options.Puffin,
 	})
 	if err != nil {
 		cleanupStores()

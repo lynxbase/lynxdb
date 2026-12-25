@@ -1033,3 +1033,152 @@ func TestS3MockServer_MultipartAbortAnd412(t *testing.T) {
 		t.Fatal("expected Raced412=true on duplicate multipart upload")
 	}
 }
+
+func TestBuildSidecarTailBufferReuseSingleGetSeekAndBudgetAccounting(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. Small Parquet file (<= 128 KiB): BuildSidecar must issue exactly 1 S3 GET
+	// (0 extra GetRange calls during streaming) and release 100% of mem.Budget.
+	smallBytes := makeOTelParquetBytes(t, 1, 800, false)
+	if len(smallBytes) > speculativeParquetFooterBytes {
+		t.Fatalf("smallBytes = %d, want <= %d", len(smallBytes), speculativeParquetFooterBytes)
+	}
+	rawSrc := objstore.NewMemStore()
+	smallMeta, err := rawSrc.Put(ctx, "otel/small.parquet", bytes.NewReader(smallBytes), objstore.PutOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	faultSrc := objstore.NewFaultStore(rawSrc)
+	idxMem := objstore.NewMemStore()
+
+	budget := mem.NewBudget(16<<20, nil)
+	smallTask := Task{
+		SourceURI:  "s3://lake/otel/small.parquet",
+		SourceSize: smallMeta.Size,
+		SourceETag: smallMeta.ETag,
+	}
+	res, err := BuildSidecar(ctx, faultSrc, idxMem, smallTask, BuildOptions{
+		IndexBucket:      "idx",
+		IndexPrefix:      "shadow/",
+		IndexKeyPrefix:   "shadow/",
+		Budget:           budget,
+		MaxOverheadRatio: 0.50,
+	})
+	if err != nil {
+		t.Fatalf("BuildSidecar small: %v", err)
+	}
+	if res.Stats.VBlocks != 1 || budget.Used() != 0 {
+		t.Fatalf("small stats=%+v budget.Used=%d, want 1 VBlock and 0 leaked bytes", res.Stats, budget.Used())
+	}
+	gets, _, heads, _, _ := faultSrc.Counts()
+	if gets != 1 || heads != 0 {
+		t.Fatalf("small file S3 requests: gets=%d heads=%d, want gets=1 heads=0", gets, heads)
+	}
+
+	// Verify IfMatchETag mismatch returns 412 ErrPreconditionFailed and leaks 0 budget.
+	staleTask := smallTask
+	staleTask.SourceETag = "stale-etag"
+	if _, err := BuildSidecar(ctx, faultSrc, idxMem, staleTask, BuildOptions{
+		IndexBucket:    "idx",
+		IndexPrefix:    "shadow/",
+		IndexKeyPrefix: "shadow/",
+		Budget:         budget,
+	}); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("stale ETag err = %v, want ErrPreconditionFailed", err)
+	}
+	if budget.Used() != 0 {
+		t.Fatalf("budget.Used after 412 = %d, want 0", budget.Used())
+	}
+
+	// 2. Multi-chunk Parquet file (> 128 KiB): verify remote GetRange never
+	// re-fetches [tailOff, size), and verify SeekTo + straddling Read across
+	// [0, tailOff) and [tailOff, size).
+	largeBytes := makeOTelParquetBytes(t, 2, 2500, false)
+	if len(largeBytes) <= 2*speculativeParquetFooterBytes {
+		t.Fatalf("largeBytes = %d, want > %d", len(largeBytes), 2*speculativeParquetFooterBytes)
+	}
+	largeMeta, err := rawSrc.Put(ctx, "otel/large.parquet", bytes.NewReader(largeBytes), objstore.PutOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tailOff := largeMeta.Size - speculativeParquetFooterBytes
+
+	var (
+		rangeMu     sync.Mutex
+		nonTailEnds []int64
+	)
+	largeFault := objstore.NewFaultStore(rawSrc)
+	largeFault.SetHook(func(op objstore.Op, key string, length int64) objstore.FaultAction {
+		if op == objstore.OpGetRange && key == "otel/large.parquet" && length != speculativeParquetFooterBytes {
+			rangeMu.Lock()
+			nonTailEnds = append(nonTailEnds, length)
+			rangeMu.Unlock()
+		}
+
+		return objstore.FaultAction{}
+	})
+
+	largeTask := Task{
+		SourceURI:  "s3://lake/otel/large.parquet",
+		SourceSize: largeMeta.Size,
+		SourceETag: largeMeta.ETag,
+	}
+	if _, err := BuildSidecar(ctx, largeFault, idxMem, largeTask, BuildOptions{
+		IndexBucket:      "idx",
+		IndexPrefix:      "shadow/",
+		IndexKeyPrefix:   "shadow/",
+		ReadAheadBytes:   64 << 10,
+		Budget:           budget,
+		MaxOverheadRatio: 0.50,
+	}); err != nil {
+		t.Fatalf("BuildSidecar large: %v", err)
+	}
+	if budget.Used() != 0 {
+		t.Fatalf("budget.Used after large BuildSidecar = %d, want 0", budget.Used())
+	}
+	rangeMu.Lock()
+	var totalRemoteStreamed int64
+	for _, n := range nonTailEnds {
+		totalRemoteStreamed += n
+	}
+	rangeMu.Unlock()
+	if totalRemoteStreamed > tailOff {
+		t.Fatalf("remote streamed bytes = %d, exceeded tailOff = %d (re-fetched tail bytes)", totalRemoteStreamed, tailOff)
+	}
+
+	// Direct SeekTo + straddling Read verification across tailOff.
+	noRetry := func(_ context.Context, op func() error) error { return op() }
+	_, _, _, tail, err := readParquetFooterWithTail(ctx, rawSrc, "otel/large.parquet", largeMeta.Size, largeMeta.ETag, budget, noRetry)
+	if err != nil {
+		t.Fatalf("readParquetFooterWithTail: %v", err)
+	}
+	ra, err := newReadAheadReader(ctx, rawSrc, "otel/large.parquet", largeMeta.Size, largeMeta.ETag, 32<<10, budget, noRetry, tail)
+	if err != nil {
+		t.Fatalf("newReadAheadReader: %v", err)
+	}
+
+	// Straddle [tailOff-500, tailOff+700), seek into tail, then seek back to prefix!
+	for _, span := range [][2]int64{
+		{tailOff - 500, 1200},
+		{tailOff + 1024, 2048},
+		{128, 4096},
+		{tailOff - 64, 256},
+	} {
+		off, length := span[0], span[1]
+		ra.SeekTo(off)
+		got := make([]byte, length)
+		if _, err := io.ReadFull(ra, got); err != nil {
+			ra.Close()
+			t.Fatalf("ReadFull([%d,%d)): %v", off, off+length, err)
+		}
+		if !bytes.Equal(got, largeBytes[off:off+length]) {
+			ra.Close()
+			t.Fatalf("mismatch reading [%d,%d)", off, off+length)
+		}
+	}
+	ra.Close()
+	if budget.Used() != 0 {
+		t.Fatalf("budget.Used after ra.Close = %d, want 0", budget.Used())
+	}
+}

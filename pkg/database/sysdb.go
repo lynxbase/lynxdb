@@ -270,15 +270,38 @@ func (db *DB) initSysDB() error {
 		db.cfg.RegisterSystemTables(reg)
 	}
 
+	var (
+		objPrefix    string
+		uploadPool   *mem.BytePool
+		uploadFileFn colstore.UploadFileFunc
+	)
+	if db.cfg.Catalog != nil {
+		objPrefix = strings.TrimSuffix(db.cfg.Catalog.IndexPrefix(""), "indexes/")
+	}
+	if db.cfg.RootPool != nil {
+		uploadPool = db.cfg.RootPool.Merge
+	}
+	if db.storageIOBudget != nil {
+		uploadFileFn = db.storageIOBudget.UploadPartFile
+	}
+
 	mgr := sysdb.NewManager(reg, sysdb.ManagerOptions{
-		DataDir:      db.cfg.DataDir,
-		Config:       db.cfg.SystemTables,
-		RootPool:     db.cfg.RootPool,
-		IngestBudget: db.ingestBudget,
-		MergeBudget:  db.mergeBudget,
-		StorageMode:  db.cfg.StorageMode,
-		ObjStore:     db.cfg.ObjStore,
-		Logger:       db.log,
+		DataDir:         db.cfg.DataDir,
+		Config:          db.cfg.SystemTables,
+		RootPool:        db.cfg.RootPool,
+		IngestBudget:    db.ingestBudget,
+		MergeBudget:     db.mergeBudget,
+		StorageMode:     db.cfg.StorageMode,
+		ObjStore:        db.cfg.ObjStore,
+		ObjPrefix:       objPrefix,
+		L1Cache:         db.cfg.L1Cache,
+		NVMeCache:       db.cfg.NVMeCache,
+		WriteThrough:    db.cfg.WriteThrough,
+		StagingMaxBytes: db.cfg.StagingMaxBytes,
+		GCGracePeriod:   db.cfg.GCGracePeriod,
+		UploadPool:      uploadPool,
+		UploadFile:      uploadFileFn,
+		Logger:          db.log,
 		OnDamaged: func(table, asidePath string, err error) {
 			db.RecordSystemError("error", "sysdb", "DAMAGED_SYSTEM_TABLE",
 				fmt.Sprintf("system table %s damaged at startup (set aside to %s): %v", table, asidePath, err), nil)
