@@ -469,7 +469,7 @@ func (s *S3Store) Open(ctx context.Context) (Snapshot, error) {
 		NextRunID:       snap.NextRunID,
 	})
 	if err != nil {
-		if s.lease != nil {
+		if s.lease != nil && !s.lease.catalogOwned {
 			s.lease.Stop()
 		}
 
@@ -950,8 +950,8 @@ func (s *S3Store) signalFenced() {
 		// Signal background GC loop without waiting on bgWG while s.mu is held
 		// (a concurrent SweepGC tick may be waiting on s.mu). Close() awaits bgWG.
 		s.signalBackgroundStop()
-		if s.lease != nil {
-			s.lease.Stop()
+		if s.lease != nil && !s.lease.catalogOwned {
+			s.lease.stopWithoutRelease()
 		}
 		if s.onFenced != nil {
 			s.onFenced(ErrFenced)
@@ -965,7 +965,7 @@ func (s *S3Store) Close() error {
 		return nil
 	}
 	s.stopBackground()
-	if s.lease != nil {
+	if s.lease != nil && !s.lease.catalogOwned {
 		s.lease.Stop()
 	}
 

@@ -153,6 +153,7 @@ func NewS3Catalog(opts S3CatalogOptions) *S3Catalog {
 			RefreshInterval: opts.LeaseRefresh,
 			Clock:           clockFn,
 		})
+		lease.catalogOwned = true
 	}
 
 	return &S3Catalog{
@@ -588,7 +589,7 @@ func (c *S3Catalog) Close() error {
 func (c *S3Catalog) markFenced() {
 	if !c.fenced.Swap(true) {
 		if c.lease != nil {
-			c.lease.Stop()
+			c.lease.stopWithoutRelease()
 		}
 		if c.onFenced != nil {
 			c.onFenced(ErrFenced)
