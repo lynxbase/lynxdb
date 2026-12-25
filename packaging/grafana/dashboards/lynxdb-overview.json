@@ -841,7 +841,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "up{job=~\"$job\", instance=~\"$instance\"}",
+          "expr": "max by (instance) (up{job=~\"$job\", instance=~\"$instance\"})",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -854,7 +854,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "lynxdb_build_info{job=~\"$job\", instance=~\"$instance\"}",
+          "expr": "max by (instance, cluster, version, edition) (lynxdb_build_info{job=~\"$job\", instance=~\"$instance\"})",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -867,7 +867,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rate(process_cpu_seconds_total{job=~\"$job\", instance=~\"$instance\"}[1m])",
+          "expr": "sum by (instance) (rate(process_cpu_seconds_total{job=~\"$job\", instance=~\"$instance\"}[1m]))",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -880,7 +880,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "process_resident_memory_bytes{job=~\"$job\", instance=~\"$instance\"}",
+          "expr": "sum by (instance) (process_resident_memory_bytes{job=~\"$job\", instance=~\"$instance\"})",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -893,7 +893,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "lynxdb_storage_free_bytes{job=~\"$job\", instance=~\"$instance\"}",
+          "expr": "min by (instance) (lynxdb_storage_free_bytes{job=~\"$job\", instance=~\"$instance\"})",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -906,7 +906,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "lynxdb_queries_running{job=~\"$job\", instance=~\"$instance\"}",
+          "expr": "sum by (instance) (lynxdb_queries_running{job=~\"$job\", instance=~\"$instance\"})",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -919,7 +919,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "lynxdb_merge_runs_backlog{job=~\"$job\", instance=~\"$instance\"}",
+          "expr": "sum by (instance) (lynxdb_merge_runs_backlog{job=~\"$job\", instance=~\"$instance\"})",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -932,7 +932,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "lynxdb_indexes_unavailable{job=~\"$job\", instance=~\"$instance\"}",
+          "expr": "sum by (instance) (lynxdb_indexes_unavailable{job=~\"$job\", instance=~\"$instance\"})",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -945,7 +945,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "lynxdb_parts_damaged{job=~\"$job\", instance=~\"$instance\"}",
+          "expr": "sum by (instance) (lynxdb_parts_damaged{job=~\"$job\", instance=~\"$instance\"})",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -956,8 +956,19 @@
       "title": "Node Inventory & Live Status",
       "transformations": [
         {
-          "id": "merge",
-          "options": {}
+          "id": "filterFieldsByName",
+          "options": {
+            "include": {
+              "pattern": "^(?!Time$).*$"
+            }
+          }
+        },
+        {
+          "id": "joinByField",
+          "options": {
+            "byField": "instance",
+            "mode": "outer"
+          }
         },
         {
           "id": "organize",
@@ -1003,8 +1014,8 @@
       "type": "table",
       "id": 11,
       "gridPos": {
-        "h": 7,
-        "w": 16,
+        "h": 6,
+        "w": 24,
         "x": 0,
         "y": 6
       }
@@ -1076,10 +1087,156 @@
       "type": "bargauge",
       "id": 12,
       "gridPos": {
-        "h": 7,
-        "w": 8,
+        "h": 6,
+        "w": 16,
+        "x": 0,
+        "y": 12
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Panics recovered across selected nodes during the selected time window.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [],
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "percentChangeColorMode": "standard",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showPercentChange": false,
+        "textMode": "auto",
+        "wideLayout": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum(increase(lynxdb_panics_recovered_total{job=~\"$job\", instance=~\"$instance\"}[$__range])) or vector(0)",
+          "legendFormat": "",
+          "range": true,
+          "instant": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Panics Recovered (Range)",
+      "type": "stat",
+      "id": 13,
+      "gridPos": {
+        "h": 6,
+        "w": 4,
         "x": 16,
-        "y": 6
+        "y": 12
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Rows dropped from system.* log tables due to buffer saturation.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [],
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 100
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "percentChangeColorMode": "standard",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showPercentChange": false,
+        "textMode": "auto",
+        "wideLayout": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum(increase(lynxdb_system_table_dropped_rows_total{job=~\"$job\", instance=~\"$instance\"}[$__range])) or vector(0)",
+          "legendFormat": "",
+          "range": true,
+          "instant": false,
+          "refId": "A"
+        }
+      ],
+      "title": "System Table Drops",
+      "type": "stat",
+      "id": 14,
+      "gridPos": {
+        "h": 6,
+        "w": 4,
+        "x": 20,
+        "y": 12
       }
     },
     {
@@ -1088,9 +1245,9 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 13
+        "y": 18
       },
-      "id": 13,
+      "id": 15,
       "panels": [],
       "title": "Workload RED Signals (HTTP, Ingest & Query)",
       "type": "row"
@@ -1185,12 +1342,12 @@
       ],
       "title": "HTTP Request Rate by Route & Status",
       "type": "timeseries",
-      "id": 14,
+      "id": 16,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 14
+        "y": 19
       }
     },
     {
@@ -1291,12 +1448,12 @@
       ],
       "title": "HTTP Error Rate (4xx & 5xx)",
       "type": "timeseries",
-      "id": 15,
+      "id": 17,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 14
+        "y": 19
       }
     },
     {
@@ -1389,12 +1546,12 @@
       ],
       "title": "Ingest Events/s by Node",
       "type": "timeseries",
-      "id": 16,
+      "id": 18,
       "gridPos": {
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 22
+        "y": 27
       }
     },
     {
@@ -1511,12 +1668,12 @@
       ],
       "title": "Query Latency Quantiles (p50 / p95 / p99)",
       "type": "timeseries",
-      "id": 17,
+      "id": 19,
       "gridPos": {
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 22
+        "y": 27
       }
     },
     {
@@ -1633,12 +1790,12 @@
       ],
       "title": "In-Flight HTTP, Running & Queued Queries",
       "type": "timeseries",
-      "id": 18,
+      "id": 20,
       "gridPos": {
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 22
+        "y": 27
       }
     },
     {
@@ -1647,9 +1804,9 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 30
+        "y": 35
       },
-      "id": 19,
+      "id": 21,
       "panels": [],
       "title": "Node Resources (USE) & Top Indexes",
       "type": "row"
@@ -1745,12 +1902,12 @@
       ],
       "title": "Process CPU Usage by Node (Cores)",
       "type": "timeseries",
-      "id": 20,
+      "id": 22,
       "gridPos": {
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 31
+        "y": 36
       }
     },
     {
@@ -1867,12 +2024,12 @@
       ],
       "title": "Memory Footprint: RSS vs Effective Limit",
       "type": "timeseries",
-      "id": 21,
+      "id": 23,
       "gridPos": {
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 31
+        "y": 36
       }
     },
     {
@@ -1965,12 +2122,12 @@
       ],
       "title": "Free Disk Space by Node",
       "type": "timeseries",
-      "id": 22,
+      "id": 24,
       "gridPos": {
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 31
+        "y": 36
       }
     },
     {
@@ -2033,12 +2190,12 @@
       ],
       "title": "Top 15 Indexes by Committed Storage Bytes",
       "type": "bargauge",
-      "id": 23,
+      "id": 25,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 39
+        "y": 44
       }
     },
     {
@@ -2101,12 +2258,12 @@
       ],
       "title": "Top 15 Indexes by Event Count",
       "type": "bargauge",
-      "id": 24,
+      "id": 26,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 39
+        "y": 44
       }
     }
   ],

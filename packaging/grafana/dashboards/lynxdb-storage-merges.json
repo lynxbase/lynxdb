@@ -788,7 +788,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "lynxdb_storage_events{job=~\"$job\", instance=~\"$instance\", index=~\"$index\"}",
+          "expr": "sum by (instance, index) (lynxdb_storage_events{job=~\"$job\", instance=~\"$instance\", index=~\"$index\"})",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -801,7 +801,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "lynxdb_storage_bytes{job=~\"$job\", instance=~\"$instance\", index=~\"$index\"}",
+          "expr": "sum by (instance, index) (lynxdb_storage_bytes{job=~\"$job\", instance=~\"$instance\", index=~\"$index\"})",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -814,7 +814,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "lynxdb_storage_local_hot_bytes{job=~\"$job\", instance=~\"$instance\", index=~\"$index\"}",
+          "expr": "sum by (instance, index) (lynxdb_storage_local_hot_bytes{job=~\"$job\", instance=~\"$instance\", index=~\"$index\"})",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -827,7 +827,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "lynxdb_storage_local_cold_bytes{job=~\"$job\", instance=~\"$instance\", index=~\"$index\"}",
+          "expr": "sum by (instance, index) (lynxdb_storage_local_cold_bytes{job=~\"$job\", instance=~\"$instance\", index=~\"$index\"})",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -840,7 +840,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "lynxdb_storage_s3_bytes{job=~\"$job\", instance=~\"$instance\", index=~\"$index\"}",
+          "expr": "sum by (instance, index) (lynxdb_storage_s3_bytes{job=~\"$job\", instance=~\"$instance\", index=~\"$index\"})",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -853,7 +853,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "lynxdb_storage_parts{job=~\"$job\", instance=~\"$instance\", index=~\"$index\"}",
+          "expr": "sum by (instance, index) (lynxdb_storage_parts{job=~\"$job\", instance=~\"$instance\", index=~\"$index\"})",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -866,7 +866,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "lynxdb_storage_buffered_bytes{job=~\"$job\", instance=~\"$instance\", index=~\"$index\"}",
+          "expr": "sum by (instance, index) (lynxdb_storage_buffered_bytes{job=~\"$job\", instance=~\"$instance\", index=~\"$index\"})",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -879,7 +879,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "lynxdb_storage_merges_running{job=~\"$job\", instance=~\"$instance\", index=~\"$index\"}",
+          "expr": "sum by (instance, index) (lynxdb_storage_merges_running{job=~\"$job\", instance=~\"$instance\", index=~\"$index\"})",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -892,7 +892,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "lynxdb_storage_runs_to_merge{job=~\"$job\", instance=~\"$instance\", index=~\"$index\"}",
+          "expr": "sum by (instance, index) (lynxdb_storage_runs_to_merge{job=~\"$job\", instance=~\"$instance\", index=~\"$index\"})",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -905,7 +905,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rate(lynxdb_ingest_index_events_total{job=~\"$job\", instance=~\"$instance\", index=~\"$index\"}[1m])",
+          "expr": "sum by (instance, index) (rate(lynxdb_ingest_index_events_total{job=~\"$job\", instance=~\"$instance\", index=~\"$index\"}[1m]))",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -915,6 +915,14 @@
       ],
       "title": "Per-Index Storage & Compaction Matrix",
       "transformations": [
+        {
+          "id": "filterFieldsByName",
+          "options": {
+            "include": {
+              "pattern": "^(?!Time$).*$"
+            }
+          }
+        },
         {
           "id": "merge",
           "options": {}
