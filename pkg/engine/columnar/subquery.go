@@ -125,6 +125,10 @@ func resolveWith(r *run, w *ir.With) (ir.Node, []string, error) {
 		if err != nil {
 			return nil, nil, err
 		}
+		ctePlan, err = r.resolveDedupCounts(ctePlan)
+		if err != nil {
+			return nil, nil, err
+		}
 		r.recordColdWarnings(ctePlan)
 
 		pushedPlan, err := r.push(prepareAggs(ctePlan), false)

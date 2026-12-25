@@ -179,6 +179,10 @@ func runPlan(ctx context.Context, plan *ir.Plan, tables Tables, opts Options, in
 	if err != nil {
 		return nil, budget.Check(err)
 	}
+	root, err = r.resolveDedupCounts(root)
+	if err != nil {
+		return nil, budget.Check(err)
+	}
 	coldWarnings, coldIncomplete := r.missingColdWarnings(root)
 	unavailWarnings, unavailIncomplete := r.unavailableWarnings()
 	warnings = append(warnings, r.coldWarnings...)
@@ -359,7 +363,7 @@ func (r *run) release() {
 // handsOver reports whether plan gives rows as it scans them: a projection
 // of a scan, with at most a limit above it.
 func handsOver(plan exec.Node) bool {
-	if limit, ok := plan.(*exec.Sort); ok && len(limit.By) == 0 {
+	if limit, ok := plan.(*exec.Sort); ok && len(limit.By) == 0 && limit.Dedup == nil {
 		plan = limit.Input
 	}
 	rows, ok := plan.(*exec.Project)

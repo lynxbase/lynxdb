@@ -307,8 +307,8 @@ func Each(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options,
 	if err != nil {
 		return err
 	}
-	if q.agg != nil || len(q.order) != 0 {
-		return unsupported("rows are handed over as they are scanned: without an aggregate or a sort")
+	if q.agg != nil || len(q.order) != 0 || q.dedup != nil {
+		return unsupported("rows are handed over as they are scanned: without an aggregate, dedup or a sort")
 	}
 	n, tracked := resolveWorkers(opts.Workers, opts.MaxWorkers)
 	if tracked {
@@ -502,7 +502,9 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 			x.pageRows = opts.PageRows
 		}
 		x.dedup = newDedupScan(q.dedup, budget, op)
-		scan.ByTime, scan.Bound = q.byTime, &x.dedup.bound
+		if q.byTime != 0 && q.limit > 0 {
+			scan.ByTime, scan.Bound = q.byTime, &x.dedup.bound
+		}
 	} else if q.byTime != 0 {
 		rank := q.limit
 		if opts.PageRows > 0 && opts.PageRows == q.limit-1 {

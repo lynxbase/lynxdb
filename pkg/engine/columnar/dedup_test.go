@@ -122,6 +122,19 @@ func TestDedupHeadMatchesRowPipelineOracle(t *testing.T) {
 		`source=logs_svc | dedup 1 service | sort - _time | fields _time, service, body`,
 		`source=empty_logs | dedup 1 trace | head 10 | fields _time, trace, body`,
 		`source=empty_logs | sort _time | dedup 2 service keepempty=true | head 10`,
+		// Unbounded dedup N (no head/limit) and dedup N | stats count().
+		`source=logs | dedup 2 service | fields _time, service, body`,
+		`source=logs | dedup 3 service keepempty=true | fields _time, service, body`,
+		`source=logs | dedup 2 service, trace | fields _time, service, trace, body`,
+		`source=logs | dedup 2 code | fields _time, code, body`,
+		`source=logs | sort _time | dedup 2 service | fields _time, service, body`,
+		`source=logs | dedup 2 service | stats count() as c`,
+		`source=logs | dedup 2 service keepempty=true | stats count() as c`,
+		`source=logs | dedup 2 service, trace | stats count() as c`,
+		`source=logs | dedup 2 service, trace keepempty=true | stats count() as c`,
+		`source=logs | where service = 'svc-01' | dedup 2 trace | stats count() as c`,
+		`source=logs | where service != '' | dedup 2 service | stats count() as c, avg(code) as m by service | sort service`,
+		`source=empty_logs | dedup 2 service | stats count() as c`,
 		// Shredded object key fallback check (meta is an object, must agree via row fallback).
 		`source=logs | dedup 1 meta | head 5 | fields _time, service`,
 	}
@@ -142,8 +155,9 @@ func TestDedupHeadMatchesRowPipelineOracle(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s (workers=%d): %v", q, workers, err)
 			}
-			// Ensure every query except shredded-object fallback actually ran in the columnar executor.
-			if !strings.Contains(q, "dedup 1 meta") && got.table == nil {
+			// Ensure every query except shredded-object fallback and downstream
+			// stats-above-dedup actually returned a columnar table at the root.
+			if !strings.Contains(q, "dedup 1 meta") && !strings.Contains(q, "avg(code)") && got.table == nil {
 				t.Fatalf("%s: fell back to row operators instead of columnar executor", q)
 			}
 			gotLines := shownRows(got.Maps())

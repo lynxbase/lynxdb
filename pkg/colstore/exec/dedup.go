@@ -18,15 +18,18 @@ import (
 // initial block of a time-ordered dedup scan.
 const dedupProbeMin = 256
 
-// dedupPlan holds the compiled state of a time-ordered Dedup under a Limit.
+// dedupPlan holds the compiled state of a time-ordered or snapshot-ordered Dedup.
 type dedupPlan struct {
-	keys      []*sexpr
-	count     int
-	limit     int
-	keepNull  bool
-	latest    bool
-	timePath  int
-	plainCols bool
+	keys       []*sexpr
+	count      int
+	limit      int
+	unbounded  bool
+	byLoc      bool
+	keepNull   bool
+	nullGroups bool
+	latest     bool
+	timePath   int
+	plainCols  bool
 	// skipBySortKey is set when Count == 1 and the scan filter only tests
 	// key presence and row time within [skipLo, skipHi], allowing interior
 	// blocks of an ordered part whose entire sort key matches keys to be
@@ -39,12 +42,20 @@ func (q *query) planDedup(filter *Expr, d *Dedup) error {
 	if q.agg != nil {
 		return unsupported("dedup on a sort with an aggregate")
 	}
-	if d.Count < 1 || len(d.Keys) == 0 || q.limit <= 0 || len(q.order) != 1 || q.byTime == 0 {
-		return unsupported("dedup needs a time-ordered sort with a limit")
+	if d.Count < 1 || len(d.Keys) == 0 {
+		return unsupported("dedup needs positive count and keys")
 	}
-	timeExpr := q.rowExprs[q.timeCol]
-	if timeExpr.op != OpColumn || timeExpr.kind != vec.KindInt {
-		return unsupported("dedup needs an integer _time sort column")
+	byLoc := len(q.order) == 0
+	timePath := -1
+	if !byLoc {
+		if len(q.order) != 1 || q.byTime == 0 {
+			return unsupported("dedup needs a time-ordered sort or no sort")
+		}
+		timeExpr := q.rowExprs[q.timeCol]
+		if timeExpr.op != OpColumn || timeExpr.kind != vec.KindInt {
+			return unsupported("dedup needs an integer _time sort column")
+		}
+		timePath = timeExpr.path
 	}
 	keys := make([]*sexpr, len(d.Keys))
 	plain := true
@@ -61,20 +72,28 @@ func (q *query) planDedup(filter *Expr, d *Dedup) error {
 		}
 		keys[i] = ke
 	}
-	p := &dedupPlan{
-		keys:      keys,
-		count:     min(d.Count, q.limit),
-		limit:     q.limit,
-		keepNull:  d.KeepNull,
-		latest:    q.byTime < 0,
-		timePath:  timeExpr.path,
-		plainCols: plain,
+	count := d.Count
+	if q.limit > 0 {
+		count = min(count, q.limit)
 	}
-	if plain && d.Count == 1 && !d.KeepNull {
+	p := &dedupPlan{
+		keys:       keys,
+		count:      count,
+		limit:      q.limit,
+		unbounded:  q.limit == 0,
+		byLoc:      byLoc,
+		keepNull:   d.KeepNull,
+		nullGroups: d.NullGroups,
+		latest:     !byLoc && q.byTime < 0,
+		timePath:   timePath,
+		plainCols:  plain,
+	}
+	if !byLoc && plain && d.Count == 1 && !d.KeepNull && !d.NullGroups {
 		if ok, lo, hi := onlyKeyPresentAndTime(filter, keys, q.paths); ok {
 			p.skipBySortKey, p.skipLo, p.skipHi = true, lo, hi
 		}
 	}
+	q.places = true
 	q.dedup = p
 
 	return nil
@@ -586,20 +605,151 @@ type dedupCand struct {
 	nullKey bool
 }
 
+// dedupLocal holds lock-free per-worker state for unbounded dedup plans.
+type dedupLocal struct {
+	arena    *mem.Arena
+	table    *vec.ByteTable
+	acct     mem.Account
+	keyU     []int64
+	keyLoc   []int64
+	keySlots [][]dedupKeySlot
+	nullRows []dedupRow
+}
+
+func (l *dedupLocal) ensure(budget *mem.Budget, op string) {
+	if l.table != nil {
+		return
+	}
+	l.arena = mem.NewArenaWithBudget(budget, op)
+	l.table = vec.NewByteTable(l.arena)
+	l.acct.Init(budget, op)
+}
+
+func (l *dedupLocal) release() {
+	if l.table != nil {
+		l.table.Release()
+		l.table = nil
+	}
+	if l.arena != nil {
+		l.arena.Free()
+		l.arena = nil
+	}
+	l.keyU = nil
+	l.keyLoc = nil
+	l.keySlots = nil
+	l.nullRows = nil
+	l.acct.ReleaseAll()
+}
+
+func (l *dedupLocal) heldNonArena() int {
+	if l.table == nil {
+		return 0
+	}
+	n := l.table.Retained() +
+		8*cap(l.keyU) + 8*cap(l.keyLoc) +
+		int(unsafe.Sizeof([]dedupKeySlot(nil)))*cap(l.keySlots) +
+		int(unsafe.Sizeof(dedupRow{}))*cap(l.nullRows)
+	for _, ks := range l.keySlots {
+		n += int(unsafe.Sizeof(dedupKeySlot{})) * cap(ks)
+	}
+
+	return n
+}
+
+func (l *dedupLocal) held() int {
+	n := l.heldNonArena()
+	if l.arena != nil {
+		n += l.arena.Size()
+	}
+
+	return n
+}
+
+func (l *dedupLocal) offer(count int, key []byte, h uint64, nullKey bool, u, loc int64) {
+	if nullKey {
+		l.nullRows = append(l.nullRows, dedupRow{u: u, loc: loc, key: -1, slot: -1})
+
+		return
+	}
+	id := l.table.IDHashed(key, h)
+	if count == 1 {
+		if id == len(l.keyU) {
+			l.keyU = append(l.keyU, u)
+			l.keyLoc = append(l.keyLoc, loc)
+
+			return
+		}
+		if dedupBefore(u, loc, l.keyU[id], l.keyLoc[id]) {
+			l.keyU[id], l.keyLoc[id] = u, loc
+		}
+
+		return
+	}
+	if id == len(l.keySlots) {
+		l.keySlots = append(l.keySlots, nil)
+	}
+	ks := l.keySlots[id]
+	if len(ks) < count {
+		ks = append(ks, dedupKeySlot{u: u, loc: loc, pos: -1})
+		l.keySlots[id] = ks
+		localSlotUp(ks, len(ks)-1)
+
+		return
+	}
+	if !dedupBefore(u, loc, ks[0].u, ks[0].loc) {
+		return
+	}
+	ks[0] = dedupKeySlot{u: u, loc: loc, pos: -1}
+	localSlotDown(ks, 0)
+}
+
+func localSlotUp(ks []dedupKeySlot, i int) {
+	for i > 0 {
+		parent := (i - 1) / 2
+		if !dedupBefore(ks[parent].u, ks[parent].loc, ks[i].u, ks[i].loc) {
+			return
+		}
+		ks[i], ks[parent] = ks[parent], ks[i]
+		i = parent
+	}
+}
+
+func localSlotDown(ks []dedupKeySlot, i int) {
+	n := len(ks)
+	for {
+		child := 2*i + 1
+		if child >= n {
+			return
+		}
+		if r := child + 1; r < n && dedupBefore(ks[child].u, ks[child].loc, ks[r].u, ks[r].loc) {
+			child = r
+		}
+		if !dedupBefore(ks[i].u, ks[i].loc, ks[child].u, ks[child].loc) {
+			return
+		}
+		ks[i], ks[child] = ks[child], ks[i]
+		i = child
+	}
+}
+
 // dedupWorkerScratch holds reusable per-worker buffers for dedupBlock.
 type dedupWorkerScratch struct {
-	rows      []uint32
-	rem       []uint32
-	probeRows []uint32
-	probeHeap []dedupProbeItem
-	cands     []dedupCand
-	keyBytes  []byte
-	cols      []vec.Column
-	colUsed   []bool
-	opers     []operand
-	codeBestU []int64
-	codeBestR []uint32
-	seenCodes []uint32
+	rows        []uint32
+	rem         []uint32
+	probeRows   []uint32
+	probeHeap   []dedupProbeItem
+	cands       []dedupCand
+	keyBytes    []byte
+	cols        []vec.Column
+	colUsed     []bool
+	opers       []operand
+	codeBestU   []int64
+	codeBestR   []uint32
+	codeCnt     []uint16
+	codeSlotU   []int64
+	codeSlotR   []uint32
+	seenCodes   []uint32
+	local       dedupLocal
 }
 
 func (s *dedupWorkerScratch) empty() {
@@ -613,11 +763,15 @@ func (s *dedupWorkerScratch) empty() {
 	s.opers = s.opers[:0]
 	s.codeBestU = s.codeBestU[:0]
 	s.codeBestR = s.codeBestR[:0]
+	s.codeCnt = s.codeCnt[:0]
+	s.codeSlotU = s.codeSlotU[:0]
+	s.codeSlotR = s.codeSlotR[:0]
 	s.seenCodes = s.seenCodes[:0]
 }
 
 func (s *dedupWorkerScratch) release() {
 	clear(s.opers[:cap(s.opers)])
+	s.local.release()
 }
 
 func (s *dedupWorkerScratch) held() int {
@@ -625,7 +779,9 @@ func (s *dedupWorkerScratch) held() int {
 		int(unsafe.Sizeof(dedupProbeItem{}))*used(s.probeHeap) +
 		int(unsafe.Sizeof(dedupCand{}))*used(s.cands) +
 		used(s.keyBytes) +
-		8*used(s.codeBestU) + 4*used(s.codeBestR) + 4*used(s.seenCodes)
+		8*used(s.codeBestU) + 4*used(s.codeBestR) +
+		2*used(s.codeCnt) + 8*used(s.codeSlotU) + 4*used(s.codeSlotR) +
+		4*used(s.seenCodes) + s.local.held()
 	for i := range s.cols {
 		if i < len(s.colUsed) && s.colUsed[i] {
 			n += s.cols[i].Retained()
@@ -668,9 +824,22 @@ func probeSinkDown(h []dedupProbeItem, i int) {
 	}
 }
 
-func (d *dedupScan) offerCands(s *dedupWorkerScratch) error {
+func (d *dedupScan) offerCands(w *worker, s *dedupWorkerScratch) error {
 	if len(s.cands) == 0 {
 		return nil
+	}
+	if d.plan.unbounded {
+		s.local.ensure(w.x.budget, w.x.op)
+		count := d.plan.count
+		for _, c := range s.cands {
+			var key []byte
+			if !c.nullKey {
+				key = s.keyBytes[c.off:c.end]
+			}
+			s.local.offer(count, key, c.hash, c.nullKey, c.u, c.loc)
+		}
+
+		return s.local.acct.Set(int64(s.local.heldNonArena()))
 	}
 	_, _, err := d.offerBatch(s)
 	return err
@@ -755,17 +924,54 @@ func (x *execution) trySingleKeyConst(w *worker, tc *vec.Column, count int, rows
 		}
 	}
 	s := &w.dedup
+	pickBest := func(take int) {
+		if d.plan.byLoc {
+			// Rows are already in ascending loc order; take the first `take` rows.
+			h := s.probeHeap[:0]
+			for j := 0; j < take; j++ {
+				r := uint32(j)
+				if rows != nil {
+					r = rows[j]
+				}
+				loc := w.place | int64(r)
+				h = append(h, dedupProbeItem{u: loc, r: r})
+			}
+			s.probeHeap = h
+
+			return
+		}
+		selectBestRows(s, tc, d.flip, count, rows, take)
+	}
 	if presentKinds == 0 || (presentKinds == 1 && singleKind == vec.KindNull && singleRef.Count == w.rows) {
-		if !d.plan.keepNull {
+		if !d.plan.keepNull && !d.plan.nullGroups {
 			return true, nil
 		}
-		take := min(d.plan.limit, count)
-		selectBestRows(s, tc, d.flip, count, rows, take)
+		if d.plan.nullGroups {
+			take := min(d.plan.count, count)
+			pickBest(take)
+			s.keyBytes = append(s.keyBytes[:0], tagNull)
+			h := keyHash(s.keyBytes)
+			end := uint32(len(s.keyBytes))
+			s.cands = s.cands[:0]
+			for _, it := range s.probeHeap {
+				s.cands = append(s.cands, dedupCand{u: it.u, loc: w.place | int64(it.r), hash: h, off: 0, end: end})
+			}
+			if err := d.offerCands(w, s); err != nil {
+				return true, err
+			}
+
+			return true, nil
+		}
+		take := count
+		if !d.plan.unbounded {
+			take = min(d.plan.limit, count)
+		}
+		pickBest(take)
 		s.cands = s.cands[:0]
 		for _, it := range s.probeHeap {
 			s.cands = append(s.cands, dedupCand{u: it.u, loc: w.place | int64(it.r), nullKey: true})
 		}
-		if err := d.offerCands(s); err != nil {
+		if err := d.offerCands(w, s); err != nil {
 			return true, err
 		}
 
@@ -785,7 +991,7 @@ func (x *execution) trySingleKeyConst(w *worker, tc *vec.Column, count int, rows
 		return false, nil
 	}
 	take := min(d.plan.count, count)
-	selectBestRows(s, tc, d.flip, count, rows, take)
+	pickBest(take)
 	s.keyBytes = appendDedupKeyPart(s.keyBytes[:0], v, true)
 	h := keyHash(s.keyBytes)
 	end := uint32(len(s.keyBytes))
@@ -793,7 +999,7 @@ func (x *execution) trySingleKeyConst(w *worker, tc *vec.Column, count int, rows
 	for _, it := range s.probeHeap {
 		s.cands = append(s.cands, dedupCand{u: it.u, loc: w.place | int64(it.r), hash: h, off: 0, end: end})
 	}
-	if err := d.offerCands(s); err != nil {
+	if err := d.offerCands(w, s); err != nil {
 		return true, err
 	}
 
@@ -840,14 +1046,19 @@ func (x *execution) stageSparseRows(w *worker, tc *vec.Column, rows []uint32) er
 	}
 
 	boundU := int64(math.MaxInt64)
-	if d.full.Load() {
+	if !d.plan.unbounded && d.full.Load() {
 		boundU = d.bound.Load() ^ d.flip
 	}
 	s.cands = s.cands[:0]
 	s.keyBytes = s.keyBytes[:0]
 	var rowCols [kindSlots + 1]*vec.Column
 	for _, r := range rows {
-		u := tc.Int(int(r)) ^ d.flip
+		var u int64
+		if d.plan.byLoc {
+			u = w.place | int64(r)
+		} else {
+			u = tc.Int(int(r)) ^ d.flip
+		}
 		if u > boundU {
 			continue
 		}
@@ -868,9 +1079,14 @@ func (x *execution) stageSparseRows(w *worker, tc *vec.Column, rows []uint32) er
 			}
 			v := rowValue(&rowCols, int(r))
 			if v.IsNull() {
-				nullKey = true
+				if !d.plan.nullGroups {
+					nullKey = true
 
-				break
+					break
+				}
+				s.keyBytes = append(s.keyBytes, tagNull)
+
+				continue
 			}
 			s.keyBytes = appendDedupKeyPart(s.keyBytes, v, ki == len(keys)-1)
 		}
@@ -895,35 +1111,43 @@ func (x *execution) stageSparseRows(w *worker, tc *vec.Column, rows []uint32) er
 	return nil
 }
 
-// dedupBlock evaluates a time-ordered Dedup with Limit on one opened block.
+// dedupBlock evaluates a time-ordered or snapshot-ordered Dedup on one opened block.
 func (x *execution) dedupBlock(w *worker, count int, idx []uint32) error {
 	d := x.dedup
-	if d.full.Load() {
+	if !d.plan.unbounded && d.full.Load() {
 		bound := d.bound.Load()
-		if (d.plan.latest && w.b.MaxTime < bound) || (!d.plan.latest && w.b.MinTime > bound) {
+		if d.plan.byLoc {
+			if w.place > bound {
+				return nil
+			}
+		} else if (d.plan.latest && w.b.MaxTime < bound) || (!d.plan.latest && w.b.MinTime > bound) {
 			return nil
 		}
 	}
-	tc, err := w.column(d.plan.timePath, vec.KindInt)
-	if err != nil || tc == nil {
-		return err
-	}
-	if d.plan.latest && w.misses != nil && count < w.rows {
-		last := int64(math.MinInt64)
-		for j := 0; j < count; j++ {
-			r := int(idx[j])
-			if t := tc.Int(r); t > last {
-				last = t
-			}
+	var tc *vec.Column
+	if !d.plan.byLoc {
+		var err error
+		tc, err = w.column(d.plan.timePath, vec.KindInt)
+		if err != nil || tc == nil {
+			return err
 		}
-		if last < w.b.MaxTime {
-			w.misses.SetLatest(w.b.Index(), last)
+		if d.plan.latest && w.misses != nil && count < w.rows {
+			last := int64(math.MinInt64)
+			for j := 0; j < count; j++ {
+				r := int(idx[j])
+				if t := tc.Int(r); t > last {
+					last = t
+				}
+			}
+			if last < w.b.MaxTime {
+				w.misses.SetLatest(w.b.Index(), last)
+			}
 		}
 	}
 
 	s := &w.dedup
 	rows := idx
-	if d.full.Load() {
+	if !d.plan.unbounded && !d.plan.byLoc && d.full.Load() {
 		boundU := d.bound.Load() ^ d.flip
 		if tc.Layout == vec.Const {
 			if tc.Ints[0]^d.flip > boundU {
@@ -954,58 +1178,60 @@ func (x *execution) dedupBlock(w *worker, count int, idx []uint32) error {
 		return err
 	}
 
-	// In the first block to reach key decoding, probe the best
+	// In the first block of a bounded time-ordered dedup, probe the best
 	// max(2*L*Count, 256) rows via DecodeRows before touching the rest of the
 	// block.
-	probe := max(2*d.plan.limit*d.plan.count, dedupProbeMin)
-	if count > probe && d.plan.plainCols && w.shared == nil && !w.blockHasRest && d.probed.CompareAndSwap(false, true) {
-		selectBestRows(s, tc, d.flip, count, rows, probe)
-		worstProbe := s.probeHeap[0]
-		pr := s.probeRows[:0]
-		for _, it := range s.probeHeap {
-			pr = append(pr, it.r)
-		}
-		slices.Sort(pr)
-		s.probeRows = pr
-		if err := x.stageSparseRows(w, tc, pr); err != nil {
-			return err
-		}
-		worst, full, err := d.offerBatch(s)
-		if err != nil {
-			return err
-		}
-		boundU := int64(math.MaxInt64)
-		if full {
-			if !dedupBefore(worstProbe.u, w.place|int64(worstProbe.r), worst.u, worst.loc) {
+	if !d.plan.unbounded && !d.plan.byLoc {
+		probe := max(2*d.plan.limit*d.plan.count, dedupProbeMin)
+		if count > probe && d.plan.plainCols && w.shared == nil && !w.blockHasRest && d.probed.CompareAndSwap(false, true) {
+			selectBestRows(s, tc, d.flip, count, rows, probe)
+			worstProbe := s.probeHeap[0]
+			pr := s.probeRows[:0]
+			for _, it := range s.probeHeap {
+				pr = append(pr, it.r)
+			}
+			slices.Sort(pr)
+			s.probeRows = pr
+			if err := x.stageSparseRows(w, tc, pr); err != nil {
+				return err
+			}
+			worst, full, err := d.offerBatch(s)
+			if err != nil {
+				return err
+			}
+			boundU := int64(math.MaxInt64)
+			if full {
+				if !dedupBefore(worstProbe.u, w.place|int64(worstProbe.r), worst.u, worst.loc) {
+					return nil
+				}
+				boundU = worst.u
+			}
+			// Subtract the already-offered probe rows and apply the updated bound.
+			rem := s.rem[:0]
+			pi := 0
+			for j := 0; j < count; j++ {
+				r := uint32(j)
+				if rows != nil {
+					r = rows[j]
+				}
+				for pi < len(pr) && pr[pi] < r {
+					pi++
+				}
+				if pi < len(pr) && pr[pi] == r {
+					pi++
+
+					continue
+				}
+				if tc.Int(int(r))^d.flip <= boundU {
+					rem = append(rem, r)
+				}
+			}
+			s.rem = rem
+			if len(rem) == 0 {
 				return nil
 			}
-			boundU = worst.u
+			count, rows = len(rem), rem
 		}
-		// Subtract the already-offered probe rows and apply the updated bound.
-		rem := s.rem[:0]
-		pi := 0
-		for j := 0; j < count; j++ {
-			r := uint32(j)
-			if rows != nil {
-				r = rows[j]
-			}
-			for pi < len(pr) && pr[pi] < r {
-				pi++
-			}
-			if pi < len(pr) && pr[pi] == r {
-				pi++
-
-				continue
-			}
-			if tc.Int(int(r))^d.flip <= boundU {
-				rem = append(rem, r)
-			}
-		}
-		s.rem = rem
-		if len(rem) == 0 {
-			return nil
-		}
-		count, rows = len(rem), rem
 	}
 
 	if count <= w.rows/8 && d.plan.plainCols && w.shared == nil && !w.blockHasRest {
@@ -1020,7 +1246,7 @@ func (x *execution) dedupBlock(w *worker, count int, idx []uint32) error {
 			return err
 		}
 
-		return d.offerCands(s)
+		return d.offerCands(w, s)
 	}
 
 	w.b.Ahead(w.wants[w.filtered:])
@@ -1039,21 +1265,85 @@ func (x *execution) dedupBlock(w *worker, count int, idx []uint32) error {
 	}
 
 	boundU := int64(math.MaxInt64)
-	if d.full.Load() {
+	if !d.plan.unbounded && d.full.Load() {
 		boundU = d.bound.Load() ^ d.flip
 	}
 
-	// Single block-dictionary key with Count == 1 and !KeepNull: collapse
-	// duplicate codes inside the block before hashing strings or taking d.mu.
-	if len(keys) == 1 && d.plan.count == 1 && !d.plan.keepNull && !s.opers[0].dense {
+	// Single block-dictionary key with small Count and !KeepNull && !NullGroups:
+	// collapse duplicate codes inside the block before hashing strings.
+	const dictDedupMaxCount = 16
+	if len(keys) == 1 && d.plan.count <= dictDedupMaxCount && !d.plan.keepNull && !d.plan.nullGroups && !s.opers[0].dense {
 		if only := s.opers[0].only(); only != nil && only.Layout == vec.Dict && (only.Kind == vec.KindString || only.Kind == vec.KindVariant) {
 			dictLen := only.DictLen()
-			s.codeBestU = fit(s.codeBestU, dictLen)
-			s.codeBestR = fit(s.codeBestR, dictLen)
-			for i := range s.codeBestR {
-				s.codeBestR[i] = math.MaxUint32
+			k := d.plan.count
+			if k == 1 {
+				s.codeBestU = fit(s.codeBestU, dictLen)
+				s.codeBestR = fit(s.codeBestR, dictLen)
+				for i := range s.codeBestR {
+					s.codeBestR[i] = math.MaxUint32
+				}
+				s.seenCodes = s.seenCodes[:0]
+				for j := 0; j < count; j++ {
+					r := uint32(j)
+					if remArg != nil {
+						r = remArg[j]
+					}
+					if !only.IsValid(int(r)) {
+						continue
+					}
+					var u int64
+					if d.plan.byLoc {
+						u = w.place | int64(r)
+					} else {
+						u = tc.Int(int(r)) ^ d.flip
+					}
+					if u > boundU {
+						continue
+					}
+					code := only.Code(int(r))
+					if s.codeBestR[code] == math.MaxUint32 {
+						s.seenCodes = append(s.seenCodes, uint32(code))
+						s.codeBestU[code], s.codeBestR[code] = u, r
+						if d.plan.byLoc && only.Valid == nil && len(s.seenCodes) == dictLen {
+							break
+						}
+					} else if !d.plan.byLoc && u < s.codeBestU[code] {
+						// Rows arrive in ascending r, so strict u < best keeps the
+						// smallest r on ties.
+						s.codeBestU[code], s.codeBestR[code] = u, r
+					}
+				}
+				tag := bytesTag(only.Kind)
+				s.cands = s.cands[:0]
+				s.keyBytes = s.keyBytes[:0]
+				for _, code := range s.seenCodes {
+					u := s.codeBestU[code]
+					if u > boundU {
+						continue
+					}
+					start := uint32(len(s.keyBytes))
+					s.keyBytes = appendKeyBytes(s.keyBytes, tag, only.DictValue(int(code)), true)
+					end := uint32(len(s.keyBytes))
+					s.cands = append(s.cands, dedupCand{
+						u:    u,
+						loc:  w.place | int64(s.codeBestR[code]),
+						hash: keyHash(s.keyBytes[start:end]),
+						off:  start,
+						end:  end,
+					})
+				}
+
+				return d.offerCands(w, s)
 			}
+
+			// Multi-count (2 <= k <= 16) single dict-encoded key fast path.
+			s.codeCnt = fit(s.codeCnt, dictLen)
+			clear(s.codeCnt[:dictLen])
+			needSlots := dictLen * k
+			s.codeSlotU = fit(s.codeSlotU, needSlots)
+			s.codeSlotR = fit(s.codeSlotR, needSlots)
 			s.seenCodes = s.seenCodes[:0]
+			fullCodes := 0
 			for j := 0; j < count; j++ {
 				r := uint32(j)
 				if remArg != nil {
@@ -1062,40 +1352,80 @@ func (x *execution) dedupBlock(w *worker, count int, idx []uint32) error {
 				if !only.IsValid(int(r)) {
 					continue
 				}
-				u := tc.Int(int(r)) ^ d.flip
+				var u int64
+				if d.plan.byLoc {
+					u = w.place | int64(r)
+				} else {
+					u = tc.Int(int(r)) ^ d.flip
+				}
 				if u > boundU {
 					continue
 				}
 				code := only.Code(int(r))
-				if s.codeBestR[code] == math.MaxUint32 {
-					s.seenCodes = append(s.seenCodes, uint32(code))
-					s.codeBestU[code], s.codeBestR[code] = u, r
-				} else if u < s.codeBestU[code] {
-					// Rows arrive in ascending r, so strict u < best keeps the
-					// smallest r on ties.
-					s.codeBestU[code], s.codeBestR[code] = u, r
+				cnt := int(s.codeCnt[code])
+				base := code * k
+				if cnt < k {
+					if cnt == 0 {
+						s.seenCodes = append(s.seenCodes, uint32(code))
+					}
+					s.codeSlotU[base+cnt] = u
+					s.codeSlotR[base+cnt] = r
+					cnt++
+					s.codeCnt[code] = uint16(cnt)
+					if d.plan.byLoc {
+						if cnt == k {
+							fullCodes++
+							if only.Valid == nil && fullCodes == dictLen {
+								break
+							}
+						}
+					}
+					continue
+				}
+				if d.plan.byLoc {
+					continue
+				}
+				// Find worst slot among the k kept for this code and replace if better.
+				worstIdx := 0
+				worstU := s.codeSlotU[base]
+				worstR := s.codeSlotR[base]
+				for si := 1; si < k; si++ {
+					su, sr := s.codeSlotU[base+si], s.codeSlotR[base+si]
+					if dedupBefore(worstU, int64(worstR), su, int64(sr)) {
+						worstIdx, worstU, worstR = si, su, sr
+					}
+				}
+				if dedupBefore(u, int64(r), worstU, int64(worstR)) {
+					s.codeSlotU[base+worstIdx] = u
+					s.codeSlotR[base+worstIdx] = r
 				}
 			}
 			tag := bytesTag(only.Kind)
 			s.cands = s.cands[:0]
 			s.keyBytes = s.keyBytes[:0]
 			for _, code := range s.seenCodes {
-				u := s.codeBestU[code]
-				if u > boundU {
-					continue
-				}
+				cnt := int(s.codeCnt[code])
+				base := int(code) * k
 				start := uint32(len(s.keyBytes))
 				s.keyBytes = appendKeyBytes(s.keyBytes, tag, only.DictValue(int(code)), true)
 				end := uint32(len(s.keyBytes))
-				s.cands = append(s.cands, dedupCand{
-					u:    u,
-					loc:  w.place | int64(s.codeBestR[code]),
-					hash: keyHash(s.keyBytes[start:end]),
-					off:  start,
-					end:  end,
-				})
+				h := keyHash(s.keyBytes[start:end])
+				for si := 0; si < cnt; si++ {
+					u := s.codeSlotU[base+si]
+					if u > boundU {
+						continue
+					}
+					s.cands = append(s.cands, dedupCand{
+						u:    u,
+						loc:  w.place | int64(s.codeSlotR[base+si]),
+						hash: h,
+						off:  start,
+						end:  end,
+					})
+				}
 			}
-			return d.offerCands(s)
+
+			return d.offerCands(w, s)
 		}
 	}
 
@@ -1106,7 +1436,12 @@ func (x *execution) dedupBlock(w *worker, count int, idx []uint32) error {
 		if remArg != nil {
 			r = remArg[j]
 		}
-		u := tc.Int(int(r)) ^ d.flip
+		var u int64
+		if d.plan.byLoc {
+			u = w.place | int64(r)
+		} else {
+			u = tc.Int(int(r)) ^ d.flip
+		}
 		if u > boundU {
 			continue
 		}
@@ -1120,9 +1455,14 @@ func (x *execution) dedupBlock(w *worker, count int, idx []uint32) error {
 			}
 			v := op.at(at)
 			if v.IsNull() {
-				nullKey = true
+				if !d.plan.nullGroups {
+					nullKey = true
 
-				break
+					break
+				}
+				s.keyBytes = append(s.keyBytes, tagNull)
+
+				continue
 			}
 			s.keyBytes = appendDedupKeyPart(s.keyBytes, v, ki == len(keys)-1)
 		}
@@ -1143,14 +1483,111 @@ func (x *execution) dedupBlock(w *worker, count int, idx []uint32) error {
 			end:  end,
 		})
 	}
-	return d.offerCands(s)
+	return d.offerCands(w, s)
+}
+
+// mergeUnboundedWinners folds all workers' lock-free local dedup tables into
+// the final slice of winning rows.
+func (x *execution) mergeUnboundedWinners() ([]dedupRow, error) {
+	d := x.dedup
+	count := d.plan.count
+	var merged dedupLocal
+	merged.ensure(x.budget, x.op)
+	defer merged.release()
+
+	var nonEmpty []*dedupLocal
+	for _, w := range x.workers {
+		if w == nil {
+			continue
+		}
+		l := &w.dedup.local
+		if (l.table != nil && l.table.Len() > 0) || len(l.nullRows) > 0 {
+			nonEmpty = append(nonEmpty, l)
+		}
+	}
+	if len(nonEmpty) == 0 {
+		return nil, nil
+	}
+
+	var src *dedupLocal
+	if len(nonEmpty) == 1 {
+		src = nonEmpty[0]
+	} else {
+		for _, l := range nonEmpty {
+			if err := x.check(); err != nil {
+				return nil, err
+			}
+			merged.nullRows = append(merged.nullRows, l.nullRows...)
+			if l.table == nil {
+				continue
+			}
+			nKeys := l.table.Len()
+			for id := 0; id < nKeys; id++ {
+				if id&1023 == 0 {
+					if err := x.check(); err != nil {
+						return nil, err
+					}
+				}
+				key := l.table.Key(id)
+				h := l.table.KeyHash(id)
+				if count == 1 {
+					merged.offer(1, key, h, false, l.keyU[id], l.keyLoc[id])
+				} else {
+					for _, sl := range l.keySlots[id] {
+						merged.offer(count, key, h, false, sl.u, sl.loc)
+					}
+				}
+			}
+			if err := merged.acct.Set(int64(merged.heldNonArena())); err != nil {
+				return nil, err
+			}
+		}
+		src = &merged
+	}
+
+	total := len(src.nullRows)
+	if src.table != nil {
+		if count == 1 {
+			total += len(src.keyU)
+		} else {
+			for _, ks := range src.keySlots {
+				total += len(ks)
+			}
+		}
+	}
+	winners := make([]dedupRow, 0, total)
+	winners = append(winners, src.nullRows...)
+	if src.table != nil {
+		if count == 1 {
+			for i := range src.keyU {
+				winners = append(winners, dedupRow{u: src.keyU[i], loc: src.keyLoc[i]})
+			}
+		} else {
+			for _, ks := range src.keySlots {
+				for _, sl := range ks {
+					winners = append(winners, dedupRow{u: sl.u, loc: sl.loc})
+				}
+			}
+		}
+	}
+
+	return winners, nil
 }
 
 // finishDedup materializes the winning rows of x.dedup in final output order.
 func (x *execution) finishDedup(snap *colstore.Snapshot) ([]Column, int, error) {
 	q := x.q
 	d := x.dedup
-	winners := d.heap
+	var winners []dedupRow
+	if d.plan.unbounded {
+		var err error
+		winners, err = x.mergeUnboundedWinners()
+		if err != nil {
+			return nil, 0, err
+		}
+	} else {
+		winners = d.heap
+	}
 	if err := querysort.Sort(x.ctx, winners, func(a, b dedupRow) int {
 		switch {
 		case dedupBefore(a.u, a.loc, b.u, b.loc):
@@ -1176,7 +1613,7 @@ func (x *execution) finishDedup(snap *colstore.Snapshot) ([]Column, int, error) 
 	var computed []int
 	for i, e := range q.rowExprs {
 		switch {
-		case i == q.timeCol:
+		case q.byTime != 0 && i == q.timeCol:
 			times := out[i].bulkInts(n)
 			for r, win := range winners {
 				if r&4095 == 0 {

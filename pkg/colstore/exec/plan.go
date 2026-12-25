@@ -163,12 +163,14 @@ type Order struct {
 }
 
 // Dedup keeps the first Count rows of each combination of Keys, in the order
-// of the sort that holds it. Rows where a key has no value are left out
-// unless KeepNull is set, when every such row is kept.
+// of the sort that holds it (or snapshot order when By is empty). Rows where a
+// key has no value are left out unless KeepNull is set (every such row is kept)
+// or NullGroups is set (null keys form a group capped at Count).
 type Dedup struct {
-	Keys     []*Expr
-	Count    int
-	KeepNull bool
+	Keys       []*Expr
+	Count      int
+	KeepNull   bool
+	NullGroups bool
 }
 
 // Sort orders its input by By, optionally deduplicates in that order with

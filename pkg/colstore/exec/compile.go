@@ -380,7 +380,7 @@ func compilePlanWithExt(ctx context.Context, snap *colstore.Snapshot, plan Node,
 		}
 	}
 	if agg == nil {
-		if q.limit > 0 && len(q.order) > 0 {
+		if len(q.order) > 0 && (q.limit > 0 || (srt != nil && srt.Dedup != nil)) {
 			by := q.order[0]
 			if e := q.rowExprs[by.col]; e.op == OpColumn && q.paths[e.path] == part.TimePath && (e.kind == vec.KindInt || e.kind == KindAny) {
 				q.byTime, q.timeCol = 1, by.col
@@ -454,8 +454,10 @@ func (q *query) markScanAhead() {
 	}
 	switch {
 	case q.dedup != nil:
-		q.ahead[q.dedup.timePath] = true
-		q.values[q.dedup.timePath] = true
+		if q.dedup.timePath >= 0 {
+			q.ahead[q.dedup.timePath] = true
+			q.values[q.dedup.timePath] = true
+		}
 		for _, k := range q.dedup.keys {
 			markExprAhead(k, q.ahead, q.values, q.lengths)
 		}

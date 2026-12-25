@@ -254,17 +254,40 @@ func (t *translator) node(n ir.Node) error {
 	case *ir.Window:
 		return t.total(n)
 	case *ir.Dedup:
-		if n.Count != 1 || n.Consecutive || n.Nulls != ir.DedupDropNulls || t.agg != nil || t.dedup != nil {
+		if n.Count < 1 || n.Consecutive || len(n.Keys) == 0 || t.agg != nil || t.dedup != nil {
 			return unsupported("%s", n.Label())
 		}
-		for _, k := range n.Keys {
-			e, err := t.expr(k)
+		if n.Count == 1 && n.Nulls == ir.DedupDropNulls {
+			for _, k := range n.Keys {
+				e, err := t.expr(k)
+				if err != nil {
+					return err
+				}
+				t.addPresent(e)
+				t.dedup = append(t.dedup, exec.Named{Name: fmt.Sprintf("\x00key%d", len(t.dedup)), Expr: e})
+			}
+
+			return nil
+		}
+		keepNull := n.Nulls == ir.DedupKeepNulls
+		nullGroups := n.Nulls == ir.DedupNullGroups
+		keys := make([]*exec.Expr, len(n.Keys))
+		for i, k := range n.Keys {
+			var err error
+			keys[i], err = t.expr(k)
 			if err != nil {
 				return err
 			}
-			t.addPresent(e)
-			t.dedup = append(t.dedup, exec.Named{Name: fmt.Sprintf("\x00key%d", len(t.dedup)), Expr: e})
+			if !keepNull && !nullGroups {
+				t.addPresent(keys[i])
+			}
 		}
+		t.sort = &exec.Sort{Dedup: &exec.Dedup{
+			Keys:       keys,
+			Count:      int(min(n.Count, math.MaxInt)),
+			KeepNull:   keepNull,
+			NullGroups: nullGroups,
+		}}
 	case *ir.Sort:
 		return t.order(n.Keys, 0)
 	case *ir.TopN:
@@ -323,7 +346,7 @@ func (t *translator) aboveSort(n ir.Node) error {
 		t.filter = append(t.filter, p)
 		return nil
 	case *ir.Dedup:
-		if n.Count < 1 || n.Consecutive || n.Nulls == ir.DedupNullGroups || len(n.Keys) == 0 || t.sort.Limit != 0 || t.sort.Dedup != nil || t.agg != nil || t.dedup != nil || len(t.sort.By) != 1 {
+		if n.Count < 1 || n.Consecutive || len(n.Keys) == 0 || t.sort.Limit != 0 || t.sort.Dedup != nil || t.agg != nil || t.dedup != nil || len(t.sort.By) != 1 {
 			return refused
 		}
 		by, err := t.ordering(t.sort.By[0].Column)
@@ -331,17 +354,23 @@ func (t *translator) aboveSort(n ir.Node) error {
 			return refused
 		}
 		keepNull := n.Nulls == ir.DedupKeepNulls
+		nullGroups := n.Nulls == ir.DedupNullGroups
 		keys := make([]*exec.Expr, len(n.Keys))
 		for i, k := range n.Keys {
 			keys[i], err = t.expr(k)
 			if err != nil {
 				return err
 			}
-			if !keepNull {
+			if !keepNull && !nullGroups {
 				t.addPresent(keys[i])
 			}
 		}
-		t.sort.Dedup = &exec.Dedup{Keys: keys, Count: int(min(n.Count, math.MaxInt)), KeepNull: keepNull}
+		t.sort.Dedup = &exec.Dedup{
+			Keys:       keys,
+			Count:      int(min(n.Count, math.MaxInt)),
+			KeepNull:   keepNull,
+			NullGroups: nullGroups,
+		}
 		return nil
 	case *ir.Extract:
 		for _, c := range n.Outputs {
@@ -991,9 +1020,6 @@ func (t *translator) plan() (exec.Node, error) {
 		node = &exec.Project{Input: scan, Exprs: cols, Rest: len(objects) > 0, Under: objects}
 	}
 	if t.sort != nil {
-		if t.sort.Dedup != nil && t.sort.Limit <= 0 {
-			return nil, unsupported("%s above a sort without a limit", "Dedup")
-		}
 		for _, by := range t.sort.By {
 			if !slices.ContainsFunc(cols, func(c exec.Named) bool { return c.Name == by.Column }) {
 				return nil, unsupported("a sort by %s, which is not among the columns", by.Column)
