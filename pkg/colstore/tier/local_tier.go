@@ -427,18 +427,21 @@ func (m *TierManager) MovePartition(
 	hooks *colstore.MoveTestHooks,
 ) (colstore.PartitionStats, error) {
 	started := time.Now()
+	var movedBytes int64
 	st, err := store.MovePartition(ctx, start, target, colstore.MoveOptions{
 		CopyFile: m.budget.CopyFile,
-		Hooks:    hooks,
+		OnMoved: func(moved colstore.PartitionStats) {
+			movedBytes = moved.Bytes
+		},
+		Hooks: hooks,
 	})
 	if m != nil && m.cfg.Observer != nil {
 		dir := DirectionHotToCold
 		if target == manifest.LocationLocal {
 			dir = DirectionColdToHot
 		}
-		var movedBytes int64
-		if err == nil {
-			movedBytes = st.Bytes
+		if err != nil {
+			movedBytes = 0
 		}
 		m.cfg.Observer.ObserveTierMove(dir, time.Since(started), movedBytes, err)
 	}

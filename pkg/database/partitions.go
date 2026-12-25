@@ -70,33 +70,28 @@ func (db *DB) MovePartition(ctx context.Context, index string, start time.Time, 
 		return colstore.PartitionStats{}, colstore.ErrInvalidTier
 	}
 
-	var opts []colstore.MoveOptions
+	var movedBytes int64
+	moveOpt := colstore.MoveOptions{
+		OnMoved: func(moved colstore.PartitionStats) {
+			movedBytes = moved.Bytes
+		},
+	}
 	if db.storageIOBudget != nil {
-		opts = []colstore.MoveOptions{{
-			CopyFile:   db.storageIOBudget.CopyFile,
-			UploadFile: db.storageIOBudget.UploadPartFile,
-		}}
+		moveOpt.CopyFile = db.storageIOBudget.CopyFile
+		moveOpt.UploadFile = db.storageIOBudget.UploadPartFile
 	}
 	started := time.Now()
-	stats, err := db.core.MovePartition(ctx, index, start, target, opts...)
+	stats, err := db.core.MovePartition(ctx, index, start, target, moveOpt)
 	if db.cfg.TierObserver != nil {
 		dir := tier.DirectionHotToCold
-		var movedBytes int64
 		switch target {
 		case manifest.LocationLocal:
 			dir = tier.DirectionColdToHot
-			if err == nil {
-				movedBytes = stats.Bytes
-			}
 		case manifest.LocationS3:
 			dir = tier.DirectionHotToS3
-			if err == nil {
-				movedBytes = stats.S3Bytes
-			}
-		default:
-			if err == nil {
-				movedBytes = stats.Bytes
-			}
+		}
+		if err != nil {
+			movedBytes = 0
 		}
 		db.cfg.TierObserver.ObserveTierMove(dir, time.Since(started), movedBytes, err)
 	}

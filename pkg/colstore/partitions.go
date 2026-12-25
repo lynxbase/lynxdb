@@ -350,6 +350,7 @@ type MoveTestHooks struct {
 type MoveOptions struct {
 	CopyFile   MoveFileFunc
 	UploadFile UploadFileFunc
+	OnMoved    func(moved PartitionStats)
 	Hooks      *MoveTestHooks
 }
 
@@ -369,6 +370,7 @@ var (
 // at start to target (LocationLocal, LocationLocalCold, or LocationS3) without
 // holding appending or blocking concurrent queries.
 func (s *Store) MovePartition(ctx context.Context, start time.Time, target manifest.Location, opts ...MoveOptions) (PartitionStats, error) {
+	started := time.Now()
 	if target != manifest.LocationLocal && target != manifest.LocationLocalCold && target != manifest.LocationS3 {
 		return PartitionStats{}, fmt.Errorf("%w: unsupported location %d", ErrInvalidTier, target)
 	}
@@ -440,7 +442,7 @@ func (s *Store) MovePartition(ctx context.Context, start time.Time, target manif
 	}
 
 	if target == manifest.LocationS3 {
-		return s.offloadPartitionToS3(ctx, id, st, toMove, opt)
+		return s.offloadPartitionToS3(ctx, id, st, toMove, opt, started)
 	}
 
 	destDir := s.dir.dirForLocation(target)
@@ -516,7 +518,14 @@ func (s *Store) MovePartition(ctx context.Context, start time.Time, target manif
 	for _, h := range updated.Parts() {
 		st.add(h)
 	}
-	s.emitPartitionEvent("tier_move", st, 0, nil)
+	movedSt := s.span(id)
+	for _, h := range toMove {
+		movedSt.add(h)
+	}
+	if opt.OnMoved != nil {
+		opt.OnMoved(movedSt)
+	}
+	s.emitPartitionEvent("tier_move", movedSt, time.Since(started), nil)
 	return st, nil
 }
 
@@ -529,6 +538,7 @@ func (s *Store) offloadPartitionToS3(
 	st PartitionStats,
 	toMove []*Handle,
 	opt MoveOptions,
+	started time.Time,
 ) (PartitionStats, error) {
 	uploadFn := opt.UploadFile
 	if uploadFn == nil {
@@ -569,7 +579,14 @@ func (s *Store) offloadPartitionToS3(
 	for _, h := range updated.Parts() {
 		st.add(h)
 	}
-	s.emitPartitionEvent("tier_move", st, 0, nil)
+	movedSt := s.span(id)
+	for _, h := range toMove {
+		movedSt.add(h)
+	}
+	if opt.OnMoved != nil {
+		opt.OnMoved(movedSt)
+	}
+	s.emitPartitionEvent("tier_move", movedSt, time.Since(started), nil)
 	return st, nil
 }
 
