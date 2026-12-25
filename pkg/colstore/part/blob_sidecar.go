@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/blevesearch/mmap-go"
 
@@ -332,70 +333,88 @@ func (s *LocalFileBlobSidecarSource) Close() error {
 	return cerr
 }
 
+// partBlobState holds SEC_BLOB_TIER metadata, lazy per-column CRC32C frame
+// verification bitsets, and external .lxblob sidecar handle state. Allocated
+// only on parts with IncompatBlobTier so non-blob parts pay 0 heap bytes.
+type partBlobState struct {
+	tier        blobTierMeta
+	sound       []atomic.Pointer[blobSoundBits]
+	srcMu       sync.Mutex
+	source      PartSource
+	direct      []byte
+	sourceOwned bool
+	opener      BlobSidecarOpener
+}
+
 // HasBlobTier reports whether p carries SEC_BLOB_TIER metadata (inline
 // [COLD REGION] and/or external .lxblob sidecar).
 func (p *Part) HasBlobTier() bool {
-	return p != nil && p.incompatFlags&IncompatBlobTier != 0
+	return p != nil && p.blob != nil && p.incompatFlags&IncompatBlobTier != 0
 }
 
 // HasBlobSidecar reports whether p references an external .lxblob sidecar.
 func (p *Part) HasBlobSidecar() bool {
-	return p != nil && p.blobTier.Sidecar != nil
+	return p != nil && p.blob != nil && p.blob.tier.Sidecar != nil
 }
 
 // BlobSidecar returns the immutable .lxblob sidecar descriptor referenced by
 // p's SEC_BLOB_TIER footer section, if any.
 func (p *Part) BlobSidecar() (BlobSidecarRef, bool) {
-	if p == nil || p.blobTier.Sidecar == nil {
+	if p == nil || p.blob == nil || p.blob.tier.Sidecar == nil {
 		return BlobSidecarRef{}, false
 	}
 
-	return *p.blobTier.Sidecar, true
+	return *p.blob.tier.Sidecar, true
 }
 
 // ColdBlobRange returns the absolute [off, off+length) byte range of the
 // inline [COLD REGION] inside p, or ok == false when p has no inline cold
 // blob region.
 func (p *Part) ColdBlobRange() (off, length uint64, ok bool) {
-	if p == nil || p.blobTier.ColdLen == 0 {
+	if p == nil || p.blob == nil || p.blob.tier.ColdLen == 0 {
 		return 0, 0, false
 	}
 
-	return p.blobTier.ColdOff, p.blobTier.ColdLen, true
+	return p.blob.tier.ColdOff, p.blob.tier.ColdLen, true
 }
 
 // SetBlobSource attaches an explicit PartSource for reading p's external
 // .lxblob sidecar. Ownership remains with the caller unless opened via
 // BlobSidecarOpener.
 func (p *Part) SetBlobSource(src PartSource) {
-	if p == nil {
+	if p == nil || p.blob == nil {
 		return
 	}
-	p.blobSrcMu.Lock()
-	p.blobSource = src
-	p.blobSourceOwned = false
+	bs := p.blob
+	bs.srcMu.Lock()
+	bs.source = src
+	bs.sourceOwned = false
 	if ds, ok := src.(DirectPartSource); ok {
-		p.blobDirect = ds.DirectData()
+		bs.direct = ds.DirectData()
 	} else {
-		p.blobDirect = nil
+		bs.direct = nil
 	}
-	p.blobSrcMu.Unlock()
+	bs.srcMu.Unlock()
 }
 
 // resolveBlobSource returns the PartSource (and optional zero-copy direct slice)
 // for external .lxblob sidecar reads, opening it lazily on first cold access
 // so analytical scans that touch no blob columns incur 0 sidecar I/O.
 func (p *Part) resolveBlobSource(ctx context.Context) (PartSource, []byte, error) {
-	p.blobSrcMu.Lock()
-	if p.blobSource != nil {
-		src, direct := p.blobSource, p.blobDirect
-		p.blobSrcMu.Unlock()
+	if p == nil || p.blob == nil {
+		return nil, nil, ErrCorrupt
+	}
+	bs := p.blob
+	bs.srcMu.Lock()
+	if bs.source != nil {
+		src, direct := bs.source, bs.direct
+		bs.srcMu.Unlock()
 
 		return src, direct, nil
 	}
-	opener := p.blobOpener
-	ref := p.blobTier.Sidecar
-	p.blobSrcMu.Unlock()
+	opener := bs.opener
+	ref := bs.tier.Sidecar
+	bs.srcMu.Unlock()
 
 	if opener == nil || ref == nil {
 		return nil, nil, ErrCorrupt
@@ -412,18 +431,18 @@ func (p *Part) resolveBlobSource(ctx context.Context) (PartSource, []byte, error
 		direct = ds.DirectData()
 	}
 
-	p.blobSrcMu.Lock()
-	if p.blobSource != nil {
-		existing, exDirect := p.blobSource, p.blobDirect
-		p.blobSrcMu.Unlock()
+	bs.srcMu.Lock()
+	if bs.source != nil {
+		existing, exDirect := bs.source, bs.direct
+		bs.srcMu.Unlock()
 		_ = src.Close()
 
 		return existing, exDirect, nil
 	}
-	p.blobSource = src
-	p.blobDirect = direct
-	p.blobSourceOwned = true
-	p.blobSrcMu.Unlock()
+	bs.source = src
+	bs.direct = direct
+	bs.sourceOwned = true
+	bs.srcMu.Unlock()
 
 	return src, direct, nil
 }

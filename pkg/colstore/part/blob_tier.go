@@ -435,18 +435,18 @@ type blobSoundBits struct {
 }
 
 func (p *Part) blobSoundFor(slot uint32, frameCount uint32) *blobSoundBits {
-	if p == nil || len(p.blobSound) == 0 || int(slot) >= len(p.blobSound) {
+	if p == nil || p.blob == nil || int(slot) >= len(p.blob.sound) {
 		return nil
 	}
-	if sb := p.blobSound[slot].Load(); sb != nil {
+	if sb := p.blob.sound[slot].Load(); sb != nil {
 		return sb
 	}
 	sb := &blobSoundBits{words: make([]atomic.Uint64, (int(frameCount)+63)/64)}
-	if p.blobSound[slot].CompareAndSwap(nil, sb) {
+	if p.blob.sound[slot].CompareAndSwap(nil, sb) {
 		return sb
 	}
 
-	return p.blobSound[slot].Load()
+	return p.blob.sound[slot].Load()
 }
 
 func (sb *blobSoundBits) isSet(frame int) bool {
@@ -878,9 +878,12 @@ func (w *Writer) copyBlobColumn(src *Part, ref *ColumnRef, chunk []byte) ([]byte
 		return nil, err
 	}
 
+	if src.blob == nil {
+		return nil, ErrCorrupt
+	}
 	isExt := src.blobIsExternal(hdr)
-	if isExt && w.opts.PassthroughSidecar != nil && src.blobTier.Sidecar != nil &&
-		*src.blobTier.Sidecar == *w.opts.PassthroughSidecar {
+	if isExt && w.opts.PassthroughSidecar != nil && src.blob.tier.Sidecar != nil &&
+		*src.blob.tier.Sidecar == *w.opts.PassthroughSidecar {
 		// Zero-copy sidecar passthrough: retain external pointer verbatim.
 		out := append([]byte(nil), chunk...)
 		out[presLen+23] = hdr.Flags | blobFlagExternal
@@ -912,10 +915,10 @@ func (w *Writer) copyBlobColumn(src *Part, ref *ColumnRef, chunk []byte) ([]byte
 			}
 		}
 	} else {
-		if hdr.BlobOff > src.blobTier.ColdLen || hdr.BlobLen > src.blobTier.ColdLen-hdr.BlobOff {
+		if hdr.BlobOff > src.blob.tier.ColdLen || hdr.BlobLen > src.blob.tier.ColdLen-hdr.BlobOff {
 			return nil, ErrCorrupt
 		}
-		absOff := src.blobTier.ColdOff + hdr.BlobOff
+		absOff := src.blob.tier.ColdOff + hdr.BlobOff
 		if src.blocks != nil {
 			if absOff > src.totalSize || hdr.BlobLen > src.totalSize-absOff {
 				return nil, ErrCorrupt
@@ -974,7 +977,7 @@ func (p *Part) blobIsExternal(hdr BlobChunkHeader) bool {
 		return true
 	}
 
-	return p.blobTier.ColdLen == 0 && p.blobTier.Sidecar != nil
+	return p.blob != nil && p.blob.tier.ColdLen == 0 && p.blob.tier.Sidecar != nil
 }
 
 // validateBlobRange checks that [hdr.BlobOff, hdr.BlobOff+hdr.BlobLen) fits
@@ -983,21 +986,22 @@ func (p *Part) validateBlobRange(hdr BlobChunkHeader) (isExternal bool, baseOff 
 	if !p.HasBlobTier() {
 		return false, 0, ErrCorrupt
 	}
+	tier := &p.blob.tier
 	if p.blobIsExternal(hdr) {
-		if p.blobTier.Sidecar == nil {
+		if tier.Sidecar == nil {
 			return true, 0, ErrCorrupt
 		}
-		if hdr.BlobOff > p.blobTier.Sidecar.Size || hdr.BlobLen > p.blobTier.Sidecar.Size-hdr.BlobOff {
+		if hdr.BlobOff > tier.Sidecar.Size || hdr.BlobLen > tier.Sidecar.Size-hdr.BlobOff {
 			return true, 0, ErrCorrupt
 		}
 
 		return true, 0, nil
 	}
-	if hdr.BlobOff > p.blobTier.ColdLen || hdr.BlobLen > p.blobTier.ColdLen-hdr.BlobOff {
+	if hdr.BlobOff > tier.ColdLen || hdr.BlobLen > tier.ColdLen-hdr.BlobOff {
 		return false, 0, ErrCorrupt
 	}
 
-	return false, p.blobTier.ColdOff, nil
+	return false, tier.ColdOff, nil
 }
 
 func pinColdRange(ctx context.Context, src PartSource, off, length int64) (SectionView, error) {

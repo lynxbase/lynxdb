@@ -161,7 +161,7 @@ func OpenSource(ctx context.Context, src PartSource, hint TailHint) (*Part, erro
 			p.SetReadAhead(ds.Advise)
 		}
 		if opener, ok := src.(BlobSidecarOpener); ok && p.HasBlobSidecar() {
-			p.blobOpener = opener
+			p.blob.opener = opener
 		}
 
 		return p, nil
@@ -365,7 +365,7 @@ func finalizeRemotePart(p *Part, src PartSource, policy IOPolicy, totalSize int6
 		}
 	}
 	if opener, ok := src.(BlobSidecarOpener); ok && p.HasBlobSidecar() {
-		p.blobOpener = opener
+		p.blob.opener = opener
 	}
 }
 

@@ -164,14 +164,8 @@ type Part struct {
 	timeSlicesErr    error
 
 	// Cold blob tier metadata (SEC_BLOB_TIER) and lazy sidecar/verification state.
-	// All fields remain zero / nil on non-blob parts (0 bytes allocated).
-	blobTier        blobTierMeta
-	blobSound       []atomic.Pointer[blobSoundBits]
-	blobSrcMu       sync.Mutex
-	blobSource      PartSource
-	blobDirect      []byte
-	blobSourceOwned bool
-	blobOpener      BlobSidecarOpener
+	// Remains nil on non-blob parts (0 bytes allocated).
+	blob *partBlobState
 
 	// cacheID uniquely identifies this immutable part within the process for
 	// result reuse; assigned monotonically on open.
@@ -978,8 +972,10 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 		if berr != nil {
 			return nil, ErrCorrupt
 		}
-		p.blobTier = meta
-		p.blobSound = make([]atomic.Pointer[blobSoundBits], 64*len(p.sound))
+		p.blob = &partBlobState{
+			tier:  meta,
+			sound: make([]atomic.Pointer[blobSoundBits], 64*len(p.sound)),
+		}
 	}
 
 	return p, nil
@@ -1472,15 +1468,17 @@ func (p *Part) Close() error {
 			_ = small.Close()
 		}
 	}
-	p.blobSrcMu.Lock()
-	owned := p.blobSourceOwned
-	bsrc := p.blobSource
-	p.blobSource = nil
-	p.blobDirect = nil
-	p.blobSourceOwned = false
-	p.blobSrcMu.Unlock()
-	if owned && bsrc != nil {
-		_ = bsrc.Close()
+	if bs := p.blob; bs != nil {
+		bs.srcMu.Lock()
+		owned := bs.sourceOwned
+		bsrc := bs.source
+		bs.source = nil
+		bs.direct = nil
+		bs.sourceOwned = false
+		bs.srcMu.Unlock()
+		if owned && bsrc != nil {
+			_ = bsrc.Close()
+		}
 	}
 
 	return nil
@@ -3411,10 +3409,12 @@ func (p *Part) Recheck() {
 	for i := range p.soundListSecs {
 		p.soundListSecs[i].Store(0)
 	}
-	for i := range p.blobSound {
-		if sb := p.blobSound[i].Load(); sb != nil {
-			for j := range sb.words {
-				sb.words[j].Store(0)
+	if bs := p.blob; bs != nil {
+		for i := range bs.sound {
+			if sb := bs.sound[i].Load(); sb != nil {
+				for j := range sb.words {
+					sb.words[j].Store(0)
+				}
 			}
 		}
 	}

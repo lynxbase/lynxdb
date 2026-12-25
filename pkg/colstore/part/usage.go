@@ -139,9 +139,9 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 			placed += int64(d.bodyLen)
 		}
 	}
-	if p.blobTier.ColdLen > 0 {
-		u.Regions["blobs.cold"] += int64(p.blobTier.ColdLen)
-		placed += int64(p.blobTier.ColdLen)
+	if p.blob != nil && p.blob.tier.ColdLen > 0 {
+		u.Regions["blobs.cold"] += int64(p.blob.tier.ColdLen)
+		placed += int64(p.blob.tier.ColdLen)
 	}
 
 	cols := make([]*ColumnUsage, len(p.paths)*kindSlots)
