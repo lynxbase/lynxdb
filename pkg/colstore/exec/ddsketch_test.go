@@ -1,11 +1,16 @@
 package exec
 
 import (
+	"bytes"
+	"context"
 	"math"
 	"math/rand"
 	"sort"
 	"testing"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 )
 
@@ -224,5 +229,71 @@ func TestSketchOfFewDistinctNumbersIsExact(t *testing.T) {
 				t.Fatalf("%d distinct numbers, quantile %g: merged to %g, want %g", distinct, q, m, got)
 			}
 		}
+	}
+}
+
+func TestConstNumericFeedSkipsDecodeAndExpansion(t *testing.T) {
+	t.Parallel()
+	const blockRows = 1024
+	var buf bytes.Buffer
+	pw := part.NewWriter(&buf, part.Options{Level: part.LevelFastest})
+	batch := shred.NewBatch(shred.Options{})
+	fI := batch.FieldOfString("sev")
+	fF := batch.FieldOfString("lat")
+	times := make([]int64, blockRows)
+	for r := range blockRows {
+		times[r] = int64(r + 1)
+		batch.NextRow()
+		batch.PutInt(fI, r, 9)
+		batch.PutFloat(fF, r, 42.5)
+	}
+	batch.Times = times
+	batch.Rows = blockRows
+	if err := pw.WriteBatch(batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := pw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p, err := part.Open(buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl := colstore.NewTable()
+	defer tbl.Close()
+	if err := tbl.Apply([]*colstore.Handle{colstore.NewHandle(p, nil)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	snap := tbl.Snapshot()
+	defer snap.Release()
+
+	plan := &Aggregate{
+		Input: &Scan{},
+		Aggs: []Agg{
+			{Name: "ip95", Func: Percentile, Arg: Col("sev", KindAny), P: 95},
+			{Name: "fp95", Func: Percentile, Arg: Col("lat", KindAny), P: 95},
+		},
+	}
+	q, err := compile(snap, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := &execution{ctx: context.Background(), q: q, limits: defaultLimits()}
+	w := newWorker(x)
+	defer w.release()
+
+	var b part.Block
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	w.open(p, &b)
+	if err := w.agg.block(b.Rows, nil); err != nil {
+		t.Fatal(err)
+	}
+	if w.decoded {
+		t.Fatal("dense const numeric percentile decoded column chunk; want directory-only aggregation")
+	}
+	if len(w.scratch.agg.dense) != 0 {
+		t.Fatalf("aggScratch.dense len=%d, want 0", len(w.scratch.agg.dense))
 	}
 }
