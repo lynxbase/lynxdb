@@ -1,0 +1,32 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+scrape_configs:
+  - job_name: lynxdb
+    metrics_path: /metrics
+    # When authentication is enabled on LynxDB, supply a query or admin API key
+    # to include per-index series (lynxdb_storage_*, lynxdb_ingest_index_*):
+    # authorization:
+    #   type: Bearer
+    #   credentials_file: /etc/prometheus/lynxdb.key
+    static_configs:
+      - targets:
+          - host.docker.internal:3100
+        labels:
+          cluster: local
+          node: lynxdb-node-1
+      - targets:
+          - host.docker.internal:3101
+        labels:
+          cluster: local
+          node: lynxdb-node-2
+    relabel_configs:
+      # Use the human-readable node label as instance so dashboards stay clean
+      # across local OrbStack/Docker and multi-node deployments.
+      - source_labels: [node]
+        regex: (.+)
+        target_label: instance

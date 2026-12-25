@@ -1,0 +1,168 @@
+groups:
+  - name: lynxdb_health
+    rules:
+      - alert: LynxDBNodeDown
+        expr: up{job="lynxdb"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "LynxDB node {{ $labels.instance }} is unreachable"
+          description: "Prometheus failed to scrape /metrics on {{ $labels.instance }} for 1 minute."
+
+      - alert: LynxDBHealthReasonActive
+        expr: lynxdb_health_reason == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "LynxDB health problem {{ $labels.reason }} on {{ $labels.instance }}"
+          description: "lynxdb_health_reason{reason={{ $labels.reason }}} is active on {{ $labels.instance }}."
+
+      - alert: LynxDBIndexUnavailable
+        expr: lynxdb_indexes_unavailable > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $value }} unavailable index(es) on {{ $labels.instance }}"
+          description: "Startup set aside one or more indexes on {{ $labels.instance }}. Inspect server logs and repair before restarting."
+
+      - alert: LynxDBDamagedParts
+        expr: lynxdb_parts_damaged > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $value }} damaged live part(s) on {{ $labels.instance }}"
+          description: "One or more committed parts turned unreadable at runtime on {{ $labels.instance }}."
+
+      - alert: LynxDBPanicRecovered
+        expr: increase(lynxdb_panics_recovered_total[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Recovered panic on {{ $labels.instance }}"
+          description: "LynxDB recovered {{ $value }} panic(s) in the last 15 minutes on {{ $labels.instance }}. Check system.error_log."
+
+  - name: lynxdb_storage_and_merges
+    rules:
+      - alert: LynxDBMergeBacklogHigh
+        expr: lynxdb_storage_runs_to_merge >= 64
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Merge backlog on {{ $labels.instance }} index {{ $labels.index }} ({{ $value }} runs)"
+          description: "Sorted runs waiting to merge reached {{ $value }} (>= 64 threshold where merges stop yielding to ingest)."
+
+      - alert: LynxDBRetentionFailed
+        expr: increase(lynxdb_retention_passes_failed_total[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Retention pass failed on {{ $labels.instance }}"
+          description: "One or more retention passes failed in the last 15 minutes on {{ $labels.instance }}."
+
+      - alert: LynxDBLowFreeDiskSpace
+        expr: lynxdb_storage_free_bytes < 5 * 1024 * 1024 * 1024
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Low free disk space on {{ $labels.instance }} ({{ $value | humanize1024 }}B)"
+          description: "Available bytes on the LynxDB data volume dropped below 5 GiB."
+
+  - name: lynxdb_ingest_and_wal
+    rules:
+      - alert: LynxDBIngestBufferSaturated
+        expr: (lynxdb_ingest_buffer_used_bytes / clamp_min(lynxdb_ingest_buffer_limit_bytes, 1)) > 0.85
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Ingest buffer > 85% full on {{ $labels.instance }}"
+          description: "Shared ingest buffer utilization is {{ $value | humanizePercentage }} on {{ $labels.instance }}."
+
+      - alert: LynxDBIngestRejections
+        expr: rate(lynxdb_ingest_rejected_total[5m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Ingest requests rejected ({{ $labels.reason }}) on {{ $labels.instance }}"
+          description: "Ingest requests are being rejected at {{ $value | printf \"%.2f\" }}/s."
+
+      - alert: LynxDBWALErrors
+        expr: increase(lynxdb_wal_errors_total[5m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "WAL commit errors ({{ $labels.mode }}) on {{ $labels.instance }}"
+          description: "Durable WAL recorded {{ $value }} failed group-commit attempt(s) in 5 minutes."
+
+      - alert: LynxDBListenerDown
+        expr: lynxdb_ingest_listener_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Ingest listener {{ $labels.listener }} is down on {{ $labels.instance }}"
+          description: "Configured ingest listener {{ $labels.listener }} is not bound on {{ $labels.instance }}."
+
+  - name: lynxdb_query_and_memory
+    rules:
+      - alert: LynxDBQueryHighP99Latency
+        expr: histogram_quantile(0.99, sum by (instance, le) (rate(lynxdb_query_duration_seconds_bucket[5m]))) > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High query p99 latency on {{ $labels.instance }} ({{ $value | printf \"%.2f\" }}s)"
+          description: "p99 query latency exceeded 10 seconds for 5 minutes."
+
+      - alert: LynxDBQueryTimeouts
+        expr: rate(lynxdb_query_errors_total{type="QUERY_TIMEOUT"}[5m]) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated query timeouts on {{ $labels.instance }}"
+          description: "Queries are timing out at {{ $value | printf \"%.2f\" }}/s on {{ $labels.instance }}."
+
+      - alert: LynxDBMemoryPoolRejections
+        expr: rate(lynxdb_memory_pool_rejections_total[5m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Memory pool {{ $labels.pool }} rejecting reservations on {{ $labels.instance }}"
+          description: "Memory pool {{ $labels.pool }} failed reservations at {{ $value | printf \"%.2f\" }}/s."
+
+      - alert: LynxDBS3CircuitBreakerOpen
+        expr: lynxdb_objstore_circuit_state > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Object store circuit breaker open on {{ $labels.instance }}"
+          description: "S3 circuit breaker state is {{ $value }} (1=open, 2=half_open) on {{ $labels.instance }}."
+
+  - name: lynxdb_lake
+    rules:
+      - alert: LynxDBLakeIndexerDegraded
+        expr: lynxdb_lake_indexer_state{state=~"degraded|recovering"} == 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Lake indexer {{ $labels.indexer }} is {{ $labels.state }} on {{ $labels.instance }}"
+          description: "Event-driven lake indexer {{ $labels.indexer }} has been in state {{ $labels.state }} for 2 minutes."
+
+      - alert: LynxDBLakeIndexerDLQ
+        expr: increase(lynxdb_lake_indexer_events_total{outcome="dlq"}[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Lake indexer {{ $labels.indexer }} routed events to DLQ"
+          description: "{{ $value }} poison-pill lake events were sent to DLQ in the last 15 minutes. Check system.lake_indexer_errors."
