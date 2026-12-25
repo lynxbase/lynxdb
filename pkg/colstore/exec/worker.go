@@ -207,7 +207,9 @@ type scratch struct {
 	agg              aggScratch
 	row              rowScratch
 	ord              orderedScratch
-	dedup            dedupWorkerScratch
+	dedup            *dedupWorkerScratch
+	stream           *streamWorkerScratch
+	streamCols       []operand
 	anyMask          []uint8
 	verdictWordCache *[1024]verdictWordSlot
 	verdictCacheGen  uint64
@@ -289,6 +291,8 @@ type worker struct {
 
 var scratchPool mem.Pool[scratch]
 
+const poolScratchCap = 16 << 20
+
 func newWorker(x *execution) *worker {
 	q := x.q
 	s := scratchPool.Get()
@@ -365,7 +369,16 @@ func newWorker(x *execution) *worker {
 	}
 	s.hexVals, s.fusedRows, s.fusedGids = s.hexVals[:0], s.fusedRows[:0], s.fusedGids[:0]
 	s.agg.empty()
-	s.dedup.empty()
+	if x.q.dedup != nil {
+		s.dedup = dedupScratchPool.Get()
+		s.dedup.empty()
+	}
+	if x.q.stream != nil {
+		s.stream = streamScratchPool.Get()
+		s.stream.empty()
+		clear(s.streamCols)
+		s.streamCols = s.streamCols[:0]
+	}
 	for i := range s.row.batch {
 		s.row.batch[i].reset()
 	}
@@ -421,7 +434,15 @@ func (w *worker) release() {
 		w.views[i].Drop()
 	}
 	w.ord.drop()
-	w.dedup.release()
+	if w.dedup != nil {
+		dedupScratchPool.Put(w.dedup)
+		w.dedup = nil
+	}
+	if w.stream != nil {
+		streamScratchPool.Put(w.stream)
+		w.stream = nil
+		clear(w.streamCols)
+	}
 	for i := range w.outs {
 		w.outs[i].entries, w.outs[i].dict, w.outs[i].lit.Data = vec.Column{}, vec.Column{}, nil
 		w.outs[i].memoOp = operand{}
@@ -535,7 +556,15 @@ func (w *worker) held() int {
 		n += used(w.entryCounts[i])
 	}
 
-	return n + used(w.table) + 4*used(w.idx) + 8*used(w.entryBits) + w.anyCol.Retained() + w.anyCode.Retained() + w.hexCol.Retained() + w.hexRows.Retained() + 16*used(w.hexVals) + 4*(used(w.fusedRows)+used(w.fusedGids)) + 4*cap(w.idx2) + 4*cap(w.anyRows) + w.jsonScratch.held() + w.scratch.agg.held() + w.row.held() + w.dedup.held()
+	h := n + used(w.table) + 4*used(w.idx) + 8*used(w.entryBits) + w.anyCol.Retained() + w.anyCode.Retained() + w.hexCol.Retained() + w.hexRows.Retained() + 16*used(w.hexVals) + 4*(used(w.fusedRows)+used(w.fusedGids)) + 4*cap(w.idx2) + 4*cap(w.anyRows) + w.jsonScratch.held() + w.scratch.agg.held() + w.row.held()
+	if w.dedup != nil {
+		h += w.dedup.held()
+	}
+	if w.stream != nil {
+		h += w.stream.held()
+	}
+
+	return h
 }
 
 // open points the worker at a block.
@@ -1372,6 +1401,40 @@ func (w *worker) evalInt(e *sexpr, n int, idx []uint32, depth int) (vals []int64
 		return out, nil, nil
 	case OpColumn:
 		return w.intColumn(e, n, idx, depth)
+	case OpStreamCol:
+		o := w.streamCols[e.streamCol]
+		c := o.cols[vec.KindInt]
+		if c == nil {
+			out := sized(w.ints[depth], n)
+			w.ints[depth] = out
+			valid := sized(w.valids[depth], n)
+			w.valids[depth] = valid
+			clear(valid)
+
+			return out, valid, nil
+		}
+		if idx == nil && c.Valid == nil {
+			return c.Ints[:n], nil, nil
+		}
+		out := sized(w.ints[depth], n)
+		w.ints[depth] = out
+		var valid []uint8
+		if c.Valid != nil {
+			valid = sized(w.valids[depth], n)
+			w.valids[depth] = valid
+		}
+		for i := 0; i < n; i++ {
+			r := i
+			if idx != nil {
+				r = int(idx[i])
+			}
+			out[i] = c.Ints[r]
+			if valid != nil {
+				valid[i] = uint8(btoi(c.Valid.Get(r)))
+			}
+		}
+
+		return out, valid, nil
 	}
 	if n == 0 {
 		return nil, nil, nil

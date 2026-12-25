@@ -59,6 +59,8 @@ func findScanNode(plan Node) *Scan {
 		switch x := n.(type) {
 		case *Scan:
 			return x
+		case *StreamStats:
+			n = x.Input
 		case *Aggregate:
 			n = x.Input
 		case *Filter:

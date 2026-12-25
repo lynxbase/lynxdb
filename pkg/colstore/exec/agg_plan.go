@@ -130,8 +130,9 @@ type aggOut struct {
 	// state is the state of an aggregate that has one, such as the extreme
 	// string of a Min or a Max whose argument reads strings.
 	state int
-	// p is the percentage of a Percentile.
-	p float64
+	// p is the percentage of a Percentile, and limit caps List/Take outputs.
+	p     float64
+	limit int
 }
 
 // aggKeyCol describes one output key column of an aggregation: either a
@@ -178,6 +179,9 @@ type aggPlan struct {
 	// null and UseNull is false, so no group survives.
 	chart     *ChartSeries
 	chartDrop bool
+	// hasList is set when any aggregate uses stateList (List or Take), which
+	// orders values by snapshot row place.
+	hasList bool
 }
 
 func (ap *aggPlan) order(by *sexpr) int {
@@ -271,6 +275,9 @@ func sameExpr(a, b *sexpr) bool {
 	if a.op == OpLookup && (a.lookup != b.lookup || a.lookupCol != b.lookupCol || a.lookupField != b.lookupField) {
 		return false
 	}
+	if a.op == OpStreamCol && a.streamCol != b.streamCol {
+		return false
+	}
 	for i := range a.args {
 		if !sameExpr(a.args[i], b.args[i]) {
 			return false
@@ -333,7 +340,7 @@ func evalConst(e *sexpr) (Value, bool) {
 		}
 
 		return e.lit, true
-	case OpColumn, OpMatchAny, opPlace, opShredJSON, OpLookup:
+	case OpColumn, OpMatchAny, opPlace, opShredJSON, OpLookup, OpStreamCol:
 		return Value{}, false
 	}
 	var stack [4]Value
@@ -485,7 +492,7 @@ func (q *query) aggregate(a *Aggregate) error {
 		case Count:
 			arg = q.countArg(arg)
 			readsObject = true
-		case FirstRow, First, Last, Earliest, Latest, AnyValue, ArgMin, ArgMax, CountDistinct, ApproxDistinct:
+		case FirstRow, First, Last, Earliest, Latest, AnyValue, ArgMin, ArgMax, CountDistinct, ApproxDistinct, List, Take:
 			readsObject = true
 		}
 		e, err := q.scanExpr(arg, 0, readsObject)
@@ -545,6 +552,12 @@ func (q *query) aggregate(a *Aggregate) error {
 		ap.names = append(ap.names, g.Name)
 	}
 	ap.finish()
+	if ap.hasList {
+		if a.Chart != nil {
+			return unsupported("chart does not support list or take")
+		}
+		q.places = true
+	}
 	if ap.picks {
 		q.located = make([]*sexpr, len(ap.names))
 		for i, o := range ap.outs {
@@ -635,6 +648,17 @@ func (ap *aggPlan) allocate(out *aggOut, g Agg, kinds uint8) error {
 		out.count = ap.word(wordCount, out.arg)
 	case ApproxDistinct:
 		out.state = ap.state(stateHLL, out.arg)
+	case List:
+		out.limit = MaxListed
+		out.state = ap.listState(out.arg, out.limit)
+		ap.hasList = true
+	case Take:
+		if g.Size < 0 {
+			return unsupported("aggregate %q takes a non-negative size", g.Name)
+		}
+		out.limit = g.Size
+		out.state = ap.listState(out.arg, out.limit)
+		ap.hasList = true
 	case Percentile:
 		if kinds&textKinds == 0 || g.P != g.P || g.P < 0 || g.P > 100 {
 			return unsupported("aggregate %q takes numbers and a percentage from 0 to 100", g.Name)
@@ -906,6 +930,10 @@ func (ap *aggPlan) column(o *aggOut, words []int64, h *stateHeap, n int, floats 
 		for g := range out {
 			out[g] = hllCount(h.get(stateRef(words[g*stride+at])))
 		}
+
+		return
+	case List, Take:
+		ap.emitListColumn(o, words, h, n, dst)
 
 		return
 	case Var, Stdev, VarPop, StdevPop:

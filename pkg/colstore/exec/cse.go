@@ -71,6 +71,11 @@ func (q *query) optimizeScalars() {
 			keyBuf = binary.AppendUvarint(keyBuf, uint64(len(s.members)))
 
 			return s, internKey(keyBuf), true
+		case OpStreamCol:
+			keyBuf = append(keyBuf[:0], byte(OpStreamCol), s.kinds)
+			keyBuf = binary.AppendVarint(keyBuf, int64(s.streamCol))
+
+			return s, internKey(keyBuf), true
 		case OpLiteral:
 			keyBuf = append(keyBuf[:0], byte(OpLiteral), byte(s.lit.Kind), byte(btoi(s.lit.Bool)))
 			keyBuf = binary.LittleEndian.AppendUint64(keyBuf, uint64(s.lit.Int))
@@ -204,18 +209,32 @@ func (q *query) optimizeScalars() {
 	if q.ordered != nil {
 		canonPred(q.ordered.residual, 0)
 	}
-	if q.agg != nil {
-		for i, k := range q.agg.keys {
-			q.agg.keys[i], _, _ = canonExpr(k, 0)
+	postBranch := 0
+	if q.stream != nil {
+		for i, k := range q.stream.keys {
+			q.stream.keys[i], _, _ = canonExpr(k, 0)
 		}
-		for i := range q.agg.args {
-			q.agg.args[i].expr, _, _ = canonExpr(q.agg.args[i].expr, 0)
+		for i := range q.stream.args {
+			q.stream.args[i].expr, _, _ = canonExpr(q.stream.args[i].expr, 0)
 		}
-		for i := range q.agg.orders {
-			q.agg.orders[i].expr, _, _ = canonExpr(q.agg.orders[i].expr, 0)
+		if q.stream.postFilter != nil {
+			q.stream.postFilter, _, _ = canonExpr(q.stream.postFilter, 0)
+			postBranch = nextBranch
+			nextBranch++
 		}
 	}
-	rowBranch := 0
+	if q.agg != nil {
+		for i, k := range q.agg.keys {
+			q.agg.keys[i], _, _ = canonExpr(k, postBranch)
+		}
+		for i := range q.agg.args {
+			q.agg.args[i].expr, _, _ = canonExpr(q.agg.args[i].expr, postBranch)
+		}
+		for i := range q.agg.orders {
+			q.agg.orders[i].expr, _, _ = canonExpr(q.agg.orders[i].expr, postBranch)
+		}
+	}
+	rowBranch := postBranch
 	if q.dedup != nil {
 		// Dedup keys run during the scan while rowExprs run only on winning
 		// rows in finishDedup, so keep them in separate branches.
@@ -407,6 +426,17 @@ func (q *query) optimizeScalars() {
 	if q.ordered != nil {
 		visitPred(q.ordered.residual, 0)
 	}
+	if q.stream != nil {
+		for _, k := range q.stream.keys {
+			visitExpr(k, 0)
+		}
+		for i := range q.stream.args {
+			visitExpr(q.stream.args[i].expr, 0)
+		}
+		if q.stream.postFilter != nil {
+			visitExpr(q.stream.postFilter, 0)
+		}
+	}
 	if q.agg != nil {
 		for _, k := range q.agg.keys {
 			visitExpr(k, 0)
@@ -428,7 +458,7 @@ func (q *query) optimizeScalars() {
 	}
 
 	for s := range visited {
-		if s.refs > 1 && s.op != OpColumn && s.op != OpLiteral && s.op != opPlace && s.op != OpExtract && s.op != OpJSONExtract {
+		if s.refs > 1 && s.op != OpColumn && s.op != OpStreamCol && s.op != OpLiteral && s.op != opPlace && s.op != OpExtract && s.op != OpJSONExtract {
 			s.memoize = true
 		}
 	}

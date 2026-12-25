@@ -614,14 +614,16 @@ func (r *run) resolveJoinLookup(j *ir.Join, needed map[string]bool) (ir.Node, []
 		j = j.WithInputs([]ir.Node{left, right}).(*ir.Join)
 	}
 
-	if j.Kind != ir.JoinLeft || j.Cond != nil || len(j.LeftKeys) == 0 ||
-		len(j.LeftKeys) != len(j.RightKeys) || (j.MaxMatches != 0 && j.MaxMatches != 1) ||
-		needed == nil {
+	if (j.Kind != ir.JoinLeft && j.Kind != ir.JoinInner) || j.Cond != nil || len(j.LeftKeys) == 0 ||
+		len(j.LeftKeys) != len(j.RightKeys) || (j.MaxMatches != 0 && j.MaxMatches != 1) {
 		return j, warnings, nil
 	}
 
 	ls, rs := j.Left.Schema(), j.Right.Schema()
 	lq, rq := j.LeftQualifier, j.RightQualifier
+	if needed == nil && (lq != "" || rs.Open) {
+		return j, warnings, nil
+	}
 
 	type leftAlias struct {
 		out string
@@ -632,6 +634,13 @@ func (r *run) resolveJoinLookup(j *ir.Join, needed map[string]bool) (ir.Node, []
 		out      string
 		rightCol string
 		typ      ir.Type
+		// checkAlwaysPresent marks unqualified inner-join right columns that
+		// may collide with Left and therefore require every matched right row
+		// to have the column present.
+		checkAlwaysPresent bool
+		// identityKey marks an unqualified column that is an identical join key
+		// on both sides; skipped when the lookup table's key kind is string.
+		identityKey bool
 	}
 
 	var leftAliases []leftAlias
@@ -639,20 +648,50 @@ func (r *run) resolveJoinLookup(j *ir.Join, needed map[string]bool) (ir.Node, []
 	var valNames []string
 	valIdx := map[string]int{}
 
-	addRight := func(outName, rightCol string, t ir.Type) {
+	addRight := func(outName, rightCol string, t ir.Type, checkAlwaysPresent, identityKey bool) {
 		if _, exists := valIdx[rightCol]; !exists {
 			valIdx[rightCol] = len(valNames)
 			valNames = append(valNames, rightCol)
 		}
-		rightBinds = append(rightBinds, rightBind{out: outName, rightCol: rightCol, typ: t})
+		rightBinds = append(rightBinds, rightBind{
+			out:                outName,
+			rightCol:           rightCol,
+			typ:                t,
+			checkAlwaysPresent: checkAlwaysPresent,
+			identityKey:        identityKey,
+		})
 	}
 
-	// Classify every requested output column deterministically.
-	reqCols := make([]string, 0, len(needed))
-	for c := range needed {
-		reqCols = append(reqCols, c)
+	// Build set of identical unqualified join key column names (LeftKeys[i] == RightKeys[i] == FieldRef(col)).
+	identicalJoinKeys := map[string]bool{}
+	for i := range j.LeftKeys {
+		lr, lok := j.LeftKeys[i].(*ir.FieldRef)
+		rr, rok := j.RightKeys[i].(*ir.FieldRef)
+		if lok && rok && lr.Name == rr.Name {
+			identicalJoinKeys[lr.Name] = true
+		}
 	}
-	slices.Sort(reqCols)
+
+	// Collect requested output columns deterministically. When needed == nil
+	// (open output above a closed-schema right side such as a stats subsearch),
+	// every right column is attached onto Left.
+	var reqCols []string
+	if needed != nil {
+		reqCols = make([]string, 0, len(needed))
+		for c := range needed {
+			reqCols = append(reqCols, c)
+		}
+		slices.Sort(reqCols)
+	} else {
+		reqCols = make([]string, 0, len(rs.Columns)*2)
+		for _, rc := range rs.Columns {
+			reqCols = append(reqCols, rc.Name)
+			if rq != "" {
+				reqCols = append(reqCols, rq+"."+rc.Name)
+			}
+		}
+		slices.Sort(reqCols)
+	}
 
 	for _, col := range reqCols {
 		switch {
@@ -663,7 +702,7 @@ func (r *run) resolveJoinLookup(j *ir.Join, needed map[string]bool) (ir.Node, []
 		case rq != "" && rq != lq && hasDotPrefix(col, rq):
 			base := col[len(rq)+1:]
 			t, _ := rs.Resolve(base)
-			addRight(col, base, t)
+			addRight(col, base, t, false, false)
 		case (lq != "" && col == lq) || (rq != "" && col == rq):
 			return j, warnings, nil
 		default:
@@ -677,15 +716,31 @@ func (r *run) resolveJoinLookup(j *ir.Join, needed map[string]bool) (ir.Node, []
 				// Pure left column; already present on j.Left.
 				continue
 			}
-			// Unqualified column that may exist in Right: only safe to rewrite
-			// directly to Lookup when guaranteed absent from Left.
+			// Unqualified column guaranteed absent from Left needs no collision check.
 			if r.leftLacksField(j.Left, col) {
 				t, _ := rs.Resolve(col)
-				addRight(col, col, t)
+				addRight(col, col, t, false, false)
 
 				continue
 			}
-			// Potential unqualified left/right collision: stay on general join.
+			// Unqualified column that may exist on both sides.
+			if identicalJoinKeys[col] {
+				if j.Collision == ir.CollisionLeft {
+					// Left's join key value always wins (matches on equality, kept on miss).
+					continue
+				}
+				t, _ := rs.Resolve(col)
+				addRight(col, col, t, j.Kind == ir.JoinInner, true)
+
+				continue
+			}
+			if j.Kind == ir.JoinInner && j.Collision == ir.CollisionRight {
+				t, _ := rs.Resolve(col)
+				addRight(col, col, t, true, false)
+
+				continue
+			}
+			// Potential unqualified left/right collision with sparse presence: stay on general join.
 			return j, warnings, nil
 		}
 	}
@@ -700,25 +755,88 @@ func (r *run) resolveJoinLookup(j *ir.Join, needed map[string]bool) (ir.Node, []
 		return j, warnings, nil
 	}
 
+	// Verify deferred presence/key-identity preconditions against the built LookupTable.
+	leftKeyCols := map[string]bool{}
+	for _, k := range j.LeftKeys {
+		for _, col := range ir.ColumnsRead(k) {
+			leftKeyCols[col] = true
+		}
+	}
+	finalRightBinds := rightBinds[:0]
+	keyOverwrites := 0
+	for _, rb := range rightBinds {
+		colIdx := valIdx[rb.rightCol]
+		if rb.identityKey {
+			if len(j.LeftKeys) == 1 && lt.KeyKind == vec.KindString {
+				// Single-key string lookup: matched left keys are byte-identical
+				// to right keys, and unmatched left keys stay untouched.
+				continue
+			}
+			if j.Kind != ir.JoinInner {
+				lt.Release()
+
+				return j, warnings, nil
+			}
+		}
+		if rb.checkAlwaysPresent && lt.Len() > 0 && !lt.ColAlwaysPresent(colIdx) {
+			lt.Release()
+
+			return j, warnings, nil
+		}
+		if leftKeyCols[rb.out] {
+			keyOverwrites++
+		}
+		finalRightBinds = append(finalRightBinds, rb)
+	}
+	if keyOverwrites > 1 {
+		lt.Release()
+
+		return j, warnings, nil
+	}
+
 	r.lookups = append(r.lookups, lt)
 	r.recordColdWarnings(j.Right)
 
-	assigns := make([]ir.Assign, 0, len(leftAliases)+len(rightBinds))
-	for _, la := range leftAliases {
-		assigns = append(assigns, ir.Assign{Name: la.out, Expr: &ir.FieldRef{Name: la.src, T: la.typ}})
-	}
-	for _, rb := range rightBinds {
-		colIdx := valIdx[rb.rightCol]
-		assigns = append(assigns, ir.Assign{
-			Name: rb.out,
-			Expr: &ir.Lookup{Keys: j.LeftKeys, Table: lt, Col: colIdx, Field: true, T: rb.typ},
-		})
-	}
-	if len(assigns) == 0 {
-		return j.Left, warnings, nil
+	out := j.Left
+	if j.Kind == ir.JoinInner {
+		if lt.Len() == 0 {
+			out = &ir.Filter{Input: out, Cond: ir.BoolLit(false)}
+		} else {
+			out = &ir.Filter{
+				Input: out,
+				Cond:  &ir.Lookup{Keys: j.LeftKeys, Table: lt, Col: exec.LookupMatchCol, T: ir.Bool},
+			}
+		}
 	}
 
-	return &ir.Compute{Input: j.Left, Assigns: assigns}, warnings, nil
+	assigns := make([]ir.Assign, 0, len(leftAliases)+len(finalRightBinds))
+	var lateAssigns []ir.Assign
+	for _, la := range leftAliases {
+		a := ir.Assign{Name: la.out, Expr: &ir.FieldRef{Name: la.src, T: la.typ}}
+		if leftKeyCols[la.out] {
+			lateAssigns = append(lateAssigns, a)
+		} else {
+			assigns = append(assigns, a)
+		}
+	}
+	for _, rb := range finalRightBinds {
+		colIdx := valIdx[rb.rightCol]
+		a := ir.Assign{
+			Name: rb.out,
+			Expr: &ir.Lookup{Keys: j.LeftKeys, Table: lt, Col: colIdx, Field: true, T: rb.typ},
+		}
+		if leftKeyCols[rb.out] {
+			lateAssigns = append(lateAssigns, a)
+		} else {
+			assigns = append(assigns, a)
+		}
+	}
+	assigns = append(assigns, lateAssigns...)
+	if len(assigns) == 0 {
+		return out, warnings, nil
+	}
+
+	return &ir.Compute{Input: out, Assigns: assigns}, warnings, nil
 }
 
 // materializeLookupTable runs right once (capped at maxLookupRows+1 rows with
@@ -768,7 +886,11 @@ func (r *run) materializeLookupTable(
 	rightPlan = &ir.Limit{Input: rightPlan, Count: int64(limit) + 1}
 
 	rightOpts := r.opts
-	rightOpts.Workers = 1
+	if !rejectDuplicates {
+		// MaxMatches == 1 keeps the first right row per key, so scan right
+		// serially for deterministic first-wins order.
+		rightOpts.Workers = 1
+	}
 	rightOpts.pageRows = 0
 	res, err := runPlan(r.ctx, &ir.Plan{Root: rightPlan}, r.tables, rightOpts, r.ran)
 	if err != nil {

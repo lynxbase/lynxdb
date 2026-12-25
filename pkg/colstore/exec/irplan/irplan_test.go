@@ -315,6 +315,7 @@ func TestTimeRangesCountFromNow(t *testing.T) {
 func TestTimeOrderedDedupPlanShape(t *testing.T) {
 	cases := []struct {
 		text      string
+		ordered   bool
 		desc      bool
 		count     int
 		keepNull  bool
@@ -322,9 +323,11 @@ func TestTimeOrderedDedupPlanShape(t *testing.T) {
 		limit     int
 		hideCount int
 	}{
-		{`source=logs | sort - _time | dedup host | head 5 | fields _time, host, msg`, true, 1, false, 1, 5, 0},
-		{`source=logs | sort - _time | dedup 2 host, level keepempty=true | head 10 | fields host, msg`, true, 2, true, 2, 10, 1},
-		{`source=logs | sort _time | fields host, msg | dedup host | head 3`, false, 1, false, 1, 3, 1},
+		{`source=logs | sort - _time | dedup host | head 5 | fields _time, host, msg`, true, true, 1, false, 1, 5, 0},
+		{`source=logs | sort - _time | dedup 2 host, level keepempty=true | head 10 | fields host, msg`, true, true, 2, true, 2, 10, 1},
+		{`source=logs | sort _time | fields host, msg | dedup host | head 3`, true, false, 1, false, 1, 3, 1},
+		{`source=logs | sort - _time | dedup host | fields host`, true, true, 1, false, 1, 0, 1},
+		{`source=logs | dedup 2 host | fields host`, false, false, 2, false, 1, 0, 0},
 	}
 	for _, tc := range cases {
 		plan, err := compile(tc.text)
@@ -335,8 +338,12 @@ func TestTimeOrderedDedupPlanShape(t *testing.T) {
 		if !ok || srt.Dedup == nil {
 			t.Fatalf("%s: got %T (Dedup=%v), want *exec.Sort with Dedup", tc.text, plan, srt)
 		}
-		if len(srt.By) != 1 || srt.By[0].Desc != tc.desc {
-			t.Errorf("%s: sort by = %+v, want single _time desc=%v", tc.text, srt.By, tc.desc)
+		if tc.ordered {
+			if len(srt.By) != 1 || srt.By[0].Desc != tc.desc {
+				t.Errorf("%s: sort by = %+v, want single _time desc=%v", tc.text, srt.By, tc.desc)
+			}
+		} else if len(srt.By) != 0 {
+			t.Errorf("%s: sort by = %+v, want unordered", tc.text, srt.By)
 		}
 		if srt.Dedup.Count != tc.count || srt.Dedup.KeepNull != tc.keepNull || len(srt.Dedup.Keys) != tc.keys || srt.Limit != tc.limit || len(srt.Hide) != tc.hideCount {
 			t.Errorf("%s: got Dedup{Count:%d KeepNull:%v Keys:%d} Limit:%d Hide:%v",
@@ -352,8 +359,6 @@ func TestRefusedPlans(t *testing.T) {
 		`source=logs | stats count() as n by host | eventstats sum(n) as all | where all > 1`: "a filter above the first rows of keys or above a total",
 		`source=logs | stats count() by host | stats count()`:                                 "above an aggregate",
 		`source=logs | dedup host | stats count()`:                                            "above the first rows of keys",
-		`source=logs | dedup 2 host | fields host`:                                            "Dedup(host, count=2)",
-		`source=logs | sort - _time | dedup host | fields host`:                               "Dedup above a sort without a limit",
 		`source=logs | sort - status | dedup host | head 2`:                                   "above a sort or a limit",
 		`source=logs | sort - _time | head 3 | dedup host | head 2`:                           "above a sort or a limit",
 		`source=logs | sort - _time | dedup host consecutive=true | head 2`:                   "above a sort or a limit",

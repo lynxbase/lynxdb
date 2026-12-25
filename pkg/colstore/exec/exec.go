@@ -55,6 +55,8 @@ type Options struct {
 
 func (q *query) memOp() string {
 	switch {
+	case q.stream != nil:
+		return "streamstats"
 	case q.agg != nil:
 		return "stats"
 	case q.dedup != nil:
@@ -307,8 +309,8 @@ func Each(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options,
 	if err != nil {
 		return err
 	}
-	if q.agg != nil || len(q.order) != 0 {
-		return unsupported("rows are handed over as they are scanned: without an aggregate or a sort")
+	if q.agg != nil || len(q.order) != 0 || q.dedup != nil || q.stream != nil {
+		return unsupported("rows are handed over as they are scanned: without an aggregate, streamstats, dedup or a sort")
 	}
 	n, tracked := resolveWorkers(opts.Workers, opts.MaxWorkers)
 	if tracked {
@@ -412,7 +414,7 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 		defer running.Add(-1)
 	}
 	var recentSkipped int64
-	if q.dedup == nil && q.byTime < 0 && q.filter == nil && len(q.order) == 2 && q.opts.MinTime == 0 && q.opts.MaxTime == 0 &&
+	if q.stream == nil && q.dedup == nil && q.byTime < 0 && q.filter == nil && len(q.order) == 2 && q.opts.MinTime == 0 && q.opts.MaxTime == 0 &&
 		q.rowExprs[q.timeCol].kind == vec.KindInt && !slices.ContainsFunc(q.rowExprs, func(e *sexpr) bool { return e.op != OpColumn && e.op != opPlace }) {
 		view, skipped, err := snap.Recent(ctx, q.limit)
 		if err != nil {
@@ -439,7 +441,7 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 		store = spill.StoreFrom(ctx)
 	}
 	queryID := spill.QueryIDFrom(ctx)
-	if budget != nil && (q.agg != nil || len(q.order) > 0 || q.dedup != nil) {
+	if budget != nil && (q.agg != nil || len(q.order) > 0 || q.dedup != nil || q.stream != nil) {
 		budget.RegisterSpillable()
 		defer budget.UnregisterSpillable()
 	}
@@ -502,7 +504,9 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 			x.pageRows = opts.PageRows
 		}
 		x.dedup = newDedupScan(q.dedup, budget, op)
-		scan.ByTime, scan.Bound = q.byTime, &x.dedup.bound
+		if q.byTime != 0 && q.limit > 0 {
+			scan.ByTime, scan.Bound = q.byTime, &x.dedup.bound
+		}
 	} else if q.byTime != 0 {
 		rank := q.limit
 		if opts.PageRows > 0 && opts.PageRows == q.limit-1 {
@@ -520,7 +524,16 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 	var counted *countedParts
 	var sliced *timeSlicedParts
 	var reusedBlocks int64
-	if q.agg == nil || !q.agg.chartDrop {
+	if q.stream != nil {
+		scanStats, err := x.runStreamStats(ctx, snap, scan, n)
+		addScanStats(&stats, scanStats)
+		if err != nil && !errors.Is(err, errEnough) {
+			return nil, budget.Check(err)
+		}
+		if err := budget.Err(); err != nil {
+			return nil, err
+		}
+	} else if q.agg == nil || !q.agg.chartDrop {
 		counted = x.countParts(snap)
 		var rp *reusePlan
 		if opts.ResultCache.Enabled() && !opts.NoResultReuse && !opts.Forgetful && !opts.ScanText {

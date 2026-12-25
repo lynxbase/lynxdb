@@ -163,12 +163,14 @@ type Order struct {
 }
 
 // Dedup keeps the first Count rows of each combination of Keys, in the order
-// of the sort that holds it. Rows where a key has no value are left out
-// unless KeepNull is set, when every such row is kept.
+// of the sort that holds it (or snapshot order when By is empty). Rows where a
+// key has no value are left out unless KeepNull is set (every such row is kept)
+// or NullGroups is set (null keys form a group capped at Count).
 type Dedup struct {
-	Keys     []*Expr
-	Count    int
-	KeepNull bool
+	Keys       []*Expr
+	Count      int
+	KeepNull   bool
+	NullGroups bool
 }
 
 // Sort orders its input by By, optionally deduplicates in that order with
@@ -183,8 +185,24 @@ type Sort struct {
 	Hide  []string
 }
 
-func (*Scan) node()      {}
-func (*Aggregate) node() {}
-func (*Filter) node()    {}
-func (*Project) node()   {}
-func (*Sort) node()      {}
+// StreamStats computes running aggregates over its Scan input in snapshot
+// order, optionally partitioned by Keys and optionally bounded to a trailing
+// window of Window rows per group (0 means unbounded running prefix).
+// ExcludeCurrent omits the current row from its own window (current=false).
+// PostFilter, when set, filters rows after running aggregates are computed.
+// Downstream operators read its outputs via OpStreamCol.
+type StreamStats struct {
+	Input          Node
+	Keys           []Named
+	Aggs           []Agg
+	Window         int
+	ExcludeCurrent bool
+	PostFilter     *Expr
+}
+
+func (*Scan) node()        {}
+func (*StreamStats) node() {}
+func (*Aggregate) node()   {}
+func (*Filter) node()      {}
+func (*Project) node()     {}
+func (*Sort) node()        {}
