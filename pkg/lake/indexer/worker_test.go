@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/lynxbase/parquet-go"
 
@@ -379,5 +381,131 @@ func TestBackfillReconcilesOrphanedSidecarsIntoManifest(t *testing.T) {
 	foundAfter, err := lakeReaderAfter.Lookup(ctx, tasks)
 	if err != nil || len(foundAfter) != numOrphans {
 		t.Fatalf("after Backfill: --lake reader found %d/%d sidecars (err=%v)", len(foundAfter), numOrphans, err)
+	}
+}
+
+func TestWorkerAsyncManifestFlushCoalescesWithoutWorkerConvoy(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	rawSrc := objstore.NewMemStore()
+	rawIdx := objstore.NewMemStore()
+	// Inject 10ms latency on _lxidx_manifest/CURRENT CAS updates so workers
+	// complete subsequent files while a manifest flush is in flight on S3.
+	faultIdx := objstore.NewFaultStore(rawIdx)
+	faultIdx.SetHook(func(op objstore.Op, key string, _ int64) objstore.FaultAction {
+		if op == objstore.OpPut && strings.HasSuffix(key, "/CURRENT") {
+			return objstore.FaultAction{Delay: 10 * time.Millisecond}
+		}
+
+		return objstore.FaultAction{}
+	})
+
+	pqBytes := makeOTelParquetBytes(t, 1, 128, false)
+	const totalFiles = 256
+	const flushEvery = 64
+
+	msgs := make([]SQSMessage, totalFiles)
+	for i := range totalFiles {
+		key := fmt.Sprintf("otel/file_%04d.parquet", i)
+		meta, err := rawSrc.Put(ctx, key, bytes.NewReader(pqBytes), objstore.PutOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		msgs[i] = SQSMessage{
+			MessageID:     fmt.Sprintf("m-%d", i),
+			ReceiptHandle: fmt.Sprintf("rh-%d", i),
+			ReceiveCount:  1,
+			Body: fmt.Sprintf(`{"schema":"lynxdb.lake.object.v1","event":"object_created","source_uri":"s3://src-bucket/%s","size":%d,"etag":%q}`,
+				key, meta.Size, meta.ETag),
+		}
+	}
+
+	var batches [][]SQSMessage
+	for off := 0; off < len(msgs); off += 10 {
+		batches = append(batches, msgs[off:min(off+10, len(msgs))])
+	}
+	sqsMock := &gatedBatchSQSClient{batches: batches}
+	wq, err := NewSQSWorkQueue(SQSWorkQueueOptions{
+		Client:            sqsMock,
+		QueueURL:          "https://sqs.us-east-1.amazonaws.com/1/convoy-test",
+		SourceBucket:      "src-bucket",
+		SourcePrefix:      "otel/",
+		MaxInflight:       32,
+		WaitTime:          time.Second,
+		VisibilityTimeout: 30 * time.Second,
+		HeartbeatInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reg, err := NewShadowPrefixRegistry(ShadowRegistryOptions{
+		Store:              faultIdx,
+		IndexBucket:        "idx-bucket",
+		IndexPrefix:        "shadow/",
+		KeyPrefix:          "shadow/",
+		DeferManifestFlush: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w := newWorker(WorkerRuntimeOptions{
+		Config: config.LakeIndexerConfig{
+			Name: "convoy_free",
+			Source: config.LakeSourceConfig{
+				Bucket: "src-bucket",
+				Prefix: "otel/",
+			},
+			SidecarStore: config.LakeSidecarStoreConfig{
+				Type: "s3",
+				S3:   &config.LakeS3SidecarStoreConfig{Bucket: "idx-bucket", Prefix: "shadow/"},
+			},
+			Queue: config.LakeQueueConfig{
+				Type: "sqs",
+				SQS:  &config.LakeSQSQueueConfig{QueueURL: "https://sqs.us-east-1.amazonaws.com/1/convoy-test"},
+			},
+			Options: config.LakeIndexerOptionsConfig{
+				Workers:               16,
+				AckMode:               "manifest",
+				ManifestFlushEvery:    flushEvery,
+				ManifestFlushInterval: config.Duration(30 * time.Second),
+				MaxOverhead:           0.80,
+			},
+		},
+		SourceStore: rawSrc,
+		IndexStore:  faultIdx,
+		Registry:    reg,
+		Queue:       wq,
+		Metrics:     NewIndexerMetrics(nil),
+	})
+
+	w.Start()
+
+	// Wait for all 256 files to be indexed (with >= 64 threshold flushes running
+	// asynchronously via flushTriggerCh, free of short-ticker noise under CI load),
+	// then let Stop flush any final < 64 tail and settle remaining SQS acks.
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if w.RuntimeStatus().FilesIndexed == totalFiles {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if err := w.Stop(5 * time.Second); err != nil {
+		t.Fatalf("w.Stop: %v", err)
+	}
+
+	sqsMock.mu.Lock()
+	settled := len(sqsMock.deleted)
+	sqsMock.mu.Unlock()
+	if settled != totalFiles {
+		t.Fatalf("settled SQS messages = %d, want %d", settled, totalFiles)
+	}
+	epoch := reg.Epoch()
+	if epoch < 1 || epoch > 6 {
+		t.Fatalf("manifest epoch = %d for %d files with flush_every=%d, want in [1, 6] (convoy regression)",
+			epoch, totalFiles, flushEvery)
 	}
 }
