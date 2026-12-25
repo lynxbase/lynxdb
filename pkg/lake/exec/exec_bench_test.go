@@ -208,3 +208,129 @@ func BenchmarkLakeThreeTier(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkLakeLocalFSMmapVsMemStore(b *testing.B) {
+	ctx := context.Background()
+	baseTime := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).UnixNano()
+	needleTrace := "550e8400-e29b-41d4-a716-446655440000"
+
+	srcStore := objstore.NewMemStore()
+	memIdxStore := objstore.NewMemStore()
+	localIdxStore, err := objstore.NewLocalFSStore(b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = localIdxStore.Close() }()
+
+	memReg, err := indexer.NewShadowPrefixRegistry(indexer.ShadowRegistryOptions{
+		Store:              memIdxStore,
+		IndexBucket:        "bench-idx",
+		IndexPrefix:        "otel/",
+		KeyPrefix:          "otel/",
+		DeferManifestFlush: true,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	localReg, err := indexer.NewShadowPrefixRegistry(indexer.ShadowRegistryOptions{
+		Store:              localIdxStore,
+		DeferManifestFlush: true,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	const numFiles = 16
+	const rowsPerFile = 2500
+	for i := range numFiles {
+		nt := ""
+		if i == numFiles/2 {
+			nt = needleTrace
+		}
+		raw := writeBenchParquetFile(b, makeOtelRows(i, rowsPerFile, baseTime, nt), i)
+		key := fmt.Sprintf("otel/part-%04d.parquet", i)
+		meta, err := srcStore.Put(ctx, key, bytes.NewReader(raw), objstore.PutOptions{ContentLength: int64(len(raw))})
+		if err != nil {
+			b.Fatal(err)
+		}
+		task := indexer.Task{
+			SourceURI:  "s3://bench-lake/" + key,
+			SourceSize: meta.Size,
+			SourceETag: meta.ETag,
+		}
+		rMem, err := indexer.BuildSidecar(ctx, srcStore, memIdxStore, task, indexer.BuildOptions{
+			IndexBucket:      "bench-idx",
+			IndexPrefix:      "otel/",
+			IndexKeyPrefix:   "otel/",
+			Registry:         memReg,
+			VBlockRows:       16384,
+			MaxOverheadRatio: 0.25,
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := memReg.Publish(ctx, task, rMem.Ref); err != nil {
+			b.Fatal(err)
+		}
+		rLoc, err := indexer.BuildSidecar(ctx, srcStore, localIdxStore, task, indexer.BuildOptions{
+			Registry:         localReg,
+			VBlockRows:       16384,
+			MaxOverheadRatio: 0.25,
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := localReg.Publish(ctx, task, rLoc.Ref); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := memReg.Flush(ctx); err != nil {
+		b.Fatal(err)
+	}
+	if err := localReg.Flush(ctx); err != nil {
+		b.Fatal(err)
+	}
+
+	cat := &catalog.S3PrefixCatalog{Store: srcStore, Bucket: "bench-lake"}
+	plan := compilePPLBench(b, fmt.Sprintf("where trace_id = '%s' | fields _time, service_name, body", needleTrace))
+	metrics := lakeexec.NewMetrics(nil)
+
+	for _, mode := range []struct {
+		name  string
+		store objstore.Store
+		reg   *indexer.ShadowPrefixRegistry
+	}{
+		{name: "RemoteGetRange_MemStore", store: memIdxStore, reg: memReg},
+		{name: "LocalNVMeZeroCopy_Mmap", store: localIdxStore, reg: localReg},
+	} {
+		b.Run(mode.name, func(b *testing.B) {
+			// Warm manifest cache before timing query hot path.
+			_, _ = mode.reg.Lookup(ctx, []indexer.Task{{SourceURI: "s3://bench-lake/otel/part-0000.parquet"}})
+			var sidecarGets, pqGets int64
+			var iters int64
+			b.ReportAllocs()
+			for b.Loop() {
+				tel := &lakeexec.QueryTelemetry{}
+				src := &lakeexec.LakeSource{
+					Catalog:     cat,
+					Registry:    mode.reg,
+					SourceStore: srcStore,
+					IndexStore:  mode.store,
+					TableURI:    "s3://bench-lake/otel/",
+					Metrics:     metrics,
+					Telemetry:   tel,
+				}
+				if _, err := exec.RunLake(ctx, src, plan, exec.Options{Workers: 4}); err != nil {
+					b.Fatal(err)
+				}
+				sidecarGets += tel.SidecarGets.Load()
+				pqGets += tel.ParquetGets.Load()
+				iters++
+			}
+			if iters > 0 {
+				b.ReportMetric(float64(sidecarGets)/float64(iters), "sidecar_gets/op")
+				b.ReportMetric(float64(pqGets)/float64(iters), "pq_gets/op")
+			}
+		})
+	}
+}

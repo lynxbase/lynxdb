@@ -9,6 +9,7 @@ import (
 	"io"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/klauspost/compress/snappy"
 	"github.com/klauspost/compress/zstd"
@@ -190,11 +191,11 @@ func DecodeRecordStream(data []byte, topic string, partition int32, minOffset in
 		batchesRead++
 
 		if magic == 2 {
-			recs, err := decodeRecordBatchV2(baseOffset, frame, topic, partition, minOffset)
+			var err error
+			out, err = decodeRecordBatchV2(out, baseOffset, frame, topic, partition, minOffset)
 			if err != nil {
 				return nil, err
 			}
-			out = append(out, recs...)
 		} else if magic == 0 || magic == 1 {
 			rec, ok, err := decodeLegacyMessage(baseOffset, magic, frame, topic, partition, minOffset)
 			if err != nil {
@@ -211,7 +212,7 @@ func DecodeRecordStream(data []byte, topic string, partition int32, minOffset in
 	return out, nil
 }
 
-func decodeRecordBatchV2(baseOffset int64, frame []byte, topic string, partition int32, minOffset int64) ([]Record, error) {
+func decodeRecordBatchV2(dst []Record, baseOffset int64, frame []byte, topic string, partition int32, minOffset int64) ([]Record, error) {
 	if len(frame) < recordBatchBodyPrefix {
 		return nil, fmt.Errorf("%w: v2 batch frame too short (%d bytes)", ErrProtocolFrame, len(frame))
 	}
@@ -225,22 +226,40 @@ func decodeRecordBatchV2(baseOffset int64, frame []byte, topic string, partition
 	isControl := (attrs & 0x20) != 0
 	if isControl {
 		// Transaction commit/abort control marker; contains no user records.
-		return nil, nil
+		return dst, nil
 	}
 
 	baseTS := int64(binary.BigEndian.Uint64(frame[15:23]))
 	count := int(int32(binary.BigEndian.Uint32(frame[45:49])))
 	if count <= 0 {
-		return nil, nil
+		return dst, nil
 	}
 
-	recordsPayload, err := decompressBatchRecords(int(attrs&0x07), frame[49:])
+	codec := int(attrs & 0x07)
+	recordsPayload, err := decompressBatchRecords(codec, frame[49:])
 	if err != nil {
 		return nil, err
 	}
 
-	dec := NewWireDecoder(recordsPayload)
-	out := make([]Record, 0, count)
+	lastOffsetDelta := int64(int32(binary.BigEndian.Uint32(frame[11:15])))
+	allBelowMin := minOffset > baseOffset && lastOffsetDelta >= 0 && baseOffset+lastOffsetDelta < minOffset
+
+	// Ensure record slices own an immutable backing buffer independent of the
+	// caller's reusable network read buffer with at most 1 batch-level allocation
+	// (0 extra allocations when decompressBatchRecords already allocated a fresh buffer).
+	ownedPayload := recordsPayload
+	if codec == codecNone && !allBelowMin {
+		ownedPayload = bytes.Clone(recordsPayload)
+	}
+
+	if !allBelowMin && cap(dst)-len(dst) < count {
+		grown := make([]Record, len(dst), len(dst)+count)
+		copy(grown, dst)
+		dst = grown
+	}
+
+	var hdrSlab []Header
+	dec := NewWireDecoder(ownedPayload)
 	for range count {
 		recLen := int(dec.Varint())
 		if dec.Err() != nil || recLen < 0 {
@@ -255,6 +274,8 @@ func decodeRecordBatchV2(baseOffset int64, frame []byte, topic string, partition
 		_ = rd.Int8() // record attributes
 		tsDelta := rd.Varint()
 		offDelta := rd.Varint()
+		absOffset := baseOffset + offDelta
+		keep := absOffset >= minOffset
 
 		keyLen := int(rd.Varint())
 		var key []byte
@@ -263,7 +284,9 @@ func decodeRecordBatchV2(baseOffset int64, frame []byte, topic string, partition
 			if !ok {
 				return nil, ErrProtocolFrame
 			}
-			key = bytes.Clone(kb)
+			if keep {
+				key = kb[:len(kb):len(kb)]
+			}
 		}
 
 		valLen := int(rd.Varint())
@@ -273,7 +296,9 @@ func decodeRecordBatchV2(baseOffset int64, frame []byte, topic string, partition
 			if !ok {
 				return nil, ErrProtocolFrame
 			}
-			val = bytes.Clone(vb)
+			if keep {
+				val = vb[:len(vb):len(vb)]
+			}
 		}
 
 		hdrCount := int(rd.Varint())
@@ -282,37 +307,62 @@ func decodeRecordBatchV2(baseOffset int64, frame []byte, topic string, partition
 		}
 		var hdrs []Header
 		if hdrCount > 0 {
-			hdrs = make([]Header, 0, hdrCount)
-			for range hdrCount {
-				hkLen := int(rd.Varint())
-				if hkLen < 0 {
-					return nil, ErrProtocolFrame
+			if keep {
+				if cap(hdrSlab)-len(hdrSlab) < hdrCount {
+					hdrSlab = make([]Header, 0, max(count, hdrCount))
 				}
-				hkb, ok := rd.take(hkLen)
-				if !ok {
-					return nil, ErrProtocolFrame
-				}
-				hvLen := int(rd.Varint())
-				var hvb []byte
-				if hvLen >= 0 {
-					rawV, ok := rd.take(hvLen)
+				hdrStart := len(hdrSlab)
+				for range hdrCount {
+					hkLen := int(rd.Varint())
+					if hkLen < 0 {
+						return nil, ErrProtocolFrame
+					}
+					hkb, ok := rd.take(hkLen)
 					if !ok {
 						return nil, ErrProtocolFrame
 					}
-					hvb = bytes.Clone(rawV)
+					hvLen := int(rd.Varint())
+					var hvb []byte
+					if hvLen >= 0 {
+						rawV, ok := rd.take(hvLen)
+						if !ok {
+							return nil, ErrProtocolFrame
+						}
+						hvb = rawV[:len(rawV):len(rawV)]
+					}
+					var hKey string
+					if len(hkb) > 0 {
+						hKey = unsafe.String(unsafe.SliceData(hkb), len(hkb))
+					}
+					hdrSlab = append(hdrSlab, Header{Key: hKey, Value: hvb})
 				}
-				hdrs = append(hdrs, Header{Key: string(hkb), Value: hvb})
+				hdrs = hdrSlab[hdrStart:len(hdrSlab):len(hdrSlab)]
+			} else {
+				for range hdrCount {
+					hkLen := int(rd.Varint())
+					if hkLen < 0 {
+						return nil, ErrProtocolFrame
+					}
+					if _, ok := rd.take(hkLen); !ok {
+						return nil, ErrProtocolFrame
+					}
+					hvLen := int(rd.Varint())
+					if hvLen >= 0 {
+						if _, ok := rd.take(hvLen); !ok {
+							return nil, ErrProtocolFrame
+						}
+					}
+				}
 			}
 		}
 		if rd.Err() != nil {
 			return nil, rd.Err()
 		}
-
-		absOffset := baseOffset + offDelta
-		if absOffset < minOffset {
+		if !keep {
 			continue
 		}
-		out = append(out, Record{
+
+		dst = append(dst, Record{
 			Topic:     topic,
 			Partition: partition,
 			Offset:    absOffset,
@@ -323,7 +373,7 @@ func decodeRecordBatchV2(baseOffset int64, frame []byte, topic string, partition
 		})
 	}
 
-	return out, nil
+	return dst, nil
 }
 
 func decodeLegacyMessage(offset int64, magic byte, frame []byte, topic string, partition int32, minOffset int64) (Record, bool, error) {

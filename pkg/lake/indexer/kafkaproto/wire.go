@@ -217,6 +217,7 @@ func (d *WireDecoder) take(n int) ([]byte, bool) {
 	}
 	if n < 0 || d.off+n > len(d.buf) {
 		d.err = ErrProtocolFrame
+		d.off = len(d.buf)
 
 		return nil, false
 	}
@@ -278,6 +279,7 @@ func (d *WireDecoder) String() string {
 	}
 	if ln < 0 {
 		d.err = ErrProtocolFrame
+		d.off = len(d.buf)
 
 		return ""
 	}
@@ -294,6 +296,7 @@ func (d *WireDecoder) NullableString() string {
 	if d.err != nil || ln <= 0 {
 		if ln < -1 {
 			d.err = ErrProtocolFrame
+			d.off = len(d.buf)
 		}
 
 		return ""
@@ -316,6 +319,7 @@ func (d *WireDecoder) Bytes() []byte {
 			return nil
 		}
 		d.err = ErrProtocolFrame
+		d.off = len(d.buf)
 
 		return nil
 	}
@@ -328,16 +332,21 @@ func (d *WireDecoder) Bytes() []byte {
 }
 
 func (d *WireDecoder) Varint() int64 {
-	if d.err != nil {
-		return 0
-	}
-	v, n := binary.Varint(d.buf[d.off:])
-	if n <= 0 {
-		d.err = ErrProtocolFrame
+	var ux uint64
+	for s := uint(0); s < 70 && d.off < len(d.buf); s += 7 {
+		b := d.buf[d.off]
+		d.off++
+		ux |= uint64(b&0x7f) << s
+		if b < 0x80 {
+			if s == 63 && b > 1 {
+				break
+			}
 
-		return 0
+			return int64(ux>>1) ^ -int64(ux&1)
+		}
 	}
-	d.off += n
+	d.err = ErrProtocolFrame
+	d.off = len(d.buf)
 
-	return v
+	return 0
 }

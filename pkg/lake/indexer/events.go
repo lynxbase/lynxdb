@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"path"
 	"strings"
 
 	"github.com/lynxbase/lynxdb/pkg/objstore"
@@ -47,13 +46,8 @@ func DecodeEventPayload(raw []byte, format string) ([]DecodedObjectEvent, error)
 		return nil, fmt.Errorf("%w: empty payload", ErrMalformedEvent)
 	}
 
-	fmtNorm := strings.ToLower(strings.TrimSpace(format))
-	if fmtNorm == "" {
-		fmtNorm = EventFormatAuto
-	}
-
-	switch fmtNorm {
-	case EventFormatAuto:
+	switch format {
+	case "", EventFormatAuto:
 		return decodeAutoPayload(trimmed)
 	case EventFormatAWSEventBridge:
 		return decodeEventBridgePayload(trimmed)
@@ -62,42 +56,91 @@ func DecodeEventPayload(raw []byte, format string) ([]DecodedObjectEvent, error)
 	case EventFormatLynxDBV1:
 		return decodeLynxDBV1Payload(trimmed)
 	default:
-		return nil, fmt.Errorf("%w: unsupported event format %q", ErrMalformedEvent, format)
+		switch strings.ToLower(strings.TrimSpace(format)) {
+		case "", EventFormatAuto:
+			return decodeAutoPayload(trimmed)
+		case EventFormatAWSEventBridge:
+			return decodeEventBridgePayload(trimmed)
+		case EventFormatAWSS3Notification:
+			return decodeS3NotificationPayload(trimmed)
+		case EventFormatLynxDBV1:
+			return decodeLynxDBV1Payload(trimmed)
+		default:
+			return nil, fmt.Errorf("%w: unsupported event format %q", ErrMalformedEvent, format)
+		}
 	}
 }
 
+// autoEventEnvelope unifies lynxdb_v1, AWS EventBridge, AWS S3 Notification,
+// and SNS wrapper fields so format="auto" unmarshals each JSON message in a
+// single pass without allocating intermediate json.RawMessage buffers.
+type autoEventEnvelope struct {
+	// lynxdb_v1
+	Schema    string               `json:"schema"`
+	Event     string               `json:"event"`
+	SourceURI string               `json:"source_uri"`
+	Size      *int64               `json:"size,omitempty"`
+	ETag      string               `json:"etag,omitempty"`
+	Iceberg   *lynxDBV1IcebergMeta `json:"iceberg,omitempty"`
+
+	// S3 Event Notification & SNS wrapper
+	S3TestEvent string                    `json:"Event"`
+	Type        string                    `json:"Type"`
+	Message     string                    `json:"Message"`
+	Records     []awsS3NotificationRecord `json:"Records"`
+
+	// AWS EventBridge
+	Source     string                `json:"source"`
+	DetailType string                `json:"detail-type"`
+	Detail     *awsEventBridgeDetail `json:"detail"`
+}
+
 func decodeAutoPayload(raw []byte) ([]DecodedObjectEvent, error) {
-	var probe struct {
-		Schema     string          `json:"schema"`
-		SourceURI  string          `json:"source_uri"`
-		Records    json.RawMessage `json:"Records"`
-		Event      string          `json:"Event"`
-		Source     string          `json:"source"`
-		DetailType string          `json:"detail-type"`
-		Detail     json.RawMessage `json:"detail"`
-		Type       string          `json:"Type"`
-		Message    string          `json:"Message"`
-	}
-	if err := json.Unmarshal(raw, &probe); err != nil {
+	var env autoEventEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
 		return nil, fmt.Errorf("%w: invalid JSON: %w", ErrMalformedEvent, err)
 	}
 
 	// Unwrap SNS Notification envelope if S3/EventBridge routed via SNS -> SQS.
-	if probe.Type == "Notification" && probe.Message != "" &&
-		probe.Schema == "" && probe.SourceURI == "" && len(probe.Records) == 0 && probe.DetailType == "" {
-		return decodeAutoPayload([]byte(probe.Message))
+	if env.Type == "Notification" && env.Message != "" &&
+		env.Schema == "" && env.SourceURI == "" && len(env.Records) == 0 && env.DetailType == "" {
+		return decodeAutoPayload([]byte(env.Message))
 	}
-	if probe.Type == "SubscriptionConfirmation" || probe.Type == "UnsubscribeConfirmation" {
+	if env.Type == "SubscriptionConfirmation" || env.Type == "UnsubscribeConfirmation" {
 		return []DecodedObjectEvent{{Ignored: true}}, nil
 	}
 
 	switch {
-	case probe.Schema != "" || probe.SourceURI != "":
-		return decodeLynxDBV1Payload(raw)
-	case len(probe.Records) > 0 || probe.Event == "s3:TestEvent":
-		return decodeS3NotificationPayload(raw)
-	case probe.DetailType != "" || probe.Source != "" || len(probe.Detail) > 0:
-		return decodeEventBridgePayload(raw)
+	case env.Schema != "" || env.SourceURI != "":
+		return finishLynxDBV1Envelope(lynxDBV1Envelope{
+			Schema:    env.Schema,
+			Event:     env.Event,
+			SourceURI: env.SourceURI,
+			Size:      env.Size,
+			ETag:      env.ETag,
+			Iceberg:   env.Iceberg,
+		})
+	case len(env.Records) > 0 || env.S3TestEvent == "s3:TestEvent" || env.Event == "s3:TestEvent":
+		evField := env.S3TestEvent
+		if evField == "" {
+			evField = env.Event
+		}
+		return finishS3NotificationEnvelope(awsS3NotificationEnvelope{
+			Event:   evField,
+			Type:    env.Type,
+			Message: env.Message,
+			Records: env.Records,
+		})
+	case env.DetailType != "" || env.Source != "" || env.Detail != nil:
+		var detail awsEventBridgeDetail
+		if env.Detail != nil {
+			detail = *env.Detail
+		}
+		return finishEventBridgeEnvelope(awsEventBridgeEnvelope{
+			Source:     env.Source,
+			DetailType: env.DetailType,
+			Detail:     detail,
+		})
 	default:
 		return nil, fmt.Errorf("%w: unable to auto-detect event envelope", ErrMalformedEvent)
 	}
@@ -124,27 +167,36 @@ func decodeLynxDBV1Payload(raw []byte) ([]DecodedObjectEvent, error) {
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return nil, fmt.Errorf("%w: decode lynxdb_v1 JSON: %w", ErrMalformedEvent, err)
 	}
+
+	return finishLynxDBV1Envelope(env)
+}
+
+func finishLynxDBV1Envelope(env lynxDBV1Envelope) ([]DecodedObjectEvent, error) {
 	if env.Schema != "" && env.Schema != LynxDBEventSchemaV1 {
 		return nil, fmt.Errorf("%w: unsupported lynxdb_v1 schema %q", ErrMalformedEvent, env.Schema)
 	}
 
-	evType := strings.ToLower(strings.TrimSpace(env.Event))
-	switch evType {
+	switch env.Event {
 	case "", "object_created":
 	case "object_removed", "object_deleted":
 		return []DecodedObjectEvent{{Ignored: true}}, nil
 	default:
-		return nil, fmt.Errorf("%w: unknown lynxdb_v1 event %q", ErrMalformedEvent, env.Event)
+		switch strings.ToLower(strings.TrimSpace(env.Event)) {
+		case "", "object_created":
+		case "object_removed", "object_deleted":
+			return []DecodedObjectEvent{{Ignored: true}}, nil
+		default:
+			return nil, fmt.Errorf("%w: unknown lynxdb_v1 event %q", ErrMalformedEvent, env.Event)
+		}
 	}
 
-	canon := CanonicalURI(env.SourceURI)
-	bucket, key, err := parseS3ObjectURI(canon)
+	canonURI, bucket, key, err := parseCanonicalS3ObjectURI(env.SourceURI)
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid source_uri %q: %w", ErrMalformedEvent, env.SourceURI, err)
 	}
 
 	out := DecodedObjectEvent{
-		SourceURI: CanonicalS3URI(bucket, key),
+		SourceURI: canonURI,
 		Bucket:    bucket,
 		Key:       key,
 		ETag:      objstore.NormalizeETag(env.ETag),
@@ -154,18 +206,12 @@ func decodeLynxDBV1Payload(raw []byte) ([]DecodedObjectEvent, error) {
 		out.HasSize = true
 	}
 	if env.Iceberg != nil {
-		var fids map[string]int32
-		if len(env.Iceberg.FieldIDs) > 0 {
-			fids = make(map[string]int32, len(env.Iceberg.FieldIDs))
-			for k, v := range env.Iceberg.FieldIDs {
-				fids[k] = v
-			}
-		}
+		// Transfer ownership of the freshly unmarshaled FieldIDs map directly.
 		out.IcebergMeta = &IcebergFileMeta{
 			SnapshotID:     env.Iceberg.SnapshotID,
 			SequenceNumber: env.Iceberg.SequenceNumber,
 			SchemaID:       env.Iceberg.SchemaID,
-			FieldIDs:       fids,
+			FieldIDs:       env.Iceberg.FieldIDs,
 		}
 	}
 
@@ -194,11 +240,16 @@ func decodeEventBridgePayload(raw []byte) ([]DecodedObjectEvent, error) {
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return nil, fmt.Errorf("%w: decode aws_eventbridge JSON: %w", ErrMalformedEvent, err)
 	}
+
+	return finishEventBridgeEnvelope(env)
+}
+
+func finishEventBridgeEnvelope(env awsEventBridgeEnvelope) ([]DecodedObjectEvent, error) {
 	if env.Source != "aws.s3" {
 		return []DecodedObjectEvent{{Ignored: true}}, nil
 	}
 	dt := strings.TrimSpace(env.DetailType)
-	if !strings.EqualFold(dt, "Object Created") {
+	if dt != "Object Created" && !strings.EqualFold(dt, "Object Created") {
 		return []DecodedObjectEvent{{Ignored: true}}, nil
 	}
 	bucket := strings.TrimSpace(env.Detail.Bucket.Name)
@@ -248,6 +299,11 @@ func decodeS3NotificationPayload(raw []byte) ([]DecodedObjectEvent, error) {
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return nil, fmt.Errorf("%w: decode aws_s3_notification JSON: %w", ErrMalformedEvent, err)
 	}
+
+	return finishS3NotificationEnvelope(env)
+}
+
+func finishS3NotificationEnvelope(env awsS3NotificationEnvelope) ([]DecodedObjectEvent, error) {
 	if env.Type == "Notification" && env.Message != "" && len(env.Records) == 0 {
 		return decodeS3NotificationPayload([]byte(env.Message))
 	}
@@ -259,7 +315,8 @@ func decodeS3NotificationPayload(raw []byte) ([]DecodedObjectEvent, error) {
 	}
 
 	out := make([]DecodedObjectEvent, 0, len(env.Records))
-	for _, rec := range env.Records {
+	for i := range env.Records {
+		rec := &env.Records[i]
 		if rec.EventSource != "" && rec.EventSource != "aws:s3" {
 			out = append(out, DecodedObjectEvent{Ignored: true})
 
@@ -272,9 +329,13 @@ func decodeS3NotificationPayload(raw []byte) ([]DecodedObjectEvent, error) {
 			continue
 		}
 		bucket := strings.TrimSpace(rec.S3.Bucket.Name)
-		unescapedKey, err := url.QueryUnescape(rec.S3.Object.Key)
-		if err != nil {
-			return nil, fmt.Errorf("%w: url decode s3 object key %q: %w", ErrMalformedEvent, rec.S3.Object.Key, err)
+		unescapedKey := rec.S3.Object.Key
+		if strings.IndexByte(unescapedKey, '%') >= 0 || strings.IndexByte(unescapedKey, '+') >= 0 {
+			var err error
+			unescapedKey, err = url.QueryUnescape(unescapedKey)
+			if err != nil {
+				return nil, fmt.Errorf("%w: url decode s3 object key %q: %w", ErrMalformedEvent, rec.S3.Object.Key, err)
+			}
 		}
 		cleanKey := collapseSlashes(strings.TrimPrefix(unescapedKey, "/"))
 		if bucket == "" || cleanKey == "" {
@@ -296,20 +357,59 @@ func decodeS3NotificationPayload(raw []byte) ([]DecodedObjectEvent, error) {
 	return out, nil
 }
 
-func parseS3ObjectURI(raw string) (bucket, key string, err error) {
-	u, err := url.Parse(strings.TrimSpace(raw))
+// parseCanonicalS3ObjectURI parses raw into (canonicalURI, bucket, key) using a
+// zero-allocation fast path when raw is already a canonical "s3://bucket/key" URI.
+func parseCanonicalS3ObjectURI(raw string) (canonURI, bucket, key string, err error) {
+	s := strings.TrimSpace(raw)
+	if len(s) > 5 && strings.EqualFold(s[:5], "s3://") &&
+		strings.IndexByte(s, '?') < 0 && strings.IndexByte(s, '#') < 0 {
+		rest := s[5:]
+		slash := strings.IndexByte(rest, '/')
+		if slash <= 0 {
+			return "", "", "", errors.New("expected s3://<bucket>/<key>")
+		}
+		b := rest[:slash]
+		k := rest[slash+1:]
+		if k == "" || k[len(k)-1] == '/' {
+			return "", "", "", errors.New("object key must not be empty or end with '/'")
+		}
+		if s[:5] == "s3://" && isLowerHostNoPort(b) && k[0] != '/' && !strings.Contains(k, "//") {
+			return s, b, k, nil
+		}
+		cleanB := strings.ToLower(b)
+		cleanK := collapseSlashes(strings.TrimPrefix(k, "/"))
+		if cleanB == "" || cleanK == "" || strings.HasSuffix(cleanK, "/") {
+			return "", "", "", errors.New("object key must not be empty or end with '/'")
+		}
+
+		return "s3://" + cleanB + "/" + cleanK, cleanB, cleanK, nil
+	}
+
+	canon := CanonicalURI(s)
+	u, err := url.Parse(canon)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	if !strings.EqualFold(u.Scheme, "s3") || u.Host == "" {
-		return "", "", errors.New("expected s3://<bucket>/<key>")
+		return "", "", "", errors.New("expected s3://<bucket>/<key>")
 	}
 	cleanKey := collapseSlashes(strings.TrimPrefix(u.Path, "/"))
 	if cleanKey == "" || strings.HasSuffix(cleanKey, "/") {
-		return "", "", errors.New("object key must not be empty or end with '/'")
+		return "", "", "", errors.New("object key must not be empty or end with '/'")
 	}
 
-	return u.Host, cleanKey, nil
+	return CanonicalS3URI(u.Host, cleanKey), u.Host, cleanKey, nil
+}
+
+func isLowerHostNoPort(host string) bool {
+	for i := range len(host) {
+		c := host[i]
+		if (c >= 'A' && c <= 'Z') || c == '@' || c == ' ' || c == '\t' {
+			return false
+		}
+	}
+
+	return true
 }
 
 // FilterEventsToTasks filters decoded object events against targetBucket,
@@ -319,7 +419,8 @@ func FilterEventsToTasks(events []DecodedObjectEvent, targetBucket, targetPrefix
 	wantBucket := strings.TrimSpace(targetBucket)
 	wantPrefix := normalizeKeyPrefix(targetPrefix)
 
-	for _, ev := range events {
+	for i := range events {
+		ev := &events[i]
 		if ev.Ignored {
 			ignored++
 
@@ -345,6 +446,9 @@ func FilterEventsToTasks(events []DecodedObjectEvent, targetBucket, targetPrefix
 
 			continue
 		}
+		if tasks == nil {
+			tasks = make([]Task, 0, len(events)-i)
+		}
 		tasks = append(tasks, Task{
 			SourceURI:   ev.SourceURI,
 			SourceSize:  ev.Size,
@@ -357,10 +461,14 @@ func FilterEventsToTasks(events []DecodedObjectEvent, targetBucket, targetPrefix
 }
 
 func isIndexableParquetPath(key string) bool {
-	base := path.Base(key)
-	if base == "" || base == "." || base == "/" || strings.HasPrefix(base, "_") || strings.HasPrefix(base, ".") {
+	base := key
+	if idx := strings.LastIndexByte(key, '/'); idx >= 0 {
+		base = key[idx+1:]
+	}
+	const ext = ".parquet"
+	if len(base) <= len(ext) || base[0] == '_' || base[0] == '.' {
 		return false
 	}
 
-	return strings.HasSuffix(strings.ToLower(base), ".parquet")
+	return strings.EqualFold(base[len(base)-len(ext):], ext)
 }

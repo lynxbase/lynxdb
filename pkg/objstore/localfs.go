@@ -8,7 +8,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -102,32 +101,45 @@ func (s *LocalFSStore) LocalPath(key string) (string, error) {
 	return full, nil
 }
 
+//go:noinline
+func errInvalidLocalFSKey(msg, raw string) error {
+	return fmt.Errorf("localfs: %s %q", msg, raw)
+}
+
 func (s *LocalFSStore) resolveKey(raw string) (cleanKey, fullPath string, err error) {
-	if raw == "" || strings.IndexByte(raw, 0) >= 0 || strings.IndexByte(raw, '\\') >= 0 {
-		return "", "", fmt.Errorf("localfs: invalid object key %q", raw)
+	if raw == "" {
+		return "", "", errInvalidLocalFSKey("invalid object key", raw)
 	}
-	if strings.HasPrefix(raw, "/") {
-		return "", "", fmt.Errorf("localfs: key %q must not start with '/'", raw)
+	if raw[0] == '/' {
+		return "", "", errInvalidLocalFSKey("key must not start with '/'", raw)
 	}
-	for seg := range strings.SplitSeq(raw, "/") {
+	segStart := 0
+	for i := 0; i <= len(raw); i++ {
+		if i < len(raw) {
+			c := raw[i]
+			if c == 0 || c == '\\' {
+				return "", "", errInvalidLocalFSKey("invalid object key", raw)
+			}
+			if c != '/' {
+				continue
+			}
+		}
+		seg := raw[segStart:i]
 		if seg == "" || seg == "." || seg == ".." {
-			return "", "", fmt.Errorf("localfs: invalid path segment in key %q", raw)
+			return "", "", errInvalidLocalFSKey("invalid path segment in key", raw)
 		}
 		if isInternalLocalFSName(seg) {
-			return "", "", fmt.Errorf("localfs: reserved internal filename in key %q", raw)
+			return "", "", errInvalidLocalFSKey("reserved internal filename in key", raw)
 		}
+		segStart = i + 1
 	}
-	cleanKey = path.Clean(raw)
-	if cleanKey == "." || cleanKey == "/" || strings.HasPrefix(cleanKey, "../") || cleanKey == ".." {
-		return "", "", fmt.Errorf("localfs: invalid cleaned key %q", raw)
-	}
-	fullPath = filepath.Join(s.root, filepath.FromSlash(cleanKey))
-	rel, rerr := filepath.Rel(s.root, fullPath)
-	if rerr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", "", fmt.Errorf("localfs: key %q escapes root directory", raw)
+	// Every segment in raw is non-empty, neither "." nor "..", and free of NUL
+	// and backslashes, so raw is already normalized and strictly within s.root.
+	if filepath.Separator == '/' {
+		return raw, s.root + "/" + raw, nil
 	}
 
-	return cleanKey, fullPath, nil
+	return raw, s.root + string(filepath.Separator) + filepath.FromSlash(raw), nil
 }
 
 func isInternalLocalFSName(base string) bool {
