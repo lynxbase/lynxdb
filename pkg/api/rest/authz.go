@@ -175,6 +175,9 @@ func (s *Server) checkPlanReadAccess(p *auth.Principal, root ir.Node, defaultSou
 	if p == nil || root == nil {
 		return "", true
 	}
+	if p.Allows(auth.ScopeQuery) && p.Allows(auth.ScopeAdmin) && !p.HasReadRestriction() {
+		return "", true
+	}
 	return checkNodeReadAccess(p, root, defaultSource, s.sysManager())
 }
 

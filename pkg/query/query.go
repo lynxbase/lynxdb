@@ -68,9 +68,9 @@ type Compiled struct {
 	Applied []opt.Applied
 	// Explain and ExplainMode carry an explain prefix of the query.
 	Explain         bool
-	ExplainMode     string
 	Dialect         Dialect
 	SystemFlushLogs bool
+	ExplainMode     string
 	// Sources lists the source names the query reads.
 	Sources []string
 }

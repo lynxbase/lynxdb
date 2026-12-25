@@ -859,6 +859,8 @@ type QueryOptions struct {
 	QueryID string
 	// Class separates interactive queries from background jobs in the admission queue.
 	Class QueryClass
+	// NoCache bypasses result reuse for this query execution.
+	NoCache bool
 	// Weight is an optional relative cost hint for AdmissionScheduler (0 defaults to 1).
 	Weight int
 	// EstBytes is an optional planner memory hint for AdmissionScheduler.
@@ -884,8 +886,6 @@ type QueryOptions struct {
 	// callers or configured exceptions), 0 uses the database default and
 	// per-index overrides.
 	MaxTimeRange time.Duration
-	// NoCache bypasses result reuse for this query execution.
-	NoCache bool
 	// IOStats optionally accumulates per-query object-store and tiered-cache
 	// I/O counters (#409). Nil in local-disk mode for zero overhead.
 	IOStats *objstore.IOStats

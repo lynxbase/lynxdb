@@ -27,7 +27,6 @@ import (
 
 // compiledQuery is a query ready to run with the time range of its request.
 type compiledQuery struct {
-	src  string
 	c    *query.Compiled
 	opts database.QueryOptions
 }
@@ -75,30 +74,30 @@ func (s *Server) compileQueryWithOptions(w http.ResponseWriter, r *http.Request,
 			return nil, false
 		}
 	}
-	opts, err := queryTimeRange(req.effectiveFrom(), req.effectiveTo())
-	if err != nil {
+	cq := &compiledQuery{c: c}
+	if err := queryTimeRangeInto(&cq.opts, req.effectiveFrom(), req.effectiveTo()); err != nil {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
 		return nil, false
 	}
 
-	opts.Timeout = time.Duration(req.Timeout)
-	opts.NoCache = req.NoCache
+	cq.opts.Timeout = time.Duration(req.Timeout)
+	cq.opts.NoCache = req.NoCache
 	if req.Wait != nil && *req.Wait <= 0 {
-		opts.Class = database.ClassBackground
+		cq.opts.Class = database.ClassBackground
 	}
 	if DetectResultType(c.Plan) == ResultTypeAggregate {
-		opts.Weight = 2
+		cq.opts.Weight = 2
 	} else {
-		opts.Weight = 1
+		cq.opts.Weight = 1
 	}
 	if principal != nil {
-		opts.Principal = principal
-		opts.KeyID = principal.ID
+		cq.opts.Principal = principal
+		cq.opts.KeyID = principal.ID
 		if principal.HasReadRestriction() {
-			opts.AllowIndex = principal.CanReadIndexFunc()
+			cq.opts.AllowIndex = principal.CanReadIndexFunc()
 		}
 	}
-	return &compiledQuery{src: src, c: c, opts: opts}, true
+	return cq, true
 }
 
 func applyTenantQuota(opts *database.QueryOptions, q auth.TenantQuota) {
@@ -112,13 +111,25 @@ func applyTenantQuota(opts *database.QueryOptions, q auth.TenantQuota) {
 
 // queryTimeRange parses the from and to of a request into query options.
 func queryTimeRange(from, to string) (database.QueryOptions, error) {
+	var opts database.QueryOptions
+	err := queryTimeRangeInto(&opts, from, to)
+	return opts, err
+}
+
+func queryTimeRangeInto(dst *database.QueryOptions, from, to string) error {
 	now := time.Now()
+	dst.Now = now
+	if from == "" && to == "" {
+		return nil
+	}
 	tr, err := timerange.ParseOptionalRange(from, to, now)
 	if err != nil || tr == nil {
-		return database.QueryOptions{Now: now}, err
+		return err
 	}
+	dst.From = tr.Earliest
+	dst.To = tr.Latest
 
-	return database.QueryOptions{From: tr.Earliest, To: tr.Latest, Now: now}, nil
+	return nil
 }
 
 // submit starts a query as a job, holds releaseQuota until completion, records
@@ -133,7 +144,7 @@ func (s *Server) submit(cq *compiledQuery, principal *auth.Principal, releaseQuo
 	if s.beforeSubmit != nil {
 		s.beforeSubmit(cq)
 	}
-	job, err := s.db.Submit(cq.c, cq.src, cq.opts)
+	job, err := s.db.Submit(cq.c, cq.c.Source, cq.opts)
 	if err != nil {
 		if releaseQuota != nil {
 			releaseQuota()
