@@ -336,6 +336,57 @@ func EntriesForRuntime(runtimeCfg *Config, configPath string, cli []CLIOverride)
 	add("system_tables.flush_batch_rows", strconv.Itoa(cfg.SystemTables.FlushBatchRows), strconv.Itoa(dflt.SystemTables.FlushBatchRows), strconv.Itoa(fileCfg.SystemTables.FlushBatchRows), LYNXDB_SYSTEM_TABLES_FLUSH_BATCH_ROWS)
 	add("system_tables.max_buffer_rows", strconv.Itoa(cfg.SystemTables.MaxBufferRows), strconv.Itoa(dflt.SystemTables.MaxBufferRows), strconv.Itoa(fileCfg.SystemTables.MaxBufferRows), LYNXDB_SYSTEM_TABLES_MAX_BUFFER_ROWS)
 
+	// Lake.
+	add("lake.max_total_memory", cfg.Lake.MaxTotalMemory.String(), dflt.Lake.MaxTotalMemory.String(), fileCfg.Lake.MaxTotalMemory.String(), LYNXDB_LAKE_MAX_TOTAL_MEMORY)
+	add("lake.shutdown_timeout", cfg.Lake.ShutdownTimeout.String(), dflt.Lake.ShutdownTimeout.String(), fileCfg.Lake.ShutdownTimeout.String(), LYNXDB_LAKE_SHUTDOWN_TIMEOUT)
+	add("lake.indexers", formatLakeIndexersSummary(cfg.Lake.Indexers), formatLakeIndexersSummary(dflt.Lake.Indexers), formatLakeIndexersSummary(fileCfg.Lake.Indexers), "")
+
+	if len(cfg.Lake.Credentials) > 0 {
+		names := make([]string, 0, len(cfg.Lake.Credentials))
+		for name := range cfg.Lake.Credentials {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		src := "flag"
+		if hasFile || configPath != "" {
+			src = "config file"
+		}
+		for _, name := range names {
+			cred := cfg.Lake.Credentials[name]
+			prefix := "lake.credentials." + name + "."
+			if cred.Region != "" {
+				entries = append(entries, Entry{Key: prefix + "region", Value: cred.Region, Source: src, Changed: true, Description: "Lake credential profile AWS region"})
+			}
+			if cred.AccessKeyID != "" {
+				entries = append(entries, Entry{Key: prefix + "access_key_id", Value: cred.AccessKeyID, Source: src, Changed: true, Description: "Lake credential profile AWS access key ID"})
+			}
+			if cred.SecretAccessKey != "" {
+				entries = append(entries, Entry{Key: prefix + "secret_access_key", Value: RedactedSecret, Source: src, Changed: true, Secret: true, Description: "Lake credential profile AWS secret access key (redacted)"})
+			}
+			if cred.SessionToken != "" {
+				entries = append(entries, Entry{Key: prefix + "session_token", Value: RedactedSecret, Source: src, Changed: true, Secret: true, Description: "Lake credential profile AWS session token (redacted)"})
+			}
+			if cred.SASLMechanism != "" {
+				entries = append(entries, Entry{Key: prefix + "sasl_mechanism", Value: cred.SASLMechanism, Source: src, Changed: true, Description: "Lake credential profile Kafka SASL mechanism"})
+			}
+			if cred.SASLUsername != "" {
+				entries = append(entries, Entry{Key: prefix + "sasl_username", Value: cred.SASLUsername, Source: src, Changed: true, Description: "Lake credential profile Kafka SASL username"})
+			}
+			if cred.SASLPassword != "" {
+				entries = append(entries, Entry{Key: prefix + "sasl_password", Value: RedactedSecret, Source: src, Changed: true, Secret: true, Description: "Lake credential profile Kafka SASL password (redacted)"})
+			}
+			if cred.TLSEnabled {
+				entries = append(entries, Entry{Key: prefix + "tls_enabled", Value: "true", Source: src, Changed: true, Description: "Lake credential profile TLS enabled"})
+			}
+			if cred.TLSCAFile != "" {
+				entries = append(entries, Entry{Key: prefix + "tls_ca_file", Value: cred.TLSCAFile, Source: src, Changed: true, Description: "Lake credential profile TLS CA certificate file"})
+			}
+			if cred.TLSKeyPEM != "" {
+				entries = append(entries, Entry{Key: prefix + "tls_key_pem", Value: RedactedSecret, Source: src, Changed: true, Secret: true, Description: "Lake credential profile inline TLS private key (redacted)"})
+			}
+		}
+	}
+
 	if len(cfg.SystemTables.Tables) > 0 {
 		names := make([]string, 0, len(cfg.SystemTables.Tables))
 		for name := range cfg.SystemTables.Tables {
@@ -386,7 +437,8 @@ func IsSecretSettingKey(key string) bool {
 	for _, seg := range strings.Split(lower, ".") {
 		if seg == "secret" || seg == "password" || seg == "token" ||
 			strings.HasPrefix(seg, "secret_") || strings.HasSuffix(seg, "_secret") ||
-			strings.HasSuffix(seg, "_password") || strings.HasSuffix(seg, "_token") {
+			strings.HasSuffix(seg, "_password") || strings.HasSuffix(seg, "_token") ||
+			seg == "tls_key_pem" || strings.HasSuffix(seg, "_key_pem") {
 			return true
 		}
 	}
@@ -479,6 +531,18 @@ func formatOTLPRoutingRules(rules []otlpcommon.RoutingRule) string {
 		}
 	}
 	return strings.Join(parts, ",")
+}
+
+func formatLakeIndexersSummary(indexers []LakeIndexerConfig) string {
+	if len(indexers) == 0 {
+		return ""
+	}
+	names := make([]string, len(indexers))
+	for i := range indexers {
+		names[i] = indexers[i].Name
+	}
+
+	return strings.Join(names, ",")
 }
 
 func redactSecret(s string) string {

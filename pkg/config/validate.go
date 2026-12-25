@@ -81,6 +81,9 @@ func (c *Config) Validate() error {
 	if err := c.SystemTables.validate(); err != nil {
 		return err
 	}
+	if err := c.Lake.validate(c.DataDir); err != nil {
+		return err
+	}
 
 	return c.TLS.validate()
 }

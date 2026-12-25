@@ -54,6 +54,16 @@ func TestIndexLakeCLI_FlagValidationAndExitCodes(t *testing.T) {
 			args:     []string{"index-lake", "s3://src/pfx/", "--index-prefix", "s3://idx/pfx/", "--vblock-rows", "100"},
 			wantCode: exitUsage,
 		},
+		{
+			name:     "mutually exclusive index-prefix and index-dir",
+			args:     []string{"index-lake", "s3://src/pfx/", "--index-prefix", "s3://idx/pfx/", "--index-dir", "/tmp/idx"},
+			wantCode: exitUsage,
+		},
+		{
+			name:     "file uri rejected in index-dir",
+			args:     []string{"index-lake", "s3://src/pfx/", "--index-dir", "file:///tmp/idx"},
+			wantCode: exitUsage,
+		},
 	}
 
 	for _, tt := range tests {

@@ -39,6 +39,7 @@ type lakeQueryOptions struct {
 
 	lakeURI        string
 	indexPrefix    string
+	indexDir       string
 	snapshotID     int64
 	noSidecar      bool
 	workers        int
@@ -55,6 +56,7 @@ type lakeQueryOptions struct {
 func registerLakeQueryFlags(f *pflag.FlagSet, opts *lakeQueryOptions) {
 	f.StringVar(&opts.lakeURI, "lake", "", "Query an external S3 Parquet prefix or Apache Iceberg table URI directly")
 	f.StringVar(&opts.indexPrefix, "index-prefix", "", "Shadow S3 prefix containing .lxidx sidecars and manifest for --lake")
+	f.StringVar(&opts.indexDir, "index-dir", "", "Local directory containing .lxidx sidecars and manifest for --lake")
 	f.Int64Var(&opts.snapshotID, "lake-snapshot", 0, "Apache Iceberg snapshot ID to query (0 selects current snapshot)")
 	f.BoolVar(&opts.noSidecar, "no-sidecar", false, "Disable .lxidx sidecars and scan raw Parquet via Tier 2 (for A/B comparison)")
 	f.IntVar(&opts.workers, "workers", 0, "Maximum concurrent lake query workers (0 defaults to GOMAXPROCS)")
@@ -79,7 +81,15 @@ func validateLakeQueryOptions(opts lakeQueryOptions) (srcBucket, idxBucket, idxP
 	if opts.workers < 0 {
 		return "", "", "", usageError(fmt.Sprintf("--workers must be non-negative (got %d)", opts.workers))
 	}
-	if strings.TrimSpace(opts.indexPrefix) != "" {
+	hasPrefix := strings.TrimSpace(opts.indexPrefix) != ""
+	hasDir := strings.TrimSpace(opts.indexDir) != ""
+	if hasPrefix && hasDir {
+		return "", "", "", usageError("--index-prefix and --index-dir are mutually exclusive")
+	}
+	if hasDir && strings.HasPrefix(strings.ToLower(strings.TrimSpace(opts.indexDir)), "file://") {
+		return "", "", "", usageError("--index-dir must be a filesystem path, not a file:// URI")
+	}
+	if hasPrefix {
 		idxBucket, idxPrefix, err = indexer.ParseS3Prefix(opts.indexPrefix)
 		if err != nil {
 			return "", "", "", usageError(fmt.Sprintf("invalid --index-prefix: %v", err))
@@ -115,7 +125,21 @@ func runQueryLake(ctx context.Context, opts lakeQueryOptions) error {
 
 	var idxStore objstore.Store
 	var reg indexer.SidecarRegistry
-	if idxBucket != "" && !opts.noSidecar {
+	if strings.TrimSpace(opts.indexDir) != "" && !opts.noSidecar {
+		lfs, err := objstore.NewLocalFSStore(opts.indexDir)
+		if err != nil {
+			return fmt.Errorf("init local lake index store: %w", err)
+		}
+		defer func() { _ = lfs.Close() }()
+		idxStore = lfs
+
+		reg, err = indexer.NewShadowPrefixRegistry(indexer.ShadowRegistryOptions{
+			Store: lfs,
+		})
+		if err != nil {
+			return fmt.Errorf("init local sidecar registry: %w", err)
+		}
+	} else if idxBucket != "" && !opts.noSidecar {
 		idxEndpoint := opts.indexEndpoint
 		if idxEndpoint == "" {
 			idxEndpoint = opts.endpoint

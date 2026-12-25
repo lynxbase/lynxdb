@@ -434,6 +434,12 @@ const (
 	// LYNXDB_SYSTEM_TABLES_MAX_BUFFER_ROWS is the bounded non-blocking in-memory buffer capacity per persisted system log table.
 	// YAML key: system_tables.max_buffer_rows. Default: 65536.
 	LYNXDB_SYSTEM_TABLES_MAX_BUFFER_ROWS = "LYNXDB_SYSTEM_TABLES_MAX_BUFFER_ROWS"
+	// LYNXDB_LAKE_MAX_TOTAL_MEMORY caps aggregate memory across all Lake Indexer workers (0 = bounded by per-indexer max_memory).
+	// YAML key: lake.max_total_memory. Default: 0.
+	LYNXDB_LAKE_MAX_TOTAL_MEMORY = "LYNXDB_LAKE_MAX_TOTAL_MEMORY"
+	// LYNXDB_LAKE_SHUTDOWN_TIMEOUT sets the graceful drain and manifest flush timeout for Lake Indexer workers on shutdown.
+	// YAML key: lake.shutdown_timeout. Default: 30s.
+	LYNXDB_LAKE_SHUTDOWN_TIMEOUT = "LYNXDB_LAKE_SHUTDOWN_TIMEOUT"
 	// LYNXDB_TLS_CERT_FILE is the path to PEM certificate file.
 	// YAML key: tls.cert_file. Default: "".
 	LYNXDB_TLS_CERT_FILE = "LYNXDB_TLS_CERT_FILE"

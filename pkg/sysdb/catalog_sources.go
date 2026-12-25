@@ -9,6 +9,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/config"
+	"github.com/lynxbase/lynxdb/pkg/lake/indexer"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/objstore/cache"
 )
@@ -123,6 +124,7 @@ type DataSources struct {
 	settingsFn     func() []config.Entry
 	extraProcesses func() []ProcessInfo
 	extraMetrics   func() []MetricSample
+	lakeIndexersFn func() []indexer.WorkerSnapshot
 }
 
 // ServerHooks attaches HTTP/server-level runtime providers (resolved config
@@ -132,6 +134,7 @@ type ServerHooks struct {
 	Settings       func() []config.Entry
 	ExtraProcesses func() []ProcessInfo
 	ExtraMetrics   func() []MetricSample
+	LakeIndexers   func() []indexer.WorkerSnapshot
 }
 
 // AttachServerHooks installs server-level introspection callbacks thread-safely.
@@ -149,7 +152,24 @@ func (d *DataSources) AttachServerHooks(h ServerHooks) {
 	if h.ExtraMetrics != nil {
 		d.extraMetrics = h.ExtraMetrics
 	}
+	if h.LakeIndexers != nil {
+		d.lakeIndexersFn = h.LakeIndexers
+	}
 	d.hooksMu.Unlock()
+}
+
+func (d *DataSources) lakeIndexers() []indexer.WorkerSnapshot {
+	if d == nil {
+		return nil
+	}
+	d.hooksMu.RLock()
+	fn := d.lakeIndexersFn
+	d.hooksMu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+
+	return nil
 }
 
 func (d *DataSources) resolvedSettings() []config.Entry {

@@ -53,6 +53,7 @@ func LoadWithOverrides(configPath string) (*Config, string, []Override, []string
 			if err := yaml.Unmarshal(data, cfg); err != nil {
 				return nil, path, nil, nil, fmt.Errorf("parse config %s: %w", path, err)
 			}
+			cfg.Lake.ExpandEnvInPlace(os.Getenv)
 			warnings = detectUnknownKeys(data, path)
 		}
 	}
@@ -1505,6 +1506,30 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return strconv.Itoa(c.SystemTables.MaxBufferRows) }},
+
+	// Lake
+	{LYNXDB_LAKE_MAX_TOTAL_MEMORY, "lake.max_total_memory",
+		func(c *Config, v string) error {
+			b, err := ParseByteSize(v)
+			if err != nil {
+				return err
+			}
+			c.Lake.MaxTotalMemory = b
+
+			return nil
+		},
+		func(c *Config) string { return c.Lake.MaxTotalMemory.String() }},
+	{LYNXDB_LAKE_SHUTDOWN_TIMEOUT, "lake.shutdown_timeout",
+		func(c *Config, v string) error {
+			d, err := ParseDuration(v)
+			if err != nil {
+				return err
+			}
+			c.Lake.ShutdownTimeout = d
+
+			return nil
+		},
+		func(c *Config) string { return c.Lake.ShutdownTimeout.String() }},
 }
 
 func applyEnvOverrides(cfg *Config) ([]Override, []string) {

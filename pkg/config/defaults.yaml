@@ -191,6 +191,12 @@
 #   max_buffer_rows: 65536           # Bounded non-blocking in-memory buffer capacity per log table
 #   # Per-table overrides under tables.<name> (query_log, part_log, ingest_log, metric_log, error_log)
 
+# Lake Indexer workers and named credential profiles.
+# lake:
+#   max_total_memory: 0              # Aggregate memory ceiling across all lake indexers (0 = bounded by per-indexer max_memory)
+#   shutdown_timeout: 30s            # Max drain and manifest flush wait on server shutdown
+#   # Named credential profiles under credentials.<name> and workers under indexers: []
+
 # Connection profiles for multi-server setups.
 # profiles:
 #   staging:

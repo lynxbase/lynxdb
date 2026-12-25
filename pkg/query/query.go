@@ -70,6 +70,7 @@ type Compiled struct {
 	Explain         bool
 	Dialect         Dialect
 	SystemFlushLogs bool
+	LakeIndexerOp   *sql.LakeIndexerOp
 	ExplainMode     string
 	// Sources lists the source names the query reads.
 	Sources []string
@@ -105,7 +106,9 @@ func CompileWith(src string, opts Options) (*Compiled, error) {
 		}
 		c.Applied = c.Applied[:len(c.Applied):len(c.Applied)]
 		c.Sources = c.Sources[:len(c.Sources):len(c.Sources)]
-		plans.put(key, c)
+		if c.LakeIndexerOp == nil {
+			plans.put(key, c)
+		}
 	}
 	return c.copy(), nil
 }
@@ -115,6 +118,9 @@ func (c *Compiled) copy() *Compiled {
 	cp := *c
 	logical, plan := *c.Logical, *c.Plan
 	cp.Logical, cp.Plan = &logical, &plan
+	if c.LakeIndexerOp != nil {
+		cp.LakeIndexerOp = c.LakeIndexerOp.Clone()
+	}
 	return &cp
 }
 
@@ -128,6 +134,7 @@ func compile(src string, opts Options) (*Compiled, error) {
 		explain         bool
 		explainMode     string
 		systemFlushLogs bool
+		lakeIndexerOp   *sql.LakeIndexerOp
 		sources         []string
 	)
 	if resolvedDialect == DialectSQL {
@@ -136,7 +143,7 @@ func compile(src string, opts Options) (*Compiled, error) {
 			return nil, err
 		}
 		logical = res.Plan
-		explain, explainMode, systemFlushLogs, sources = res.Explain, res.ExplainMode, res.SystemFlushLogs, res.Sources
+		explain, explainMode, systemFlushLogs, lakeIndexerOp, sources = res.Explain, res.ExplainMode, res.SystemFlushLogs, res.LakeIndexerOp, res.Sources
 	} else {
 		res, err := ppl.CompileWith(src, parser.Options{DefaultSource: opts.DefaultSource})
 		if err != nil {
@@ -153,29 +160,18 @@ func compile(src string, opts Options) (*Compiled, error) {
 	}
 	return &Compiled{Source: src, Logical: logical, Plan: plan, Applied: applied,
 		Explain: explain, ExplainMode: explainMode, Dialect: resolvedDialect,
-		SystemFlushLogs: systemFlushLogs, Sources: sources}, nil
+		SystemFlushLogs: systemFlushLogs, LakeIndexerOp: lakeIndexerOp, Sources: sources}, nil
 }
 
 // detectDialect inspects leading keywords after skipping whitespace and SQL
-// comments. It recognizes SELECT, WITH, EXPLAIN SELECT, EXPLAIN WITH,
-// DESCRIBE, and SHOW TABLES as SQL and defaults to DialectPPL otherwise.
+// comments. It recognizes SELECT, WITH, EXPLAIN, DESCRIBE, SHOW, SYSTEM, and
+// Lake Indexer DDL commands as SQL and defaults to DialectPPL otherwise.
 func detectDialect(src string) Dialect {
 	kw, rest := nextWord(src)
-	switch {
-	case strings.EqualFold(kw, "SELECT"), strings.EqualFold(kw, "WITH"),
-		strings.EqualFold(kw, "DESCRIBE"), strings.EqualFold(kw, "DESC"):
+	if isSQLStatementLead(kw, rest) {
 		return DialectSQL
-	case strings.EqualFold(kw, "SYSTEM"):
-		next, _ := nextWord(rest)
-		if strings.EqualFold(next, "FLUSH") {
-			return DialectSQL
-		}
-	case strings.EqualFold(kw, "SHOW"):
-		next, _ := nextWord(rest)
-		if strings.EqualFold(next, "TABLES") {
-			return DialectSQL
-		}
-	case strings.EqualFold(kw, "EXPLAIN"):
+	}
+	if strings.EqualFold(kw, "EXPLAIN") {
 		cur := skipWSAndComments(rest)
 		if strings.HasPrefix(cur, "(") {
 			if closeIdx := strings.IndexByte(cur, ')'); closeIdx >= 0 {
@@ -196,17 +192,46 @@ func detectDialect(src string) Dialect {
 			}
 		}
 		next, afterNext := nextWord(cur)
-		if strings.EqualFold(next, "SELECT") || strings.EqualFold(next, "WITH") || strings.EqualFold(next, "DESCRIBE") {
+		if isSQLStatementLead(next, afterNext) {
 			return DialectSQL
-		}
-		if strings.EqualFold(next, "SHOW") {
-			w2, _ := nextWord(afterNext)
-			if strings.EqualFold(w2, "TABLES") {
-				return DialectSQL
-			}
 		}
 	}
 	return DialectPPL
+}
+
+func isSQLStatementLead(kw, rest string) bool {
+	switch {
+	case strings.EqualFold(kw, "SELECT"), strings.EqualFold(kw, "WITH"),
+		strings.EqualFold(kw, "DESCRIBE"), strings.EqualFold(kw, "DESC"):
+		return true
+	case strings.EqualFold(kw, "SYSTEM"):
+		next, _ := nextWord(rest)
+		return strings.EqualFold(next, "FLUSH") ||
+			strings.EqualFold(next, "PAUSE") ||
+			strings.EqualFold(next, "RESUME") ||
+			strings.EqualFold(next, "BACKFILL")
+	case strings.EqualFold(kw, "SHOW"):
+		next, _ := nextWord(rest)
+		return strings.EqualFold(next, "TABLES") ||
+			strings.EqualFold(next, "LAKE") ||
+			strings.EqualFold(next, "CREATE")
+	case strings.EqualFold(kw, "CREATE"):
+		next, after := nextWord(rest)
+		if strings.EqualFold(next, "LAKE") {
+			return true
+		}
+		if strings.EqualFold(next, "OR") {
+			rep, afterRep := nextWord(after)
+			if strings.EqualFold(rep, "REPLACE") {
+				lakeWord, _ := nextWord(afterRep)
+				return strings.EqualFold(lakeWord, "LAKE")
+			}
+		}
+	case strings.EqualFold(kw, "ALTER"), strings.EqualFold(kw, "DROP"):
+		next, _ := nextWord(rest)
+		return strings.EqualFold(next, "LAKE")
+	}
+	return false
 }
 
 func skipWSAndComments(s string) string {

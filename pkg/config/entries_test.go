@@ -226,7 +226,7 @@ func TestEntriesContainsAllFields(t *testing.T) {
 	// except map-type keys (profiles, system_tables.tables) which have dynamic children.
 	for _, key := range KnownKeyNames() {
 		// Skip map-typed sections — they are dynamic, not enumerated when empty.
-		if key == "profiles" || key == "system_tables.tables" {
+		if key == "profiles" || key == "system_tables.tables" || key == "lake.credentials" {
 			continue
 		}
 		if !entryKeys[key] {

@@ -157,6 +157,9 @@ func (e *serverQueryExecutor) Compile(sess *transport.Session, req transport.Que
 	if c.SystemFlushLogs && e.s.authEnabled() && (principal == nil || !principal.Allows(auth.ScopeAdmin)) {
 		return nil, database.QueryOptions{}, fmt.Errorf("%w: SYSTEM FLUSH LOGS requires scope: %s", transport.ErrForbidden, auth.ScopeAdmin)
 	}
+	if c.LakeIndexerOp != nil && c.LakeIndexerOp.IsMutation() && e.s.authEnabled() && (principal == nil || !principal.Allows(auth.ScopeAdmin)) {
+		return nil, database.QueryOptions{}, fmt.Errorf("%w: lake indexer mutations require scope: %s", transport.ErrForbidden, auth.ScopeAdmin)
+	}
 	if principal != nil {
 		if denied, ok := e.s.checkPlanReadAccess(principal, c.Logical.Root, database.DefaultSource); !ok {
 			return nil, database.QueryOptions{}, fmt.Errorf("%w: this key may not read the index %s", transport.ErrForbidden, denied)

@@ -344,6 +344,7 @@ func runServer(app *App, cmd *cobra.Command, args []string) error {
 		HTTP:            cfg.HTTP,
 		Syslog:          cfg.Syslog,
 		SystemTables:    cfg.SystemTables,
+		Lake:            cfg.Lake,
 	}, restOpts...)
 	if err != nil {
 		return fmt.Errorf("server init: %w", err)

@@ -30,6 +30,21 @@ func TestQueryLakeCLI_FlagValidation(t *testing.T) {
 			wantCode: exitUsage,
 		},
 		{
+			name:     "index-dir without lake",
+			args:     []string{"query", "--index-dir", "/tmp/idx", "stats count()"},
+			wantCode: exitUsage,
+		},
+		{
+			name:     "index-prefix and index-dir conflict",
+			args:     []string{"query", "--lake", "s3://b/p/", "--index-prefix", "s3://idx/p/", "--index-dir", "/tmp/idx", "stats count()"},
+			wantCode: exitUsage,
+		},
+		{
+			name:     "file uri rejected in query index-dir",
+			args:     []string{"query", "--lake", "s3://b/p/", "--index-dir", "file:///tmp/idx", "stats count()"},
+			wantCode: exitUsage,
+		},
+		{
 			name:     "lake-snapshot without lake",
 			args:     []string{"query", "--lake-snapshot", "42", "stats count()"},
 			wantCode: exitUsage,

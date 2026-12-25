@@ -82,6 +82,9 @@ func (p Policy) CompileWith(src string, opts Options) (*Compiled, error) {
 	if err != nil || !p.Active() {
 		return c, err
 	}
+	if c.LakeIndexerOp != nil && c.LakeIndexerOp.IsMutation() {
+		return nil, fmt.Errorf("lake indexer DDL and lifecycle commands cannot run under a restricted query policy")
+	}
 	c.PolicyID = p.id
 	c.Logical.Root = p.restrict(c.Logical.Root)
 	if err := ir.Validate(c.Logical); err != nil {

@@ -194,7 +194,7 @@ func BuildSidecar(
 	// Resolve source size/ETag only if absent from Task (0 HEADs in normal flow).
 	sourceSize := task.SourceSize
 	sourceETag := objstore.NormalizeETag(task.SourceETag)
-	if sourceSize <= 0 {
+	if sourceSize <= 0 || sourceETag == "" {
 		var meta objstore.ObjectMeta
 		if err := retry(ctx, func() error {
 			var herr error
@@ -204,7 +204,9 @@ func BuildSidecar(
 		}); err != nil {
 			return BuildResult{}, fmt.Errorf("head source %s: %w", canonicalURI, err)
 		}
-		sourceSize = meta.Size
+		if sourceSize <= 0 {
+			sourceSize = meta.Size
+		}
 		if sourceETag == "" {
 			sourceETag = objstore.NormalizeETag(meta.ETag)
 		}

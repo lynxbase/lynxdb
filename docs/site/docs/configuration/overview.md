@@ -62,6 +62,7 @@ Warning: unknown config key "storage.partiton" in /etc/lynxdb/config.yaml
 | `ingest` | `max_body_size`, `max_batch_size`, `max_line_bytes`, `mode`, `es_compat.*`, `otlp.*`, `splunk_hec.*`, `limits.*` | [Ingest Settings](./ingest.md) |
 | `http` | `idle_timeout`, `shutdown_timeout`, `read_header_timeout`, `rate_limit` | [Server Settings](./server.md#http) |
 | `syslog` | listeners, parser, framing, routing, limits | [Syslog Receiver](./syslog.md) |
+| `lake` | `max_total_memory`, `shutdown_timeout`, `credentials.*`, `indexers[]` | [Lake Indexer Settings](./lake.md) |
 | `tls`, `auth` | `tls.enabled`, `tls.cert_file`, `tls.key_file`, `auth.enabled` | [Server Settings](./server.md#tls) |
 | `profiles` | connection profiles for the CLI | [Connection Profiles](#connection-profiles) |
 
@@ -132,6 +133,7 @@ Applied on reload:
 - `ingest.es_compat.enabled`
 - `ingest.splunk_hec.enabled`
 - `http.shutdown_timeout`
+- `lake.max_total_memory`, `lake.shutdown_timeout`
 - `syslog.index`, `syslog.sourcetype`, `syslog.default_timezone`, `syslog.default_hostname`, `syslog.batch_size`, `syslog.batch_timeout`
 
 Every other setting needs a restart, including `listen`, `data_dir`, `retention`, `storage.*`, `query.max_concurrent`, `query.job_ttl`, `tls.*`, `auth.*`, `http.idle_timeout`, `http.read_header_timeout`, `http.rate_limit`, `ingest.mode`, `ingest.max_body_size`, `ingest.limits.*`, `ingest.es_compat.advertised_version`, `ingest.es_compat.cluster_name`, `ingest.otlp.*`, and the syslog listeners, parser and connection limits.

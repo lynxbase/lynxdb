@@ -26,6 +26,7 @@ type Result struct {
 	Explain         bool
 	ExplainMode     string
 	SystemFlushLogs bool
+	LakeIndexerOp   *LakeIndexerOp
 	// Sources lists the source names the query reads, in first-use order.
 	Sources []string
 }
@@ -96,6 +97,18 @@ func CompileStatement(stmt ast.Statement, opts Options) (*Result, error) {
 			},
 			SystemFlushLogs: true,
 		}, nil
+	case *ast.ShowLakeIndexersStmt:
+		return compileShowLakeIndexers(s)
+	case *ast.ShowCreateLakeIndexerStmt:
+		return compileShowCreateLakeIndexer(s)
+	case *ast.CreateLakeIndexerStmt:
+		return compileCreateLakeIndexer(s)
+	case *ast.AlterLakeIndexerStmt:
+		return compileAlterLakeIndexer(s)
+	case *ast.DropLakeIndexerStmt:
+		return compileDropLakeIndexer(s)
+	case *ast.SystemLakeIndexerStmt:
+		return compileSystemLakeIndexer(s)
 	case *ast.ShowTablesStmt:
 		return nil, unsupportedFeature(s, "SHOW TABLES is not supported in query IR")
 	default:
