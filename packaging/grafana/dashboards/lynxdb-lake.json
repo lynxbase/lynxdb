@@ -81,7 +81,7 @@
       "options": {
         "colorMode": "value",
         "graphMode": "none",
-        "justifyMode": "auto",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -113,7 +113,7 @@
       "type": "stat",
       "id": 2,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 4,
         "x": 0,
         "y": 1
@@ -152,7 +152,7 @@
       "options": {
         "colorMode": "background",
         "graphMode": "none",
-        "justifyMode": "auto",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -184,7 +184,7 @@
       "type": "stat",
       "id": 3,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 4,
         "x": 4,
         "y": 1
@@ -218,8 +218,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -247,11 +247,11 @@
           "refId": "A"
         }
       ],
-      "title": "In-Flight Parquet Tasks",
+      "title": "In-Flight Tasks",
       "type": "stat",
       "id": 4,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 4,
         "x": 8,
         "y": 1
@@ -293,8 +293,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -322,11 +322,11 @@
           "refId": "A"
         }
       ],
-      "title": "Total Queue / Partition Lag",
+      "title": "Queue Lag",
       "type": "stat",
       "id": 5,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 4,
         "x": 12,
         "y": 1
@@ -360,8 +360,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -393,7 +393,7 @@
       "type": "stat",
       "id": 6,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 4,
         "x": 16,
         "y": 1
@@ -436,8 +436,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -465,11 +465,11 @@
           "refId": "A"
         }
       ],
-      "title": "Sidecar Size Overhead",
+      "title": "Sidecar Overhead",
       "type": "stat",
       "id": 7,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 4,
         "x": 20,
         "y": 1
@@ -481,7 +481,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 5
+        "y": 4
       },
       "id": 8,
       "panels": [],
@@ -522,7 +522,7 @@
       "options": {
         "displayMode": "gradient",
         "maxVizHeight": 300,
-        "minVizHeight": 16,
+        "minVizHeight": 14,
         "minVizWidth": 8,
         "namePlacement": "auto",
         "orientation": "horizontal",
@@ -551,14 +551,14 @@
           "refId": "A"
         }
       ],
-      "title": "Worker Lifecycle State (1 = Active State)",
+      "title": "Worker Lifecycle State (1 = Active)",
       "type": "bargauge",
       "id": 9,
       "gridPos": {
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 6
+        "y": 5
       }
     },
     {
@@ -623,7 +623,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -656,7 +655,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 6
+        "y": 5
       }
     },
     {
@@ -721,7 +720,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -754,7 +752,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 6
+        "y": 5
       }
     },
     {
@@ -763,7 +761,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 14
+        "y": 13
       },
       "id": 12,
       "panels": [],
@@ -832,7 +830,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -889,7 +886,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 15
+        "y": 14
       }
     },
     {
@@ -954,7 +951,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -986,20 +982,20 @@
           },
           "editorMode": "code",
           "expr": "sum(rate(lynxdb_lake_index_sidecar_bytes_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "Sidecar Output B/s",
+          "legendFormat": "Sidecar B/s",
           "range": true,
           "instant": false,
           "refId": "B"
         }
       ],
-      "title": "Lake Indexing Bandwidth (Source Parquet vs Sidecar Bytes/s)",
+      "title": "Lake Indexing Bandwidth (Source vs Sidecar)",
       "type": "timeseries",
       "id": 14,
       "gridPos": {
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 15
+        "y": 14
       }
     },
     {
@@ -1007,7 +1003,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Latency of CURRENT CAS manifest compactions and latest published epoch per worker.",
+      "description": "Latency of CURRENT CAS manifest compactions and active in-flight tasks per worker.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1064,7 +1060,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1102,14 +1097,14 @@
           "refId": "B"
         }
       ],
-      "title": "LXSM Manifest Flush Latency & Epoch Progression",
+      "title": "LXSM Manifest Flush Latency & In-Flight",
       "type": "timeseries",
       "id": 15,
       "gridPos": {
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 15
+        "y": 14
       }
     },
     {
@@ -1118,7 +1113,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 23
+        "y": 22
       },
       "id": 16,
       "panels": [],
@@ -1130,7 +1125,7 @@
         "type": "yesoreyeram-infinity-datasource",
         "uid": "${sql_datasource}"
       },
-      "description": "Live configuration, state, lag, manifest epoch, and cumulative file counters from system.lake_indexers on the selected node.",
+      "description": "Live configuration, state, lag, manifest epoch, and cumulative file counters from system.lake_indexers on the selected SQL node.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1141,7 +1136,7 @@
             "cellOptions": {
               "type": "auto"
             },
-            "filterable": true,
+            "filterable": false,
             "inspect": true
           },
           "mappings": [],
@@ -1187,20 +1182,104 @@
             "method": "POST",
             "body_type": "raw",
             "body_content_type": "text/plain",
-            "data": "SELECT name, origin, enabled, state, queue_type, source_bucket, source_prefix,\n                   sidecar_store_type, ack_mode, workers, in_flight, total_lag,\n                   manifest_epoch, files_indexed, files_skipped_existing, files_failed, files_dlq\n            FROM system.lake_indexers\n            ORDER BY name"
+            "data": "SELECT name, origin, enabled, state, queue_type, source_bucket,\n                   sidecar_store_type, ack_mode, workers, in_flight, total_lag,\n                   manifest_epoch, files_indexed, files_failed, files_dlq\n            FROM system.lake_indexers\n            ORDER BY name"
           },
-          "columns": [],
+          "columns": [
+            {
+              "selector": "name",
+              "text": "Indexer",
+              "type": "string"
+            },
+            {
+              "selector": "state",
+              "text": "State",
+              "type": "string"
+            },
+            {
+              "selector": "queue_type",
+              "text": "Queue",
+              "type": "string"
+            },
+            {
+              "selector": "source_bucket",
+              "text": "Source",
+              "type": "string"
+            },
+            {
+              "selector": "sidecar_store_type",
+              "text": "Sidecar",
+              "type": "string"
+            },
+            {
+              "selector": "workers",
+              "text": "Workers",
+              "type": "number"
+            },
+            {
+              "selector": "in_flight",
+              "text": "In-Flight",
+              "type": "number"
+            },
+            {
+              "selector": "total_lag",
+              "text": "Lag",
+              "type": "number"
+            },
+            {
+              "selector": "manifest_epoch",
+              "text": "Epoch",
+              "type": "number"
+            },
+            {
+              "selector": "files_indexed",
+              "text": "Indexed",
+              "type": "number"
+            },
+            {
+              "selector": "files_failed",
+              "text": "Failed",
+              "type": "number"
+            },
+            {
+              "selector": "files_dlq",
+              "text": "DLQ",
+              "type": "number"
+            }
+          ],
           "filters": []
         }
       ],
       "title": "Managed Lake Indexers (system.lake_indexers)",
       "type": "table",
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {},
+            "indexByName": {
+              "Indexer": 0,
+              "State": 1,
+              "Queue": 2,
+              "Source": 3,
+              "Sidecar": 4,
+              "Workers": 5,
+              "In-Flight": 6,
+              "Lag": 7,
+              "Epoch": 8,
+              "Indexed": 9,
+              "Failed": 10,
+              "DLQ": 11
+            },
+            "renameByName": {}
+          }
+        }
+      ],
       "id": 17,
       "gridPos": {
         "h": 7,
         "w": 14,
         "x": 0,
-        "y": 24
+        "y": 23
       }
     },
     {
@@ -1208,7 +1287,7 @@
         "type": "yesoreyeram-infinity-datasource",
         "uid": "${sql_datasource}"
       },
-      "description": "Recent failed Parquet indexing attempts and DLQ routing actions on the selected node.",
+      "description": "Recent failed Parquet indexing attempts and DLQ routing actions on the selected SQL node.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1219,7 +1298,7 @@
             "cellOptions": {
               "type": "auto"
             },
-            "filterable": true,
+            "filterable": false,
             "inspect": true
           },
           "mappings": [],
@@ -1267,18 +1346,66 @@
             "body_content_type": "text/plain",
             "data": "SELECT ts, indexer, source_uri, attempts, action, error\n            FROM system.lake_indexer_errors\n            ORDER BY ts DESC\n            LIMIT 50"
           },
-          "columns": [],
+          "columns": [
+            {
+              "selector": "ts",
+              "text": "Time",
+              "type": "string"
+            },
+            {
+              "selector": "indexer",
+              "text": "Indexer",
+              "type": "string"
+            },
+            {
+              "selector": "source_uri",
+              "text": "Object URI",
+              "type": "string"
+            },
+            {
+              "selector": "attempts",
+              "text": "Tries",
+              "type": "number"
+            },
+            {
+              "selector": "action",
+              "text": "Action",
+              "type": "string"
+            },
+            {
+              "selector": "error",
+              "text": "Error",
+              "type": "string"
+            }
+          ],
           "filters": []
         }
       ],
       "title": "Recent Lake Indexer Errors & DLQ (system.lake_indexer_errors)",
       "type": "table",
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {},
+            "indexByName": {
+              "Time": 0,
+              "Indexer": 1,
+              "Object URI": 2,
+              "Tries": 3,
+              "Action": 4,
+              "Error": 5
+            },
+            "renameByName": {}
+          }
+        }
+      ],
       "id": 18,
       "gridPos": {
         "h": 7,
         "w": 10,
         "x": 14,
-        "y": 24
+        "y": 23
       }
     }
   ],
@@ -1435,7 +1562,7 @@
         },
         "hide": 0,
         "includeAll": false,
-        "label": "Node",
+        "label": "SQL Node",
         "multi": false,
         "name": "node",
         "options": [

@@ -76,8 +76,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -105,11 +105,11 @@
           "refId": "A"
         }
       ],
-      "title": "Running Queries",
+      "title": "Running",
       "type": "stat",
       "id": 2,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 3,
         "x": 0,
         "y": 1
@@ -151,8 +151,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -180,11 +180,11 @@
           "refId": "A"
         }
       ],
-      "title": "Admission Queue Depth",
+      "title": "Queued",
       "type": "stat",
       "id": 3,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 3,
         "x": 3,
         "y": 1
@@ -218,8 +218,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -247,11 +247,11 @@
           "refId": "A"
         }
       ],
-      "title": "Query QPS",
+      "title": "QPS",
       "type": "stat",
       "id": 4,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 3,
         "x": 6,
         "y": 1
@@ -293,8 +293,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -322,11 +322,11 @@
           "refId": "A"
         }
       ],
-      "title": "Query p50 Latency",
+      "title": "p50 Latency",
       "type": "stat",
       "id": 5,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 3,
         "x": 9,
         "y": 1
@@ -368,8 +368,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -397,11 +397,11 @@
           "refId": "A"
         }
       ],
-      "title": "Query p99 Latency",
+      "title": "p99 Latency",
       "type": "stat",
       "id": 6,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 3,
         "x": 12,
         "y": 1
@@ -443,8 +443,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -472,11 +472,11 @@
           "refId": "A"
         }
       ],
-      "title": "Query Error Rate",
+      "title": "Errors/s",
       "type": "stat",
       "id": 7,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 3,
         "x": 15,
         "y": 1
@@ -518,8 +518,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -547,11 +547,11 @@
           "refId": "A"
         }
       ],
-      "title": "4xx Rejections/s",
+      "title": "4xx / s",
       "type": "stat",
       "id": 8,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 3,
         "x": 18,
         "y": 1
@@ -590,8 +590,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -619,11 +619,11 @@
           "refId": "A"
         }
       ],
-      "title": "Result Cache Hit Ratio",
+      "title": "Cache Hit %",
       "type": "stat",
       "id": 9,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 3,
         "x": 21,
         "y": 1
@@ -635,7 +635,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 5
+        "y": 4
       },
       "id": 10,
       "panels": [],
@@ -704,7 +704,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -737,7 +736,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 6
+        "y": 5
       }
     },
     {
@@ -802,7 +801,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -859,7 +857,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 6
+        "y": 5
       }
     },
     {
@@ -929,7 +927,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 6
+        "y": 5
       }
     },
     {
@@ -937,7 +935,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Queries that compiled and failed during execution (e.g. QUERY_TIMEOUT, QUERY_INTERNAL_ERROR).",
+      "description": "Queries that compiled and failed during execution (e.g. QUERY_TIMEOUT, QUERY_INTERNAL_ERROR). No data = 0 execution errors (healthy).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1002,7 +1000,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1035,7 +1032,7 @@
         "h": 7,
         "w": 12,
         "x": 0,
-        "y": 14
+        "y": 13
       }
     },
     {
@@ -1100,7 +1097,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1145,7 +1141,7 @@
         "h": 7,
         "w": 12,
         "x": 12,
-        "y": 14
+        "y": 13
       }
     },
     {
@@ -1154,7 +1150,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 21
+        "y": 20
       },
       "id": 16,
       "panels": [],
@@ -1223,7 +1219,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1268,7 +1263,7 @@
         "h": 7,
         "w": 8,
         "x": 0,
-        "y": 22
+        "y": 21
       }
     },
     {
@@ -1333,7 +1328,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1390,7 +1384,7 @@
         "h": 7,
         "w": 8,
         "x": 8,
-        "y": 22
+        "y": 21
       }
     },
     {
@@ -1455,7 +1449,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1493,14 +1486,14 @@
           "refId": "B"
         }
       ],
-      "title": "Active Queries by API Key & Effective Worker Cap",
+      "title": "Active Queries by Key & Scan Worker Cap",
       "type": "timeseries",
       "id": 19,
       "gridPos": {
         "h": 7,
         "w": 8,
         "x": 16,
-        "y": 22
+        "y": 21
       }
     },
     {
@@ -1509,7 +1502,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 29
+        "y": 28
       },
       "id": 20,
       "panels": [],
@@ -1521,7 +1514,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Tracks live memory held by active queries + retained jobs against the soft/hard query pool limit and elastic ceiling (including evictable L1 cache).",
+      "description": "Live memory held by active queries + retained jobs against hard query pool limit and elastic ceiling (including evictable L1 cache).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1578,7 +1571,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1622,20 +1614,20 @@
           },
           "editorMode": "code",
           "expr": "lynxdb_query_memory_elastic_limit_bytes{job=~\"$job\", instance=~\"$instance\"}",
-          "legendFormat": "Elastic limit ({{instance}})",
+          "legendFormat": "Elastic ({{instance}})",
           "range": true,
           "instant": false,
           "refId": "C"
         }
       ],
-      "title": "Query Memory: Used vs Hard Limit vs Elastic Limit",
+      "title": "Query Memory: Used vs Hard vs Elastic Limit",
       "type": "timeseries",
       "id": 21,
       "gridPos": {
         "h": 7,
         "w": 8,
         "x": 0,
-        "y": 30
+        "y": 29
       }
     },
     {
@@ -1700,7 +1692,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1720,7 +1711,7 @@
           },
           "editorMode": "code",
           "expr": "sum(rate(lynxdb_query_result_cache_hits_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "Cache hits/s",
+          "legendFormat": "Hits/s",
           "range": true,
           "instant": false,
           "refId": "A"
@@ -1732,7 +1723,7 @@
           },
           "editorMode": "code",
           "expr": "sum(rate(lynxdb_query_result_cache_misses_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "Cache misses/s",
+          "legendFormat": "Misses/s",
           "range": true,
           "instant": false,
           "refId": "B"
@@ -1744,7 +1735,7 @@
           },
           "editorMode": "code",
           "expr": "sum(rate(lynxdb_query_result_cache_reused_blocks_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "Blocks reused/s",
+          "legendFormat": "Reused blocks/s",
           "range": true,
           "instant": false,
           "refId": "C"
@@ -1757,7 +1748,7 @@
         "h": 7,
         "w": 8,
         "x": 8,
-        "y": 30
+        "y": 29
       }
     },
     {
@@ -1765,7 +1756,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Bytes held in the query partial-aggregate cache vs configured cap.",
+      "description": "Bytes held in the query partial-aggregate cache vs configured cap, plus evictions/s.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1822,7 +1813,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1872,14 +1862,14 @@
           "refId": "C"
         }
       ],
-      "title": "Result Cache Memory Used vs Cap & Evictions/s",
+      "title": "Result Cache Memory Used vs Cap",
       "type": "timeseries",
       "id": 23,
       "gridPos": {
         "h": 7,
         "w": 8,
         "x": 16,
-        "y": 30
+        "y": 29
       }
     }
   ],

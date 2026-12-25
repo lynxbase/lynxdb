@@ -77,7 +77,7 @@
       "options": {
         "colorMode": "value",
         "graphMode": "none",
-        "justifyMode": "auto",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -105,11 +105,11 @@
           "refId": "A"
         }
       ],
-      "title": "Tracked Indexes",
+      "title": "Indexes",
       "type": "stat",
       "id": 2,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 3,
         "x": 0,
         "y": 1
@@ -148,7 +148,7 @@
       "options": {
         "colorMode": "value",
         "graphMode": "none",
-        "justifyMode": "auto",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -176,11 +176,11 @@
           "refId": "A"
         }
       ],
-      "title": "Omitted Indexes",
+      "title": "Omitted",
       "type": "stat",
       "id": 3,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 3,
         "x": 3,
         "y": 1
@@ -214,8 +214,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -243,11 +243,11 @@
           "refId": "A"
         }
       ],
-      "title": "Committed Parts",
+      "title": "Parts",
       "type": "stat",
       "id": 4,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 3,
         "x": 6,
         "y": 1
@@ -281,8 +281,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -310,11 +310,11 @@
           "refId": "A"
         }
       ],
-      "title": "Pending Write Buffer",
+      "title": "Write Buffer",
       "type": "stat",
       "id": 5,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 3,
         "x": 9,
         "y": 1
@@ -348,8 +348,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -377,11 +377,11 @@
           "refId": "A"
         }
       ],
-      "title": "Active Merge Workers",
+      "title": "Mergers",
       "type": "stat",
       "id": 6,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 3,
         "x": 12,
         "y": 1
@@ -423,8 +423,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -452,11 +452,11 @@
           "refId": "A"
         }
       ],
-      "title": "Merge Runs Backlog",
+      "title": "Merge Queue",
       "type": "stat",
       "id": 7,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 3,
         "x": 15,
         "y": 1
@@ -498,8 +498,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -527,11 +527,11 @@
           "refId": "A"
         }
       ],
-      "title": "Merge p99 Duration",
+      "title": "Merge p99",
       "type": "stat",
       "id": 8,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 3,
         "x": 18,
         "y": 1
@@ -573,8 +573,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -602,11 +602,11 @@
           "refId": "A"
         }
       ],
-      "title": "Min Free Disk Space",
+      "title": "Min Free Disk",
       "type": "stat",
       "id": 9,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 3,
         "x": 21,
         "y": 1
@@ -618,7 +618,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 5
+        "y": 4
       },
       "id": 10,
       "panels": [],
@@ -658,12 +658,52 @@
           {
             "matcher": {
               "id": "byName",
+              "options": "Node"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 120
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Index"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 135
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Events"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 90
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
               "options": "Total Bytes"
             },
             "properties": [
               {
                 "id": "unit",
                 "value": "bytes"
+              },
+              {
+                "id": "custom.width",
+                "value": 100
               }
             ]
           },
@@ -676,6 +716,10 @@
               {
                 "id": "unit",
                 "value": "bytes"
+              },
+              {
+                "id": "custom.width",
+                "value": 95
               }
             ]
           },
@@ -688,6 +732,10 @@
               {
                 "id": "unit",
                 "value": "bytes"
+              },
+              {
+                "id": "custom.width",
+                "value": 90
               }
             ]
           },
@@ -700,6 +748,22 @@
               {
                 "id": "unit",
                 "value": "bytes"
+              },
+              {
+                "id": "custom.width",
+                "value": 85
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Parts"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 65
               }
             ]
           },
@@ -712,31 +776,35 @@
               {
                 "id": "unit",
                 "value": "bytes"
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "Ingest ev/s"
-            },
-            "properties": [
-              {
-                "id": "unit",
-                "value": "ops"
               },
               {
-                "id": "decimals",
-                "value": 1
+                "id": "custom.width",
+                "value": 90
               }
             ]
           },
           {
             "matcher": {
               "id": "byName",
-              "options": "Runs Backlog"
+              "options": "Merges"
             },
             "properties": [
+              {
+                "id": "custom.width",
+                "value": 75
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Runs Queue"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 95
+              },
               {
                 "id": "thresholds",
                 "value": {
@@ -763,6 +831,26 @@
                   "mode": "basic",
                   "type": "color-text"
                 }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Ingest ev/s"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ops"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "custom.width",
+                "value": 105
               }
             ]
           }
@@ -961,8 +1049,8 @@
               "Value #S3Bytes": "S3 Bytes",
               "Value #Parts": "Parts",
               "Value #Buffered": "Buffered",
-              "Value #Merges": "Active Merges",
-              "Value #RunsToMerge": "Runs Backlog",
+              "Value #Merges": "Merges",
+              "Value #RunsToMerge": "Runs Queue",
               "Value #IngestEPS": "Ingest ev/s"
             }
           }
@@ -971,10 +1059,10 @@
       "type": "table",
       "id": 11,
       "gridPos": {
-        "h": 8,
+        "h": 9,
         "w": 24,
         "x": 0,
-        "y": 6
+        "y": 5
       }
     },
     {
@@ -1039,7 +1127,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1137,7 +1224,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1248,7 +1334,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1354,7 +1439,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1452,7 +1536,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1502,7 +1585,7 @@
           "refId": "C"
         }
       ],
-      "title": "Flush Duration (p50 / p95 / p99) & Flush Rate",
+      "title": "Flush Duration (p50 / p95 / p99)",
       "type": "timeseries",
       "id": 17,
       "gridPos": {
@@ -1546,7 +1629,7 @@
               "type": "linear"
             },
             "showPoints": "never",
-            "spanNulls": false,
+            "spanNulls": true,
             "stacking": {
               "group": "A",
               "mode": "none"
@@ -1574,7 +1657,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1696,7 +1778,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1806,7 +1887,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1826,7 +1906,7 @@
           },
           "editorMode": "code",
           "expr": "sum(rate(lynxdb_storage_merge_input_bytes_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "Input bytes/s (replaced parts)",
+          "legendFormat": "Input B/s (replaced parts)",
           "range": true,
           "instant": false,
           "refId": "A"
@@ -1838,7 +1918,7 @@
           },
           "editorMode": "code",
           "expr": "sum(rate(lynxdb_storage_merge_output_bytes_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "Output bytes/s (new merged parts)",
+          "legendFormat": "Output B/s (merged parts)",
           "range": true,
           "instant": false,
           "refId": "B"
@@ -1859,7 +1939,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Live background merge workers alongside per-index buffered bytes awaiting flush.",
+      "description": "Live server-wide background merge workers and per-index active merges.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1916,7 +1996,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1948,13 +2027,13 @@
           },
           "editorMode": "code",
           "expr": "sum by (instance) (lynxdb_storage_merges_running{job=~\"$job\", instance=~\"$instance\", index=~\"$index\"})",
-          "legendFormat": "Index merges running ({{instance}})",
+          "legendFormat": "Index merges ({{instance}})",
           "range": true,
           "instant": false,
           "refId": "B"
         }
       ],
-      "title": "Active Merge Workers & Unflushed Buffered Bytes",
+      "title": "Active Merge Workers & Running Index Merges",
       "type": "timeseries",
       "id": 21,
       "gridPos": {
@@ -2039,7 +2118,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -2089,7 +2167,7 @@
           "refId": "C"
         }
       ],
-      "title": "Storage Bytes by Tier (Hot Local / Cold Local / S3)",
+      "title": "Storage Bytes by Tier (Hot / Cold / S3)",
       "type": "timeseries",
       "id": 23,
       "gridPos": {
@@ -2104,7 +2182,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Partition tier migrations by direction/result, emergency disk-pressure offloads, and S3 staging backlog.",
+      "description": "Partition tier migrations by direction/result, emergency disk-pressure offloads, and cold range compactions.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2161,7 +2239,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -2211,7 +2288,7 @@
           "refId": "C"
         }
       ],
-      "title": "Tier Moves, Emergency Offloads & S3 Staging",
+      "title": "Tier Moves, Emergency Offloads & Cold Compactions",
       "type": "timeseries",
       "id": 24,
       "gridPos": {
@@ -2226,7 +2303,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Events/bytes reclaimed by age or size retention policies plus online backup/restore activity.",
+      "description": "Events reclaimed by age or size retention policies plus online backup/restore activity.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2283,7 +2360,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -2303,7 +2379,7 @@
           },
           "editorMode": "code",
           "expr": "sum(rate(lynxdb_retention_events_removed_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "Retention events removed/s",
+          "legendFormat": "Retention removed/s",
           "range": true,
           "instant": false,
           "refId": "A"

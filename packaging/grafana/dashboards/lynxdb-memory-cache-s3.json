@@ -53,7 +53,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Process memory anchor (GOMEMLIMIT or 85% host/cgroup RAM).",
+      "description": "Effective process memory anchor (GOMEMLIMIT or 85% host/cgroup RAM).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -77,7 +77,7 @@
       "options": {
         "colorMode": "value",
         "graphMode": "none",
-        "justifyMode": "auto",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -105,11 +105,11 @@
           "refId": "A"
         }
       ],
-      "title": "Effective Memory Ceiling",
+      "title": "Mem Ceiling",
       "type": "stat",
       "id": 2,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 3,
         "x": 0,
         "y": 1
@@ -143,8 +143,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -172,11 +172,11 @@
           "refId": "A"
         }
       ],
-      "title": "Pools Reserved",
+      "title": "Pools Used",
       "type": "stat",
       "id": 3,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 3,
         "x": 3,
         "y": 1
@@ -187,7 +187,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Failed memory reservation attempts across all pools. Non-zero signals memory saturation.",
+      "description": "Failed memory reservation attempts/s across all pools. Non-zero signals memory saturation.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -218,8 +218,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -247,11 +247,11 @@
           "refId": "A"
         }
       ],
-      "title": "Pool Rejections/s",
+      "title": "Pool Rejects",
       "type": "stat",
       "id": 4,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 3,
         "x": 6,
         "y": 1
@@ -289,8 +289,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -318,11 +318,11 @@
           "refId": "A"
         }
       ],
-      "title": "Spill Disk Used",
+      "title": "Spill Used",
       "type": "stat",
       "id": 5,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 3,
         "x": 9,
         "y": 1
@@ -356,8 +356,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -385,11 +385,11 @@
           "refId": "A"
         }
       ],
-      "title": "Process RSS",
+      "title": "RSS",
       "type": "stat",
       "id": 6,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 3,
         "x": 12,
         "y": 1
@@ -431,8 +431,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -460,11 +460,11 @@
           "refId": "A"
         }
       ],
-      "title": "Go Goroutines",
+      "title": "Goroutines",
       "type": "stat",
       "id": 7,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 3,
         "x": 15,
         "y": 1
@@ -506,8 +506,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -528,18 +528,18 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "max(go_gc_duration_seconds{job=~\"$job\", instance=~\"$instance\", quantile=\"1\"})",
+          "expr": "max(go_gc_duration_seconds{job=~\"$job\", instance=~\"$instance\"})",
           "legendFormat": "",
           "range": true,
           "instant": false,
           "refId": "A"
         }
       ],
-      "title": "GC Pause (Max)",
+      "title": "GC Max Pause",
       "type": "stat",
       "id": 8,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 3,
         "x": 18,
         "y": 1
@@ -582,7 +582,7 @@
       "options": {
         "colorMode": "value",
         "graphMode": "none",
-        "justifyMode": "auto",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -610,11 +610,11 @@
           "refId": "A"
         }
       ],
-      "title": "S3 Circuit Breaker",
+      "title": "S3 Breaker",
       "type": "stat",
       "id": 9,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 3,
         "x": 21,
         "y": 1
@@ -626,7 +626,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 5
+        "y": 4
       },
       "id": 10,
       "panels": [],
@@ -638,7 +638,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Live bytes reserved per pool across selected nodes.",
+      "description": "Live bytes reserved per RootPool subsystem (ingest, merge, cache, query).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -695,7 +695,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -721,14 +720,14 @@
           "refId": "A"
         }
       ],
-      "title": "Memory Pool Usage by Subsystem (ingest / merge / cache / query)",
+      "title": "Memory Pool Usage by Subsystem",
       "type": "timeseries",
       "id": 11,
       "gridPos": {
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 6
+        "y": 5
       }
     },
     {
@@ -793,7 +792,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -838,7 +836,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 6
+        "y": 5
       }
     },
     {
@@ -903,7 +901,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -935,7 +932,7 @@
           },
           "editorMode": "code",
           "expr": "sum(rate(lynxdb_cache_evicted_for_query_bytes_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "Cache evicted for query B/s",
+          "legendFormat": "Evicted for query B/s",
           "range": true,
           "instant": false,
           "refId": "B"
@@ -947,7 +944,7 @@
           },
           "editorMode": "code",
           "expr": "sum by (pool) (rate(lynxdb_memory_pool_rejections_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "Rejections {{pool}}/s",
+          "legendFormat": "Rejects {{pool}}/s",
           "range": true,
           "instant": false,
           "refId": "C"
@@ -960,7 +957,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 6
+        "y": 5
       }
     },
     {
@@ -969,7 +966,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 14
+        "y": 13
       },
       "id": 14,
       "panels": [],
@@ -981,7 +978,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Compares OS RSS, Go heap in-use, live heap alloc, and Go heap sys.",
+      "description": "Compares OS RSS, Go heap sys, Go heap in-use, and live heap alloc.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1038,7 +1035,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1070,7 +1066,7 @@
           },
           "editorMode": "code",
           "expr": "sum(go_memstats_heap_sys_bytes{job=~\"$job\", instance=~\"$instance\"})",
-          "legendFormat": "Go Heap Sys",
+          "legendFormat": "Heap Sys",
           "range": true,
           "instant": false,
           "refId": "B"
@@ -1082,7 +1078,7 @@
           },
           "editorMode": "code",
           "expr": "sum(go_memstats_heap_inuse_bytes{job=~\"$job\", instance=~\"$instance\"})",
-          "legendFormat": "Go Heap Inuse",
+          "legendFormat": "Heap Inuse",
           "range": true,
           "instant": false,
           "refId": "C"
@@ -1094,7 +1090,7 @@
           },
           "editorMode": "code",
           "expr": "sum(go_memstats_heap_alloc_bytes{job=~\"$job\", instance=~\"$instance\"})",
-          "legendFormat": "Go Heap Alloc",
+          "legendFormat": "Heap Alloc",
           "range": true,
           "instant": false,
           "refId": "D"
@@ -1107,7 +1103,7 @@
         "h": 7,
         "w": 8,
         "x": 0,
-        "y": 15
+        "y": 14
       }
     },
     {
@@ -1115,7 +1111,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Process concurrency and FD pressure.",
+      "description": "Process concurrency and file descriptor usage.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1172,7 +1168,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1204,7 +1199,7 @@
           },
           "editorMode": "code",
           "expr": "sum by (instance) (go_threads{job=~\"$job\", instance=~\"$instance\"})",
-          "legendFormat": "OS Threads ({{instance}})",
+          "legendFormat": "Threads ({{instance}})",
           "range": true,
           "instant": false,
           "refId": "B"
@@ -1222,14 +1217,14 @@
           "refId": "C"
         }
       ],
-      "title": "Goroutines, OS Threads & Open File Descriptors",
+      "title": "Goroutines, OS Threads & Open FDs",
       "type": "timeseries",
       "id": 16,
       "gridPos": {
         "h": 7,
         "w": 8,
         "x": 8,
-        "y": 15
+        "y": 14
       }
     },
     {
@@ -1294,7 +1289,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1320,14 +1314,14 @@
           "refId": "A"
         }
       ],
-      "title": "Go GC Pause Quantiles & Allocation Rate",
+      "title": "Go GC Pause Quantiles",
       "type": "timeseries",
       "id": 17,
       "gridPos": {
         "h": 7,
         "w": 8,
         "x": 16,
-        "y": 15
+        "y": 14
       }
     },
     {
@@ -1336,7 +1330,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 22
+        "y": 21
       },
       "id": 18,
       "panels": [],
@@ -1348,7 +1342,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "L1 slab cache bytes occupied vs floor capacity across metadata, index, columnar, and text_blob classes.",
+      "description": "L1 slab cache bytes occupied vs floor capacity by priority class (active in hybrid/s3_primary mode).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1405,7 +1399,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1443,14 +1436,14 @@
           "refId": "B"
         }
       ],
-      "title": "L1 RAM Cache Occupancy vs Capacity by Priority Class",
+      "title": "L1 RAM Cache Occupancy vs Capacity",
       "type": "timeseries",
       "id": 19,
       "gridPos": {
         "h": 7,
         "w": 8,
         "x": 0,
-        "y": 23
+        "y": 22
       }
     },
     {
@@ -1458,7 +1451,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Byte hit ratio for L1 RAM and L2 NVMe caches.",
+      "description": "Byte hit ratio for L1 RAM and L2 NVMe caches by priority class.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1516,7 +1509,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1554,14 +1546,14 @@
           "refId": "B"
         }
       ],
-      "title": "L1 & L2 NVMe Cache Hit Ratio by Priority Class",
+      "title": "L1 & L2 NVMe Cache Hit Ratio",
       "type": "timeseries",
       "id": 20,
       "gridPos": {
         "h": 7,
         "w": 8,
         "x": 8,
-        "y": 23
+        "y": 22
       }
     },
     {
@@ -1569,7 +1561,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "NVMe cache churn, promotions to main queue, write-through admissions, CRC corruptions, and singleflight coalescing.",
+      "description": "NVMe cache S3-FIFO evictions, promotions to main queue, CRC corruptions, and singleflight coalescing.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1626,7 +1618,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1682,20 +1673,20 @@
           },
           "editorMode": "code",
           "expr": "sum(rate(lynxdb_cache_nvme_corrupt_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "NVMe corrupt/s",
+          "legendFormat": "Corrupt/s",
           "range": true,
           "instant": false,
           "refId": "D"
         }
       ],
-      "title": "L2 NVMe S3-FIFO Evictions, Promotions & Singleflight Dedup",
+      "title": "L2 NVMe Evictions, Promotions & Singleflight",
       "type": "timeseries",
       "id": 21,
       "gridPos": {
         "h": 7,
         "w": 8,
         "x": 16,
-        "y": 23
+        "y": 22
       }
     },
     {
@@ -1704,11 +1695,11 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 30
+        "y": 29
       },
       "id": 22,
       "panels": [],
-      "title": "S3 Object Store, Range Coalescing & AIMD Concurrency (Hybrid / S3 Mode)",
+      "title": "S3 Object Store, Coalescing & AIMD (Hybrid / S3 Mode)",
       "type": "row"
     },
     {
@@ -1773,7 +1764,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1805,7 +1795,7 @@
           },
           "editorMode": "code",
           "expr": "sum by (class) (rate(lynxdb_objstore_coalesced_hole_bytes_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "Coalesced holes {{class}}",
+          "legendFormat": "Holes {{class}}",
           "range": true,
           "instant": false,
           "refId": "B"
@@ -1818,7 +1808,7 @@
         "h": 7,
         "w": 8,
         "x": 0,
-        "y": 31
+        "y": 30
       }
     },
     {
@@ -1883,7 +1873,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1909,14 +1898,14 @@
           "refId": "A"
         }
       ],
-      "title": "S3 Request Duration p95 by Operation & Size Class",
+      "title": "S3 Request Duration p95 by Op & Size Class",
       "type": "timeseries",
       "id": 24,
       "gridPos": {
         "h": 7,
         "w": 8,
         "x": 8,
-        "y": 31
+        "y": 30
       }
     },
     {
@@ -1981,7 +1970,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -2043,14 +2031,14 @@
           "refId": "D"
         }
       ],
-      "title": "S3 In-Flight Requests, AIMD Limit, Retries & Hedges",
+      "title": "S3 In-Flight, AIMD Limit, Retries & Hedges",
       "type": "timeseries",
       "id": 25,
       "gridPos": {
         "h": 7,
         "w": 8,
         "x": 16,
-        "y": 31
+        "y": 30
       }
     }
   ],

@@ -76,8 +76,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -109,7 +109,7 @@
       "type": "stat",
       "id": 2,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 4,
         "x": 0,
         "y": 1
@@ -143,8 +143,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -176,7 +176,7 @@
       "type": "stat",
       "id": 3,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 4,
         "x": 4,
         "y": 1
@@ -218,8 +218,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -251,7 +251,7 @@
       "type": "stat",
       "id": 4,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 4,
         "x": 8,
         "y": 1
@@ -294,8 +294,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -323,11 +323,11 @@
           "refId": "A"
         }
       ],
-      "title": "Ingest Buffer Utilization",
+      "title": "Buffer Utilization",
       "type": "stat",
       "id": 5,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 4,
         "x": 12,
         "y": 1
@@ -369,8 +369,8 @@
       },
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
+        "graphMode": "none",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -402,7 +402,7 @@
       "type": "stat",
       "id": 6,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 4,
         "x": 16,
         "y": 1
@@ -441,7 +441,7 @@
       "options": {
         "colorMode": "value",
         "graphMode": "none",
-        "justifyMode": "auto",
+        "justifyMode": "center",
         "orientation": "auto",
         "percentChangeColorMode": "standard",
         "reduceOptions": {
@@ -473,7 +473,7 @@
       "type": "stat",
       "id": 7,
       "gridPos": {
-        "h": 4,
+        "h": 3,
         "w": 4,
         "x": 20,
         "y": 1
@@ -485,7 +485,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 5
+        "y": 4
       },
       "id": 8,
       "panels": [],
@@ -554,7 +554,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -587,7 +586,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 6
+        "y": 5
       }
     },
     {
@@ -652,7 +651,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -685,7 +683,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 6
+        "y": 5
       }
     },
     {
@@ -693,7 +691,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "95th percentile ingest handler latency per protocol.",
+      "description": "p50, p95, and p99 ingest handler latency per protocol.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -750,7 +748,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -800,14 +797,14 @@
           "refId": "C"
         }
       ],
-      "title": "Ingest Request Latency p95 by Protocol",
+      "title": "Ingest Request Latency by Protocol",
       "type": "timeseries",
       "id": 11,
       "gridPos": {
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 6
+        "y": 5
       }
     },
     {
@@ -816,7 +813,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 14
+        "y": 13
       },
       "id": 12,
       "panels": [],
@@ -885,7 +882,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -918,7 +914,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 15
+        "y": 14
       }
     },
     {
@@ -983,7 +979,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1016,7 +1011,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 15
+        "y": 14
       }
     },
     {
@@ -1081,7 +1076,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1149,20 +1143,20 @@
           },
           "editorMode": "code",
           "expr": "sum by (stage, encoding) (rate(lynxdb_ingest_decompression_rejected_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "Decompress 413 {{stage}}/{{encoding}}",
+          "legendFormat": "413 {{stage}}/{{encoding}}",
           "range": true,
           "instant": false,
           "refId": "E"
         }
       ],
-      "title": "Refusals, Drops, Expired & _rest Schema Spill",
+      "title": "Refusals, Drops, Expired & _rest Spill",
       "type": "timeseries",
       "id": 15,
       "gridPos": {
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 15
+        "y": 14
       }
     },
     {
@@ -1171,7 +1165,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 23
+        "y": 22
       },
       "id": 16,
       "panels": [],
@@ -1240,7 +1234,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1285,7 +1278,7 @@
         "h": 7,
         "w": 12,
         "x": 0,
-        "y": 24
+        "y": 23
       }
     },
     {
@@ -1350,7 +1343,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1407,7 +1399,7 @@
         "h": 7,
         "w": 12,
         "x": 12,
-        "y": 24
+        "y": 23
       }
     },
     {
@@ -1416,7 +1408,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 31
+        "y": 30
       },
       "id": 19,
       "panels": [],
@@ -1485,7 +1477,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1542,7 +1533,7 @@
         "h": 7,
         "w": 8,
         "x": 0,
-        "y": 32
+        "y": 31
       }
     },
     {
@@ -1607,7 +1598,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1652,7 +1642,7 @@
         "h": 7,
         "w": 8,
         "x": 8,
-        "y": 32
+        "y": 31
       }
     },
     {
@@ -1717,7 +1707,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1737,7 +1726,7 @@
           },
           "editorMode": "code",
           "expr": "histogram_quantile(0.50, sum by (mode, le) (rate(lynxdb_wal_commit_records_bucket{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])))",
-          "legendFormat": "Records/frame p50 ({{mode}})",
+          "legendFormat": "Recs/frame p50 ({{mode}})",
           "range": true,
           "instant": false,
           "refId": "A"
@@ -1749,7 +1738,7 @@
           },
           "editorMode": "code",
           "expr": "sum by (mode) (rate(lynxdb_wal_segments_truncated_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "Truncated segments/s ({{mode}})",
+          "legendFormat": "Truncated/s ({{mode}})",
           "range": true,
           "instant": false,
           "refId": "B"
@@ -1761,20 +1750,20 @@
           },
           "editorMode": "code",
           "expr": "sum(rate(lynxdb_wal_s3_puts_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "S3 WAL PUTs/s",
+          "legendFormat": "S3 PUTs/s",
           "range": true,
           "instant": false,
           "refId": "C"
         }
       ],
-      "title": "WAL Batch Coalescing, Truncation & S3 PUTs",
+      "title": "WAL Coalescing, Truncation & S3 PUTs",
       "type": "timeseries",
       "id": 22,
       "gridPos": {
         "h": 7,
         "w": 8,
         "x": 16,
-        "y": 32
+        "y": 31
       }
     },
     {
@@ -1783,7 +1772,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 39
+        "y": 38
       },
       "id": 23,
       "panels": [],
@@ -1822,9 +1811,9 @@
         "overrides": []
       },
       "options": {
-        "displayMode": "gradient",
+        "displayMode": "basic",
         "maxVizHeight": 300,
-        "minVizHeight": 16,
+        "minVizHeight": 14,
         "minVizWidth": 8,
         "namePlacement": "auto",
         "orientation": "horizontal",
@@ -1847,20 +1836,20 @@
           },
           "editorMode": "code",
           "expr": "lynxdb_ingest_listener_up{job=~\"$job\", instance=~\"$instance\"}",
-          "legendFormat": "{{instance}} / {{listener}}",
+          "legendFormat": "{{instance}} {{listener}}",
           "range": false,
           "instant": true,
           "refId": "A"
         }
       ],
-      "title": "Ingest Listeners Status (1 = Bound, 0 = Down)",
+      "title": "Ingest Listeners (1 = Bound)",
       "type": "bargauge",
       "id": 24,
       "gridPos": {
         "h": 7,
-        "w": 6,
+        "w": 7,
         "x": 0,
-        "y": 40
+        "y": 39
       }
     },
     {
@@ -1868,7 +1857,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "ES-compatible bulk requests, items, and handshakes.",
+      "description": "ES-compatible bulk requests and action items.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1925,7 +1914,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -1969,8 +1957,8 @@
       "gridPos": {
         "h": 7,
         "w": 6,
-        "x": 6,
-        "y": 40
+        "x": 7,
+        "y": 39
       }
     },
     {
@@ -2035,7 +2023,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -2055,7 +2042,7 @@
           },
           "editorMode": "code",
           "expr": "sum by (signal, result) (rate(lynxdb_ingest_otlp_records_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "Records/s {{signal}} ({{result}})",
+          "legendFormat": "Recs/s {{signal}} ({{result}})",
           "range": true,
           "instant": false,
           "refId": "A"
@@ -2067,7 +2054,7 @@
           },
           "editorMode": "code",
           "expr": "sum by (signal, encoding, result) (rate(lynxdb_ingest_otlp_requests_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "Req/s {{signal}}/{{encoding}} ({{result}})",
+          "legendFormat": "Req/s {{signal}}/{{encoding}}",
           "range": true,
           "instant": false,
           "refId": "B"
@@ -2079,8 +2066,8 @@
       "gridPos": {
         "h": 7,
         "w": 6,
-        "x": 12,
-        "y": 40
+        "x": 13,
+        "y": 39
       }
     },
     {
@@ -2088,7 +2075,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Syslog messages received, dropped, parse errors, and active TCP connections.",
+      "description": "Syslog messages received, dropped, parse errors, and active TCP connections. Shows No data when syslog listener is disabled.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2145,7 +2132,6 @@
         "legend": {
           "calcs": [
             "lastNotNull",
-            "mean",
             "max"
           ],
           "displayMode": "table",
@@ -2177,7 +2163,7 @@
           },
           "editorMode": "code",
           "expr": "sum by (transport, reason) (rate(lynxdb_syslog_messages_dropped_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "Dropped/s {{transport}}/{{reason}}",
+          "legendFormat": "Drop/s {{transport}}/{{reason}}",
           "range": true,
           "instant": false,
           "refId": "B"
@@ -2195,14 +2181,14 @@
           "refId": "C"
         }
       ],
-      "title": "Syslog Receiver",
+      "title": "Syslog Receiver (when enabled)",
       "type": "timeseries",
       "id": 27,
       "gridPos": {
         "h": 7,
-        "w": 6,
-        "x": 18,
-        "y": 40
+        "w": 5,
+        "x": 19,
+        "y": 39
       }
     }
   ],
