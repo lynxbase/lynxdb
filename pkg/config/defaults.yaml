@@ -182,6 +182,15 @@
 #   root_key: ""                     # Initial root API key (prefer root_key_file in containers)
 #   root_key_file: ""                # Path to file holding initial root API key
 
+# System tables and operational logs configuration.
+# system_tables:
+#   enabled: true                    # Enable system.* catalog and operational log tables
+#   default_log_mode: persisted      # Default mode for operational log tables: persisted, ring, disabled
+#   flush_interval: 5s               # Background flush interval for persisted system log buffers
+#   flush_batch_rows: 4096           # Row batch threshold triggering an asynchronous flush
+#   max_buffer_rows: 65536           # Bounded non-blocking in-memory buffer capacity per log table
+#   # Per-table overrides under tables.<name> (query_log, part_log, ingest_log, metric_log, error_log)
+
 # Connection profiles for multi-server setups.
 # profiles:
 #   staging:

@@ -1454,6 +1454,57 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return c.Auth.RootKeyFile }},
+	{LYNXDB_SYSTEM_TABLES_ENABLED, "system_tables.enabled",
+		func(c *Config, v string) error {
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				return err
+			}
+			c.SystemTables.Enabled = b
+
+			return nil
+		},
+		func(c *Config) string { return strconv.FormatBool(c.SystemTables.Enabled) }},
+	{LYNXDB_SYSTEM_TABLES_DEFAULT_LOG_MODE, "system_tables.default_log_mode",
+		func(c *Config, v string) error {
+			c.SystemTables.DefaultLogMode = strings.ToLower(strings.TrimSpace(v))
+
+			return nil
+		},
+		func(c *Config) string { return c.SystemTables.DefaultLogMode }},
+	{LYNXDB_SYSTEM_TABLES_FLUSH_INTERVAL, "system_tables.flush_interval",
+		func(c *Config, v string) error {
+			d, err := ParseDuration(v)
+			if err != nil {
+				return err
+			}
+			c.SystemTables.FlushInterval = d
+
+			return nil
+		},
+		func(c *Config) string { return c.SystemTables.FlushInterval.String() }},
+	{LYNXDB_SYSTEM_TABLES_FLUSH_BATCH_ROWS, "system_tables.flush_batch_rows",
+		func(c *Config, v string) error {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return err
+			}
+			c.SystemTables.FlushBatchRows = n
+
+			return nil
+		},
+		func(c *Config) string { return strconv.Itoa(c.SystemTables.FlushBatchRows) }},
+	{LYNXDB_SYSTEM_TABLES_MAX_BUFFER_ROWS, "system_tables.max_buffer_rows",
+		func(c *Config, v string) error {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return err
+			}
+			c.SystemTables.MaxBufferRows = n
+
+			return nil
+		},
+		func(c *Config) string { return strconv.Itoa(c.SystemTables.MaxBufferRows) }},
 }
 
 func applyEnvOverrides(cfg *Config) ([]Override, []string) {

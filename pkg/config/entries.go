@@ -3,19 +3,40 @@ package config
 import (
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
 	"gopkg.in/yaml.v3"
 )
 
-// Entry describes a single config value with its source.
+// Entry describes a single config value with its source and catalog metadata.
 type Entry struct {
-	Key    string
-	Value  string
-	Source string // "default", "config file", "env var", or a CLI flag like "--addr"
+	Key          string
+	Value        string
+	DefaultValue string
+	Source       string // "default", "config file", "env var", or a CLI flag like "--addr"
+	Changed      bool
+	Secret       bool
+	Description  string
+}
+
+// NormalizedSource maps Source to the canonical system.settings enum:
+// "default", "file", "env", or "flag".
+func (e Entry) NormalizedSource() string {
+	switch e.Source {
+	case "", "default":
+		return "default"
+	case "config file", "file":
+		return "file"
+	case "env var", "env":
+		return "env"
+	default:
+		return "flag"
+	}
 }
 
 // CLIOverride represents a CLI flag that was explicitly set.
@@ -34,7 +55,23 @@ func Entries(configPath string) []Entry {
 // EntriesWithCLI returns all config entries with sources, including CLI flag overrides.
 // CLI overrides take highest precedence: CLI > env > config file > default.
 func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
+	cfg, _, _ := Load(configPath)
+
+	return EntriesForRuntime(cfg, configPath, cli)
+}
+
+// EntriesForRuntime returns all config entries resolved against an active
+// runtime Config (reflecting in-memory programmatic settings or hot reloads)
+// while tracking file, environment, and CLI override sources.
+func EntriesForRuntime(runtimeCfg *Config, configPath string, cli []CLIOverride) []Entry {
 	dflt := DefaultConfig()
+	cfg := runtimeCfg
+	if cfg == nil {
+		cfg, _, _ = Load(configPath)
+	}
+	if cfg == nil {
+		cfg = DefaultConfig()
+	}
 
 	cliMap := make(map[string]CLIOverride, len(cli))
 	for _, o := range cli {
@@ -53,28 +90,61 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 		}
 	}
 
-	// Final config with full precedence (file + env, no CLI).
-	cfg, _, _ := Load(configPath)
-
+	descs := settingDescriptions()
 	var entries []Entry
 	add := func(key, value, dfltValue, fileValue, envVar string) {
+		secret := IsSecretSettingKey(key)
+		desc := descs[key]
 		// CLI flag takes highest precedence.
 		if o, ok := cliMap[key]; ok {
-			val := o.Value
-			if key == "storage.object_store.secret_access_key" || key == "auth.root_key" {
+			rawVal := o.Value
+			val := rawVal
+			if secret {
 				val = redactSecret(val)
 			}
-			entries = append(entries, Entry{Key: key, Value: val, Source: o.Flag})
+			entries = append(entries, Entry{
+				Key:          key,
+				Value:        val,
+				DefaultValue: dfltValue,
+				Source:       o.Flag,
+				Changed:      rawVal != dfltValue,
+				Secret:       secret,
+				Description:  desc,
+			})
 
 			return
+		}
+		rawVal := value
+		if secret {
+			// For secret keys, callers pass redactSecret(raw); check underlying cfg for Changed.
+			switch key {
+			case "storage.object_store.secret_access_key":
+				rawVal = cfg.Storage.ObjectStore.SecretAccessKey
+			case "auth.root_key":
+				rawVal = cfg.Auth.RootKey
+			}
+			value = redactSecret(rawVal)
 		}
 		source := "default"
 		if envVar != "" && os.Getenv(envVar) != "" {
 			source = "env var"
 		} else if hasFile && fileValue != "" && fileValue != dfltValue {
 			source = "config file"
+		} else if runtimeCfg != nil && configPath != "" && rawVal != dfltValue {
+			source = "config file"
+		} else if runtimeCfg != nil && configPath == "" && !hasFile && rawVal != dfltValue {
+			// Programmatically overridden runtime config (e.g. server Config struct).
+			source = "flag"
 		}
-		entries = append(entries, Entry{Key: key, Value: value, Source: source})
+		entries = append(entries, Entry{
+			Key:          key,
+			Value:        value,
+			DefaultValue: dfltValue,
+			Source:       source,
+			Changed:      rawVal != dfltValue,
+			Secret:       secret,
+			Description:  desc,
+		})
 	}
 
 	// Top-level.
@@ -256,7 +326,142 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 	}
 	add("auth.root_key_file", cfg.Auth.RootKeyFile, dflt.Auth.RootKeyFile, fileCfg.Auth.RootKeyFile, rootKeyFileEnv)
 
+	// System tables.
+	add("system_tables.enabled", strconv.FormatBool(cfg.SystemTables.Enabled), strconv.FormatBool(dflt.SystemTables.Enabled), strconv.FormatBool(fileCfg.SystemTables.Enabled), LYNXDB_SYSTEM_TABLES_ENABLED)
+	add("system_tables.default_log_mode", cfg.SystemTables.DefaultLogMode, dflt.SystemTables.DefaultLogMode, fileCfg.SystemTables.DefaultLogMode, LYNXDB_SYSTEM_TABLES_DEFAULT_LOG_MODE)
+	add("system_tables.flush_interval", cfg.SystemTables.FlushInterval.String(), dflt.SystemTables.FlushInterval.String(), fileCfg.SystemTables.FlushInterval.String(), LYNXDB_SYSTEM_TABLES_FLUSH_INTERVAL)
+	add("system_tables.flush_batch_rows", strconv.Itoa(cfg.SystemTables.FlushBatchRows), strconv.Itoa(dflt.SystemTables.FlushBatchRows), strconv.Itoa(fileCfg.SystemTables.FlushBatchRows), LYNXDB_SYSTEM_TABLES_FLUSH_BATCH_ROWS)
+	add("system_tables.max_buffer_rows", strconv.Itoa(cfg.SystemTables.MaxBufferRows), strconv.Itoa(dflt.SystemTables.MaxBufferRows), strconv.Itoa(fileCfg.SystemTables.MaxBufferRows), LYNXDB_SYSTEM_TABLES_MAX_BUFFER_ROWS)
+
+	if len(cfg.SystemTables.Tables) > 0 {
+		names := make([]string, 0, len(cfg.SystemTables.Tables))
+		for name := range cfg.SystemTables.Tables {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		src := "flag"
+		if hasFile || configPath != "" {
+			src = "config file"
+		}
+		for _, name := range names {
+			t := cfg.SystemTables.Tables[name]
+			prefix := "system_tables.tables." + name + "."
+			if t.Mode != "" {
+				entries = append(entries, Entry{Key: prefix + "mode", Value: t.Mode, Source: src, Changed: true, Description: "System log table backing mode override"})
+			}
+			if t.Partition != 0 {
+				entries = append(entries, Entry{Key: prefix + "partition", Value: t.Partition.String(), Source: src, Changed: true, Description: "System log table partition duration override"})
+			}
+			if t.Retention != 0 {
+				entries = append(entries, Entry{Key: prefix + "retention", Value: t.Retention.String(), Source: src, Changed: true, Description: "System log table retention duration override"})
+			}
+			if t.MaxBytes != 0 {
+				entries = append(entries, Entry{Key: prefix + "max_bytes", Value: t.MaxBytes.String(), Source: src, Changed: true, Description: "System log table maximum byte budget override"})
+			}
+			if t.RingCapacity != 0 {
+				entries = append(entries, Entry{Key: prefix + "ring_capacity", Value: strconv.Itoa(t.RingCapacity), Source: src, Changed: true, Description: "System log table ring buffer row capacity override"})
+			}
+			if t.LogQueriesMinMs != 0 {
+				entries = append(entries, Entry{Key: prefix + "log_queries_min_ms", Value: strconv.FormatInt(t.LogQueriesMinMs, 10), Source: src, Changed: true, Description: "Minimum query duration in milliseconds required for query_log recording"})
+			}
+			if t.CollectInterval != 0 {
+				entries = append(entries, Entry{Key: prefix + "collect_interval", Value: t.CollectInterval.String(), Source: src, Changed: true, Description: "Sampling interval for metric_log"})
+			}
+		}
+	}
+
 	return entries
+}
+
+// IsSecretSettingKey reports whether key holds a credential or secret token
+// that must be redacted as config.RedactedSecret in settings views.
+func IsSecretSettingKey(key string) bool {
+	if key == "storage.object_store.secret_access_key" || key == "auth.root_key" {
+		return true
+	}
+	lower := strings.ToLower(key)
+	for _, seg := range strings.Split(lower, ".") {
+		if seg == "secret" || seg == "password" || seg == "token" ||
+			strings.HasPrefix(seg, "secret_") || strings.HasSuffix(seg, "_secret") ||
+			strings.HasSuffix(seg, "_password") || strings.HasSuffix(seg, "_token") {
+			return true
+		}
+	}
+
+	return false
+}
+
+var (
+	settingDescOnce sync.Once
+	settingDescMap  map[string]string
+)
+
+func settingDescriptions() map[string]string {
+	settingDescOnce.Do(func() {
+		m := map[string]string{
+			"listen":             "HTTP server listen address (host:port)",
+			"data_dir":           "Root data directory for indexes, WAL, and persisted system tables",
+			"retention":          "Default partition retention duration across indexes",
+			"log_level":          "Structured server log level (debug, info, warn, error)",
+			"tls.enabled":        "Enable TLS/HTTPS on the HTTP listener",
+			"tls.cert_file":      "Path to PEM-encoded TLS certificate file",
+			"tls.key_file":       "Path to PEM-encoded TLS private key file",
+			"auth.enabled":       "Enable API key authentication and RBAC",
+			"auth.root_key":      "Initial root API key (redacted)",
+			"auth.root_key_file": "Path to file containing the initial root API key",
+		}
+		var pathStack []struct {
+			indent int
+			name   string
+		}
+		for _, rawLine := range strings.Split(string(DefaultsTemplate), "\n") {
+			if !strings.HasPrefix(rawLine, "#") {
+				continue
+			}
+			rest := strings.TrimPrefix(rawLine, "#")
+			rest = strings.TrimPrefix(rest, " ")
+			trimmed := strings.TrimSpace(rest)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			colonIdx := strings.IndexByte(rest, ':')
+			if colonIdx <= 0 {
+				continue
+			}
+			indent := len(rest) - len(strings.TrimLeft(rest, " "))
+			keySeg := strings.TrimSpace(rest[:colonIdx])
+			if keySeg == "" || strings.ContainsAny(keySeg, " \t#") {
+				continue
+			}
+			afterColon := rest[colonIdx+1:]
+			comment := ""
+			if hashIdx := strings.IndexByte(afterColon, '#'); hashIdx >= 0 {
+				comment = strings.TrimSpace(afterColon[hashIdx+1:])
+				afterColon = afterColon[:hashIdx]
+			}
+			for len(pathStack) > 0 && pathStack[len(pathStack)-1].indent >= indent {
+				pathStack = pathStack[:len(pathStack)-1]
+			}
+			pathStack = append(pathStack, struct {
+				indent int
+				name   string
+			}{indent: indent, name: keySeg})
+
+			var full strings.Builder
+			for i, seg := range pathStack {
+				if i > 0 {
+					full.WriteByte('.')
+				}
+				full.WriteString(seg.name)
+			}
+			if comment != "" {
+				m[full.String()] = comment
+			}
+		}
+		settingDescMap = m
+	})
+
+	return settingDescMap
 }
 
 func formatOTLPRoutingRules(rules []otlpcommon.RoutingRule) string {
