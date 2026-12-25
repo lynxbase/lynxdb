@@ -48,6 +48,10 @@ Both modes use descending event time for a search. Use `sort` to select another 
 | `--binary-as-string` | | `false` | local | Read binary Parquet columns without a string annotation as UTF-8 text instead of hex |
 | `--source` | | file path or `stdin` | local | `source` field of the loaded text lines |
 | `--sourcetype` | | | local | `sourcetype` field of the loaded text lines |
+| `--lake` | | | lake | Query an external S3 Parquet prefix or Apache Iceberg table URI directly |
+| `--index-prefix` | | | lake | Shadow S3 prefix containing `.lxidx` sidecars and manifest for `--lake` (mutually exclusive with `--index-dir`) |
+| `--index-dir` | | | lake | Local directory containing `.lxidx` sidecars and manifest for `--lake` (mutually exclusive with `--index-prefix`) |
+| `--no-sidecar` | | `false` | lake | Disable `.lxidx` sidecars and scan raw Parquet directly |
 | `--output` | `-o` | | all | Write the result rows to a file instead of stdout; a name ending in `.parquet` writes [Parquet](./output-formats.md#parquet) unless `--format` names another format |
 | `--analyze` | | `false` | all | Print an execution profile instead of the statistics line |
 | `--fail-on-empty` | | `false` | all | Exit with code 6 when the query returns no rows |

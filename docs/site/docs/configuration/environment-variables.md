@@ -132,12 +132,20 @@ lynxdb query 'source=main level=ERROR | stats count() by host'
 | `LYNXDB_SYSLOG_BATCH_SIZE` | `syslog.batch_size` | `1000` |
 | `LYNXDB_SYSLOG_BATCH_TIMEOUT` | `syslog.batch_timeout` | `200ms` |
 
+### Lake Indexer
+
+| Variable | Key | Default |
+|----------|-----|---------|
+| `LYNXDB_LAKE_MAX_TOTAL_MEMORY` | [`lake.max_total_memory`](./lake.md#global-settings) | `4gb` |
+| `LYNXDB_LAKE_SHUTDOWN_TIMEOUT` | [`lake.shutdown_timeout`](./lake.md#global-settings) | `30s` |
+
 ## Keys Without a Variable
 
-These keys are read from the config file only:
+These keys are read from the config file only (string values inside `lake.credentials.*` and `lake.indexers.*` support `${ENV_VAR}` interpolation):
 
 - `query.max_query_length`
 - `http.read_header_timeout`
+- `lake.credentials.*`, `lake.indexers.*`
 - `profiles.*`
 
 ## Install Script Variables

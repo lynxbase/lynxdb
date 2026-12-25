@@ -87,6 +87,9 @@ Keys have one of four scopes: `ingest`, `query`, `admin`, `full`. Root keys and 
 | `PUT /indexes/{index}` | `ingest` or `admin` |
 | `PATCH /indexes/{index}`, `DELETE /indexes/{index}` | `admin` |
 | `GET /indexes/{index}/partitions` | `query` or `admin` |
+| `GET /lake/indexers`, `GET /lake/indexers/{name}` | `query` or `admin` |
+| `POST /lake/index` (`index_prefix` or relative `index_dir`) | `ingest` or `admin` |
+| `PUT` / `DELETE /lake/indexers/{name}`, `POST /lake/indexers/{name}/pause\|resume\|flush\|backfill`, `POST /lake/index` (absolute `index_dir`) | `admin` |
 | `DELETE /query/jobs/{id}` | `query` for jobs submitted with the same key, `admin` for any job |
 | `GET /config`, partition drop, detach and attach | `admin` |
 | `PATCH /config`, `/auth/...` | a root key |
@@ -167,6 +170,10 @@ Paths below are relative to `/api/v1` unless they start with `/health`, `/ready`
 | `GET` | `/indexes/{index}/partitions` | List partition sizes and boundaries | [Partitions](./ingest.md#partition-management) |
 | `DELETE` | `/indexes/{index}/partitions/{start}` | Drop a partition | [Partitions](./ingest.md#partition-management) |
 | `POST` | `/indexes/{index}/partitions/{start}/detach`, `/indexes/{index}/partitions/attach` | Export or import a partition | [Partitions](./ingest.md#partition-management) |
+| `POST` | `/lake/index` | Start an asynchronous S3 Parquet/Iceberg sidecar indexing job | [Lake Indexer](./lake.md#one-shot-indexing-post-apiv1lakeindex) |
+| `GET` | `/lake/indexers`, `/lake/indexers/{name}` | List or inspect event-driven Lake Indexer workers | [Lake Indexer](./lake.md#managed-workers-apiv1lakeindexers) |
+| `PUT`, `DELETE` | `/lake/indexers/{name}` | Create, update, or remove a dynamic Lake Indexer worker | [Lake Indexer](./lake.md#put-apiv1lakeindexersname) |
+| `POST` | `/lake/indexers/{name}/pause`, `/resume`, `/flush`, `/backfill` | Control Lake Indexer worker lifecycle | [Lake Indexer](./lake.md#lifecycle-actions) |
 | `POST` | `/_bulk`, `/{index}/_bulk`, `/_data_stream/{name}/_bulk` | Elasticsearch bulk ingest | [Compatibility](./compatibility.md) |
 | `POST` | `/{index}/_doc` | Elasticsearch single-document ingest | [Compatibility](./compatibility.md#post-index_doc) |
 | `GET` | `/` | Elasticsearch handshake | [Compatibility](./compatibility.md#handshake-and-setup-probes) |
