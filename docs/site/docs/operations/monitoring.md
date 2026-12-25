@@ -114,7 +114,7 @@ lynxdb indexes                # events, bytes, parts, retention and time range p
 
 ## Prometheus Metrics
 
-Scrape `GET /metrics` for server metrics, including the Go runtime and process series. When authentication is off, the response also includes index names. When authentication is on, supply a [scrape key](#scrape-configuration) with `query` or `admin` scope to include index names. A request without a key still returns server metrics. An invalid key returns `401`, and an ingest-only key returns `403`.
+Scrape `GET /metrics` for server metrics, including the Go runtime and process series. When authentication is off, the response also includes index names. When authentication is on, supply a [scrape key](#scrape-configuration) with `query` or `admin` scope to include index names. A request without a key still returns server metrics. An invalid key returns `401`, and an ingest-only key returns `403`. For prebuilt Grafana dashboards and Prometheus alert rules, see [Grafana Dashboards](./grafana.md).
 
 ### HTTP requests
 
@@ -339,6 +339,7 @@ For production deployments, monitor at least:
 
 ## Next Steps
 
+- [Grafana Dashboards](/docs/operations/grafana) -- deploy the bundled Grafana dashboards and Prometheus alerts
 - [Performance Tuning](/docs/operations/performance-tuning) -- act on what the metrics show
 - [Troubleshooting](/docs/operations/troubleshooting) -- diagnose common issues
 - [Retention Policies](/docs/operations/retention) -- manage data lifecycle

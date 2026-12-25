@@ -62,7 +62,9 @@ Every file under `dashboards/*.json` is a standard Grafana Dashboard JSON model 
 
 1. In Grafana, open **Dashboards -> Import** and upload any JSON file from `packaging/grafana/dashboards/`, or mount the directory with `provisioning/dashboards/dashboards.yaml`.
 2. Select your Prometheus datasource when prompted.
-3. For `lynxdb-system-tables.json` and the SQL section of `lynxdb-lake.json`, install the `yesoreyeram-infinity-datasource` plugin, add the LynxDB host URLs to `allowedHosts`, and set the `$node` variable to your LynxDB server base URLs.
+3. For `lynxdb-system-tables.json` and the SQL section of `lynxdb-lake.json`, install `yesoreyeram-infinity-datasource` version `3.7.1` (`grafana cli plugins install yesoreyeram-infinity-datasource 3.7.1`), add your LynxDB host URLs to `allowedHosts`, and set the `SQL Node` (`$node`) variable to your LynxDB server base URLs.
+
+For Kubernetes (`kube-prometheus-stack`), authenticated SQL headers, and full setup instructions, see [docs/site/docs/operations/grafana.md](../../docs/site/docs/operations/grafana.md).
 
 ## Multi-Node and Authenticated Deployments
 
