@@ -96,6 +96,8 @@ type aggArg struct {
 	// words of sketch hold.
 	sketched bool
 	sketch   sketchWords
+	// hll is the state word of an ApproxDistinct on this argument, or -1.
+	hll int
 	// counted is set when only the number of values is asked for, and
 	// numbers when a word reads the numbers of the values, which strings
 	// hold too.
@@ -707,6 +709,7 @@ func (ap *aggPlan) finish() {
 		arg.counted = len(arg.distinct) == 0 && len(arg.states) == 0
 		arg.placed = arg.picks && len(arg.distinct) == 0 && len(arg.states) == 0
 		arg.numbers = arg.sketched
+		arg.hll = ap.hllWord(i)
 		for _, w := range arg.words {
 			op := ap.words[w].op
 			arg.counted = arg.counted && op == wordCount
