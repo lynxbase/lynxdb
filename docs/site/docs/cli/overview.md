@@ -116,7 +116,7 @@ A `.lynxdbrc` cannot set the server address: the file can come with any director
 | Area | Commands |
 |------|----------|
 | Query | [`query`](./query.md) (`q`), [`explain`](./explain.md), [`fields`](./status.md#fields) (`f`) |
-| Load data | [`ingest`](./ingest.md) (`i`) |
+| Load data | [`ingest`](./ingest.md) (`i`), [`index-lake`](./index-lake.md) |
 | Run the server | [`server`](./server.md) |
 | Inspect the server | [`health`](./status.md#health), [`status`](./status.md) (`st`), [`indexes`](./status.md#indexes), [`jobs`](./status.md#jobs) |
 | Manage storage | [`indexes delete`](./status.md#indexes-delete), [`partitions list`, `drop`, `detach`, `attach`](./status.md#partitions) |

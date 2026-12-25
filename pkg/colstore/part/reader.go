@@ -2247,6 +2247,21 @@ func (b *Block) span(off, length uint32) ([]byte, error) {
 	return b.pinSpan(off, length)
 }
 
+func (b *Block) hasPinned(off, end uint32) bool {
+	for i := 0; i < b.nPins; i++ {
+		if s := &b.pins[i]; off >= s.off && end <= s.end {
+			return true
+		}
+	}
+	for i := range b.extraPins {
+		if s := &b.extraPins[i]; off >= s.off && end <= s.end {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (b *Block) findPinned(off, end uint32) ([]byte, bool) {
 	for i := 0; i < b.nPins; i++ {
 		s := &b.pins[i]
@@ -3685,13 +3700,19 @@ type Want struct {
 
 // Ahead asks for what wants reads of the columns at their path ids that
 // was not asked for yet, in one request for each run of ranges that lie
-// less than CoalesceGap apart, whatever their size.
+// less than CoalesceGap apart, whatever their size. The fast path stays
+// inlineable so warm in-memory scans pay no function call when read-ahead is
+// disabled.
 func (b *Block) Ahead(wants []Want) {
-	p := b.part
-	remote := b.data == nil && p.source != nil
-	if p.readAhead == nil && !remote {
+	if b.part.readAhead == nil && (b.data != nil || b.part.source == nil) {
 		return
 	}
+	b.aheadWants(wants)
+}
+
+func (b *Block) aheadWants(wants []Want) {
+	p := b.part
+	remote := b.data == nil && p.source != nil
 	b.spans = b.spans[:0]
 	for _, want := range wants {
 		for i := b.seek(uint64(want.ID) << 8); i < len(b.cols) && b.dirKey(i)>>8 == uint64(want.ID); i++ {

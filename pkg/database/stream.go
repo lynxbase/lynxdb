@@ -118,6 +118,28 @@ func (db *DB) queryStream(
 
 		return meta, nil
 	}
+	if c != nil && c.LakeIndexerOp != nil {
+		tbl, schema, _, opErr := db.execLakeIndexerOp(execCtx, c.LakeIndexerOp)
+		err = opErr
+		if err == nil && tbl != nil && tbl.Rows > 0 && consume != nil {
+			meta.Rows = int64(tbl.Rows)
+			err = consume(tbl, schema)
+		}
+		elapsed := time.Since(start)
+		err = limit.queryError(execCtx, budget, err, elapsed, "")
+		db.recordQueryStreamFinish(execCtx, c, opts, queryID, elapsed, queueWait, budget, opts.IOStats, meta, err)
+		cancel()
+		if err != nil {
+			return meta, err
+		}
+		if opts.OnStreamComplete != nil {
+			if err = opts.OnStreamComplete(meta); err != nil {
+				return meta, err
+			}
+		}
+
+		return meta, nil
+	}
 
 	if opts.Now.IsZero() {
 		opts.Now = start

@@ -15,11 +15,13 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/lake/indexer"
 	"github.com/lynxbase/lynxdb/pkg/lake/lxidx"
+	"github.com/lynxbase/lynxdb/pkg/objstore"
 	"github.com/lynxbase/lynxdb/pkg/objstore/s3"
 )
 
 type indexLakeOptions struct {
 	indexPrefix    string
+	indexDir       string
 	workers        int
 	maxMemory      string
 	maxOverhead    float64
@@ -52,6 +54,7 @@ Runs embedded in the CLI by default (no running server required). Pass --remote
 (or an explicit --server) to submit an asynchronous indexing job to a running
 LynxDB server via POST /api/v1/lake/index, pollable with lynxdb jobs.`,
 		Example: `  lynxdb index-lake s3://my-lake/otel/ --index-prefix s3://my-indexes/otel/
+  lynxdb index-lake s3://my-lake/otel/ --index-dir /var/lib/lynxdb/lake-indexes/otel
   lynxdb index-lake s3://my-lake/otel/ --index-prefix s3://my-indexes/otel/ --workers 16 --max-memory 2gb
   lynxdb index-lake s3://my-lake/iceberg/data/ --index-prefix s3://my-indexes/iceberg/ --puffin
   lynxdb index-lake s3://my-lake/otel/ --index-prefix s3://my-indexes/otel/ --remote --wait`,
@@ -68,7 +71,8 @@ LynxDB server via POST /api/v1/lake/index, pollable with lynxdb jobs.`,
 	}
 
 	f := cmd.Flags()
-	f.StringVar(&opts.indexPrefix, "index-prefix", "", "Destination shadow S3 prefix for .lxidx sidecars and manifest (required)")
+	f.StringVar(&opts.indexPrefix, "index-prefix", "", "Destination shadow S3 prefix for .lxidx sidecars and manifest (mutually exclusive with --index-dir)")
+	f.StringVar(&opts.indexDir, "index-dir", "", "Local filesystem directory for .lxidx sidecars and manifest (mutually exclusive with --index-prefix)")
 	f.IntVar(&opts.workers, "workers", 16, "Maximum concurrent file indexing workers")
 	f.StringVar(&opts.maxMemory, "max-memory", "2gb", "Aggregate memory budget across indexing workers (e.g. 512mb, 2gb)")
 	f.Float64Var(&opts.maxOverhead, "max-overhead", lxidx.DefaultMaxOverheadRatio, "Maximum .lxidx byte overhead relative to source Parquet size")
@@ -86,8 +90,6 @@ LynxDB server via POST /api/v1/lake/index, pollable with lynxdb jobs.`,
 	f.BoolVar(&opts.binaryAsString, "binary-as-string", false, "Read unannotated Parquet binary columns as UTF-8 text")
 	f.StringSliceVar(&opts.timeFields, "time-field", nil, "Parquet column names to use as event timestamp")
 
-	_ = cmd.MarkFlagRequired("index-prefix")
-
 	return cmd
 }
 
@@ -96,12 +98,23 @@ func validateIndexLakeOptions(sourceURI string, opts indexLakeOptions) (srcBucke
 	if err != nil {
 		return "", "", "", "", 0, usageError(fmt.Sprintf("invalid source URI: %v", err))
 	}
-	if strings.TrimSpace(opts.indexPrefix) == "" {
-		return "", "", "", "", 0, usageError("--index-prefix is required")
+	hasPrefix := strings.TrimSpace(opts.indexPrefix) != ""
+	hasDir := strings.TrimSpace(opts.indexDir) != ""
+	if !hasPrefix && !hasDir {
+		return "", "", "", "", 0, usageError("specify exactly one of --index-prefix or --index-dir")
 	}
-	idxBucket, idxPrefix, err = indexer.ParseS3Prefix(opts.indexPrefix)
-	if err != nil {
-		return "", "", "", "", 0, usageError(fmt.Sprintf("invalid --index-prefix: %v", err))
+	if hasPrefix && hasDir {
+		return "", "", "", "", 0, usageError("--index-prefix and --index-dir are mutually exclusive")
+	}
+	if hasDir {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(opts.indexDir)), "file://") {
+			return "", "", "", "", 0, usageError("--index-dir must be a filesystem path, not a file:// URI")
+		}
+	} else {
+		idxBucket, idxPrefix, err = indexer.ParseS3Prefix(opts.indexPrefix)
+		if err != nil {
+			return "", "", "", "", 0, usageError(fmt.Sprintf("invalid --index-prefix: %v", err))
+		}
 	}
 	if opts.workers <= 0 {
 		return "", "", "", "", 0, usageError(fmt.Sprintf("--workers must be positive (got %d)", opts.workers))
@@ -142,6 +155,7 @@ func runIndexLakeRemote(ctx context.Context, sourceURI string, opts indexLakeOpt
 	job, err := apiClient().StartLakeIndex(ctx, client.LakeIndexRequest{
 		SourceURI:      sourceURI,
 		IndexPrefix:    opts.indexPrefix,
+		IndexDir:       opts.indexDir,
 		Endpoint:       opts.endpoint,
 		Region:         opts.region,
 		IndexEndpoint:  opts.indexEndpoint,
@@ -165,11 +179,15 @@ func runIndexLakeRemote(ctx context.Context, sourceURI string, opts indexLakeOpt
 		if jsonOutput() {
 			return printJSON(job)
 		}
+		destKey, destVal := "index_prefix", job.IndexPrefix
+		if destVal == "" && job.IndexDir != "" {
+			destKey, destVal = "index_dir", job.IndexDir
+		}
 		rows := [][2]any{
 			{"job_id", job.JobID},
 			{"status", job.Status},
 			{"source_uri", job.SourceURI},
-			{"index_prefix", job.IndexPrefix},
+			{destKey, destVal},
 		}
 		if err := renderKeyValues(os.Stdout, rows, ui.Stdout); err != nil {
 			return err
@@ -215,22 +233,32 @@ func runIndexLakeEmbedded(
 	}
 	defer func() { _ = srcClient.Close() }()
 
-	idxClient, err := s3.New(ctx, s3.Config{
-		Bucket:         idxBucket,
-		Endpoint:       idxEndpoint,
-		Region:         idxRegion,
-		ForcePathStyle: opts.forcePathStyle,
-		Anonymous:      opts.anonymous,
-		AllowAnonymous: opts.anonymous,
-	})
-	if err != nil {
-		return fmt.Errorf("init index s3 store: %w", err)
+	var idxStore objstore.Store
+	if strings.TrimSpace(opts.indexDir) != "" {
+		lfs, lerr := objstore.NewLocalFSStore(opts.indexDir)
+		if lerr != nil {
+			return fmt.Errorf("init local index store: %w", lerr)
+		}
+		idxStore = lfs
+	} else {
+		idxClient, ierr := s3.New(ctx, s3.Config{
+			Bucket:         idxBucket,
+			Endpoint:       idxEndpoint,
+			Region:         idxRegion,
+			ForcePathStyle: opts.forcePathStyle,
+			Anonymous:      opts.anonymous,
+			AllowAnonymous: opts.anonymous,
+		})
+		if ierr != nil {
+			return fmt.Errorf("init index s3 store: %w", ierr)
+		}
+		idxStore = idxClient
 	}
-	defer func() { _ = idxClient.Close() }()
+	defer func() { _ = idxStore.Close() }()
 
 	summary, runErr := indexer.IndexLake(ctx, indexer.IndexLakeConfig{
 		SourceStore:      srcClient,
-		IndexStore:       idxClient,
+		IndexStore:       idxStore,
 		SourceBucket:     srcBucket,
 		SourcePrefix:     srcPrefix,
 		IndexBucket:      idxBucket,

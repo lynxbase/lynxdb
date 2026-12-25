@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/pprof"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -41,6 +42,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/splunkhec"
 	syslogrecv "github.com/lynxbase/lynxdb/pkg/ingest/receiver/syslog"
 	"github.com/lynxbase/lynxdb/pkg/lake"
+	"github.com/lynxbase/lynxdb/pkg/lake/indexer"
 	"github.com/lynxbase/lynxdb/pkg/lake/parquetscan"
 	"github.com/lynxbase/lynxdb/pkg/load"
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -116,6 +118,11 @@ type Server struct {
 	exportS3Factory        export.S3ClientFactory
 	icebergHTTPClient      *http.Client
 	lakeCatalog            lake.Catalog
+	lakeIndexerMgr         *indexer.LakeIndexerManager
+	ephemeralLakeDir       string
+	lakeS3Factory          indexer.S3StoreFactory
+	lakeSQSFactory         indexer.SQSFactory
+	lakeKafkaFactory       indexer.KafkaFactory
 	beforeQuery            func(*query.Compiled) // tests can inject a fault into a private plan
 	beforeSubmit           func(*compiledQuery)  // tests can inspect or exercise per-query options
 
@@ -151,6 +158,7 @@ type Config struct {
 	HTTP         config.HTTPConfig
 	Syslog       config.SyslogConfig
 	SystemTables config.SystemTablesConfig
+	Lake         config.LakeConfig
 
 	// ObjectStore, WALObjStore, L1Cache, NVMeCache, and StorageIOBudget optionally
 	// supply pre-configured remote storage, cache, and I/O budget instances.
@@ -282,6 +290,13 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 			}
 			if runtimeCfg.SystemTables.MaxBufferRows == 0 {
 				runtimeCfg.SystemTables.MaxBufferRows = config.DefaultConfig().SystemTables.MaxBufferRows
+			}
+		}
+		if cfg.Lake.MaxTotalMemory > 0 || cfg.Lake.ShutdownTimeout > 0 ||
+			len(cfg.Lake.Credentials) > 0 || len(cfg.Lake.Indexers) > 0 {
+			runtimeCfg.Lake = cfg.Lake
+			if runtimeCfg.Lake.ShutdownTimeout == 0 {
+				runtimeCfg.Lake.ShutdownTimeout = config.DefaultConfig().Lake.ShutdownTimeout
 			}
 		}
 		runtimeCfg.Auth.Enabled = cfg.KeyStore != nil
@@ -678,8 +693,16 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 	mux.HandleFunc("GET /api/v1/export/{id}", s.handleGetExport)
 	mux.HandleFunc("DELETE /api/v1/export/{id}", s.handleCancelExport)
 
-	// External Parquet/Iceberg lake indexing.
+	// External Parquet/Iceberg lake indexing and event-driven workers.
 	mux.HandleFunc("POST /api/v1/lake/index", s.handleLakeIndex)
+	mux.HandleFunc("GET /api/v1/lake/indexers", s.handleListLakeIndexers)
+	mux.HandleFunc("GET /api/v1/lake/indexers/{name}", s.handleGetLakeIndexer)
+	mux.HandleFunc("PUT /api/v1/lake/indexers/{name}", s.handleUpsertLakeIndexer)
+	mux.HandleFunc("DELETE /api/v1/lake/indexers/{name}", s.handleDeleteLakeIndexer)
+	mux.HandleFunc("POST /api/v1/lake/indexers/{name}/pause", s.handlePauseLakeIndexer)
+	mux.HandleFunc("POST /api/v1/lake/indexers/{name}/resume", s.handleResumeLakeIndexer)
+	mux.HandleFunc("POST /api/v1/lake/indexers/{name}/flush", s.handleFlushLakeIndexer)
+	mux.HandleFunc("POST /api/v1/lake/indexers/{name}/backfill", s.handleBackfillLakeIndexer)
 
 	mux.HandleFunc("GET /api/v1/indexes", s.handleListIndexes)
 	mux.HandleFunc("GET /api/v1/indexes/{index}", s.handleGetIndex)
@@ -1140,6 +1163,62 @@ func (s *Server) openDatabase() error {
 		s.lakeCatalog = reg
 	}
 	db.SetLakeCatalog(s.lakeCatalog)
+
+	lakeDataDir := s.dbCfg.DataDir
+	var lakePersistPath string
+	var cleanupEphemeralLake func()
+	if strings.TrimSpace(lakeDataDir) != "" {
+		lakePersistPath = filepath.Join(lakeDataDir, "lake_indexers.json")
+	} else {
+		tmpLakeDir, terr := os.MkdirTemp("", "lynxdb-lake-*")
+		if terr != nil {
+			s.loadManager.Close()
+			_ = db.Close()
+			s.closeRemoteStorage()
+			return fmt.Errorf("create ephemeral lake dir: %w", terr)
+		}
+		s.ephemeralLakeDir = tmpLakeDir
+		lakeDataDir = tmpLakeDir
+		cleanupEphemeralLake = func() { _ = os.RemoveAll(tmpLakeDir) }
+	}
+	var lakeCfg config.LakeConfig
+	if s.runtimeCfg != nil {
+		lakeCfg = s.runtimeCfg.Lake
+	}
+	lakeMgr, lmErr := indexer.NewLakeIndexerManager(indexer.LakeIndexerManagerOptions{
+		LakeConfig:      lakeCfg,
+		DefaultObjStore: s.storageCfg.EffectiveObjectStore(),
+		DataDir:         lakeDataDir,
+		PersistPath:     lakePersistPath,
+		SpillDir:        s.dbCfg.SpillDir,
+		FileObserver:    s.promMetrics,
+		Logger:          s.logger,
+		S3Factory:       s.lakeS3Factory,
+		SQSFactory:      s.lakeSQSFactory,
+		KafkaFactory:    s.lakeKafkaFactory,
+	})
+	if lmErr != nil {
+		if cleanupEphemeralLake != nil {
+			cleanupEphemeralLake()
+		}
+		s.loadManager.Close()
+		_ = db.Close()
+		s.closeRemoteStorage()
+		return fmt.Errorf("init lake indexer manager: %w", lmErr)
+	}
+	if startErr := lakeMgr.Start(context.Background()); startErr != nil {
+		_ = lakeMgr.Close()
+		if cleanupEphemeralLake != nil {
+			cleanupEphemeralLake()
+		}
+		s.loadManager.Close()
+		_ = db.Close()
+		s.closeRemoteStorage()
+		return fmt.Errorf("start lake indexer manager: %w", startErr)
+	}
+	s.lakeIndexerMgr = lakeMgr
+	db.SetLakeIndexerManager(lakeMgr, cleanupEphemeralLake)
+	s.promMetrics.registry.MustRegister(lakeMgr.Metrics())
 	s.promMetrics.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Name: "lynxdb_queries_running",
 		Help: "Queries holding an execution slot, including jobs and streams.",
@@ -1338,6 +1417,11 @@ func (s *Server) syncForRead() {
 
 func (s *Server) closeDB() {
 	s.activeDB.Store(nil)
+	if s.lakeIndexerMgr != nil {
+		if err := s.lakeIndexerMgr.Close(); err != nil {
+			s.logger.Error("lake indexer manager close error", "error", err)
+		}
+	}
 	if s.loadManager != nil {
 		if err := s.loadManager.Close(); err != nil {
 			s.logger.Error("load manager close error", "error", err)

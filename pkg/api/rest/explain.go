@@ -86,6 +86,9 @@ func (s *Server) executeExplain(
 	if c.SystemFlushLogs && !s.requireScope(w, r, auth.ScopeAdmin) {
 		return
 	}
+	if c.LakeIndexerOp != nil && c.LakeIndexerOp.IsMutation() && !s.requireScope(w, r, auth.ScopeAdmin) {
+		return
+	}
 	principal := s.requestPrincipal(r)
 	if principal != nil {
 		if denied, ok := s.checkPlanReadAccess(principal, c.Logical.Root, database.DefaultSource); !ok {

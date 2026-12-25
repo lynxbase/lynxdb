@@ -161,6 +161,13 @@ type TailGetter interface {
 	GetTail(ctx context.Context, key string, maxBytes int64, opts GetOptions) ([]byte, ObjectMeta, error)
 }
 
+// LocalPathStore is an optional extension implemented by local-filesystem
+// stores (such as LocalFSStore) that resolve an object key to an immutable
+// local file path suitable for direct zero-copy mmap readers.
+type LocalPathStore interface {
+	LocalPath(key string) (string, error)
+}
+
 // GetTail fetches up to maxBytes from the end of key. Stores implementing
 // TailGetter complete this in a single GET without HEAD; others fall back to
 // Head plus GetRange.

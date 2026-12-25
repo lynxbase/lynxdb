@@ -11,13 +11,13 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
-// RegisterBuiltinTables registers all 17 core virtual and persisted system.*
+// RegisterBuiltinTables registers all 20 core virtual and persisted system.*
 // tables onto reg using src for live introspection.
 func RegisterBuiltinTables(reg *Registry, src *DataSources) {
 	if reg == nil {
 		return
 	}
-	// 12 live virtual tables.
+	// 15 live virtual tables.
 	reg.MustRegister(tablesSpec(src))
 	reg.MustRegister(columnsSpec(src))
 	reg.MustRegister(partsSpec(src))
@@ -30,6 +30,9 @@ func RegisterBuiltinTables(reg *Registry, src *DataSources) {
 	reg.MustRegister(functionsSpec())
 	reg.MustRegister(buildInfoSpec(src))
 	reg.MustRegister(systemTablesSpec(src))
+	reg.MustRegister(lakeIndexersSpec(src))
+	reg.MustRegister(lakeIndexerOffsetsSpec(src))
+	reg.MustRegister(lakeIndexerErrorsSpec(src))
 
 	// 5 operational persisted/ring log tables.
 	reg.MustRegister(QueryLogSpec())

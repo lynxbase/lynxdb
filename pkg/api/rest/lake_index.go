@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -27,7 +28,8 @@ const maxRetainedLakeJobs = 128
 // LakeIndexRequest is the JSON payload for POST /api/v1/lake/index.
 type LakeIndexRequest struct {
 	SourceURI      string   `json:"source_uri"`
-	IndexPrefix    string   `json:"index_prefix"`
+	IndexPrefix    string   `json:"index_prefix,omitempty"`
+	IndexDir       string   `json:"index_dir,omitempty"`
 	Endpoint       string   `json:"endpoint,omitempty"`
 	Region         string   `json:"region,omitempty"`
 	IndexEndpoint  string   `json:"index_endpoint,omitempty"`
@@ -51,6 +53,7 @@ type lakeIndexJob struct {
 	query       string
 	sourceURI   string
 	indexPrefix string
+	indexDir    string
 	started     time.Time
 
 	cancel context.CancelFunc
@@ -115,11 +118,54 @@ func (s *Server) handleLakeIndex(w http.ResponseWriter, r *http.Request) {
 
 		return
 	}
-	idxBucket, idxPrefix, err := indexer.ParseS3Prefix(req.IndexPrefix)
-	if err != nil {
-		respondError(w, ErrCodeValidationError, http.StatusBadRequest, fmt.Sprintf("invalid index_prefix: %v", err))
+	hasPrefix := strings.TrimSpace(req.IndexPrefix) != ""
+	hasDir := strings.TrimSpace(req.IndexDir) != ""
+	if !hasPrefix && !hasDir {
+		respondError(w, ErrCodeValidationError, http.StatusBadRequest, "specify exactly one of index_prefix or index_dir")
 
 		return
+	}
+	if hasPrefix && hasDir {
+		respondError(w, ErrCodeValidationError, http.StatusBadRequest, "index_prefix and index_dir are mutually exclusive")
+
+		return
+	}
+
+	var idxBucket, idxPrefix, resolvedLocalDir string
+	if hasDir {
+		rawDir := strings.TrimSpace(req.IndexDir)
+		if strings.HasPrefix(strings.ToLower(rawDir), "file://") {
+			respondError(w, ErrCodeValidationError, http.StatusBadRequest, "index_dir must be a filesystem path, not a file:// URI")
+
+			return
+		}
+		if filepath.IsAbs(rawDir) {
+			if !s.requireScope(w, r, auth.ScopeAdmin) {
+				return
+			}
+			resolvedLocalDir = filepath.Clean(rawDir)
+		} else {
+			baseDir := s.lakeBaseDataDir()
+			if baseDir == "" {
+				respondError(w, ErrCodeValidationError, http.StatusBadRequest, "relative index_dir requires server data_dir")
+
+				return
+			}
+			cleanRel := filepath.Clean(rawDir)
+			if cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) {
+				respondError(w, ErrCodeValidationError, http.StatusBadRequest, "relative index_dir must not escape lake_indexes directory")
+
+				return
+			}
+			resolvedLocalDir = filepath.Join(baseDir, "lake_indexes", cleanRel)
+		}
+	} else {
+		idxBucket, idxPrefix, err = indexer.ParseS3Prefix(req.IndexPrefix)
+		if err != nil {
+			respondError(w, ErrCodeValidationError, http.StatusBadRequest, fmt.Sprintf("invalid index_prefix: %v", err))
+
+			return
+		}
 	}
 	if req.Workers < 0 {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, "workers must be non-negative")
@@ -149,7 +195,7 @@ func (s *Server) handleLakeIndex(w http.ResponseWriter, r *http.Request) {
 	}
 
 	jobCtx, cancel := context.WithCancel(context.Background())
-	sourceStore, indexStore, cleanup, err := s.openLakeStores(jobCtx, req, srcBucket, idxBucket)
+	sourceStore, indexStore, cleanup, err := s.openLakeStores(jobCtx, req, srcBucket, idxBucket, resolvedLocalDir)
 	if err != nil {
 		cancel()
 		respondError(w, ErrCodeInternalError, http.StatusBadGateway, fmt.Sprintf("init lake object store: %v", err))
@@ -169,6 +215,7 @@ func (s *Server) handleLakeIndex(w http.ResponseWriter, r *http.Request) {
 		query:       "index-lake " + req.SourceURI,
 		sourceURI:   req.SourceURI,
 		indexPrefix: req.IndexPrefix,
+		indexDir:    req.IndexDir,
 		started:     now,
 		cancel:      cancel,
 		done:        make(chan struct{}),
@@ -209,13 +256,18 @@ func (s *Server) handleLakeIndex(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	data := map[string]any{
-		"type":         "lake_index_job",
-		"job_id":       job.id,
-		"status":       string(database.JobRunning),
-		"query":        job.query,
-		"source_uri":   job.sourceURI,
-		"index_prefix": job.indexPrefix,
-		"created_at":   job.started,
+		"type":       "lake_index_job",
+		"job_id":     job.id,
+		"status":     string(database.JobRunning),
+		"query":      job.query,
+		"source_uri": job.sourceURI,
+		"created_at": job.started,
+	}
+	if job.indexPrefix != "" {
+		data["index_prefix"] = job.indexPrefix
+	}
+	if job.indexDir != "" {
+		data["index_dir"] = job.indexDir
 	}
 	respondData(w, http.StatusAccepted, data, WithQueryID(job.id))
 }
@@ -223,10 +275,32 @@ func (s *Server) handleLakeIndex(w http.ResponseWriter, r *http.Request) {
 func (s *Server) openLakeStores(
 	ctx context.Context,
 	req LakeIndexRequest,
-	srcBucket, idxBucket string,
+	srcBucket, idxBucket, localDir string,
 ) (sourceStore, indexStore objstore.Store, cleanup func(), err error) {
 	if s.lakeStoreFactory != nil {
-		return s.lakeStoreFactory(ctx, req)
+		srcSt, idxSt, cleanFn, ferr := s.lakeStoreFactory(ctx, req)
+		if ferr != nil {
+			return nil, nil, nil, ferr
+		}
+		if localDir != "" && idxSt == nil {
+			lfs, lerr := objstore.NewLocalFSStore(localDir)
+			if lerr != nil {
+				if cleanFn != nil {
+					cleanFn()
+				}
+
+				return nil, nil, nil, lerr
+			}
+
+			return srcSt, lfs, func() {
+				if cleanFn != nil {
+					cleanFn()
+				}
+				_ = lfs.Close()
+			}, nil
+		}
+
+		return srcSt, idxSt, cleanFn, nil
 	}
 	oc := s.storageCfg.EffectiveObjectStore()
 
@@ -261,6 +335,19 @@ func (s *Server) openLakeStores(
 	})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("source store: %w", err)
+	}
+	if localDir != "" {
+		lfs, lerr := objstore.NewLocalFSStore(localDir)
+		if lerr != nil {
+			_ = srcClient.Close()
+
+			return nil, nil, nil, fmt.Errorf("local index store: %w", lerr)
+		}
+
+		return srcClient, lfs, func() {
+			_ = srcClient.Close()
+			_ = lfs.Close()
+		}, nil
 	}
 	idxClient, err := s3.New(ctx, s3.Config{
 		Bucket:          idxBucket,
@@ -359,9 +446,14 @@ func (s *Server) respondLakeJob(w http.ResponseWriter, job *lakeIndexJob) {
 		"status":        string(state),
 		"query":         job.query,
 		"source_uri":    job.sourceURI,
-		"index_prefix":  job.indexPrefix,
 		"created_at":    job.started.UTC(),
 		"queue_wait_ms": int64(0),
+	}
+	if job.indexPrefix != "" {
+		data["index_prefix"] = job.indexPrefix
+	}
+	if job.indexDir != "" {
+		data["index_dir"] = job.indexDir
 	}
 	if job.keyID != "" {
 		data["key_id"] = job.keyID

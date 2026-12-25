@@ -81,7 +81,7 @@ func newQueryCommand(defaultDialect query.Dialect) *cobra.Command {
 	long := `Run a PPL (or SQL via --sql / --lang sql) query against a LynxDB server,
 with --file against local files, or with --lake directly against S3 Apache
 Parquet and Apache Iceberg lakes (optionally accelerated by .lxidx sidecars
-via --index-prefix).
+via --index-prefix or --index-dir).
 --file - reads standard input. Local input is loaded into the index main,
 and a local or lake query that names no source reads main.`
 	example := `  lynxdb query 'source=main | where level = "error"'                     Search errors
@@ -134,6 +134,9 @@ lakes. --file - reads standard input. Local input is loaded into table main.`
 			if lakeOpts.lakeURI == "" {
 				if cmd.Flags().Changed("index-prefix") {
 					return usageError("--index-prefix requires --lake")
+				}
+				if cmd.Flags().Changed("index-dir") {
+					return usageError("--index-dir requires --lake")
 				}
 				if cmd.Flags().Changed("lake-snapshot") {
 					return usageError("--lake-snapshot requires --lake")

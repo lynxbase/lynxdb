@@ -7,6 +7,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/export"
 	"github.com/lynxbase/lynxdb/pkg/lake"
+	"github.com/lynxbase/lynxdb/pkg/lake/indexer"
 	"github.com/lynxbase/lynxdb/pkg/load"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
 	"github.com/lynxbase/lynxdb/pkg/sysdb"
@@ -124,6 +125,28 @@ func WithLakeCatalog(cat lake.Catalog) ServerOption {
 func WithIcebergHTTPClient(client *http.Client) ServerOption {
 	return func(s *Server) error {
 		s.icebergHTTPClient = client
+		return nil
+	}
+}
+
+// WithLakeIndexerFactories overrides S3, SQS, and Kafka client construction for
+// managed event-driven Lake Indexer workers (#485), supporting custom credential
+// brokers and deterministic unit/integration tests.
+func WithLakeIndexerFactories(
+	s3Fn indexer.S3StoreFactory,
+	sqsFn indexer.SQSFactory,
+	kafkaFn indexer.KafkaFactory,
+) ServerOption {
+	return func(s *Server) error {
+		if s3Fn != nil {
+			s.lakeS3Factory = s3Fn
+		}
+		if sqsFn != nil {
+			s.lakeSQSFactory = sqsFn
+		}
+		if kafkaFn != nil {
+			s.lakeKafkaFactory = kafkaFn
+		}
 		return nil
 	}
 }

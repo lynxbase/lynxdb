@@ -14,7 +14,8 @@ import (
 // LakeIndexRequest configures an asynchronous POST /api/v1/lake/index job.
 type LakeIndexRequest struct {
 	SourceURI      string   `json:"source_uri"`
-	IndexPrefix    string   `json:"index_prefix"`
+	IndexPrefix    string   `json:"index_prefix,omitempty"`
+	IndexDir       string   `json:"index_dir,omitempty"`
 	Endpoint       string   `json:"endpoint,omitempty"`
 	Region         string   `json:"region,omitempty"`
 	IndexEndpoint  string   `json:"index_endpoint,omitempty"`
@@ -38,7 +39,8 @@ type LakeIndexJobResponse struct {
 	Status      string    `json:"status"`
 	Query       string    `json:"query"`
 	SourceURI   string    `json:"source_uri"`
-	IndexPrefix string    `json:"index_prefix"`
+	IndexPrefix string    `json:"index_prefix,omitempty"`
+	IndexDir    string    `json:"index_dir,omitempty"`
 	CreatedAt   time.Time `json:"created_at"`
 }
 

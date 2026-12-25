@@ -16,6 +16,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/event"
+	"github.com/lynxbase/lynxdb/pkg/lake/indexer"
 	"github.com/lynxbase/lynxdb/pkg/load"
 	"github.com/lynxbase/lynxdb/pkg/sysdb"
 )
@@ -155,6 +156,13 @@ func (s *Server) attachSystemHooks(db *database.DB) {
 		},
 		ExtraMetrics: func() []sysdb.MetricSample {
 			return s.collectSystemMetrics(db)
+		},
+		LakeIndexers: func() []indexer.WorkerSnapshot {
+			if s.lakeIndexerMgr == nil {
+				return nil
+			}
+
+			return s.lakeIndexerMgr.List()
 		},
 	})
 }

@@ -116,10 +116,32 @@ func (p *parser) parseDescribe() *ast.DescribeStmt {
 	}
 }
 
-func (p *parser) parseShow() *ast.ShowTablesStmt {
+func (p *parser) parseShow() ast.Statement {
 	p.enter()
 	defer p.leave()
 	start := p.next().StartPos() // SHOW
+	if p.acceptWord("LAKE") {
+		p.expectWord("INDEXERS")
+		like := ""
+		if p.acceptKW(lexer.KWLike) {
+			like = p.tokVal(p.expect(lexer.String))
+		}
+		return &ast.ShowLakeIndexersStmt{
+			Like:  like,
+			Start: start,
+			End:   p.prevEnd(),
+		}
+	}
+	if p.acceptWord("CREATE") {
+		p.expectWord("LAKE")
+		p.expectWord("INDEXER")
+		name := p.parseLakeIndexerName()
+		return &ast.ShowCreateLakeIndexerStmt{
+			Name:  name,
+			Start: start,
+			End:   p.prevEnd(),
+		}
+	}
 	p.expectKW(lexer.KWTables)
 	if p.acceptKW(lexer.KWFrom) || p.acceptKW(lexer.KWIn) {
 		p.expect(lexer.Ident)
@@ -135,23 +157,54 @@ func (p *parser) parseShow() *ast.ShowTablesStmt {
 	}
 }
 
-func (p *parser) parseSystem() *ast.SystemFlushLogsStmt {
+func (p *parser) parseSystem() ast.Statement {
 	p.enter()
 	defer p.leave()
 	start := p.next().StartPos() // SYSTEM
 	t1 := p.peek()
-	if t1.Kind != lexer.Ident || t1.Quoted || !strings.EqualFold(p.tokRaw(t1), "FLUSH") {
-		p.fail(t1, "", "FLUSH")
+	if t1.Kind != lexer.Ident || t1.Quoted {
+		p.fail(t1, "", "FLUSH", "PAUSE", "RESUME", "BACKFILL")
 	}
-	p.next()
-	t2 := p.peek()
-	if t2.Kind != lexer.Ident || t2.Quoted || !strings.EqualFold(p.tokRaw(t2), "LOGS") {
-		p.fail(t2, "", "LOGS")
-	}
-	p.next()
-	return &ast.SystemFlushLogsStmt{
-		Start: start,
-		End:   p.prevEnd(),
+	raw1 := p.tokRaw(t1)
+	switch {
+	case strings.EqualFold(raw1, "FLUSH"):
+		p.next()
+		if p.acceptWord("LOGS") {
+			return &ast.SystemFlushLogsStmt{
+				Start: start,
+				End:   p.prevEnd(),
+			}
+		}
+		if p.acceptWord("LAKE") {
+			p.expectWord("INDEXER")
+			name := p.parseLakeIndexerName()
+			return &ast.SystemLakeIndexerStmt{
+				Action: "flush",
+				Name:   name,
+				Start:  start,
+				End:    p.prevEnd(),
+			}
+		}
+		p.fail(p.peek(), "", "LOGS", "LAKE")
+		return nil
+
+	case strings.EqualFold(raw1, "PAUSE"),
+		strings.EqualFold(raw1, "RESUME"),
+		strings.EqualFold(raw1, "BACKFILL"):
+		p.next()
+		p.expectWord("LAKE")
+		p.expectWord("INDEXER")
+		name := p.parseLakeIndexerName()
+		return &ast.SystemLakeIndexerStmt{
+			Action: strings.ToLower(raw1),
+			Name:   name,
+			Start:  start,
+			End:    p.prevEnd(),
+		}
+
+	default:
+		p.fail(t1, "", "FLUSH", "PAUSE", "RESUME", "BACKFILL")
+		return nil
 	}
 }
 

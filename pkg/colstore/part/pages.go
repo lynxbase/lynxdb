@@ -1360,8 +1360,25 @@ func (b *Block) advise(spans [][2]uint32) {
 		return
 	}
 	gap := uint32(p.coalesceGap())
-	slices.SortFunc(spans, func(x, y [2]uint32) int { return cmp.Compare(x[0], y[0]) })
 	if remote {
+		// Drop spans already covered by a block pin so a later Ahead call
+		// (for example, post-filter read-ahead after aheadOpen) never coalesces
+		// a new span with an already-pinned column and re-fetches it.
+		if b.nPins > 0 || len(b.extraPins) > 0 {
+			kept := spans[:0]
+			for _, s := range spans {
+				if !b.hasPinned(s[0], s[1]) {
+					kept = append(kept, s)
+				}
+			}
+			spans = kept
+			if len(spans) == 0 {
+				return
+			}
+		}
+		if len(spans) > 1 {
+			slices.SortFunc(spans, func(x, y [2]uint32) int { return cmp.Compare(x[0], y[0]) })
+		}
 		maxSpan := uint32(p.maxReadSize())
 		for i := 0; i < len(spans); {
 			from, to := spans[i][0], spans[i][1]
@@ -1380,6 +1397,9 @@ func (b *Block) advise(spans [][2]uint32) {
 		}
 
 		return
+	}
+	if len(spans) > 1 {
+		slices.SortFunc(spans, func(x, y [2]uint32) int { return cmp.Compare(x[0], y[0]) })
 	}
 	for i := 0; i < len(spans); {
 		from, to := spans[i][0], spans[i][1]

@@ -33,6 +33,8 @@ var hotReloadableExactFields = map[string]struct{}{
 	"syslog.default_hostname":    {},
 	"syslog.batch_size":          {},
 	"syslog.batch_timeout":       {},
+	"lake.max_total_memory":      {},
+	"lake.shutdown_timeout":      {},
 }
 
 var hotReloadablePrefixes = []string{
