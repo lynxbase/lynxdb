@@ -173,10 +173,7 @@ func newWorker(opts WorkerRuntimeOptions) *Worker {
 	cfg := opts.Config.Clone()
 	workers := cfg.Options.EffectiveWorkers()
 	maxMem := int64(cfg.Options.EffectiveMaxMemory())
-	workerBudget := int64(DefaultWorkerBudgetBytes)
-	if share := maxMem / int64(workers); share > 0 && share < workerBudget {
-		workerBudget = share
-	}
+	workerBudget := effectiveWorkerBudget(0, maxMem, workers)
 
 	maxDelivery := config.DefaultLakeMaxDeliveryAttempts
 	isKafka := strings.EqualFold(cfg.Queue.Type, "kafka")
