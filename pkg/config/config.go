@@ -40,6 +40,7 @@ type Config struct {
 	TLS          TLSConfig          `yaml:"tls"           json:"tls"`
 	Auth         AuthConfig         `yaml:"auth"          json:"auth"`
 	SystemTables SystemTablesConfig `yaml:"system_tables" json:"system_tables"`
+	Lake         LakeConfig         `yaml:"lake"          json:"lake"`
 	Profiles     map[string]Profile `yaml:"profiles"      json:"profiles"`
 }
 
@@ -232,7 +233,7 @@ type ObjectStoreConfig struct {
 
 // Redacted returns a copy of c with non-empty secrets masked for CLI or REST output.
 func (c *Config) Redacted() *Config {
-	if c == nil || (c.Storage.ObjectStore.SecretAccessKey == "" && c.Auth.RootKey == "") {
+	if c == nil || (c.Storage.ObjectStore.SecretAccessKey == "" && c.Auth.RootKey == "" && !c.Lake.HasSecrets()) {
 		return c
 	}
 	cp := *c
@@ -241,6 +242,9 @@ func (c *Config) Redacted() *Config {
 	}
 	if cp.Auth.RootKey != "" {
 		cp.Auth.RootKey = RedactedSecret
+	}
+	if cp.Lake.HasSecrets() {
+		cp.Lake = cp.Lake.Redacted()
 	}
 
 	return &cp
@@ -536,6 +540,11 @@ func DefaultConfig() *Config {
 			FlushInterval:  Duration(5 * time.Second),
 			FlushBatchRows: 4096,
 			MaxBufferRows:  65536,
+		},
+
+		Lake: LakeConfig{
+			MaxTotalMemory:  0,
+			ShutdownTimeout: Duration(DefaultLakeShutdownTimeout),
 		},
 	}
 }

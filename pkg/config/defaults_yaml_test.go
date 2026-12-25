@@ -37,6 +37,7 @@ func TestDefaultsYAMLMatchesCompiledDefaults(t *testing.T) {
 		{"Ingest", fromYAML.Ingest, compiled.Ingest, true},
 		{"HTTP", fromYAML.HTTP, compiled.HTTP, true},
 		{"SystemTables", fromYAML.SystemTables, compiled.SystemTables, true},
+		{"Lake", fromYAML.Lake, compiled.Lake, true},
 	}
 
 	for _, c := range cases {
