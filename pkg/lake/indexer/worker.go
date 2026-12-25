@@ -359,6 +359,7 @@ func (w *Worker) Backfill(ctx context.Context) (*Summary, error) {
 		idxKeyPrefix = idxPrefix
 	}
 
+	epochBefore := w.registry.Epoch()
 	sum, err := IndexLake(ctx, IndexLakeConfig{
 		SourceStore:        w.srcStore,
 		IndexStore:         w.idxStore,
@@ -380,6 +381,14 @@ func (w *Worker) Backfill(ctx context.Context) (*Summary, error) {
 		Observer:           w.fileObserver,
 		Logger:             w.logger,
 	})
+	if w.registry.Epoch() > epochBefore {
+		now := time.Now().UTC()
+		w.stateMu.Lock()
+		if now.After(w.lastFlushAt) {
+			w.lastFlushAt = now
+		}
+		w.stateMu.Unlock()
+	}
 	if sum != nil {
 		if sum.FilesIndexed > 0 {
 			w.filesIndexed.Add(sum.FilesIndexed)

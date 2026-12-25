@@ -302,6 +302,9 @@ func IndexLake(ctx context.Context, cfg IndexLakeConfig) (*Summary, error) {
 					filesSkippedExisting.Add(1)
 					observe(ResultSkipped, task.SourceSize, 0, time.Since(fileStart))
 					ack(ctx, nil)
+					if shadowReg != nil && shadowReg.PendingCount() >= flushEvery {
+						maybeFlushManifest(ctx)
+					}
 
 					continue
 				}

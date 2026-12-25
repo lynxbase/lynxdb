@@ -562,6 +562,10 @@ type ShadowRegistryOptions struct {
 	// cached manifest. Defaults to false (0 HEAD calls on Lookup).
 	FallbackHeadProbe bool
 
+	// FallbackPuffin probes ".puffin" sidecar keys (instead of ".lxidx") when
+	// FallbackHeadProbe is enabled for a Puffin-configured lake export.
+	FallbackPuffin bool
+
 	// NowFn overrides the wall clock for TTL and manifest timestamps in tests.
 	NowFn func() time.Time
 }
@@ -582,6 +586,7 @@ type ShadowPrefixRegistry struct {
 	manifestTTL        time.Duration
 	deferManifestFlush bool
 	fallbackHeadProbe  bool
+	fallbackPuffin     bool
 	nowFn              func() time.Time
 
 	mu      sync.RWMutex
@@ -619,6 +624,7 @@ func NewShadowPrefixRegistry(opts ShadowRegistryOptions) (*ShadowPrefixRegistry,
 		manifestTTL:        ttl,
 		deferManifestFlush: opts.DeferManifestFlush,
 		fallbackHeadProbe:  opts.FallbackHeadProbe,
+		fallbackPuffin:     opts.FallbackPuffin,
 		nowFn:              nowFn,
 		pending:            make(map[uriKey]manifestRecord),
 	}, nil
@@ -749,19 +755,44 @@ func (r *ShadowPrefixRegistry) Lookup(ctx context.Context, files []Task) (map[st
 	r.mu.RUnlock()
 
 	if r.fallbackHeadProbe {
+		type reconciled struct {
+			key uriKey
+			rec manifestRecord
+		}
+		var staged []reconciled
 		for _, task := range files {
 			if _, ok := result[task.SourceURI]; ok {
 				continue
 			}
-			key := r.SidecarKey(task, false)
+			key := r.SidecarKey(task, r.fallbackPuffin)
 			meta, herr := r.store.Head(ctx, key)
 			if herr == nil {
-				result[task.SourceURI] = SidecarRef{
-					SidecarURI:  r.SidecarURI(task, false),
+				ref := SidecarRef{
+					SidecarURI:  r.SidecarURI(task, r.fallbackPuffin),
 					SidecarSize: meta.Size,
 					SourceETag:  objstore.NormalizeETag(task.SourceETag),
+					IsPuffin:    r.fallbackPuffin,
 				}
+				if r.fallbackPuffin {
+					ref.PuffinOffset = puffinBlobFixedOffset
+				}
+				result[task.SourceURI] = ref
+				k, rec := recordFromTaskRef(task, ref)
+				staged = append(staged, reconciled{key: k, rec: rec})
 			}
+		}
+		if len(staged) > 0 {
+			r.mu.Lock()
+			for _, item := range staged {
+				if prev, exists := r.pending[item.key]; exists &&
+					prev.sourceSize == item.rec.sourceSize &&
+					prev.etag == item.rec.etag &&
+					prev.hotcacheLen > 0 {
+					continue
+				}
+				r.pending[item.key] = item.rec
+			}
+			r.mu.Unlock()
 		}
 	}
 

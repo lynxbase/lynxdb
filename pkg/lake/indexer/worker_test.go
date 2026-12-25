@@ -248,3 +248,136 @@ func TestWorkerBudgetScalesWithMaxMemoryAndWideParquet(t *testing.T) {
 		t.Fatalf("unexpected wide Parquet summary=%+v epoch=%d, want indexed=1 failed=0 epoch=1", sum, reg.Epoch())
 	}
 }
+
+func TestBackfillReconcilesOrphanedSidecarsIntoManifest(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	srcStore := objstore.NewMemStore()
+	idxStore := objstore.NewMemStore()
+	pqBytes := makeOTelParquetBytes(t, 1, 512, true)
+
+	// Simulate an ack_mode="sidecar" crash (SIGKILL before manifest flush):
+	// 12 .lxidx sidecars exist on S3 while _lxidx_manifest/CURRENT is 404.
+	orphanWriterReg, err := NewShadowPrefixRegistry(ShadowRegistryOptions{
+		Store:              idxStore,
+		IndexBucket:        "idx-bucket",
+		IndexPrefix:        "shadow/",
+		KeyPrefix:          "shadow/",
+		DeferManifestFlush: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const numOrphans = 12
+	tasks := make([]Task, numOrphans)
+	for i := range numOrphans {
+		key := fmt.Sprintf("otel/part_%03d.parquet", i)
+		meta, perr := srcStore.Put(ctx, key, bytes.NewReader(pqBytes), objstore.PutOptions{})
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		tasks[i] = Task{
+			SourceURI:  "s3://src-bucket/" + key,
+			SourceSize: meta.Size,
+			SourceETag: meta.ETag,
+		}
+		if _, berr := BuildSidecar(ctx, srcStore, idxStore, tasks[i], BuildOptions{
+			Registry:         orphanWriterReg,
+			MaxOverheadRatio: 0.50,
+		}); berr != nil {
+			t.Fatalf("BuildSidecar %d: %v", i, berr)
+		}
+		// Intentionally do NOT call orphanWriterReg.Publish or Flush!
+	}
+
+	// Before Backfill, a --lake query reader (FallbackHeadProbe: false) misses all 12 orphans.
+	lakeReaderBefore, err := NewShadowPrefixRegistry(ShadowRegistryOptions{
+		Store:             idxStore,
+		IndexBucket:       "idx-bucket",
+		IndexPrefix:       "shadow/",
+		KeyPrefix:         "shadow/",
+		FallbackHeadProbe: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundBefore, err := lakeReaderBefore.Lookup(ctx, tasks)
+	if err != nil || len(foundBefore) != 0 {
+		t.Fatalf("before Backfill: found=%d err=%v, want 0", len(foundBefore), err)
+	}
+
+	// Construct post-restart Worker with ack_mode="sidecar" (FallbackHeadProbe: true)
+	// and execute Backfill (SYSTEM BACKFILL LAKE INDEXER).
+	workerReg, err := NewShadowPrefixRegistry(ShadowRegistryOptions{
+		Store:              idxStore,
+		IndexBucket:        "idx-bucket",
+		IndexPrefix:        "shadow/",
+		KeyPrefix:          "shadow/",
+		DeferManifestFlush: true,
+		FallbackHeadProbe:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	faultSrc := objstore.NewFaultStore(srcStore)
+	w := newWorker(WorkerRuntimeOptions{
+		Config: config.LakeIndexerConfig{
+			Name: "otel_sidecar_ack",
+			Source: config.LakeSourceConfig{
+				Bucket: "src-bucket",
+				Prefix: "otel/",
+			},
+			SidecarStore: config.LakeSidecarStoreConfig{
+				Type: "s3",
+				S3:   &config.LakeS3SidecarStoreConfig{Bucket: "idx-bucket", Prefix: "shadow/"},
+			},
+			Queue: config.LakeQueueConfig{
+				Type: "sqs",
+				SQS:  &config.LakeSQSQueueConfig{QueueURL: "https://sqs.us-east-1.amazonaws.com/1/q"},
+			},
+			Options: config.LakeIndexerOptionsConfig{
+				Workers: 4,
+				AckMode: "sidecar",
+			},
+		},
+		SourceStore: faultSrc,
+		IndexStore:  idxStore,
+		Registry:    workerReg,
+		Metrics:     NewIndexerMetrics(nil),
+	})
+
+	sum, err := w.Backfill(ctx)
+	if err != nil {
+		t.Fatalf("Backfill: %v", err)
+	}
+	gets, _, _, _, _ := faultSrc.Counts()
+	if sum.FilesSkippedExisting != numOrphans || sum.FilesIndexed != 0 || gets != 0 {
+		t.Fatalf("Backfill summary=%+v sourceGets=%d, want skipped=%d indexed=0 sourceGets=0",
+			sum, gets, numOrphans)
+	}
+	if workerReg.Epoch() != 1 {
+		t.Fatalf("workerReg.Epoch() after Backfill = %d, want 1", workerReg.Epoch())
+	}
+	if st := w.RuntimeStatus(); st.LastManifestFlushAt == nil {
+		t.Fatal("expected LastManifestFlushAt populated after Backfill manifest reconciliation")
+	}
+
+	// After Backfill, a fresh --lake query reader (FallbackHeadProbe: false)
+	// resolves all 12 sidecars directly from _lxidx_manifest/CURRENT!
+	lakeReaderAfter, err := NewShadowPrefixRegistry(ShadowRegistryOptions{
+		Store:             idxStore,
+		IndexBucket:       "idx-bucket",
+		IndexPrefix:       "shadow/",
+		KeyPrefix:         "shadow/",
+		FallbackHeadProbe: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundAfter, err := lakeReaderAfter.Lookup(ctx, tasks)
+	if err != nil || len(foundAfter) != numOrphans {
+		t.Fatalf("after Backfill: --lake reader found %d/%d sidecars (err=%v)", len(foundAfter), numOrphans, err)
+	}
+}
