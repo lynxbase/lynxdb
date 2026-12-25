@@ -44,6 +44,31 @@ func TestBytePoolCacheLineIsolation(t *testing.T) {
 	}
 }
 
+func TestRootPoolRejectionsAndAggregates(t *testing.T) {
+	root := NewRootPool(1000)
+	if err := root.Ingest.Reserve(100); err != nil {
+		t.Fatalf("Ingest.Reserve(100): %v", err)
+	}
+	if err := root.Ingest.Reserve(200); err == nil {
+		t.Fatal("expected Ingest.Reserve(200) over 150B limit to fail")
+	}
+	if ok := root.Query.TryReserve(10_000); ok {
+		t.Fatal("expected Query.TryReserve(10000) to fail")
+	}
+	if got := root.Ingest.Rejections(); got != 1 {
+		t.Fatalf("Ingest.Rejections() = %d, want 1", got)
+	}
+	if got := root.Query.Rejections(); got != 1 {
+		t.Fatalf("Query.Rejections() = %d, want 1", got)
+	}
+	if got := root.Rejections(); got != 2 {
+		t.Fatalf("RootPool.Rejections() = %d, want 2", got)
+	}
+	if root.Peak() < 100 || root.SoftLimit() <= 0 {
+		t.Fatalf("RootPool Peak=%d SoftLimit=%d", root.Peak(), root.SoftLimit())
+	}
+}
+
 func TestRootPoolSumInvariant(t *testing.T) {
 	for _, limit := range []int64{
 		0,

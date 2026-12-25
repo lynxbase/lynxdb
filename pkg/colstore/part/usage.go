@@ -38,6 +38,9 @@ type ColumnUsage struct {
 	// constant values, FilterBytes the token filters of its own (including
 	// NgramBytes, the portion spent on its n-gram filters).
 	ChunkBytes, DirectoryBytes, FilterBytes, NgramBytes int64
+	// HasWordIndex reports whether any block of the column carries a word
+	// postings index or word-rows bitmap.
+	HasWordIndex bool
 	// Encodings holds by encoding the blocks, values and chunk bytes.
 	Encodings map[string]*Amount
 	// Sections holds the sections of the chunks by what they hold and how
@@ -214,6 +217,10 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 			c.Values += uint64(count)
 			c.ChunkBytes += colBytes
 			c.DirectoryBytes += int64(dirEntrySize + stat)
+			if ref.flags&flagIndexed != 0 || ref.extFlags&flagWordRows != 0 ||
+				(kind == vec.KindString && p.HasSharedWords(i)) {
+				c.HasWordIndex = true
+			}
 			name := "invalid"
 			if int(enc) < len(encodingNames) {
 				name = encodingNames[enc]

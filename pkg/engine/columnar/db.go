@@ -2012,6 +2012,49 @@ func (db *DB) Usage(index string, sections func(path string) bool) (u IndexUsage
 	return u, true, nil
 }
 
+// PartsDiag returns diagnostic metadata for active and retired parts of index
+// without opening cold S3 objects. ok is false when there is no such index.
+func (db *DB) PartsDiag(index string, wantActive, wantInactive, wantFilters, wantCreatedAt bool) ([]colstore.PartDiag, bool) {
+	db.mu.RLock()
+	store := db.stores[index]
+	db.mu.RUnlock()
+	if store == nil {
+		return nil, false
+	}
+
+	return store.PartsDiag(wantActive, wantInactive, wantFilters, wantCreatedAt), true
+}
+
+// OpenPartsUsage accumulates footer and directory column usage across currently
+// open in-memory/local parts of index without issuing S3 GETs on unopened cold
+// remote handles.
+func (db *DB) OpenPartsUsage(index string) (u part.Usage, settings Settings, ok bool, err error) {
+	db.mu.RLock()
+	store := db.stores[index]
+	st := db.settings[index].clone()
+	db.mu.RUnlock()
+	if store == nil {
+		return u, Settings{}, false, nil
+	}
+	snap := store.Table().Snapshot()
+	defer snap.Release()
+	for _, h := range snap.Parts() {
+		if h.Entry.Location != manifest.LocationS3 {
+			if _, oerr := h.EnsureOpen(context.Background()); oerr != nil {
+				return u, st, true, fmt.Errorf("columnar: index %s: %w", index, oerr)
+			}
+		}
+		if !h.IsOpen() {
+			continue
+		}
+		if aerr := h.AddUsage(&u, nil); aerr != nil {
+			return u, st, true, fmt.Errorf("columnar: index %s: %w", index, aerr)
+		}
+	}
+
+	return u, st, true, nil
+}
+
 // Compaction describes what Compact did to an index.
 type Compaction struct {
 	PartsBefore, Parts int
