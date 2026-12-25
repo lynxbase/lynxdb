@@ -101,6 +101,61 @@ func hasOrderSensitiveAgg(funcs []ir.NamedAgg) bool {
 	return false
 }
 
+func (r *run) planHasExternalScan(n ir.Node) bool {
+	if n == nil {
+		return false
+	}
+	_, hasExternal := r.tables.(ExternalTables)
+	found := false
+	ir.WalkPlan(n, func(cur ir.Node) bool {
+		if found {
+			return false
+		}
+		scan, ok := cur.(*ir.Scan)
+		if !ok {
+			return true
+		}
+		if scan.TableFunc != nil {
+			found = true
+
+			return false
+		}
+		if !hasExternal {
+			return true
+		}
+		for _, src := range scan.Sources {
+			if r.ran[src.Name] != nil {
+				continue
+			}
+			if snap, ok := r.tables.Snapshot(src.Name); ok {
+				snap.Release()
+
+				continue
+			}
+			found = true
+
+			return false
+		}
+		if len(scan.Sources) == 0 {
+			name := r.opts.DefaultSource
+			if name == "" {
+				name = defaultIndex
+			}
+			if snap, ok := r.tables.Snapshot(name); ok {
+				snap.Release()
+			} else {
+				found = true
+
+				return false
+			}
+		}
+
+		return true
+	})
+
+	return found
+}
+
 func planHasVolatile(n ir.Node) bool {
 	if n == nil {
 		return false
@@ -245,7 +300,7 @@ func (r *run) resolvePartitionWindow(w *ir.Window) (ir.Node, error) {
 	if spill.StoreFrom(r.ctx) != nil && r.budget != nil && r.budget.ShouldSpill() {
 		return w, nil
 	}
-	if planHasVolatile(w.Input) {
+	if planHasVolatile(w.Input) || r.planHasExternalScan(w.Input) {
 		return w, nil
 	}
 
