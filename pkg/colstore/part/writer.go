@@ -166,17 +166,17 @@ type Writer struct {
 	// closedGroups holds the layout of every filter group written, and
 	// closedGroupCols holds per-group indexed column spans under
 	// IncompatGroupWordIndex.
-	closedGroups        []closedGroupEntry
-	closedGroupCols     []groupWordCol
-	sharedWords         []sharedWordLoc
-	blockSharedWord     sharedWordLoc
-	hasGroupWordIndex   bool
-	hasSharedWordIndex  bool
-	hasWordSummaryExt   bool
-	hasPageFilter       bool
-	hasSharedResidual   bool
-	hasStringBounds     bool
-	hasSingleToken      bool
+	closedGroups           []closedGroupEntry
+	closedGroupCols        []groupWordCol
+	sharedWords            []sharedWordLoc
+	blockSharedWord        sharedWordLoc
+	hasGroupWordIndex      bool
+	hasSharedWordIndex     bool
+	hasWordSummaryExt      bool
+	hasPageFilter          bool
+	hasSharedResidual      bool
+	hasStringBounds        bool
+	hasSingleToken         bool
 	hasWordRows            bool
 	hasPackedExceptions    bool
 	hasBlobTier            bool
@@ -184,10 +184,10 @@ type Writer struct {
 	blockBlobBytes         uint64
 	blobStage              blobStager
 	noCounts               bool
-	recent              *recentTracker
-	needsRecentFallback bool
-	groupMem            mergeReservation
-	groupMemCapHit      bool
+	recent                 *recentTracker
+	needsRecentFallback    bool
+	groupMem               mergeReservation
+	groupMemCapHit         bool
 	// filters holds an entry for every filter of the part, the last
 	// groupFilters of them for the group being built. That group has
 	// grouped blocks, whose filters take stripe filter blocks in every
@@ -1840,27 +1840,27 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 					w.hasPackedExceptions = prevExc
 					ent.enc, w.block = encFlat, w.block[:start+copy(w.block[start:], w.block[dict:])]
 					if w.promotesToBlob(c) {
-		w.noSum(ent.pathID)
-		ent.enc = encFlat
-		w.ix.id, w.ix.idKind = 0, 1
-		if c.Kind == vec.KindString {
-			var acc strBoundsAcc
-			for i := 0; i < c.Count; i++ {
-				val := c.Bytes(i)
-				acc.add(val)
-				w.tokenize(c.Kind, val)
-			}
-			acc.apply(ent)
-		} else {
-			for i := 0; i < c.Count; i++ {
-				w.tokenize(c.Kind, c.Bytes(i))
-			}
-		}
-		w.encodeBlobColumn(ent, c)
+						w.noSum(ent.pathID)
+						ent.enc = encFlat
+						w.ix.id, w.ix.idKind = 0, 1
+						if c.Kind == vec.KindString {
+							var acc strBoundsAcc
+							for i := 0; i < c.Count; i++ {
+								val := c.Bytes(i)
+								acc.add(val)
+								w.tokenize(c.Kind, val)
+							}
+							acc.apply(ent)
+						} else {
+							for i := 0; i < c.Count; i++ {
+								w.tokenize(c.Kind, c.Bytes(i))
+							}
+						}
+						w.encodeBlobColumn(ent, c)
 
-		return
-	}
-	w.sumEach(ent.pathID, c)
+						return
+					}
+					w.sumEach(ent.pathID, c)
 				}
 				w.setDictStringBounds(ent, c)
 				// The entries are all the values there are.

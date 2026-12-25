@@ -1082,17 +1082,17 @@ func buildPartEntry(name string, loc manifest.Location, meta PartMeta, p *part.P
 	}
 
 	return manifest.PartEntry{
-		PartID:      id,
-		Key:         name,
-		Location:    loc,
-		Size:        size,
-		Run:         meta.Run,
-		Tier:        meta.Tier,
-		Partition:   meta.Partition,
-		Rows:        p.Rows,
-		RawBytes:    p.RawBytes,
-		MinTime:     p.MinTime,
-		MaxTime:     p.MaxTime,
+		PartID:    id,
+		Key:       name,
+		Location:  loc,
+		Size:      size,
+		Run:       meta.Run,
+		Tier:      meta.Tier,
+		Partition: meta.Partition,
+		Rows:      p.Rows,
+		RawBytes:  p.RawBytes,
+		MinTime:   p.MinTime,
+		MaxTime:   p.MaxTime,
 		Tail: manifest.TailHint{
 			FooterOff: uint64(max(0, th.FooterOff)),
 			FooterLen: uint64(max(0, th.FooterLen)),

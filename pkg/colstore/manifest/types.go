@@ -84,17 +84,17 @@ type PartEntry struct {
 	KeyBounds   *PartKeyBounds
 	BlobSidecar *BlobSidecarRef
 	PartID      uint64
-	SHA256    [32]byte
-	Size      uint64
-	Run       uint64
-	Tier      int
-	Partition int64
-	Rows      uint64
-	RawBytes  uint64
-	MinTime   int64
-	MaxTime   int64
-	Tail      TailHint
-	Location  Location
+	SHA256      [32]byte
+	Size        uint64
+	Run         uint64
+	Tier        int
+	Partition   int64
+	Rows        uint64
+	RawBytes    uint64
+	MinTime     int64
+	MaxTime     int64
+	Tail        TailHint
+	Location    Location
 }
 
 // KeyRange returns the optional encoded (FirstKey, LastKey) bounds of e, or

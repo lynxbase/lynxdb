@@ -977,17 +977,17 @@ func sleepCommitBackoff(ctx context.Context, attempt int) error {
 // flat slice with a lazy key->index map built only when deltas follow a
 // checkpoint, avoiding O(N) map churn and sorting on checkpoint-only cold boots.
 type manifestState struct {
-	seq        uint64
-	epoch      uint64
-	walSeq     uint64
-	gcSeq      uint64
-	nextRunID  uint64
+	seq         uint64
+	epoch       uint64
+	walSeq      uint64
+	gcSeq       uint64
+	nextRunID   uint64
 	parts       []PartEntry
 	liveIdx     map[string]int
 	sidecarRefs map[string]int
 	hasDead     bool
-	pendingGC  map[string]RetiredEntry
-	extensions []Extension
+	pendingGC   map[string]RetiredEntry
+	extensions  []Extension
 }
 
 func newManifestState() *manifestState {

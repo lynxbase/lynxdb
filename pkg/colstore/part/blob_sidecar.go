@@ -113,13 +113,13 @@ func NewMemoryBlobSidecarSource(name string, data []byte) *MemoryBlobSidecarSour
 	}
 }
 
-func (s *MemoryBlobSidecarSource) ID() PartID            { return s.id }
-func (s *MemoryBlobSidecarSource) Size() int64           { return int64(len(s.data)) }
-func (s *MemoryBlobSidecarSource) IOPolicy() IOPolicy    { return LocalIOPolicy() }
-func (s *MemoryBlobSidecarSource) DirectData() []byte    { return s.data }
-func (s *MemoryBlobSidecarSource) DirectBlocks() []byte  { return s.data }
-func (s *MemoryBlobSidecarSource) Advise(off, len int)   {}
-func (s *MemoryBlobSidecarSource) Close() error          { return nil }
+func (s *MemoryBlobSidecarSource) ID() PartID           { return s.id }
+func (s *MemoryBlobSidecarSource) Size() int64          { return int64(len(s.data)) }
+func (s *MemoryBlobSidecarSource) IOPolicy() IOPolicy   { return LocalIOPolicy() }
+func (s *MemoryBlobSidecarSource) DirectData() []byte   { return s.data }
+func (s *MemoryBlobSidecarSource) DirectBlocks() []byte { return s.data }
+func (s *MemoryBlobSidecarSource) Advise(off, len int)  {}
+func (s *MemoryBlobSidecarSource) Close() error         { return nil }
 func (s *MemoryBlobSidecarSource) PrefetchRanges(context.Context, []ByteRange) {
 }
 func (s *MemoryBlobSidecarSource) PrefetchSectionClass(context.Context, []ByteRange, objstore.PriorityClass) {
@@ -276,12 +276,12 @@ func OpenLocalBlobSidecar(path, name string) (*LocalFileBlobSidecarSource, error
 	}, nil
 }
 
-func (s *LocalFileBlobSidecarSource) ID() PartID            { return s.id }
-func (s *LocalFileBlobSidecarSource) Size() int64           { return int64(len(s.data)) }
-func (s *LocalFileBlobSidecarSource) IOPolicy() IOPolicy    { return LocalIOPolicy() }
-func (s *LocalFileBlobSidecarSource) DirectData() []byte    { return s.data }
-func (s *LocalFileBlobSidecarSource) DirectBlocks() []byte  { return s.data }
-func (s *LocalFileBlobSidecarSource) Advise(off, len int)   {}
+func (s *LocalFileBlobSidecarSource) ID() PartID           { return s.id }
+func (s *LocalFileBlobSidecarSource) Size() int64          { return int64(len(s.data)) }
+func (s *LocalFileBlobSidecarSource) IOPolicy() IOPolicy   { return LocalIOPolicy() }
+func (s *LocalFileBlobSidecarSource) DirectData() []byte   { return s.data }
+func (s *LocalFileBlobSidecarSource) DirectBlocks() []byte { return s.data }
+func (s *LocalFileBlobSidecarSource) Advise(off, len int)  {}
 func (s *LocalFileBlobSidecarSource) PrefetchRanges(context.Context, []ByteRange) {
 }
 func (s *LocalFileBlobSidecarSource) PrefetchSectionClass(context.Context, []ByteRange, objstore.PriorityClass) {
