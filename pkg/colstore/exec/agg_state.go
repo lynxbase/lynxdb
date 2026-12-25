@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
+	"math/bits"
 
 	"github.com/cespare/xxhash/v2"
 
@@ -286,32 +287,543 @@ func (ap *aggPlan) sketch(arg int) {
 	a.sketched = true
 }
 
-// feedSketch adds the numbers of the n rows listed in rows, or the first n
-// rows when it is nil, to the percentile sketch of an argument: the integers
-// or else the floats given.
-func (a *aggWorker) feedSketch(arg *aggArg, t *target, ints []int64, floats []float64, gid, rows []uint32, n int) {
-	for j := 0; j < n; j++ {
-		g, r := t.one, j
-		if t.gid != nil {
-			g = int(gid[j])
+// intRange carries optional block-level integer bounds from a column directory
+// entry so sketch batching can choose a histogram without scanning first.
+type intRange struct {
+	lo, hi int64
+	known  bool
+}
+
+const (
+	// sketchHistMin is the minimum row count where clearing and flushing a 4 KB
+	// stack histogram pays off over run-coalesced sketch insertions.
+	sketchHistMin = 64
+	// sketchGroupHistMax bounds the dense (group x value) stack histogram size.
+	sketchGroupHistMax = 1024
+)
+
+func addIntSketch(h *stateHeap, sk sketchWords, words []int64, v int64, count uint64) {
+	switch {
+	case v == 0:
+		words[sk.zeros] += int64(count)
+	case uint64(v-1) < 255:
+		sk.addSmallInt(h, words, int(v), count)
+	default:
+		sk.add(h, words, float64(v), count)
+	}
+}
+
+func addFloatSketch(h *stateHeap, sk sketchWords, words []int64, x float64, count uint64) {
+	if x == 0 {
+		words[sk.zeros] += int64(count)
+	} else {
+		sk.add(h, words, x, count)
+	}
+}
+
+// feedSketchInts adds n integers (vals[rows[j]], or vals[j] when rows is nil)
+// to the percentile sketch of arg, batching small-domain histograms and
+// consecutive equal runs.
+func (a *aggWorker) feedSketchInts(arg *aggArg, t *target, vals []int64, gid, rows []uint32, n int, rng intRange) {
+	if n == 0 {
+		return
+	}
+	sk := arg.sketch
+	if t.gid == nil {
+		words := t.words[t.one*a.stride : (t.one+1)*a.stride]
+		if n >= sketchHistMin {
+			switch {
+			case rng.known && rng.lo >= 0 && rng.hi < 256:
+				a.feedSketchSmallIntsKnown(sk, words, vals, rows, n, int(rng.lo), int(rng.hi))
+
+				return
+			case rng.known && uint64(rng.hi)-uint64(rng.lo) < 256:
+				a.feedSketchShiftedInts(sk, words, vals, rows, n, rng.lo, int(uint64(rng.hi)-uint64(rng.lo)))
+
+				return
+			case !rng.known:
+				var mask int64
+				if rows == nil {
+					mask = vals[0] | vals[1] | vals[2] | vals[3]
+				} else {
+					mask = vals[rows[0]] | vals[rows[1]] | vals[rows[2]] | vals[rows[3]]
+				}
+				if uint64(mask) < 256 {
+					a.feedSketchSmallIntsChecked(sk, words, vals, rows, n)
+
+					return
+				}
+			}
 		}
-		if rows != nil {
-			r = int(rows[j])
+		a.feedSketchIntsRuns(sk, words, vals, rows, n)
+
+		return
+	}
+	if rng.known && n >= sketchHistMin && uint64(rng.hi)-uint64(rng.lo) < 256 {
+		span := int(uint64(rng.hi)-uint64(rng.lo)) + 1
+		shift := bits.Len(uint(span - 1))
+		numGroups := len(t.words) / a.stride
+		if numGroups > 0 && numGroups<<shift <= sketchGroupHistMax {
+			a.feedSketchGroupedSmallInts(sk, t, vals, gid, rows, n, rng.lo, span, shift, numGroups)
+
+			return
 		}
-		var x float64
-		if ints != nil {
-			x = float64(ints[r])
+	}
+	stride := a.stride
+	if rows == nil {
+		vs := vals[:n]
+		gids := gid[:n]
+		runG, runVal, runCount := gids[0], vs[0], uint64(1)
+		for j := 1; j < len(vs); j++ {
+			g, v := gids[j], vs[j]
+			if g == runG && v == runVal {
+				runCount++
+
+				continue
+			}
+			words := t.words[int(runG)*stride : (int(runG)+1)*stride]
+			addIntSketch(&a.heap, sk, words, runVal, runCount)
+			runG, runVal, runCount = g, v, 1
+		}
+		words := t.words[int(runG)*stride : (int(runG)+1)*stride]
+		addIntSketch(&a.heap, sk, words, runVal, runCount)
+
+		return
+	}
+	rs := rows[:n]
+	gids := gid[:n]
+	runG, runVal, runCount := gids[0], vals[rs[0]], uint64(1)
+	for j := 1; j < len(rs); j++ {
+		g, v := gids[j], vals[rs[j]]
+		if g == runG && v == runVal {
+			runCount++
+
+			continue
+		}
+		words := t.words[int(runG)*stride : (int(runG)+1)*stride]
+		addIntSketch(&a.heap, sk, words, runVal, runCount)
+		runG, runVal, runCount = g, v, 1
+	}
+	words := t.words[int(runG)*stride : (int(runG)+1)*stride]
+	addIntSketch(&a.heap, sk, words, runVal, runCount)
+}
+
+func (a *aggWorker) feedSketchSmallIntsKnown(sk sketchWords, words []int64, vals []int64, rows []uint32, n, lo, hi int) {
+	// Four independent histograms break store-to-load forwarding stalls on repeated values.
+	var h [4][256]uint32
+	h0, h1, h2, h3 := &h[0], &h[1], &h[2], &h[3]
+	if rows == nil {
+		vs := vals[:n]
+		j := 0
+		for ; j < len(vs)-3; j += 4 {
+			v0, v1, v2, v3 := vs[j], vs[j+1], vs[j+2], vs[j+3]
+			h0[uint8(v0)]++
+			h1[uint8(v1)]++
+			h2[uint8(v2)]++
+			h3[uint8(v3)]++
+		}
+		for ; j < len(vs); j++ {
+			h0[uint8(vs[j])]++
+		}
+	} else {
+		rs := rows[:n]
+		j := 0
+		for ; j < len(rs)-3; j += 4 {
+			r0, r1, r2, r3 := rs[j], rs[j+1], rs[j+2], rs[j+3]
+			h0[uint8(vals[r0])]++
+			h1[uint8(vals[r1])]++
+			h2[uint8(vals[r2])]++
+			h3[uint8(vals[r3])]++
+		}
+		for ; j < len(rs); j++ {
+			h0[uint8(vals[rs[j]])]++
+		}
+	}
+	if lo == 0 {
+		if c := uint64(h0[0]) + uint64(h1[0]) + uint64(h2[0]) + uint64(h3[0]); c != 0 {
+			words[sk.zeros] += int64(c)
+		}
+		lo = 1
+	}
+	var cache ddPosCache
+	cache.load(&a.heap, words, sk)
+	for v := lo; v <= hi; v++ {
+		if c := uint64(h0[v]) + uint64(h1[v]) + uint64(h2[v]) + uint64(h3[v]); c != 0 {
+			cache.addPosKey(&a.heap, words, sk, float64(v), ddSmallIntKey[v], c)
+		}
+	}
+}
+
+func (a *aggWorker) feedSketchShiftedInts(sk sketchWords, words []int64, vals []int64, rows []uint32, n int, base int64, span int) {
+	var h [4][256]uint32
+	h0, h1, h2, h3 := &h[0], &h[1], &h[2], &h[3]
+	if rows == nil {
+		vs := vals[:n]
+		j := 0
+		for ; j < len(vs)-3; j += 4 {
+			v0, v1, v2, v3 := vs[j], vs[j+1], vs[j+2], vs[j+3]
+			h0[uint8(v0-base)]++
+			h1[uint8(v1-base)]++
+			h2[uint8(v2-base)]++
+			h3[uint8(v3-base)]++
+		}
+		for ; j < len(vs); j++ {
+			h0[uint8(vs[j]-base)]++
+		}
+	} else {
+		rs := rows[:n]
+		j := 0
+		for ; j < len(rs)-3; j += 4 {
+			r0, r1, r2, r3 := rs[j], rs[j+1], rs[j+2], rs[j+3]
+			h0[uint8(vals[r0]-base)]++
+			h1[uint8(vals[r1]-base)]++
+			h2[uint8(vals[r2]-base)]++
+			h3[uint8(vals[r3]-base)]++
+		}
+		for ; j < len(rs); j++ {
+			h0[uint8(vals[rs[j]]-base)]++
+		}
+	}
+	for off := 0; off <= span; off++ {
+		if c := uint64(h0[off]) + uint64(h1[off]) + uint64(h2[off]) + uint64(h3[off]); c != 0 {
+			addIntSketch(&a.heap, sk, words, base+int64(off), c)
+		}
+	}
+}
+
+func (a *aggWorker) feedSketchSmallIntsChecked(sk sketchWords, words []int64, vals []int64, rows []uint32, n int) {
+	var h [4][256]uint32
+	h0, h1, h2, h3 := &h[0], &h[1], &h[2], &h[3]
+	maxOutliers := max(n>>4, 16)
+	outliers := 0
+	tail := n
+	if rows == nil {
+		vs := vals[:n]
+		j := 0
+		for ; j < len(vs)-3; j += 4 {
+			v0, v1, v2, v3 := vs[j], vs[j+1], vs[j+2], vs[j+3]
+			if uint64(v0|v1|v2|v3) < 256 {
+				h0[uint8(v0)]++
+				h1[uint8(v1)]++
+				h2[uint8(v2)]++
+				h3[uint8(v3)]++
+
+				continue
+			}
+			for _, v := range [4]int64{v0, v1, v2, v3} {
+				if uint64(v) < 256 {
+					h0[uint8(v)]++
+				} else {
+					sk.add(&a.heap, words, float64(v), 1)
+					outliers++
+				}
+			}
+			if outliers > maxOutliers {
+				tail = j + 4
+
+				break
+			}
+		}
+		if tail == n {
+			for ; j < len(vs); j++ {
+				if v := vs[j]; uint64(v) < 256 {
+					h0[uint8(v)]++
+				} else {
+					sk.add(&a.heap, words, float64(v), 1)
+				}
+			}
+		}
+	} else {
+		rs := rows[:n]
+		j := 0
+		for ; j < len(rs)-3; j += 4 {
+			r0, r1, r2, r3 := rs[j], rs[j+1], rs[j+2], rs[j+3]
+			v0, v1, v2, v3 := vals[r0], vals[r1], vals[r2], vals[r3]
+			if uint64(v0|v1|v2|v3) < 256 {
+				h0[uint8(v0)]++
+				h1[uint8(v1)]++
+				h2[uint8(v2)]++
+				h3[uint8(v3)]++
+
+				continue
+			}
+			for _, v := range [4]int64{v0, v1, v2, v3} {
+				if uint64(v) < 256 {
+					h0[uint8(v)]++
+				} else {
+					sk.add(&a.heap, words, float64(v), 1)
+					outliers++
+				}
+			}
+			if outliers > maxOutliers {
+				tail = j + 4
+
+				break
+			}
+		}
+		if tail == n {
+			for ; j < len(rs); j++ {
+				if v := vals[rs[j]]; uint64(v) < 256 {
+					h0[uint8(v)]++
+				} else {
+					sk.add(&a.heap, words, float64(v), 1)
+				}
+			}
+		}
+	}
+	if c := uint64(h0[0]) + uint64(h1[0]) + uint64(h2[0]) + uint64(h3[0]); c != 0 {
+		words[sk.zeros] += int64(c)
+	}
+	var cache ddPosCache
+	cache.load(&a.heap, words, sk)
+	for v := 1; v < 256; v++ {
+		if c := uint64(h0[v]) + uint64(h1[v]) + uint64(h2[v]) + uint64(h3[v]); c != 0 {
+			cache.addPosKey(&a.heap, words, sk, float64(v), ddSmallIntKey[v], c)
+		}
+	}
+	if tail < n {
+		if rows == nil {
+			a.feedSketchIntsRuns(sk, words, vals[tail:], nil, n-tail)
 		} else {
-			x = floats[r]
+			a.feedSketchIntsRuns(sk, words, vals, rows[tail:], n-tail)
 		}
-		words := t.words[g*a.stride : (g+1)*a.stride]
+	}
+}
+
+func (a *aggWorker) feedSketchIntsRuns(sk sketchWords, words []int64, vals []int64, rows []uint32, n int) {
+	var cache ddPosCache
+	cache.load(&a.heap, words, sk)
+	if rows == nil {
+		vs := vals[:n]
+		runVal, runCount := vs[0], uint64(1)
+		for _, v := range vs[1:] {
+			if v == runVal {
+				runCount++
+
+				continue
+			}
+			switch {
+			case runVal > 0:
+				x := float64(runVal)
+				if uint64(runVal) < 256 {
+					cache.addPosKey(&a.heap, words, sk, x, ddSmallIntKey[runVal], runCount)
+				} else {
+					cache.addPosKey(&a.heap, words, sk, x, ddKey(x), runCount)
+				}
+			case runVal == 0:
+				words[sk.zeros] += int64(runCount)
+			default:
+				sk.add(&a.heap, words, float64(runVal), runCount)
+				cache.load(&a.heap, words, sk)
+			}
+			runVal, runCount = v, 1
+		}
 		switch {
-		case x != x:
-		case x == 0:
-			words[arg.sketch.zeros]++
+		case runVal > 0:
+			x := float64(runVal)
+			if uint64(runVal) < 256 {
+				cache.addPosKey(&a.heap, words, sk, x, ddSmallIntKey[runVal], runCount)
+			} else {
+				cache.addPosKey(&a.heap, words, sk, x, ddKey(x), runCount)
+			}
+		case runVal == 0:
+			words[sk.zeros] += int64(runCount)
 		default:
-			arg.sketch.add(&a.heap, words, x, 1)
+			sk.add(&a.heap, words, float64(runVal), runCount)
 		}
+
+		return
+	}
+	rs := rows[:n]
+	runVal, runCount := vals[rs[0]], uint64(1)
+	for _, r := range rs[1:] {
+		if v := vals[r]; v == runVal {
+			runCount++
+
+			continue
+		} else {
+			switch {
+			case runVal > 0:
+				x := float64(runVal)
+				if uint64(runVal) < 256 {
+					cache.addPosKey(&a.heap, words, sk, x, ddSmallIntKey[runVal], runCount)
+				} else {
+					cache.addPosKey(&a.heap, words, sk, x, ddKey(x), runCount)
+				}
+			case runVal == 0:
+				words[sk.zeros] += int64(runCount)
+			default:
+				sk.add(&a.heap, words, float64(runVal), runCount)
+				cache.load(&a.heap, words, sk)
+			}
+			runVal, runCount = v, 1
+		}
+	}
+	switch {
+	case runVal > 0:
+		x := float64(runVal)
+		if uint64(runVal) < 256 {
+			cache.addPosKey(&a.heap, words, sk, x, ddSmallIntKey[runVal], runCount)
+		} else {
+			cache.addPosKey(&a.heap, words, sk, x, ddKey(x), runCount)
+		}
+	case runVal == 0:
+		words[sk.zeros] += int64(runCount)
+	default:
+		sk.add(&a.heap, words, float64(runVal), runCount)
+	}
+}
+
+func (a *aggWorker) feedSketchGroupedSmallInts(sk sketchWords, t *target, vals []int64, gid, rows []uint32, n int, base int64, span, shift, numGroups int) {
+	var hist [sketchGroupHistMax]uint32
+	const mask = sketchGroupHistMax - 1
+	if rows == nil {
+		vs := vals[:n]
+		gids := gid[:n]
+		for j := range vs {
+			hist[((gids[j]<<uint(shift))|uint32(vs[j]-base))&mask]++
+		}
+	} else {
+		rs := rows[:n]
+		gids := gid[:n]
+		for j := range rs {
+			hist[((gids[j]<<uint(shift))|uint32(vals[rs[j]]-base))&mask]++
+		}
+	}
+	stride := a.stride
+	rowStride := 1 << uint(shift)
+	for g := 0; g < numGroups; g++ {
+		row := hist[g*rowStride : g*rowStride+span]
+		words := t.words[g*stride : (g+1)*stride]
+		for off, c := range row {
+			if c != 0 {
+				addIntSketch(&a.heap, sk, words, base+int64(off), uint64(c))
+			}
+		}
+	}
+}
+
+// feedSketchFloats adds n floats (vals[rows[j]], or vals[j] when rows is nil)
+// to the percentile sketch of arg, coalescing consecutive equal runs.
+func (a *aggWorker) feedSketchFloats(arg *aggArg, t *target, vals []float64, gid, rows []uint32, n int) {
+	if n == 0 {
+		return
+	}
+	sk := arg.sketch
+	if t.gid == nil {
+		words := t.words[t.one*a.stride : (t.one+1)*a.stride]
+		var cache ddPosCache
+		cache.load(&a.heap, words, sk)
+		var runVal float64
+		var runCount uint64
+		if rows == nil {
+			for _, x := range vals[:n] {
+				if x != x {
+					continue
+				}
+				if runCount != 0 && x == runVal {
+					runCount++
+
+					continue
+				}
+				if runCount != 0 {
+					switch {
+					case runVal > 0:
+						cache.addPosKey(&a.heap, words, sk, runVal, ddKey(runVal), runCount)
+					case runVal == 0:
+						words[sk.zeros] += int64(runCount)
+					default:
+						sk.add(&a.heap, words, runVal, runCount)
+						cache.load(&a.heap, words, sk)
+					}
+				}
+				runVal, runCount = x, 1
+			}
+		} else {
+			for _, r := range rows[:n] {
+				x := vals[r]
+				if x != x {
+					continue
+				}
+				if runCount != 0 && x == runVal {
+					runCount++
+
+					continue
+				}
+				if runCount != 0 {
+					switch {
+					case runVal > 0:
+						cache.addPosKey(&a.heap, words, sk, runVal, ddKey(runVal), runCount)
+					case runVal == 0:
+						words[sk.zeros] += int64(runCount)
+					default:
+						sk.add(&a.heap, words, runVal, runCount)
+						cache.load(&a.heap, words, sk)
+					}
+				}
+				runVal, runCount = x, 1
+			}
+		}
+		if runCount != 0 {
+			switch {
+			case runVal > 0:
+				cache.addPosKey(&a.heap, words, sk, runVal, ddKey(runVal), runCount)
+			case runVal == 0:
+				words[sk.zeros] += int64(runCount)
+			default:
+				sk.add(&a.heap, words, runVal, runCount)
+			}
+		}
+
+		return
+	}
+	stride := a.stride
+	var runG uint32
+	var runVal float64
+	var runCount uint64
+	if rows == nil {
+		vs := vals[:n]
+		gids := gid[:n]
+		for j, x := range vs {
+			if x != x {
+				continue
+			}
+			g := gids[j]
+			if runCount != 0 && g == runG && x == runVal {
+				runCount++
+
+				continue
+			}
+			if runCount != 0 {
+				words := t.words[int(runG)*stride : (int(runG)+1)*stride]
+				addFloatSketch(&a.heap, sk, words, runVal, runCount)
+			}
+			runG, runVal, runCount = g, x, 1
+		}
+	} else {
+		rs := rows[:n]
+		gids := gid[:n]
+		for j, r := range rs {
+			x := vals[r]
+			if x != x {
+				continue
+			}
+			g := gids[j]
+			if runCount != 0 && g == runG && x == runVal {
+				runCount++
+
+				continue
+			}
+			if runCount != 0 {
+				words := t.words[int(runG)*stride : (int(runG)+1)*stride]
+				addFloatSketch(&a.heap, sk, words, runVal, runCount)
+			}
+			runG, runVal, runCount = g, x, 1
+		}
+	}
+	if runCount != 0 {
+		words := t.words[int(runG)*stride : (int(runG)+1)*stride]
+		addFloatSketch(&a.heap, sk, words, runVal, runCount)
 	}
 }
 

@@ -71,12 +71,38 @@ func (s sketchWords) add(h *stateHeap, w []int64, x float64, count uint64) {
 	ref := stateRef(w[s.pos])
 	b := h.get(ref)
 	if len(b) == 0 && w[s.neg] != 0 || len(b) != 0 && b[0] != ddExact {
-		if x < 0 || !ddBump(b, ddKey(x), count) {
-			s.bucket(h, w, x, count)
+		if x < 0 {
+			w[s.neg] = int64(ddAdd(h, stateRef(w[s.neg]), ddKey(-x), count))
+
+			return
+		}
+		key := ddKey(x)
+		if !ddBump(b, key, count) {
+			w[s.pos] = int64(ddAdd(h, ref, key, count))
 		}
 
 		return
 	}
+	s.addExact(h, w, ref, b, x, count)
+}
+
+// addSmallInt counts count values of the positive integer v in [1, 255] in
+// the sketch of the group whose words are w, skipping math.Log in bucket mode.
+func (s sketchWords) addSmallInt(h *stateHeap, w []int64, v int, count uint64) {
+	ref := stateRef(w[s.pos])
+	b := h.get(ref)
+	if len(b) == 0 && w[s.neg] != 0 || len(b) != 0 && b[0] != ddExact {
+		key := ddSmallIntKey[v]
+		if !ddBump(b, key, count) {
+			w[s.pos] = int64(ddAdd(h, ref, key, count))
+		}
+
+		return
+	}
+	s.addExact(h, w, ref, b, float64(v), count)
+}
+
+func (s sketchWords) addExact(h *stateHeap, w []int64, ref stateRef, b []byte, x float64, count uint64) {
 	n := 0
 	if len(b) != 0 {
 		n = int(binary.LittleEndian.Uint16(b[2:]))
@@ -163,15 +189,91 @@ func (s sketchWords) merge(h *stateHeap, w []int64, src []byte, positive bool) {
 var (
 	ddGamma       = (1 + ddAlpha) / (1 - ddAlpha)
 	ddInvLogGamma = 1 / math.Log(ddGamma)
+	// ddSmallIntKey caches ddKey(float64(v)) for v in [1, 255] so bucket-mode
+	// insertions of small integers avoid math.Log.
+	ddSmallIntKey = func() [256]int32 {
+		var t [256]int32
+		for i := 1; i < len(t); i++ {
+			t[i] = ddKey(float64(i))
+		}
+
+		return t
+	}()
 )
 
 // ddKey returns the bucket of a positive value.
 func ddKey(x float64) int32 {
-	if math.IsInf(x, 1) {
+	if x > math.MaxFloat64 {
 		x = math.MaxFloat64
 	}
 
 	return int32(math.Ceil(math.Log(x) * ddInvLogGamma))
+}
+
+// ddPosCache caches the decoded header of a group's positive bucket store so
+// single-group sketch loops update buckets in place without repeating
+// stateHeap.get, ddShape, and non-inlined ddBump calls on every row.
+type ddPosCache struct {
+	b      []byte
+	width  int
+	n      int
+	lo     int32
+	folded bool
+}
+
+func (c *ddPosCache) load(h *stateHeap, w []int64, s sketchWords) {
+	b := h.get(stateRef(w[s.pos]))
+	if len(b) == 0 || b[0] == ddExact {
+		c.b, c.width = nil, 0
+
+		return
+	}
+	width, n, lo := ddShape(b)
+	c.b, c.width, c.n, c.lo, c.folded = b[ddHeader:], width, n, lo, b[1] != 0
+}
+
+// addPosKey counts count occurrences of positive value x with bucket key in
+// the cached positive store when possible, refreshing the cache after any
+// exact-mode or growth path.
+func (c *ddPosCache) addPosKey(h *stateHeap, w []int64, s sketchWords, x float64, key int32, count uint64) {
+	if c.width != 0 {
+		i := int(key) - int(c.lo)
+		if i < 0 && c.folded {
+			i = 0
+		}
+		if uint(i) < uint(c.n) {
+			b := c.b
+			switch c.width {
+			case 4:
+				at := 4 * i
+				if v := uint64(binary.LittleEndian.Uint32(b[at:at+4])) + count; v <= math.MaxUint32 {
+					binary.LittleEndian.PutUint32(b[at:at+4], uint32(v))
+
+					return
+				}
+			case 2:
+				at := 2 * i
+				if v := uint64(binary.LittleEndian.Uint16(b[at:at+2])) + count; v <= math.MaxUint16 {
+					binary.LittleEndian.PutUint16(b[at:at+2], uint16(v))
+
+					return
+				}
+			case 1:
+				if v := uint64(b[i]) + count; v <= math.MaxUint8 {
+					b[i] = byte(v)
+
+					return
+				}
+			default:
+				at := 8 * i
+				binary.LittleEndian.PutUint64(b[at:at+8], binary.LittleEndian.Uint64(b[at:at+8])+count)
+
+				return
+			}
+		}
+	}
+	s.add(h, w, x, count)
+	c.load(h, w, s)
 }
 
 // ddValue returns the value that stands for a bucket, within ddAlpha of

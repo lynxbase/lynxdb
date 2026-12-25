@@ -1,6 +1,7 @@
 package exec
 
 import (
+	"encoding/binary"
 	"math"
 	"math/bits"
 	"slices"
@@ -109,7 +110,6 @@ type aggScratch struct {
 	key   []byte
 	rec   []byte
 	dense []int64
-	fl    []float64
 	// textInts and textFloats hold the numbers that strings of a block
 	// hold, for the groups in textIntGroups and textFloatGroups.
 	textInts        []int64
@@ -154,7 +154,7 @@ type aggScratch struct {
 // empty truncates every buffer, so that held counts the ones a query fills.
 func (s *aggScratch) empty() {
 	s.gid, s.gid2, s.idx2, s.hist, s.cache = s.gid[:0], s.gid2[:0], s.idx2[:0], s.hist[:0], s.cache[:0]
-	s.codes, s.tmp, s.key, s.rec, s.dense, s.fl = s.codes[:0], s.tmp[:0], s.key[:0], s.rec[:0], s.dense[:0], s.fl[:0]
+	s.codes, s.tmp, s.key, s.rec, s.dense = s.codes[:0], s.tmp[:0], s.key[:0], s.rec[:0], s.dense[:0]
 	s.lstarts = s.lstarts[:0]
 	s.hashes = s.hashes[:0]
 	s.lkeys, s.lends, s.lrows, s.lhash, s.lwords, s.lglobal = s.lkeys[:0], s.lends[:0], s.lrows[:0], s.lhash[:0], s.lwords[:0], s.lglobal[:0]
@@ -170,7 +170,7 @@ func (s *aggScratch) empty() {
 func (s *aggScratch) held() int {
 	n := 4*(used(s.gid)+used(s.gid2)+used(s.idx2)+used(s.hist)+used(s.cache)+used(s.lends)+used(s.lrows)+used(s.lglobal)+used(s.lstarts)) +
 		2*(used(s.codes)+used(s.tmp)) + used(s.key) + used(s.rec) + used(s.lkeys) +
-		8*(used(s.dense)+used(s.fl)+used(s.lhash)+used(s.lwords)+used(s.hashes)) + s.lookup.held() + 4*cap(s.busy) +
+		8*(used(s.dense)+used(s.lhash)+used(s.lwords)+used(s.hashes)) + s.lookup.held() + 4*cap(s.busy) +
 		4*used(s.picked) + 8*used(s.ckeys) + used(s.value)
 	for i := range s.parts {
 		n += 8*used(s.parts[i].buf) + used(s.parts[i].vbuf)
@@ -1498,7 +1498,7 @@ func (a *aggWorker) feedArg(i int, t *target, n int, idx []uint32) error {
 		}
 		for kind := vec.KindBool; kind <= vec.KindVariant; kind++ {
 			if c := o.cols[kind]; c != nil && arg.kinds&kindBit(kind) != 0 {
-				a.feedValues(i, kind, c, t, n, idx)
+				a.feedValues(i, kind, c, t, n, idx, intRange{})
 			}
 		}
 
@@ -1513,7 +1513,7 @@ func (a *aggWorker) feedArg(i int, t *target, n int, idx []uint32) error {
 		if valid != nil {
 			vals, gid = a.compactDense(vals[:n], valid, t.gid)
 		}
-		a.feedInts(arg, t, gid, vals, nil, len(vals))
+		a.feedInts(arg, t, gid, vals, nil, len(vals), intRange{})
 
 		return nil
 	}
@@ -1580,6 +1580,30 @@ func (a *aggWorker) feedColumn(i int, kind vec.Kind, t *target, n int, idx []uin
 
 		return nil
 	}
+	if w.shared == nil && !arg.picks && (kind == vec.KindInt || kind == vec.KindFloat) {
+		ref := w.ref(arg.expr.path, kind)
+		if ref.Const() && (kind == vec.KindInt || len(ref.ConstBytes()) == 8) {
+			var valid vec.Bitmap
+			if ref.Count != w.rows && (t.gid != nil || idx != nil) {
+				var err error
+				if valid, err = w.presence(arg.expr.path, kind); err != nil {
+					return err
+				}
+			}
+			denseCount := n
+			if ref.Count != w.rows && t.gid == nil && idx == nil {
+				denseCount = ref.Count
+			}
+			if kind == vec.KindInt {
+				a.feedConstIntColumn(arg, t, ref.MinInt, valid, denseCount, n, idx)
+			} else {
+				v := math.Float64frombits(binary.LittleEndian.Uint64(ref.ConstBytes()))
+				a.feedConstFloatColumn(i, arg, t, v, valid, denseCount, n, idx)
+			}
+
+			return nil
+		}
+	}
 	if kind == vec.KindString && a.coded.args[i] {
 		if d, ref := w.dictionary(arg.expr.path); d != nil {
 			if done, err := a.codedValues(i, ref, d, t, n, idx); done || err != nil {
@@ -1587,11 +1611,17 @@ func (a *aggWorker) feedColumn(i int, kind vec.Kind, t *target, n int, idx []uin
 			}
 		}
 	}
+	var rng intRange
+	if w.shared == nil && kind == vec.KindInt {
+		if ref := w.ref(arg.expr.path, kind); ref != nil {
+			rng = intRange{lo: ref.MinInt, hi: ref.MaxInt, known: true}
+		}
+	}
 	c, err := w.column(arg.expr.path, kind)
 	if err != nil {
 		return err
 	}
-	a.feedValues(i, kind, c, t, n, idx)
+	a.feedValues(i, kind, c, t, n, idx, rng)
 
 	return nil
 }
@@ -1702,22 +1732,14 @@ func (a *aggWorker) pick(arg *aggArg, t *target, gid, rows []uint32, n int) {
 
 // feedValues adds the values that column c of an argument holds in the
 // selected rows.
-func (a *aggWorker) feedValues(i int, kind vec.Kind, c *vec.Column, t *target, n int, idx []uint32) {
+func (a *aggWorker) feedValues(i int, kind vec.Kind, c *vec.Column, t *target, n int, idx []uint32, rng intRange) {
 	arg := &a.plan.args[i]
-	if kind == vec.KindInt && c.Layout == vec.Const && t.gid == nil && !arg.picks &&
-		len(arg.distinct) == 0 && len(arg.states) == 0 && !arg.sketched {
-		count := n
-		if c.Valid != nil {
-			if idx == nil {
-				count = c.Valid.Rank(n)
-			} else {
-				count = 0
-				for _, r := range idx[:n] {
-					count += int(c.Valid[r>>6] >> (r & 63) & 1)
-				}
-			}
+	if !arg.picks && c.Layout == vec.Const && (kind == vec.KindInt || kind == vec.KindFloat) {
+		if kind == vec.KindInt {
+			a.feedConstIntColumn(arg, t, c.Ints[0], c.Valid, n, n, idx)
+		} else {
+			a.feedConstFloatColumn(i, arg, t, c.Floats[0], c.Valid, n, n, idx)
 		}
-		a.constIntWords(arg, t, c.Ints[0], count)
 
 		return
 	}
@@ -1731,31 +1753,20 @@ func (a *aggWorker) feedValues(i int, kind vec.Kind, c *vec.Column, t *target, n
 	}
 	switch kind {
 	case vec.KindInt:
-		if c.Layout == vec.Const && t.gid == nil && len(arg.distinct) == 0 && len(arg.states) == 0 && !arg.sketched {
-			a.constIntWords(arg, t, c.Ints[0], count)
+		if c.Layout == vec.Const {
+			a.feedConstIntValues(arg, t, c.Ints[0], gid, count)
 
 			return
 		}
-		vals := c.Ints
-		if c.Layout == vec.Const {
-			a.s.dense = sized(a.s.dense, count)
-			vals, rows = a.s.dense, nil
-			for j := range vals {
-				vals[j] = c.Ints[0]
-			}
-		}
-		a.feedInts(arg, t, gid, vals, rows, count)
+		a.feedInts(arg, t, gid, c.Ints, rows, count, rng)
 	case vec.KindFloat:
-		a.floats[i] = a.floats[i] || count > 0
-		vals := c.Floats
 		if c.Layout == vec.Const {
-			a.s.fl = sized(a.s.fl, count)
-			vals, rows = a.s.fl, nil
-			for j := range vals {
-				vals[j] = c.Floats[0]
-			}
+			a.feedConstFloatValues(i, arg, t, c.Floats[0], gid, count)
+
+			return
 		}
-		a.feedFloats(arg, t, gid, vals, rows, count)
+		a.floats[i] = a.floats[i] || count > 0
+		a.feedFloats(arg, t, gid, c.Floats, rows, count)
 	default:
 		a.count(arg, t, gid, count)
 		for _, d := range arg.distinct {
@@ -1901,20 +1912,20 @@ func (a *aggWorker) feedText(i int, t *target, c *vec.Column, gid, rows []uint32
 	s.textInts, s.textFloats, s.textIntGroups, s.textFloatGroups = ints, floats, intGroups, floatGroups
 	a.intWords(arg, t, intGroups, ints, nil, len(ints), true)
 	if arg.sketched {
-		a.feedSketch(arg, t, ints, nil, intGroups, nil, len(ints))
+		a.feedSketchInts(arg, t, ints, intGroups, nil, len(ints), intRange{})
 	}
 	if len(floats) != 0 {
 		a.floats[i] = true
 		a.floatWords(arg, t, floatGroups, floats, nil, len(floats), true)
 		if arg.sketched {
-			a.feedSketch(arg, t, nil, floats, floatGroups, nil, len(floats))
+			a.feedSketchFloats(arg, t, floats, floatGroups, nil, len(floats))
 		}
 	}
 }
 
 // feedInts adds n integers to the argument's words: vals[rows[j]], or
 // vals[j] when rows is nil, belongs to group gid[j].
-func (a *aggWorker) feedInts(arg *aggArg, t *target, gid []uint32, vals []int64, rows []uint32, n int) {
+func (a *aggWorker) feedInts(arg *aggArg, t *target, gid []uint32, vals []int64, rows []uint32, n int, rng intRange) {
 	if n == 0 {
 		return
 	}
@@ -1925,11 +1936,11 @@ func (a *aggWorker) feedInts(arg *aggArg, t *target, gid []uint32, vals []int64,
 			a.settle(d)
 		}
 	}
-	if len(arg.states) != 0 {
+	if arg.hll >= 0 {
 		a.feedHashes(arg, t, vec.KindInt, nil, vals, nil, gid, rows, n)
 	}
 	if arg.sketched {
-		a.feedSketch(arg, t, vals, nil, gid, rows, n)
+		a.feedSketchInts(arg, t, vals, gid, rows, n, rng)
 	}
 }
 
@@ -1992,11 +2003,11 @@ func (a *aggWorker) intWords(arg *aggArg, t *target, gid []uint32, vals []int64,
 }
 
 func (a *aggWorker) feedFloats(arg *aggArg, t *target, gid []uint32, vals []float64, rows []uint32, n int) {
-	if len(arg.states) != 0 {
+	if arg.hll >= 0 {
 		a.feedHashes(arg, t, vec.KindFloat, nil, nil, vals, gid, rows, n)
 	}
 	if arg.sketched {
-		a.feedSketch(arg, t, nil, vals, gid, rows, n)
+		a.feedSketchFloats(arg, t, vals, gid, rows, n)
 	}
 	a.floatWords(arg, t, gid, vals, rows, n, false)
 	a.distinctFloats(arg, t, gid, vals, rows, n)
@@ -2340,28 +2351,277 @@ func mulInt128(v int64, count int) vec.Int128 {
 	return vec.Int128{Lo: lo, Hi: int64(hi)}
 }
 
-// constIntWords folds n identical integer values v into the ungrouped target t.
-func (a *aggWorker) constIntWords(arg *aggArg, t *target, v int64, n int) {
+func (a *aggWorker) targetGroupCount(t *target) int {
+	if t.words != nil && a.stride > 0 {
+		return len(t.words) / a.stride
+	}
+
+	return len(t.global)
+}
+
+func countValidSelected(valid vec.Bitmap, n int, idx []uint32) int {
+	if idx == nil {
+		return valid.Rank(n)
+	}
+	count := 0
+	for _, r := range idx[:n] {
+		count += int(valid[r>>6] >> (r & 63) & 1)
+	}
+
+	return count
+}
+
+// forEachConstGroup tallies present rows per group in gid[:n] and calls fn once
+// per group (or per evicted direct-mapped cache slot when group count > 256).
+func (a *aggWorker) forEachConstGroup(t *target, gid []uint32, valid vec.Bitmap, n int, idx []uint32, fn func(g, count int)) {
 	if n == 0 {
 		return
 	}
-	stride := a.stride
+	numGroups := a.targetGroupCount(t)
+	if numGroups > 0 && numGroups <= 256 {
+		var counts [256]uint32
+		switch {
+		case valid == nil:
+			gs := gid[:n]
+			j := 0
+			for ; j < len(gs)-3; j += 4 {
+				g0, g1, g2, g3 := gs[j], gs[j+1], gs[j+2], gs[j+3]
+				counts[uint8(g0)]++
+				counts[uint8(g1)]++
+				counts[uint8(g2)]++
+				counts[uint8(g3)]++
+			}
+			for ; j < len(gs); j++ {
+				counts[uint8(gs[j])]++
+			}
+		case idx == nil:
+			for j, g := range gid[:n] {
+				counts[uint8(g)] += uint32(valid[j>>6] >> (uint(j) & 63) & 1)
+			}
+		default:
+			for j, g := range gid[:n] {
+				r := idx[j]
+				counts[uint8(g)] += uint32(valid[r>>6] >> (r & 63) & 1)
+			}
+		}
+		for g := 0; g < numGroups; g++ {
+			if c := counts[g]; c != 0 {
+				fn(g, int(c))
+			}
+		}
+
+		return
+	}
+	type slot struct{ g, c uint32 }
+	var acc [256]slot
+	record := func(g uint32) {
+		s := &acc[uint8(g)]
+		if s.g == g+1 {
+			s.c++
+
+			return
+		}
+		if s.g != 0 {
+			fn(int(s.g-1), int(s.c))
+		}
+		s.g, s.c = g+1, 1
+	}
+	switch {
+	case valid == nil:
+		for _, g := range gid[:n] {
+			record(g)
+		}
+	case idx == nil:
+		for j, g := range gid[:n] {
+			if valid[j>>6]>>(uint(j)&63)&1 != 0 {
+				record(g)
+			}
+		}
+	default:
+		for j, g := range gid[:n] {
+			r := idx[j]
+			if valid[r>>6]>>(r&63)&1 != 0 {
+				record(g)
+			}
+		}
+	}
+	for i := range acc {
+		if acc[i].g != 0 {
+			fn(int(acc[i].g-1), int(acc[i].c))
+		}
+	}
+}
+
+func (a *aggWorker) feedConstIntColumn(arg *aggArg, t *target, v int64, valid vec.Bitmap, denseCount, n int, idx []uint32) {
+	if t.gid == nil {
+		count := denseCount
+		if valid != nil {
+			count = countValidSelected(valid, n, idx)
+		}
+		a.feedConstIntGroup(arg, t, t.one, v, count)
+		a.settleConstDistinct(arg)
+
+		return
+	}
+	a.forEachConstGroup(t, t.gid, valid, n, idx, func(g, count int) {
+		a.feedConstIntGroup(arg, t, g, v, count)
+	})
+	a.settleConstDistinct(arg)
+}
+
+func (a *aggWorker) feedConstIntValues(arg *aggArg, t *target, v int64, gid []uint32, count int) {
+	if count == 0 {
+		return
+	}
+	if t.gid == nil {
+		a.feedConstIntGroup(arg, t, t.one, v, count)
+		a.settleConstDistinct(arg)
+
+		return
+	}
+	a.forEachConstGroup(t, gid, nil, count, nil, func(g, c int) {
+		a.feedConstIntGroup(arg, t, g, v, c)
+	})
+	a.settleConstDistinct(arg)
+}
+
+func (a *aggWorker) feedConstIntGroup(arg *aggArg, t *target, g int, v int64, count int) {
+	if count == 0 {
+		return
+	}
+	base := g * a.stride
 	for _, i := range arg.words {
 		op := a.plan.words[i].op
-		word := &t.words[t.one*stride+i]
+		word := &t.words[base+i]
 		switch op {
 		case wordCount, wordCountInt:
-			*word += int64(n)
+			*word += int64(count)
 		case wordSumInt:
-			s := mulInt128(v, n)
-			addInt128Words(t.words[t.one*stride+i:t.one*stride+i+2], int64(s.Lo), s.Hi)
+			s := mulInt128(v, count)
+			addInt128Words(t.words[base+i:base+i+2], int64(s.Lo), s.Hi)
 		case wordMinInt:
 			*word = min(*word, v)
 		case wordMaxInt:
 			*word = max(*word, v)
 		case wordVarN:
-			src := [3]int64{int64(n), floatWord(float64(v)), floatWord(0)}
-			mergeSpread(t.words[t.one*stride+i:t.one*stride+i+3], src[:])
+			src := [3]int64{int64(count), floatWord(float64(v)), floatWord(0)}
+			mergeSpread(t.words[base+i:base+i+3], src[:])
 		}
+	}
+	if len(arg.distinct) != 0 && !a.streaming {
+		lo, hi := vec.Mix64(uint64(v)), vec.Mix64(uint64(v)^kindSeeds[vec.KindInt])
+		embedded := a.w.x.keyEmbedded.Load()
+		for _, d := range arg.distinct {
+			if !embedded {
+				a.addDistinct(a.dlogs[d], t.global[g], lo, hi)
+			} else {
+				a.addDistinctFor(d, a.dlogs[d], t, g, lo, hi)
+			}
+		}
+	}
+	if arg.hll >= 0 && !(a.counted >= 0 && arg == &a.plan.args[a.counted]) {
+		word := &t.words[base+arg.hll]
+		*word = int64(hllAdd(&a.heap, stateRef(*word), hashInt(v)))
+	}
+	if arg.sketched {
+		addIntSketch(&a.heap, arg.sketch, t.words[base:base+a.stride], v, uint64(count))
+	}
+}
+
+func (a *aggWorker) feedConstFloatColumn(argIdx int, arg *aggArg, t *target, v float64, valid vec.Bitmap, denseCount, n int, idx []uint32) {
+	if t.gid == nil {
+		count := denseCount
+		if valid != nil {
+			count = countValidSelected(valid, n, idx)
+		}
+		a.feedConstFloatGroup(argIdx, arg, t, t.one, v, count)
+		a.settleConstDistinct(arg)
+
+		return
+	}
+	a.forEachConstGroup(t, t.gid, valid, n, idx, func(g, count int) {
+		a.feedConstFloatGroup(argIdx, arg, t, g, v, count)
+	})
+	a.settleConstDistinct(arg)
+}
+
+func (a *aggWorker) feedConstFloatValues(argIdx int, arg *aggArg, t *target, v float64, gid []uint32, count int) {
+	if count == 0 {
+		return
+	}
+	if t.gid == nil {
+		a.feedConstFloatGroup(argIdx, arg, t, t.one, v, count)
+		a.settleConstDistinct(arg)
+
+		return
+	}
+	a.forEachConstGroup(t, gid, nil, count, nil, func(g, c int) {
+		a.feedConstFloatGroup(argIdx, arg, t, g, v, c)
+	})
+	a.settleConstDistinct(arg)
+}
+
+func (a *aggWorker) feedConstFloatGroup(argIdx int, arg *aggArg, t *target, g int, v float64, count int) {
+	if count == 0 {
+		return
+	}
+	a.floats[argIdx] = true
+	base := g * a.stride
+	for _, i := range arg.words {
+		op := a.plan.words[i].op
+		word := &t.words[base+i]
+		switch op {
+		case wordCount, wordCountFloat:
+			*word += int64(count)
+		case wordSumFloat:
+			*word = floatWord(wordFloat(*word) + v*float64(count))
+		case wordMinFloat:
+			*word = floatWord(min(wordFloat(*word), v))
+		case wordMaxFloat:
+			*word = floatWord(max(wordFloat(*word), v))
+		case wordVarN:
+			if v-v == 0 {
+				src := [3]int64{int64(count), floatWord(v), floatWord(0)}
+				mergeSpread(t.words[base+i:base+i+3], src[:])
+			} else {
+				steps := min(count, 2)
+				for range steps {
+					addSpread(t.words[base+i:], v)
+				}
+				t.words[base+i] += int64(count - steps)
+			}
+		}
+	}
+	if len(arg.distinct) != 0 && !a.streaming {
+		var lo, hi uint64
+		if iv, ok := whole(v); ok {
+			lo, hi = vec.Mix64(uint64(iv)), vec.Mix64(uint64(iv)^kindSeeds[vec.KindInt])
+		} else {
+			lo, hi = vec.Mix64(math.Float64bits(v)), vec.Mix64(math.Float64bits(v)^kindSeeds[vec.KindFloat])
+		}
+		embedded := a.w.x.keyEmbedded.Load()
+		for _, d := range arg.distinct {
+			if !embedded {
+				a.addDistinct(a.dlogs[d], t.global[g], lo, hi)
+			} else {
+				a.addDistinctFor(d, a.dlogs[d], t, g, lo, hi)
+			}
+		}
+	}
+	if arg.hll >= 0 && !(a.counted >= 0 && arg == &a.plan.args[a.counted]) {
+		word := &t.words[base+arg.hll]
+		*word = int64(hllAdd(&a.heap, stateRef(*word), hashFloat(v)))
+	}
+	if arg.sketched && v == v {
+		addFloatSketch(&a.heap, arg.sketch, t.words[base:base+a.stride], v, uint64(count))
+	}
+}
+
+func (a *aggWorker) settleConstDistinct(arg *aggArg) {
+	if a.streaming {
+		return
+	}
+	for _, d := range arg.distinct {
+		a.settle(d)
 	}
 }
