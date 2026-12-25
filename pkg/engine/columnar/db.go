@@ -1621,6 +1621,20 @@ func (db *DB) Query(ctx context.Context, plan *ir.Plan, opts Options) (*Result, 
 	return Run(ctx, plan, sources, opts)
 }
 
+// QueryStream runs a plan over the disk parts and buffered rows of its
+// indexes, invoking consume incrementally for each produced batch.
+func (db *DB) QueryStream(ctx context.Context, plan *ir.Plan, opts Options, consume BatchConsumer) (StreamMeta, error) {
+	if opts.Workers <= 0 && opts.MaxWorkers <= 0 {
+		opts.MaxWorkers = db.QueryWorkersCap()
+	}
+	sources, err := db.querySourcesAllowed(ctx, plan, opts.DefaultSource, opts.AllowIndex)
+	defer sources.release()
+	if err != nil {
+		return StreamMeta{}, err
+	}
+	return Stream(ctx, plan, sources, opts, consume)
+}
+
 // queryTables pins one version of each source for every scan of the query,
 // including later reads by joins, schema discovery and subqueries.
 type queryTables struct {

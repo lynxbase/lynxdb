@@ -94,6 +94,9 @@ type Options struct {
 	// AllowIndex optionally filters which indexes wildcard scans may expand to.
 	// Nil leaves all non-system indexes eligible with zero hot-path overhead.
 	AllowIndex func(name string) bool
+	// OnIdleFlush, when non-nil, is invoked by Stream during direct exec.Each
+	// execution when waiting for the next batch exceeds the idle flush delay.
+	OnIdleFlush func() error
 }
 
 // Result is the rows of a query. Maps gives them as maps and AppendJSON as
@@ -317,6 +320,9 @@ type run struct {
 	// scans replaced during subquery resolution (e.g. partitioned semi-joins).
 	coldWarnings   []string
 	coldIncomplete bool
+	// streaming leaves root handsOver plans deferred for direct exec.Each
+	// execution in Stream rather than buffering into exec.Run.
+	streaming bool
 }
 
 // pushed is a part of the plan that the columnar executor runs: its rows,
@@ -476,14 +482,14 @@ func (r *run) columnar(n ir.Node, root bool) (*pushed, error) {
 
 		return nil, err
 	} else if isExt {
-		if !root && handsOver(plan) {
+		if (!root || r.streaming) && handsOver(plan) {
 			if exec.SupportsExternal(ext, plan) != nil {
 				_ = r.acct.Set(before)
 
 				return nil, nil
 			}
 
-			return &pushed{plan: plan, ext: ext, schema: n.Schema()}, nil
+			return &pushed{plan: plan, ext: ext, schema: n.Schema(), maxColumns: shred.DefaultMaxColumns}, nil
 		}
 		opts := exec.Options{
 			ScanText:   r.opts.scanText,
@@ -518,14 +524,18 @@ func (r *run) columnar(n ir.Node, root bool) (*pushed, error) {
 
 		return nil, err
 	}
-	if !root && handsOver(plan) {
+	if (!root || r.streaming) && handsOver(plan) {
 		if exec.Supports(snap, plan) != nil {
 			_ = r.acct.Set(before)
 
 			return nil, nil
 		}
+		maxCols := shred.DefaultMaxColumns
+		if names, _ := r.sources(scan); len(names) > 0 {
+			maxCols = r.maxColumnsOf(names[0])
+		}
 
-		return &pushed{plan: plan, snap: snap, schema: n.Schema()}, nil
+		return &pushed{plan: plan, snap: snap, schema: n.Schema(), maxColumns: maxCols}, nil
 	}
 	opts := exec.Options{
 		ScanText:      r.opts.scanText,
