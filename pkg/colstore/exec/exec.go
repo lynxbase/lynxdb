@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
@@ -51,6 +52,15 @@ type Options struct {
 	NoResultReuse bool
 	// Stats, when non-nil, receives execution stats from Each or EachExternal.
 	Stats *Stats
+	// RestResolved, when non-nil, receives sorted _rest overflow field names
+	// resolved during Each.
+	RestResolved *[]string
+	// OnIdleFlush, when non-nil, is invoked by Each or EachExternal on the
+	// consumer goroutine when waiting for the next batch exceeds IdleFlushDelay
+	// after at least one batch was delivered to fn.
+	OnIdleFlush func() error
+	// IdleFlushDelay overrides the default 5ms wait before OnIdleFlush fires.
+	IdleFlushDelay time.Duration
 }
 
 func (q *query) memOp() string {
@@ -229,9 +239,10 @@ type execution struct {
 	// taken counts the rows that a plan with a limit and no order has
 	// produced.
 	taken atomic.Int64
-	// emit, when set, takes the rows of a plan of rows block by block in
-	// place of the workers' sinks.
-	emit func(batch []colVec, n int) error
+	// streamProject, when set by Each or EachExternal, acquires a bounded
+	// double-buffer slot before projecting so at most two projected batches
+	// exist in memory and rows are handed off without per-row appendFrom copies.
+	streamProject func(w *worker, count int, idx []uint32) error
 	// condition names the filter for what parts remember of it, or is
 	// empty.
 	condition string
@@ -288,11 +299,162 @@ func Supports(snap *colstore.Snapshot, plan Node) error {
 	return err
 }
 
+const (
+	// maxStreamProjectSlots caps concurrent payload projection buffers when
+	// streaming across many scan workers (> 4 cores), keeping peak RSS bounded
+	// at O(4 * block_size) even on 32+ vCPU machines while preserving full
+	// filter parallelism across all workers.
+	maxStreamProjectSlots = 4
+	// maxPooledSlotBytes discards outlier slot buffers above 8 MiB from the
+	// pool so huge single-block spikes are not retained between queries.
+	maxPooledSlotBytes = 8 << 20
+	// defaultIdleFlushDelay flushes a small buffered first batch when the
+	// next block takes longer than 5ms (e.g., S3 fetch or slow filter).
+	defaultIdleFlushDelay = 5 * time.Millisecond
+)
+
+type eachSlot struct {
+	batch       []colVec
+	payloadCols []vec.Column
+	swapped     []int
+}
+
+var eachSlotPool = mem.Pool[eachSlot]{Reset: func(s *eachSlot) bool {
+	held := 0
+	for i := range s.batch {
+		held += s.batch[i].held()
+		s.batch[i].reset()
+	}
+	for i := range s.payloadCols {
+		held += s.payloadCols[i].Retained()
+	}
+	s.swapped = s.swapped[:0]
+	return held <= maxPooledSlotBytes
+}}
+
+func claimLimitRows(handed *atomic.Int64, count, limit int) int {
+	lim := int64(limit)
+	for {
+		cur := handed.Load()
+		rem := lim - cur
+		if rem <= 0 {
+			return 0
+		}
+		take := min(int64(count), rem)
+		if handed.CompareAndSwap(cur, cur+take) {
+			return int(take)
+		}
+	}
+}
+
+// eachEmitter serializes fn calls across scan workers with zero channel
+// handoffs and zero extra consumer goroutines, while optionally triggering
+// OnIdleFlush if a gap between blocks exceeds idleDelay.
+type eachEmitter struct {
+	mu        sync.Mutex
+	budget    *mem.Budget
+	op        string
+	fn        func(*Result) error
+	onIdle    func() error
+	idleDelay time.Duration
+	cancel    context.CancelFunc
+
+	idleTimer   *time.Timer
+	idlePending bool
+	idleErr     error
+	closed      bool
+}
+
+func newEachEmitter(budget *mem.Budget, op string, cancel context.CancelFunc, onIdle func() error, idleDelay time.Duration, fn func(*Result) error) *eachEmitter {
+	if idleDelay <= 0 {
+		idleDelay = defaultIdleFlushDelay
+	}
+	return &eachEmitter{
+		budget:    budget,
+		op:        op,
+		fn:        fn,
+		onIdle:    onIdle,
+		idleDelay: idleDelay,
+		cancel:    cancel,
+	}
+}
+
+func (e *eachEmitter) deliver(ctx context.Context, res *Result) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	e.idlePending = false
+	if e.idleTimer != nil {
+		e.idleTimer.Stop()
+	}
+	if e.idleErr != nil {
+		return e.idleErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var charged int64
+	if e.budget != nil {
+		charged = res.RetainedBytes()
+		if err := e.budget.Reserve(charged, e.op); err != nil {
+			return err
+		}
+		defer e.budget.Release(charged)
+	}
+	if err := e.fn(res); err != nil {
+		return err
+	}
+	if e.onIdle != nil && !e.closed {
+		e.idlePending = true
+		if e.idleTimer == nil {
+			e.idleTimer = time.AfterFunc(e.idleDelay, e.fireIdle)
+		} else {
+			e.idleTimer.Reset(e.idleDelay)
+		}
+	}
+	return nil
+}
+
+func (e *eachEmitter) fireIdle() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed || !e.idlePending || e.idleErr != nil {
+		return
+	}
+	e.idlePending = false
+	defer func() {
+		if v := recover(); v != nil {
+			e.idleErr = panicerr.New(v)
+			if e.cancel != nil {
+				e.cancel()
+			}
+		}
+	}()
+	if err := e.onIdle(); err != nil {
+		e.idleErr = err
+		if e.cancel != nil {
+			e.cancel()
+		}
+	}
+}
+
+func (e *eachEmitter) close() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.closed = true
+	e.idlePending = false
+	if e.idleTimer != nil {
+		e.idleTimer.Stop()
+		e.idleTimer = nil
+	}
+	return e.idleErr
+}
+
 // Each runs a plan of rows that neither aggregates nor sorts, and hands the
 // rows of each block that has any to fn, in no order among blocks. One
-// goroutine calls fn at a time, and the result is the caller's to keep. A
-// limit ends the scan once that many rows were handed over, and so does an
-// error of fn, which Each returns.
+// goroutine calls fn at a time; the *Result passed to fn is valid until fn
+// returns. A limit ends the scan once that many rows were handed over, and so
+// does an error of fn, which Each returns.
 func Each(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, fn func(*Result) error) error {
 	if snap.NeedsPrepare() {
 		minT, maxT := scanTimeBounds(plan)
@@ -320,7 +482,12 @@ func Each(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options,
 	if budget == nil {
 		budget = mem.BudgetFrom(ctx)
 	}
-	x := &execution{ctx: ctx, budget: budget, op: q.memOp(), q: q, workers: make([]*worker, n)}
+	scanCtx, scanCancel := context.WithCancel(ctx)
+	defer scanCancel()
+	x := &execution{ctx: scanCtx, budget: budget, op: q.memOp(), q: q, workers: make([]*worker, n)}
+	if q.restPath >= 0 {
+		x.restState = &restExecState{}
+	}
 	if q.places {
 		x.ords = map[*part.Part]int{}
 		for i, h := range snap.Parts() {
@@ -328,33 +495,106 @@ func Each(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options,
 		}
 	}
 	defer x.release()
-	var handing sync.Mutex
-	handed := 0
-	x.emit = func(batch []colVec, rows int) error {
+
+	emitter := newEachEmitter(budget, x.op, scanCancel, opts.OnIdleFlush, opts.IdleFlushDelay, fn)
+	var handed atomic.Int64
+
+	// When worker concurrency exceeds maxStreamProjectSlots (e.g., 16-32 vCPU
+	// servers), bound simultaneous payload projection buffers via a pooled
+	// slot semaphore so wide streaming exports stay O(4 * block_size) RSS
+	// while keeping full filter parallelism across all workers.
+	var (
+		slotCh       chan *eachSlot
+		leasedSlots  []*eachSlot
+		payloadStart = q.filtered * kindSlots
+		payloadSlots = len(q.paths)*kindSlots - payloadStart
+	)
+	if n > maxStreamProjectSlots {
+		slotCount := maxStreamProjectSlots
+		if budget != nil && budget.Limit() > 0 && budget.Limit() <= 16<<20 {
+			slotCount = 2
+		}
+		slotCh = make(chan *eachSlot, slotCount)
+		leasedSlots = make([]*eachSlot, slotCount)
+		for i := range slotCount {
+			s := eachSlotPool.Get()
+			if payloadSlots > 0 && len(s.payloadCols) < payloadSlots {
+				s.payloadCols = make([]vec.Column, payloadSlots)
+			}
+			leasedSlots[i] = s
+			slotCh <- s
+		}
+		defer func() {
+			for _, s := range leasedSlots {
+				eachSlotPool.Put(s)
+			}
+		}()
+	}
+
+	x.streamProject = func(w *worker, count int, idx []uint32) error {
 		if q.limit > 0 {
-			handing.Lock()
-			rows = min(rows, q.limit-handed)
-			handed += rows
-			handing.Unlock()
+			rows := claimLimitRows(&handed, count, q.limit)
 			if rows <= 0 {
 				return errEnough
 			}
-		}
-		out := make([]colVec, len(batch))
-		for c := range batch {
-			for i := 0; i < rows; i++ {
-				out[c].appendFrom(&batch[c], i)
+			count = rows
+			if idx != nil {
+				idx = idx[:rows]
 			}
 		}
-		cols, _, err := x.shown(snap, out, rows)
+
+		var batchPtr *[]colVec
+		if slotCh != nil {
+			var slot *eachSlot
+			select {
+			case slot = <-slotCh:
+			case <-scanCtx.Done():
+				return scanCtx.Err()
+			}
+			defer func() { slotCh <- slot }()
+			swapped := slot.swapped[:0]
+			if payloadSlots > 0 {
+				for s := payloadStart; s < len(w.cols); s++ {
+					if w.state[s] == 0 {
+						idxSlot := s - payloadStart
+						w.cols[s], slot.payloadCols[idxSlot] = slot.payloadCols[idxSlot], w.cols[s]
+						swapped = append(swapped, s)
+					}
+				}
+			}
+			slot.swapped = swapped
+			defer func() {
+				for _, s := range slot.swapped {
+					idxSlot := s - payloadStart
+					w.cols[s], slot.payloadCols[idxSlot] = slot.payloadCols[idxSlot], w.cols[s]
+				}
+				slot.swapped = slot.swapped[:0]
+			}()
+			batchPtr = &slot.batch
+		} else {
+			batchPtr = &w.row.batch
+		}
+
+		if w.filtered < len(w.wants) {
+			w.b.Ahead(w.wants[w.filtered:])
+		}
+		if err := w.projectInto(batchPtr, count, idx); err != nil {
+			return err
+		}
+		cols, _, err := x.shownWithWorkers(snap, *batchPtr, count, 1)
 		if err != nil {
 			return err
 		}
-		handing.Lock()
-		defer handing.Unlock()
+		if err := emitter.deliver(scanCtx, &Result{Columns: cols, Rows: count}); err != nil {
+			return err
+		}
+		if q.limit > 0 && x.taken.Add(int64(count)) >= int64(q.limit) {
+			return errEnough
+		}
 
-		return fn(&Result{Columns: cols, Rows: rows})
+		return nil
 	}
+
 	scan := q.opts
 	scan.Workers = n
 	if opts.Forgetful {
@@ -367,12 +607,27 @@ func Each(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options,
 	// A plan that takes its first rows as they come ends the scan early.
 	scan.Ramp = q.limit > 0 && len(q.order) == 0
 	scan.Kept = x.kept
-	scanStats, err := snap.Scan(ctx, scan, x.block)
+
+	scanStats, scanErr := snap.Scan(scanCtx, scan, x.block)
+	idleErr := emitter.close()
+
 	if opts.Stats != nil {
 		*opts.Stats = x.collectStats(scanStats, 0, 0, 0, "")
 	}
-	if err != nil && !errors.Is(err, errEnough) {
-		return budget.Check(err)
+	if opts.RestResolved != nil && q.restPath >= 0 {
+		active := x.workers[:0:0]
+		for _, w := range x.workers {
+			if w != nil {
+				active = append(active, w)
+			}
+		}
+		*opts.RestResolved = x.collectRestResolved(active)
+	}
+	if idleErr != nil {
+		return budget.Check(idleErr)
+	}
+	if scanErr != nil && !errors.Is(scanErr, errEnough) {
+		return budget.Check(scanErr)
 	}
 
 	return budget.Err()
@@ -938,6 +1193,9 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 		}
 
 		return w.project(count, idx)
+	}
+	if x.streamProject != nil {
+		return x.streamProject(w, count, idx)
 	}
 	limited := q.agg == nil && q.limit > 0 && len(q.order) == 0
 	if limited && x.taken.Load() >= int64(q.limit) {

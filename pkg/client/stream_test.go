@@ -143,3 +143,48 @@ func TestQueryStream_StripsUnsupportedFields(t *testing.T) {
 		t.Fatalf("q = %v, want query text", got)
 	}
 }
+
+func TestReadNDJSON_MetaError(t *testing.T) {
+	input := `{"message":"row1"}
+{"message":"row2"}
+{"__meta":{"error":{"code":"EXECUTION_ERROR","message":"block 3 failed"},"total":2,"took_ms":12}}
+`
+	var lines []json.RawMessage
+	meta, err := readNDJSON(strings.NewReader(input), func(line json.RawMessage) error {
+		lines = append(lines, line)
+		return nil
+	})
+	if err == nil {
+		t.Fatal("expected error from __meta.error")
+	}
+	if !strings.Contains(err.Error(), "EXECUTION_ERROR") || !strings.Contains(err.Error(), "block 3 failed") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(lines) != 2 {
+		t.Fatalf("lines = %d, want 2", len(lines))
+	}
+	if meta == nil || meta.Total != 2 || meta.Error == nil {
+		t.Fatalf("meta = %+v, want total=2 and error populated", meta)
+	}
+}
+
+func TestReadNDJSON_MetaStatsAndWarnings(t *testing.T) {
+	input := `{"host":"web-1"}
+{"__meta":{"total":1,"took_ms":4,"stats":{"blocks":2,"rows_matched":1},"warnings":["field missing"]}}
+`
+	meta, err := readNDJSON(strings.NewReader(input), func(_ json.RawMessage) error {
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("readNDJSON: %v", err)
+	}
+	if meta == nil || meta.Total != 1 || meta.TookMS != 4 {
+		t.Fatalf("meta = %+v", meta)
+	}
+	if len(meta.Warnings) != 1 || meta.Warnings[0] != "field missing" {
+		t.Fatalf("warnings = %v", meta.Warnings)
+	}
+	if len(meta.Stats) == 0 || !strings.Contains(string(meta.Stats), `"blocks":2`) {
+		t.Fatalf("stats = %s", meta.Stats)
+	}
+}

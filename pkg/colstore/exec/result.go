@@ -255,6 +255,108 @@ func (r *Result) RetainedBytes() int64 {
 	return n
 }
 
+// Slice returns a view of rows [from, to) of r. When from is a multiple of 64
+// and string columns have no 4 GiB wraps, all backing buffers are shared with
+// zero copies.
+func (r *Result) Slice(from, to int) *Result {
+	if r == nil {
+		return nil
+	}
+	if from < 0 {
+		from = 0
+	}
+	if to > r.Rows {
+		to = r.Rows
+	}
+	if from >= to {
+		return &Result{Columns: r.Columns, Rows: 0}
+	}
+	if from == 0 && to == r.Rows {
+		return r
+	}
+	n := to - from
+	cols := make([]Column, len(r.Columns))
+	for i := range r.Columns {
+		src := &r.Columns[i]
+		dst := Column{
+			Name:  src.Name,
+			Kind:  src.Kind,
+			Field: src.Field,
+		}
+		dst.values.Kind = src.values.Kind
+		dst.values.Layout = src.values.Layout
+		dst.values.Rows = n
+		if src.Kinds != nil {
+			dst.Kinds = src.Kinds[from:to]
+		}
+		if len(src.values.Ints) >= to {
+			dst.values.Ints = src.values.Ints[from:to]
+		}
+		if len(src.values.Floats) >= to {
+			dst.values.Floats = src.values.Floats[from:to]
+		}
+		if src.values.Valid != nil {
+			dst.values.Valid = sliceBitmap(src.values.Valid, from, to)
+		}
+		if src.values.Bools != nil {
+			dst.values.Bools = sliceBitmap(src.values.Bools, from, to)
+		}
+		if len(src.strs.ends) > to {
+			if len(src.strs.wraps) == 0 {
+				dst.strs = strBytes{
+					ends: src.strs.ends[from : to+1],
+					data: src.strs.data,
+				}
+			} else {
+				dst.strs = sliceStrBytesWrapped(&src.strs, from, to)
+			}
+		}
+		cols[i] = dst
+	}
+
+	return &Result{
+		Columns: cols,
+		Rows:    n,
+	}
+}
+
+func sliceBitmap(src vec.Bitmap, from, to int) vec.Bitmap {
+	n := to - from
+	if from&63 == 0 {
+		startWord := from >> 6
+		endWord := startWord + vec.BitmapWords(n)
+		if endWord <= len(src) {
+			return src[startWord:endWord]
+		}
+	}
+	out := make(vec.Bitmap, vec.BitmapWords(n))
+	for i := 0; i < n; i++ {
+		if src.Get(from + i) {
+			out.Set(i)
+		}
+	}
+
+	return out
+}
+
+func sliceStrBytesWrapped(src *strBytes, from, to int) strBytes {
+	n := to - from
+	base := src.offset(from)
+	endOff := src.offset(to)
+	data := src.data[base:endOff]
+	ends := make([]uint32, n+1)
+	var wraps []int
+	for i := 0; i <= n; i++ {
+		off := src.offset(from+i) - base
+		ends[i] = uint32(off)
+		for uint64(len(wraps)) < off>>32 {
+			wraps = append(wraps, i)
+		}
+	}
+
+	return strBytes{ends: ends, wraps: wraps, data: data}
+}
+
 // Value returns the value at a row and column.
 func (r *Result) Value(row, col int) Value {
 	c := &r.Columns[col]
@@ -521,6 +623,444 @@ func (c *colVec) bulkFloats(n int) []float64 {
 	c.kind = vec.KindFloat
 
 	return c.floats
+}
+
+// bulkStrings copies n strings from src (at idx when non-nil) into c in
+// two passes with a single buffer resize instead of per-row appendBytes calls.
+// Handles both dense (src.Valid == nil) and nullable (src.Valid != nil) columns.
+func (c *colVec) bulkStrings(src *vec.Column, n int, idx []uint32) {
+	c.reset()
+	if n == 0 {
+		return
+	}
+	valid := src.Valid
+	if valid == nil {
+		c.bulkStringsDense(src, n, idx)
+		return
+	}
+	// Nullable string column fast path: precompute total bytes in one pass so
+	// kinds, ends, and data resize at most once.
+	switch src.Layout {
+	case vec.Const:
+		val := src.DictValue(0)
+		var present int
+		if idx == nil {
+			for i := 0; i < n; i++ {
+				if valid.Get(i) {
+					present++
+				}
+			}
+		} else {
+			for _, r := range idx[:n] {
+				if valid.Get(int(r)) {
+					present++
+				}
+			}
+		}
+		total := uint64(present) * uint64(len(val))
+		if total >= 1<<32 {
+			c.bulkStringsSlow(src, n, idx)
+			return
+		}
+		c.kinds = sized(c.kinds, n)
+		c.ends = sized(c.ends, n+1)
+		c.data = sized(c.data, int(total))
+		c.ends[0] = 0
+		off := 0
+		hasNull := present < n
+		if idx == nil {
+			for i := 0; i < n; i++ {
+				if valid.Get(i) {
+					c.kinds[i] = vec.KindString
+					off += copy(c.data[off:], val)
+				} else {
+					c.kinds[i] = KindAny
+				}
+				c.ends[i+1] = uint32(off)
+			}
+		} else {
+			for i, r := range idx[:n] {
+				if valid.Get(int(r)) {
+					c.kinds[i] = vec.KindString
+					off += copy(c.data[off:], val)
+				} else {
+					c.kinds[i] = KindAny
+				}
+				c.ends[i+1] = uint32(off)
+			}
+		}
+		if hasNull {
+			if present == 0 {
+				c.kind = KindAny
+			} else {
+				c.kind = kindMixed
+			}
+		} else {
+			c.kind = vec.KindString
+		}
+		return
+	case vec.Flat:
+		srcEnds := src.Offsets
+		data := src.Data
+		var total uint64
+		present := 0
+		if idx == nil {
+			for i := 0; i < n; i++ {
+				if valid.Get(i) {
+					present++
+					total += uint64(srcEnds[i+1] - srcEnds[i])
+				}
+			}
+		} else {
+			for _, r := range idx[:n] {
+				if valid.Get(int(r)) {
+					present++
+					total += uint64(srcEnds[r+1] - srcEnds[r])
+				}
+			}
+		}
+		if total >= 1<<32 {
+			c.bulkStringsSlow(src, n, idx)
+			return
+		}
+		c.kinds = sized(c.kinds, n)
+		c.ends = sized(c.ends, n+1)
+		c.data = sized(c.data, int(total))
+		c.ends[0] = 0
+		off := 0
+		if idx == nil {
+			for i := 0; i < n; i++ {
+				if valid.Get(i) {
+					c.kinds[i] = vec.KindString
+					off += copy(c.data[off:], data[srcEnds[i]:srcEnds[i+1]])
+				} else {
+					c.kinds[i] = KindAny
+				}
+				c.ends[i+1] = uint32(off)
+			}
+		} else {
+			for i, r := range idx[:n] {
+				if valid.Get(int(r)) {
+					c.kinds[i] = vec.KindString
+					off += copy(c.data[off:], data[srcEnds[r]:srcEnds[r+1]])
+				} else {
+					c.kinds[i] = KindAny
+				}
+				c.ends[i+1] = uint32(off)
+			}
+		}
+		switch {
+		case present == n:
+			c.kind = vec.KindString
+		case present == 0:
+			c.kind = KindAny
+		default:
+			c.kind = kindMixed
+		}
+		return
+	case vec.Dict:
+		srcEnds := src.Offsets
+		data := src.Data
+		var total uint64
+		present := 0
+		if len(src.Codes8) != 0 {
+			codes := src.Codes8
+			if idx == nil {
+				for i := 0; i < n; i++ {
+					if valid.Get(i) {
+						present++
+						code := codes[i]
+						total += uint64(srcEnds[uint32(code)+1] - srcEnds[code])
+					}
+				}
+			} else {
+				for _, r := range idx[:n] {
+					if valid.Get(int(r)) {
+						present++
+						code := codes[r]
+						total += uint64(srcEnds[uint32(code)+1] - srcEnds[code])
+					}
+				}
+			}
+			if total >= 1<<32 {
+				c.bulkStringsSlow(src, n, idx)
+				return
+			}
+			c.kinds = sized(c.kinds, n)
+			c.ends = sized(c.ends, n+1)
+			c.data = sized(c.data, int(total))
+			c.ends[0] = 0
+			off := 0
+			if idx == nil {
+				for i := 0; i < n; i++ {
+					if valid.Get(i) {
+						c.kinds[i] = vec.KindString
+						code := codes[i]
+						off += copy(c.data[off:], data[srcEnds[code]:srcEnds[uint32(code)+1]])
+					} else {
+						c.kinds[i] = KindAny
+					}
+					c.ends[i+1] = uint32(off)
+				}
+			} else {
+				for i, r := range idx[:n] {
+					if valid.Get(int(r)) {
+						c.kinds[i] = vec.KindString
+						code := codes[r]
+						off += copy(c.data[off:], data[srcEnds[code]:srcEnds[uint32(code)+1]])
+					} else {
+						c.kinds[i] = KindAny
+					}
+					c.ends[i+1] = uint32(off)
+				}
+			}
+		} else {
+			codes := src.Codes16
+			if idx == nil {
+				for i := 0; i < n; i++ {
+					if valid.Get(i) {
+						present++
+						code := codes[i]
+						total += uint64(srcEnds[uint32(code)+1] - srcEnds[code])
+					}
+				}
+			} else {
+				for _, r := range idx[:n] {
+					if valid.Get(int(r)) {
+						present++
+						code := codes[r]
+						total += uint64(srcEnds[uint32(code)+1] - srcEnds[code])
+					}
+				}
+			}
+			if total >= 1<<32 {
+				c.bulkStringsSlow(src, n, idx)
+				return
+			}
+			c.kinds = sized(c.kinds, n)
+			c.ends = sized(c.ends, n+1)
+			c.data = sized(c.data, int(total))
+			c.ends[0] = 0
+			off := 0
+			if idx == nil {
+				for i := 0; i < n; i++ {
+					if valid.Get(i) {
+						c.kinds[i] = vec.KindString
+						code := codes[i]
+						off += copy(c.data[off:], data[srcEnds[code]:srcEnds[uint32(code)+1]])
+					} else {
+						c.kinds[i] = KindAny
+					}
+					c.ends[i+1] = uint32(off)
+				}
+			} else {
+				for i, r := range idx[:n] {
+					if valid.Get(int(r)) {
+						c.kinds[i] = vec.KindString
+						code := codes[r]
+						off += copy(c.data[off:], data[srcEnds[code]:srcEnds[uint32(code)+1]])
+					} else {
+						c.kinds[i] = KindAny
+					}
+					c.ends[i+1] = uint32(off)
+				}
+			}
+		}
+		switch {
+		case present == n:
+			c.kind = vec.KindString
+		case present == 0:
+			c.kind = KindAny
+		default:
+			c.kind = kindMixed
+		}
+		return
+	default:
+		c.bulkStringsSlow(src, n, idx)
+	}
+}
+
+func (c *colVec) bulkStringsSlow(src *vec.Column, n int, idx []uint32) {
+	for j := 0; j < n; j++ {
+		r := j
+		if idx != nil {
+			r = int(idx[j])
+		}
+		if !src.IsValid(r) {
+			c.appendNull()
+			continue
+		}
+		c.appendBytes(vec.KindString, src.Bytes(r))
+	}
+}
+
+func (c *colVec) bulkStringsDense(src *vec.Column, n int, idx []uint32) {
+	switch src.Layout {
+	case vec.Const:
+		val := src.DictValue(0)
+		total := uint64(n) * uint64(len(val))
+		if total >= 1<<32 {
+			for i := 0; i < n; i++ {
+				c.appendBytes(vec.KindString, val)
+			}
+			return
+		}
+		c.kinds = sized(c.kinds, n)
+		for i := range c.kinds {
+			c.kinds[i] = vec.KindString
+		}
+		c.kind = vec.KindString
+		c.ends = sized(c.ends, n+1)
+		c.data = sized(c.data, int(total))
+		c.ends[0] = 0
+		off := 0
+		for i := 0; i < n; i++ {
+			off += copy(c.data[off:], val)
+			c.ends[i+1] = uint32(off)
+		}
+		return
+	case vec.Flat:
+		if idx == nil {
+			srcEnds := src.Offsets[:n+1]
+			total := uint64(srcEnds[n])
+			c.kinds = sized(c.kinds, n)
+			for i := range c.kinds {
+				c.kinds[i] = vec.KindString
+			}
+			c.kind = vec.KindString
+			c.ends = sized(c.ends, n+1)
+			copy(c.ends, srcEnds)
+			c.data = sized(c.data, int(total))
+			copy(c.data, src.Data[:total])
+			return
+		}
+		srcEnds := src.Offsets
+		var total uint64
+		for _, r := range idx[:n] {
+			total += uint64(srcEnds[r+1] - srcEnds[r])
+		}
+		if total >= 1<<32 {
+			for _, r := range idx[:n] {
+				c.appendBytes(vec.KindString, src.Data[srcEnds[r]:srcEnds[r+1]])
+			}
+			return
+		}
+		c.kinds = sized(c.kinds, n)
+		for i := range c.kinds {
+			c.kinds[i] = vec.KindString
+		}
+		c.kind = vec.KindString
+		c.ends = sized(c.ends, n+1)
+		c.data = sized(c.data, int(total))
+		c.ends[0] = 0
+		off := 0
+		data := src.Data
+		for i, r := range idx[:n] {
+			off += copy(c.data[off:], data[srcEnds[r]:srcEnds[r+1]])
+			c.ends[i+1] = uint32(off)
+		}
+		return
+	case vec.Dict:
+		srcEnds := src.Offsets
+		data := src.Data
+		var total uint64
+		if len(src.Codes8) != 0 {
+			codes := src.Codes8
+			if idx == nil {
+				for _, code := range codes[:n] {
+					total += uint64(srcEnds[uint32(code)+1] - srcEnds[code])
+				}
+			} else {
+				for _, r := range idx[:n] {
+					code := codes[r]
+					total += uint64(srcEnds[uint32(code)+1] - srcEnds[code])
+				}
+			}
+			if total >= 1<<32 {
+				for j := 0; j < n; j++ {
+					r := j
+					if idx != nil {
+						r = int(idx[j])
+					}
+					c.appendBytes(vec.KindString, src.DictValue(int(codes[r])))
+				}
+				return
+			}
+			c.kinds = sized(c.kinds, n)
+			for i := range c.kinds {
+				c.kinds[i] = vec.KindString
+			}
+			c.kind = vec.KindString
+			c.ends = sized(c.ends, n+1)
+			c.data = sized(c.data, int(total))
+			c.ends[0] = 0
+			off := 0
+			if idx == nil {
+				for i, code := range codes[:n] {
+					off += copy(c.data[off:], data[srcEnds[code]:srcEnds[uint32(code)+1]])
+					c.ends[i+1] = uint32(off)
+				}
+			} else {
+				for i, r := range idx[:n] {
+					code := codes[r]
+					off += copy(c.data[off:], data[srcEnds[code]:srcEnds[uint32(code)+1]])
+					c.ends[i+1] = uint32(off)
+				}
+			}
+			return
+		}
+		codes := src.Codes16
+		if idx == nil {
+			for _, code := range codes[:n] {
+				total += uint64(srcEnds[uint32(code)+1] - srcEnds[code])
+			}
+		} else {
+			for _, r := range idx[:n] {
+				code := codes[r]
+				total += uint64(srcEnds[uint32(code)+1] - srcEnds[code])
+			}
+		}
+		if total >= 1<<32 {
+			for j := 0; j < n; j++ {
+				r := j
+				if idx != nil {
+					r = int(idx[j])
+				}
+				c.appendBytes(vec.KindString, src.DictValue(int(codes[r])))
+			}
+			return
+		}
+		c.kinds = sized(c.kinds, n)
+		for i := range c.kinds {
+			c.kinds[i] = vec.KindString
+		}
+		c.kind = vec.KindString
+		c.ends = sized(c.ends, n+1)
+		c.data = sized(c.data, int(total))
+		c.ends[0] = 0
+		off := 0
+		if idx == nil {
+			for i, code := range codes[:n] {
+				off += copy(c.data[off:], data[srcEnds[code]:srcEnds[uint32(code)+1]])
+				c.ends[i+1] = uint32(off)
+			}
+		} else {
+			for i, r := range idx[:n] {
+				code := codes[r]
+				off += copy(c.data[off:], data[srcEnds[code]:srcEnds[uint32(code)+1]])
+				c.ends[i+1] = uint32(off)
+			}
+		}
+		return
+	default:
+		for j := 0; j < n; j++ {
+			r := j
+			if idx != nil {
+				r = int(idx[j])
+			}
+			c.appendBytes(vec.KindString, src.Bytes(r))
+		}
+	}
 }
 
 // truncate keeps the first n rows.

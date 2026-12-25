@@ -471,11 +471,15 @@ func (x *execution) finish(snap *colstore.Snapshot, sinks []*sink) ([]Column, in
 // of a plan that asks for the rest of the fields become those fields, and
 // the hidden columns go.
 func (x *execution) shown(snap *colstore.Snapshot, out []colVec, n int) ([]Column, int, error) {
+	return x.shownWithWorkers(snap, out, n, len(x.workers))
+}
+
+func (x *execution) shownWithWorkers(snap *colstore.Snapshot, out []colVec, n, restWorkers int) ([]Column, int, error) {
 	q := x.q
 	names, named := q.names, len(q.names)
 	if q.rest {
 		named--
-		others, cols, err := x.rest(snap, q, &out[named], n, len(x.workers))
+		others, cols, err := x.rest(snap, q, &out[named], n, restWorkers)
 		if err != nil {
 			return nil, 0, err
 		}

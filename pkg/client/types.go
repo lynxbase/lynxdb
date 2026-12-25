@@ -371,10 +371,21 @@ type HistogramBucket struct {
 	Count int64     `json:"count"`
 }
 
+// StreamError is an error carried in a terminal __meta frame after rows were
+// already streamed over HTTP 200.
+type StreamError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
 // StreamMeta is the __meta line from NDJSON streaming.
 type StreamMeta struct {
-	Total  int   `json:"total"`
-	TookMS int64 `json:"took_ms"`
+	Total    int                       `json:"total"`
+	TookMS   int64                     `json:"took_ms"`
+	Warnings []string                  `json:"warnings,omitempty"`
+	Stats    json.RawMessage           `json:"stats,omitempty"`
+	IO       *objstore.IOStatsSnapshot `json:"io,omitempty"`
+	Error    *StreamError              `json:"error,omitempty"`
 }
 
 // ConfigResult is the response from GetConfig().

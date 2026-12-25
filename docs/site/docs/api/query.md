@@ -347,7 +347,7 @@ curl -s -G localhost:3100/api/v1/query \
 
 ## POST /query/stream
 
-Runs a query and writes one JSON object per row as NDJSON (`Content-Type: application/x-ndjson`), then a `__meta` line with the row count, the time the query took and its `warnings`, if any.
+Runs a query and streams one JSON object per row as NDJSON (`Content-Type: application/x-ndjson`) as columnar blocks are produced, then writes a `__meta` line with `total`, `took_ms`, `stats` (for unrestricted columnar queries), `io` (when remote storage I/O occurred), and `warnings` (if any).
 
 The body accepts `q` or `query`, `from` or `earliest`, `to` or `latest`, `timeout` and `restrict`. `limit`, `offset`, `wait`, and `format` are rejected with `400 VALIDATION_ERROR`. There is no row cap: limit the output with `head` in the query.
 
@@ -364,11 +364,13 @@ curl -s localhost:3100/api/v1/query/stream \
 {"__meta":{"total":3,"took_ms":0}}
 ```
 
-- The query runs to the end before the first row is written, so a query that fails, at compile time or while it runs, answers with the normal error envelope and HTTP status.
+- Scans without `sort`, `stats`, or other blocking operators stream rows incrementally with bounded `O(block)` memory in scan order. Blocking plans (`sort`, `stats`, `join`) emit rows as soon as the blocking stage finishes.
+- Errors before the first byte is written return the normal HTTP error status and JSON error envelope.
+- Errors after rows are on the wire keep HTTP `200` and terminate the stream with `{"__meta":{"error":{"code":"...","message":"..."},"total":N,"took_ms":M}}` so clients distinguish a truncated stream from a complete export.
 - If the server recovers a panic after sending rows, the HTTP status stays `200` and an `__error` line replaces `__meta`. Discard the partial result. For example, `{"__error":{"code":"QUERY_INTERNAL_ERROR","message":"query qry_1f2e3d4c5b6a7988 failed with an internal error"}}`.
-- The [execution timeout](#execution-timeout) ends before the first write. A timeout returns JSON with `422 QUERY_TIMEOUT`. A slow client can hold the slot and result memory past this limit until delivery finishes or the connection closes.
+- The [execution timeout](#execution-timeout) applies to query execution. A timeout before the first write returns JSON with `422 QUERY_TIMEOUT`. A slow client holds the query slot while flushing and propagates backpressure to scan workers.
 - `took_ms` is a whole number of milliseconds.
-- Closing the connection while the query runs cancels it.
+- Closing the connection while the query runs cancels scan workers and remote prefetches immediately.
 
 ## GET /query/explain
 

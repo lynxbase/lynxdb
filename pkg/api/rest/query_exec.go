@@ -41,6 +41,10 @@ func compileQuery(w http.ResponseWriter, r *http.Request, src string, req QueryR
 // compileQueryWithDialect compiles src with dialect and parses the from and to
 // of its request; it writes the error response and reports false when either fails.
 func compileQueryWithDialect(w http.ResponseWriter, r *http.Request, src string, req QueryRequest, dialect query.Dialect) (*compiledQuery, bool) {
+	return compileQueryWithOptions(w, r, src, req, query.Options{Dialect: dialect})
+}
+
+func compileQueryWithOptions(w http.ResponseWriter, r *http.Request, src string, req QueryRequest, compileOpts query.Options) (*compiledQuery, bool) {
 	p := requestPolicy(r)
 	if req.Restrict != nil {
 		var err error
@@ -50,7 +54,7 @@ func compileQueryWithDialect(w http.ResponseWriter, r *http.Request, src string,
 			return nil, false
 		}
 	}
-	c, err := p.CompileWith(src, query.Options{Dialect: dialect})
+	c, err := p.CompileWith(src, compileOpts)
 	if err != nil {
 		var ce query.CompileError
 		if errors.As(err, &ce) {

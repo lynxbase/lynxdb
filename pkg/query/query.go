@@ -71,6 +71,11 @@ type Options struct {
 	DefaultSource string
 	// Dialect selects the query language frontend (default DialectPPL).
 	Dialect Dialect
+	// Unordered omits the implicit top-level _time DESC sort on unbounded PPL
+	// event scans without an explicit sort or head command, allowing streaming
+	// exports to emit blocks incrementally in O(block) memory while preserving
+	// newest-first ordering for head.
+	Unordered bool
 }
 
 // Compile parses, analyzes and optimizes a PPL query. Plans of recent
@@ -125,7 +130,9 @@ func compile(src string, opts Options) (*Compiled, error) {
 		if err != nil {
 			return nil, err
 		}
-		logical = &ir.Plan{Root: eventOrder(ir.Transform(res.Plan.Root, orderSubqueries), true)}
+		root := ir.Transform(res.Plan.Root, orderSubqueries)
+		root = eventOrder(root, !opts.Unordered)
+		logical = &ir.Plan{Root: root}
 		explain, explainMode, sources = res.Explain, res.ExplainMode, res.Sources
 	}
 	plan, applied := opt.Optimize(logical, opt.Options{Fold: Fold})

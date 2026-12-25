@@ -24,27 +24,35 @@ func (s *rowScratch) held() int {
 	return n
 }
 
-// project computes the plan's columns for the n selected rows of the open
-// block and hands them to the worker's sink.
-func (w *worker) project(n int, idx []uint32) error {
-	s := &w.row
-	s.batch = fit(s.batch, len(w.q.rowExprs))
+// projectInto computes the plan's columns for the n selected rows of the open
+// block directly into *batchDst, reusing its slice capacity across blocks.
+func (w *worker) projectInto(batchDst *[]colVec, n int, idx []uint32) error {
+	batch := fit(*batchDst, len(w.q.rowExprs))
+	*batchDst = batch
 	placeCol := -1
 	for i, e := range w.q.rowExprs {
 		if e.op == opPlace && placeCol >= 0 {
-			copy(s.batch[i].bulkInts(n), s.batch[placeCol].ints[:n])
+			copy(batch[i].bulkInts(n), batch[placeCol].ints[:n])
 
 			continue
 		}
-		if err := w.gather(e, n, idx, &s.batch[i]); err != nil {
+		if err := w.gather(e, n, idx, &batch[i]); err != nil {
 			return err
 		}
 		if e.op == opPlace {
 			placeCol = i
 		}
 	}
-	if w.x.emit != nil {
-		return w.x.emit(s.batch, n)
+
+	return nil
+}
+
+// project computes the plan's columns for the n selected rows of the open
+// block and hands them to the worker's sink.
+func (w *worker) project(n int, idx []uint32) error {
+	s := &w.row
+	if err := w.projectInto(&s.batch, n, idx); err != nil {
+		return err
 	}
 	if w.q.byTime < 0 && w.misses != nil && n < w.rows {
 		// All selected times are still present here, before the heap
@@ -145,6 +153,26 @@ func (w *worker) gather(e *sexpr, n int, idx []uint32, dst *colVec) error {
 				out[i] = c.Ints[r]
 			}
 		}
+		return nil
+	}
+	if c := cols[vec.KindFloat]; c != nil && c.Valid == nil && cols[vec.KindNull] == nil && cols[vec.KindBool] == nil && cols[vec.KindInt] == nil {
+		out := dst.bulkFloats(n)
+		switch {
+		case c.Layout == vec.Const:
+			for i := range out {
+				out[i] = c.Floats[0]
+			}
+		case idx == nil:
+			copy(out, c.Floats[:n])
+		default:
+			for i, r := range idx[:n] {
+				out[i] = c.Floats[r]
+			}
+		}
+		return nil
+	}
+	if c := cols[vec.KindString]; c != nil && cols[vec.KindNull] == nil && cols[vec.KindBool] == nil && cols[vec.KindInt] == nil && cols[vec.KindFloat] == nil && (c.Valid == nil || cols[vec.KindVariant] == nil) {
+		dst.bulkStrings(c, n, idx)
 		return nil
 	}
 	for j := 0; j < n; j++ {

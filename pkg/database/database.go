@@ -856,6 +856,13 @@ type QueryOptions struct {
 	// AllowIndex optionally filters which indexes wildcard scans may expand to
 	// for index-scoped API keys (#175). Nil leaves all non-system indexes eligible.
 	AllowIndex func(name string) bool
+	// OnIdleFlush, when set, is invoked by QueryStream when waiting for the
+	// next columnar batch exceeds the idle flush delay.
+	OnIdleFlush func() error
+	// OnStreamComplete, when set, is invoked by QueryStream after execution
+	// succeeds and the execution deadline is disarmed while the query slot is
+	// still held (for example, to flush the terminal __meta frame).
+	OnStreamComplete func(meta columnar.StreamMeta) error
 }
 
 // SetMaxMemory updates the per-query memory limit used for subsequent queries;

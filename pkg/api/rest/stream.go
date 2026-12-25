@@ -10,8 +10,11 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/api/apicontracts"
 	"github.com/lynxbase/lynxdb/pkg/auth"
+	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/database"
+	"github.com/lynxbase/lynxdb/pkg/encode"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
+	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
 	"github.com/lynxbase/lynxdb/pkg/query"
 )
@@ -74,8 +77,8 @@ func (r queryStreamRequest) unsupportedFields() []string {
 	return fields
 }
 
-// handleQueryStream runs a query and writes its rows as NDJSON, one object
-// per line, then a __meta line.
+// handleQueryStream runs a query incrementally and writes its rows as NDJSON,
+// one object per line, followed by a terminal __meta line.
 func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 	defer s.recoverQuery(w)
 	if !s.requireScope(w, r, auth.ScopeQuery) {
@@ -115,7 +118,7 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 	if !s.checkQueryLength(w, src) {
 		return
 	}
-	cq, ok := compileQueryWithDialect(w, r, src, req, dialect)
+	cq, ok := compileQueryWithOptions(w, r, src, req, query.Options{Dialect: dialect, Unordered: true})
 	if !ok {
 		return
 	}
@@ -146,25 +149,76 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 	if s.beforeSubmit != nil {
 		s.beforeSubmit(cq)
 	}
-	var took time.Duration
-	var metaSent bool
-	var rowsReturned int64
+
+	var fixedCols []string
+	if schema := cq.c.Plan.Root.Schema(); !schema.Open {
+		fixedCols = schema.Names()
+	}
+
 	sw := &statusWriter{ResponseWriter: w}
-	err = s.db.QueryInto(r.Context(), cq.c, cq.opts, func(res *columnar.Result) {
-		took = time.Since(start)
-		rowsReturned = int64(res.Len())
-		metaSent = writeQueryStream(sw, r, res, took)
-		if metaSent {
-			_ = http.NewResponseController(sw).Flush()
+	controller := http.NewResponseController(sw)
+	enc := encode.NewStreamEncoder(encode.StreamEncoderConfig{
+		Writer:       sw,
+		Flush:        controller.Flush,
+		OnFirstWrite: func() { startStream(sw) },
+		FixedColumns: fixedCols,
+	})
+	defer enc.Release()
+
+	ctx := r.Context()
+	var (
+		took         time.Duration
+		metaSent     bool
+		rowsReturned int64
+	)
+
+	cq.opts.OnIdleFlush = func() error {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
+		return enc.Flush()
+	}
+	cq.opts.OnStreamComplete = func(meta columnar.StreamMeta) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		took = time.Since(start)
+		rowsReturned = enc.Rows()
+		var ioSnap *objstore.IOStatsSnapshot
+		if cq.opts.IOStats != nil && !cq.opts.IOStats.Empty() {
+			snap := cq.opts.IOStats.Snapshot()
+			ioSnap = &snap
+		}
+		var st *queryStats
+		if meta.HasStats && cq.c.PolicyID == [32]byte{} {
+			qs := queryStatsFromExec(meta.Stats, ioSnap)
+			st = &qs
+		}
+		line := appendStreamMetaLine(nil, rowsReturned, took, meta.Warnings, st, ioSnap, nil)
+		return enc.WriteFinalLine(line, func() { metaSent = true })
+	}
+
+	_, err = s.db.QueryStream(ctx, cq.c, cq.opts, func(batch *exec.Result, schema ir.Schema) error {
+		return enc.WriteBatch(ctx, batch, schema)
 	})
 	if took == 0 {
 		took = time.Since(start)
 	}
-	if !errors.Is(err, database.ErrTimeRangeTooWide) {
-		s.recordQuery(rt, took, err)
+	rowsReturned = enc.Rows()
+
+	writeErr := enc.WriteErr()
+	if writeErr != nil {
+		slog.Warn("rest: stream write failed", "error", writeErr)
 	}
-	s.chargeScanQuota(r.Context(), s.requestPrincipal(r), cq.opts.IOStats)
+	recordErr := err
+	if writeErr != nil {
+		// A failed client write is a disconnect rather than a query execution failure.
+		recordErr = nil
+	}
+	if !errors.Is(err, database.ErrTimeRangeTooWide) {
+		s.recordQuery(rt, took, recordErr)
+	}
+	s.chargeScanQuota(ctx, s.requestPrincipal(r), cq.opts.IOStats)
 	if s.auditSink != nil {
 		var s3Bytes int64
 		if cq.opts.IOStats != nil {
@@ -184,63 +238,84 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 			ev.StatusCode = status
 			ev.ErrorCode = string(code)
 		}
-		s.emitAudit(r.Context(), r, ev)
+		s.emitAudit(ctx, r, ev)
 	}
+
 	// A panic flushing the terminal line cannot add a second one.
 	if err == nil || metaSent {
 		return
 	}
+	if writeErr != nil {
+		return
+	}
 	if sw.code == 0 {
+		if ctx.Err() != nil {
+			return
+		}
 		respondQueryFailure(w, err, cq.c.PolicyID != [32]byte{})
 		return
 	}
-	// Once rows are on the wire the stream can only end with an error line.
+	// If the client disconnected mid-stream, stop without emitting a terminal frame.
+	if ctx.Err() != nil {
+		return
+	}
+
+	// Once rows are on the wire the HTTP status cannot change. Recovered panics
+	// emit the legacy __error frame; mid-stream query errors emit __meta.error
+	// with the exact row count already delivered.
 	code, _ := queryErrorCode(err)
 	failure := errorBody{Code: code, Message: queryErrorMessage(code, err, cq.c.PolicyID != [32]byte{})}
-	if err := json.NewEncoder(w).Encode(map[string]errorBody{"__error": failure}); err != nil {
-		slog.Warn("rest: stream write failed", "error", err)
+	if _, isPanic := errors.AsType[*database.QueryInternalError](err); isPanic {
+		if encErr := json.NewEncoder(w).Encode(map[string]errorBody{"__error": failure}); encErr != nil {
+			slog.Warn("rest: stream write failed", "error", encErr)
+		}
+		return
+	}
+	line := appendStreamMetaLine(nil, rowsReturned, took, nil, nil, nil, &failure)
+	if encErr := enc.WriteFinalLine(line, nil); encErr != nil {
+		slog.Warn("rest: stream write failed", "error", encErr)
 	}
 }
 
-func writeQueryStream(w *statusWriter, r *http.Request, res *columnar.Result, took time.Duration) bool {
-	controller := http.NewResponseController(w)
-	ctx := r.Context()
-	const flushBytes = 1 << 20
-	var buf []byte
-	write := func() bool {
-		if ctx.Err() != nil {
-			return false
-		}
-		if w.code == 0 {
-			startStream(w)
-		}
-		if _, err := w.Write(buf); err != nil {
-			slog.Warn("rest: stream write failed", "error", err)
-			return false
-		}
-		buf = buf[:0]
-		return true
+func appendStreamMetaLine(
+	dst []byte,
+	total int64,
+	took time.Duration,
+	warnings []string,
+	stats *queryStats,
+	ioSnap *objstore.IOStatsSnapshot,
+	failure *errorBody,
+) []byte {
+	dst = append(dst, `{"__meta":{`...)
+	if failure != nil {
+		errJSON, _ := json.Marshal(failure)
+		dst = append(dst, `"error":`...)
+		dst = append(dst, errJSON...)
+		dst = append(dst, ',')
 	}
-	n := res.Len()
-	for i := 0; i < n; i++ {
-		if i&255 == 0 && ctx.Err() != nil {
-			return false
-		}
-		buf = append(res.AppendJSON(buf, i), '\n')
-		if len(buf) >= flushBytes && (!write() || controller.Flush() != nil) {
-			return false
+	dst = append(dst, `"total":`...)
+	dst = strconv.AppendInt(dst, total, 10)
+	dst = append(dst, `,"took_ms":`...)
+	dst = strconv.AppendInt(dst, took.Milliseconds(), 10)
+	if stats != nil {
+		if b, err := json.Marshal(stats); err == nil {
+			dst = append(dst, `,"stats":`...)
+			dst = append(dst, b...)
 		}
 	}
-	buf = append(buf, `{"__meta":{"total":`...)
-	buf = strconv.AppendInt(buf, int64(n), 10)
-	buf = append(buf, `,"took_ms":`...)
-	buf = strconv.AppendInt(buf, took.Milliseconds(), 10)
-	if len(res.Warnings) > 0 {
-		warnings, _ := json.Marshal(res.Warnings)
-		buf = append(append(buf, `,"warnings":`...), warnings...)
+	if ioSnap != nil && !ioSnap.Empty() {
+		if b, err := json.Marshal(ioSnap); err == nil {
+			dst = append(dst, `,"io":`...)
+			dst = append(dst, b...)
+		}
 	}
-	buf = append(buf, "}}\n"...)
-	return write()
+	if len(warnings) > 0 {
+		if b, err := json.Marshal(warnings); err == nil {
+			dst = append(dst, `,"warnings":`...)
+			dst = append(dst, b...)
+		}
+	}
+	return append(dst, "}}\n"...)
 }
 
 func startStream(w http.ResponseWriter) {

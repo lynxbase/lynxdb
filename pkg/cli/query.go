@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -32,6 +34,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/lake"
 	"github.com/lynxbase/lynxdb/pkg/lake/parquetscan"
 	"github.com/lynxbase/lynxdb/pkg/mem"
+	"github.com/lynxbase/lynxdb/pkg/objstore"
 	"github.com/lynxbase/lynxdb/pkg/query"
 	"github.com/lynxbase/lynxdb/pkg/stats"
 	"github.com/lynxbase/lynxdb/pkg/timerange"
@@ -60,7 +63,7 @@ func newQueryCommand(defaultDialect query.Dialect) *cobra.Command {
 		outputFile     string
 		timeout        string
 		lang           string
-		limit          int
+		limitRaw       string
 		sqlMode        bool
 		analyze        bool
 		failEmpty      bool
@@ -121,8 +124,9 @@ lakes. --file - reads standard input. Local input is loaded into table main.`
 			if err != nil {
 				return err
 			}
-			if limit < 0 {
-				return usageError("--limit must not be negative")
+			limit, limitAll, err := parseLimitFlag(limitRaw)
+			if err != nil {
+				return err
 			}
 			if lakeOpts.lakeURI != "" && file != "" {
 				return usageError("--lake and --file cannot be used together")
@@ -217,7 +221,7 @@ lakes. --file - reads standard input. Local input is loaded into table main.`
 				if explain {
 					return runLocalExplain(queryText, serverOpts)
 				}
-				err := runQueryServer(ctx, queryText, dialect, langStr, tr, dur, limit, outputFile, failEmpty, analyze)
+				err := runQueryServer(ctx, queryText, dialect, langStr, tr, dur, limit, limitAll, outputFile, failEmpty, analyze, copyFlag)
 				if err != nil {
 					return err
 				}
@@ -275,7 +279,7 @@ lakes. --file - reads standard input. Local input is loaded into table main.`
 	f.StringVar(&source, "source", "", "Set source metadata")
 	f.StringVarP(&outputFile, "output", "o", "", "Write results to file")
 	f.StringVar(&timeout, "timeout", "", "Limit client wait and request a server execution limit (e.g., 10s, 5m)")
-	f.IntVar(&limit, "limit", 0, "Maximum number of result rows to return (0 = default)")
+	f.StringVar(&limitRaw, "limit", "", "Maximum number of result rows to return (0 = default, all = stream all rows)")
 	if !isSQLCmd {
 		f.BoolVar(&sqlMode, "sql", false, "Compile and run the query as SQL (shorthand for --lang sql)")
 		f.StringVar(&lang, "lang", "", "Query language dialect: ppl, sql, or auto (default: ppl)")
@@ -913,7 +917,48 @@ func printLocalResults(rows []map[string]interface{}, warnings []string, st *sta
 	return nil
 }
 
-func runQueryServer(parent context.Context, queryText string, dialect query.Dialect, langStr string, tr timeRange, timeout time.Duration, limit int, outputFile string, failEmpty, analyze bool) error {
+func parseLimitFlag(raw string) (limit int, all bool, err error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false, nil
+	}
+	if strings.EqualFold(s, "all") {
+		return 0, true, nil
+	}
+	n, convErr := strconv.Atoi(s)
+	if convErr != nil {
+		return 0, false, usageError(fmt.Sprintf("invalid --limit %q: expected a non-negative integer or \"all\"", raw))
+	}
+	if n < 0 {
+		return 0, false, usageError("--limit must not be negative")
+	}
+	return n, false, nil
+}
+
+func resolveServerStreamFormat(format output.Format, outputFile string) output.Format {
+	switch output.Format(strings.ToLower(string(format))) {
+	case output.FormatNDJSON, output.FormatJSON:
+		return output.FormatNDJSON
+	case output.FormatCSV:
+		return output.FormatCSV
+	case output.FormatTSV:
+		return output.FormatTSV
+	case output.FormatRaw:
+		return output.FormatRaw
+	case "", output.FormatAuto:
+		if outputFile != "" || !isTTY() {
+			return output.FormatNDJSON
+		}
+		return output.FormatAuto
+	default:
+		return format
+	}
+}
+
+func runQueryServer(parent context.Context, queryText string, dialect query.Dialect, langStr string, tr timeRange, timeout time.Duration, limit int, limitAll bool, outputFile string, failEmpty, analyze, copyFlag bool) error {
+	if limitAll {
+		return runQueryServerStream(parent, queryText, dialect, langStr, tr, timeout, outputFile, failEmpty, analyze, copyFlag)
+	}
 	var requestTimeout string
 	if timeout == 0 {
 		timeout = defaultQueryTimeout
@@ -995,6 +1040,184 @@ func runQueryServer(parent context.Context, queryText string, dialect query.Dial
 		}
 	}
 
+	return nil
+}
+
+func runQueryServerStream(parent context.Context, queryText string, dialect query.Dialect, langStr string, tr timeRange, timeout time.Duration, outputFile string, failEmpty, analyze, copyFlag bool) error {
+	var requestTimeout string
+	if timeout == 0 {
+		timeout = defaultQueryTimeout
+	} else {
+		requestTimeout = timeout.String()
+	}
+	start := time.Now()
+	ctx, cancel := context.WithDeadline(parent, start.Add(timeout))
+	defer cancel()
+
+	c := newAPIClient(client.WithUseNumber(), client.WithTimeout(0))
+	if langStr == "" && dialect == query.DialectSQL {
+		langStr = "sql"
+	}
+	req := client.QueryRequest{
+		Q:       queryText,
+		Lang:    langStr,
+		From:    tr.from,
+		To:      tr.to,
+		Timeout: requestTimeout,
+	}
+
+	effFormat := resolveServerStreamFormat(output.Format(globalFormat), outputFile)
+	incremental := !copyFlag && (effFormat == output.FormatNDJSON || effFormat == output.FormatCSV || effFormat == output.FormatTSV || effFormat == output.FormatRaw)
+
+	var (
+		outFile   *os.File
+		bw        *bufio.Writer
+		rowWriter *output.StreamRowWriter
+		collected []map[string]interface{}
+		rowCount  int64
+	)
+
+	openWriter := func() (io.Writer, error) {
+		if outputFile == "" {
+			return os.Stdout, nil
+		}
+		if outFile == nil {
+			f, err := os.Create(outputFile)
+			if err != nil {
+				return nil, fmt.Errorf("create output file: %w", err)
+			}
+			outFile = f
+		}
+		return outFile, nil
+	}
+	defer func() {
+		if outFile != nil {
+			_ = outFile.Close()
+		}
+	}()
+
+	decodeRow := func(line json.RawMessage) (map[string]interface{}, error) {
+		dec := json.NewDecoder(bytes.NewReader(line))
+		dec.UseNumber()
+		var row map[string]interface{}
+		if err := dec.Decode(&row); err != nil {
+			return nil, fmt.Errorf("decode stream row: %w", err)
+		}
+		return row, nil
+	}
+
+	meta, err := c.QueryStream(ctx, req, func(line json.RawMessage) error {
+		rowCount++
+		if !incremental {
+			row, decErr := decodeRow(line)
+			if decErr != nil {
+				return decErr
+			}
+			collected = append(collected, row)
+			return nil
+		}
+		if effFormat == output.FormatNDJSON {
+			if bw == nil {
+				w, wErr := openWriter()
+				if wErr != nil {
+					return wErr
+				}
+				bw = bufio.NewWriterSize(w, 64<<10)
+			}
+			if _, wErr := bw.Write(line); wErr != nil {
+				return wErr
+			}
+			if wErr := bw.WriteByte('\n'); wErr != nil {
+				return wErr
+			}
+			if bw.Buffered() >= 32<<10 {
+				return bw.Flush()
+			}
+			return nil
+		}
+		if rowWriter == nil {
+			w, wErr := openWriter()
+			if wErr != nil {
+				return wErr
+			}
+			rowWriter = output.NewStreamRowWriter(w, effFormat)
+		}
+		row, decErr := decodeRow(line)
+		if decErr != nil {
+			return decErr
+		}
+		if wErr := rowWriter.WriteRow(row); wErr != nil {
+			return wErr
+		}
+		return nil
+	})
+	if bw != nil {
+		if flushErr := bw.Flush(); flushErr != nil && err == nil {
+			err = flushErr
+		}
+	}
+	if rowWriter != nil {
+		if flushErr := rowWriter.Flush(); flushErr != nil && err == nil {
+			err = flushErr
+		}
+	}
+	if outFile != nil {
+		closeErr := outFile.Close()
+		outFile = nil
+		if closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return interruptedQuery(ctx.Err(), timeout, "", c)
+		}
+		return &queryError{inner: err, query: queryText}
+	}
+
+	var warnings []string
+	var tookMS float64
+	var ioSnap *objstore.IOStatsSnapshot
+	if meta != nil {
+		warnings = meta.Warnings
+		tookMS = float64(meta.TookMS)
+		ioSnap = meta.IO
+	}
+
+	if rowCount == 0 {
+		printQueryWarnings(warnings)
+		printEmptyResultGuidance(queryText, tr.since)
+		if failEmpty {
+			return noResultsError{}
+		}
+		return nil
+	}
+
+	if !incremental {
+		setClipboardRows(collected)
+		if err := printFormattedRows(collected, outputFile); err != nil {
+			return err
+		}
+	}
+	printQueryWarnings(warnings)
+
+	st := stats.FromMetaWithIO(tookMS, 0, rowCount, ioSnap)
+	st.TotalDuration = time.Since(start)
+	if analyze {
+		if isJSONFormat() {
+			return stats.FormatProfileJSON(os.Stderr, st)
+		}
+		stats.FormatProfile(os.Stderr, st)
+		return nil
+	}
+	if !globalNoStats {
+		fmt.Fprintln(os.Stderr)
+		if isTTY() {
+			printQueryInsightFooter(st)
+		} else if !globalQuiet {
+			_ = stats.FormatJSON(os.Stderr, st)
+		}
+	}
 	return nil
 }
 

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"math"
 	"slices"
-	"sync"
 	"sync/atomic"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
@@ -376,45 +375,69 @@ func EachExternal(ctx context.Context, src ExternalSource, plan Node, opts Optio
 	if budget == nil {
 		budget = mem.BudgetFrom(ctx)
 	}
-	var emitMu sync.Mutex
+	scanCtx, scanCancel := context.WithCancel(ctx)
+	defer scanCancel()
 	x := &execution{
 		limits:  defaultLimits(),
-		ctx:     ctx,
+		ctx:     scanCtx,
 		budget:  budget,
 		op:      q.memOp(),
 		q:       q,
 		workers: make([]*worker, n),
-		emit: func(batch []colVec, rows int) error {
-			if rows == 0 {
-				return nil
-			}
-			cols := make([]Column, 0, len(batch))
-			for i, name := range q.names {
-				if name == placeName || slices.Contains(q.hide, name) {
-					continue
-				}
-				c := batch[i].column(name)
-				c.Field = i < len(q.fields) && q.fields[i]
-				cols = append(cols, c)
-			}
-			emitMu.Lock()
-			defer emitMu.Unlock()
-
-			return fn(&Result{Columns: cols, Rows: rows, MatchedAll: true})
-		},
 	}
 	defer x.release()
 
+	emitter := newEachEmitter(budget, x.op, scanCancel, opts.OnIdleFlush, opts.IdleFlushDelay, fn)
+	var handed atomic.Int64
+
+	x.streamProject = func(w *worker, count int, idx []uint32) error {
+		if q.limit > 0 {
+			rows := claimLimitRows(&handed, count, q.limit)
+			if rows <= 0 {
+				return errEnough
+			}
+			count = rows
+			if idx != nil {
+				idx = idx[:rows]
+			}
+		}
+		if err := w.projectInto(&w.row.batch, count, idx); err != nil {
+			return err
+		}
+		cols := make([]Column, 0, len(w.row.batch))
+		for i, name := range q.names {
+			if name == placeName || slices.Contains(q.hide, name) {
+				continue
+			}
+			c := w.row.batch[i].column(name)
+			c.Field = i < len(q.fields) && q.fields[i]
+			cols = append(cols, c)
+		}
+		if err := emitter.deliver(scanCtx, &Result{Columns: cols, Rows: count, MatchedAll: true}); err != nil {
+			return err
+		}
+		if q.limit > 0 && x.taken.Add(int64(count)) >= int64(q.limit) {
+			return errEnough
+		}
+
+		return nil
+	}
+
 	req := buildExternalScanReq(x, q, scanNode, n, budget)
 	var batchSeq atomic.Int64
-	err = src.Scan(ctx, req, func(workerID int, batch *ExternalBatch) error {
+	scanErr := src.Scan(scanCtx, req, func(workerID int, batch *ExternalBatch) error {
 		return x.externalBlock(workerID, batch, batchSeq.Add(1))
 	})
+	idleErr := emitter.close()
+
 	if opts.Stats != nil {
 		*opts.Stats = x.collectStats(colstore.ScanStats{Blocks: batchSeq.Load()}, 0, 0, 0, "")
 	}
-	if err != nil && !errors.Is(err, errEnough) {
-		return budget.Check(err)
+	if idleErr != nil {
+		return budget.Check(idleErr)
+	}
+	if scanErr != nil && !errors.Is(scanErr, errEnough) {
+		return budget.Check(scanErr)
 	}
 
 	return budget.Err()
@@ -652,6 +675,9 @@ func (x *execution) externalBlock(workerID int, batch *ExternalBatch, seq int64)
 
 	w.blocks++
 	w.matched += int64(count)
+	if x.streamProject != nil {
+		return x.streamProject(w, count, idx)
+	}
 	limited := q.agg == nil && q.limit > 0 && len(q.order) == 0
 	if limited && x.taken.Load() >= int64(q.limit) {
 		return errEnough
