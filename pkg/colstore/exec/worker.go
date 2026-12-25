@@ -811,7 +811,7 @@ func (w *worker) wantedAhead(wants []part.Want) []part.Want {
 	w.wantAt = w.wantAt[:0]
 	for pass := range 2 {
 		for i := range q.filtered {
-			if q.filterAhead != nil && !q.filterAhead[i] {
+			if q.ahead != nil && q.ahead[i]&aheadFilter == 0 {
 				continue
 			}
 			if use, early := q.use(i, w.x.scanText); w.pathOK[i] && early == (pass == 0) {
@@ -825,22 +825,15 @@ func (w *worker) wantedAhead(wants []part.Want) []part.Want {
 	}
 	w.filtered = len(wants)
 	start := q.filtered
-	if q.agg == nil && q.ahead != nil {
+	if q.ahead != nil {
 		start = 0
 	}
 	appendPost := func(i int) bool {
-		if !w.pathOK[i] || (q.ahead != nil && !q.ahead[i]) {
+		if !w.pathOK[i] || (q.ahead != nil && q.ahead[i]&aheadPost == 0) {
 			return false
 		}
-		use := part.UseValues
-		if !q.values[i] {
-			if q.wantsLengths(i) {
-				use = part.UseLengths
-			} else {
-				use = part.UsePresence
-			}
-		}
-		if i < q.filtered && (q.filterAhead == nil || q.filterAhead[i]) {
+		use := q.postUse(i)
+		if i < q.filtered && (q.ahead == nil || q.ahead[i]&aheadFilter != 0) {
 			if fUse, early := q.use(i, w.x.scanText); early && (fUse == part.UseBoth || fUse == use) {
 				return false
 			}
@@ -951,6 +944,29 @@ func (q *query) use(i int, scanText bool) (part.Use, bool) {
 	}
 
 	return part.UseLists, true
+}
+
+// postUse returns what the post-filter scan reads of path i.
+func (q *query) postUse(i int) part.Use {
+	if q.ahead == nil {
+		if q.values[i] {
+			return part.UseValues
+		}
+		if q.wantsLengths(i) {
+			return part.UseLengths
+		}
+
+		return part.UsePresence
+	}
+	f := q.ahead[i]
+	if f&aheadPostValues != 0 || (f&aheadPostLengths != 0 && q.values[i]) {
+		return part.UseValues
+	}
+	if f&aheadPostLengths != 0 {
+		return part.UseLengths
+	}
+
+	return part.UsePresence
 }
 
 type earlyMode uint8

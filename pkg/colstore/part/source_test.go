@@ -1476,3 +1476,79 @@ func TestRemote512BlockFilterGroupAndGroupWordDirs(t *testing.T) {
 		}
 	}
 }
+
+// TestRemoteAheadSkipsAlreadyPinnedSpans verifies that a second Block.Ahead
+// call on a remote PartSource drops spans already covered by an existing block
+// pin instead of coalescing them with new spans and re-fetching their bytes.
+func TestRemoteAheadSkipsAlreadyPinnedSpans(t *testing.T) {
+	t.Parallel()
+	batch := shred.NewBatch(shred.Options{})
+	for i := range 512 {
+		doc := fmt.Sprintf(`{"a":"val-a-%06d-padding-0123456789","b":"val-b-%06d-padding-9876543210"}`, i, i)
+		if err := batch.AddJSON([]byte(doc), int64(1_700_000_000e9+i*1000)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var buf bytes.Buffer
+	w := NewWriter(&buf, Options{})
+	if err := w.WriteBatch(batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw := buf.Bytes()
+	localPart, err := Open(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := IOPolicy{
+		CoalesceGap:     64 << 10,
+		MinReadSize:     8 << 10,
+		MaxReadSize:     4 << 20,
+		SkipHeaderCheck: true,
+	}
+	src := newMockRemoteSource(raw, policy)
+	ctx := context.Background()
+	rp, err := OpenSource(ctx, src, localPart.TailHint())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b Block
+	b.SetContext(ctx)
+	if err := rp.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	defer b.Release()
+	idA, _ := rp.PathID("a")
+	idB, _ := rp.PathID("b")
+	refA, _ := b.Column(idA, vec.KindString)
+	refB, _ := b.Column(idB, vec.KindString)
+
+	src.resetStats()
+	b.Ahead([]Want{{ID: idA, Use: UseValues}})
+	gets1, _, _, bytes1, _ := src.stats()
+	if gets1 != 1 || bytes1 != int64(refA.length) {
+		t.Fatalf("first Ahead(a): gets=%d bytes=%d, want 1 / %d", gets1, bytes1, refA.length)
+	}
+
+	// Second Ahead asks for both a (already pinned) and b (adjacent within CoalesceGap).
+	// It must fetch only b and never re-fetch a.
+	b.Ahead([]Want{{ID: idA, Use: UseValues}, {ID: idB, Use: UseValues}})
+	gets2, _, _, bytes2, _ := src.stats()
+	if gets2 != 2 || bytes2 != int64(refA.length)+int64(refB.length) {
+		t.Fatalf("second Ahead(a, b): gets=%d bytes=%d, want 2 / %d",
+			gets2, bytes2, int64(refA.length)+int64(refB.length))
+	}
+
+	// Third Ahead asking for already-pinned columns is a no-op.
+	b.Ahead([]Want{{ID: idA, Use: UseValues}, {ID: idB, Use: UseValues}})
+	gets3, _, _, bytes3, _ := src.stats()
+	if gets3 != gets2 || bytes3 != bytes2 {
+		t.Fatalf("third Ahead(a, b): gets=%d bytes=%d, want %d / %d", gets3, bytes3, gets2, bytes2)
+	}
+	b.Release()
+	if leaked := src.CheckNoLeakedPins(); leaked != 0 {
+		t.Fatalf("leaked pins = %d, want 0", leaked)
+	}
+}
