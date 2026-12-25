@@ -423,3 +423,397 @@ func TestScanByTimeOpensOnlyAFirstBlockThatFillsTheResult(t *testing.T) {
 		})
 	}
 }
+
+func makeTimeBlocksPart(t *testing.T, blocks [][]int64, tags []string) *Snapshot {
+	t.Helper()
+	var buf bytes.Buffer
+	w := part.NewWriter(&buf, part.Options{Level: part.LevelFastest})
+	batch := shred.NewBatch(shred.Options{})
+	for i, times := range blocks {
+		tag := "hit"
+		if tags != nil {
+			tag = tags[i]
+		}
+		for _, n := range times {
+			if err := batch.AddJSON(fmt.Appendf(nil, `{"n":%d,"tag":%q}`, n, tag), n); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := w.WriteBatch(batch); err != nil {
+			t.Fatal(err)
+		}
+		batch.Reset()
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p, err := part.Open(buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl := NewTable()
+	t.Cleanup(func() { tbl.Close() })
+	if err := tbl.Apply([]*Handle{NewHandle(p, nil)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	snap := tbl.Snapshot()
+	t.Cleanup(snap.Release)
+	return snap
+}
+
+func TestScanByTimeLooseBoundOpensFewBlocks(t *testing.T) {
+	t.Parallel()
+	const (
+		top     = int64(1_000_000)
+		workers = 32
+		want    = 64
+	)
+	span := func(from int64, n int) []int64 {
+		out := make([]int64, n)
+		for i := range n {
+			out[i] = from + int64(i)
+		}
+		return out
+	}
+
+	t.Run("newest first alone loose bound", func(t *testing.T) {
+		t.Parallel()
+		blocks := make([][]int64, 0, 200)
+		blocks = append(blocks, append(span(500_000, 63), top))
+		for j := range 3 {
+			blocks = append(blocks, span(990_000+int64(j)*100, 30))
+		}
+		for j := range 196 {
+			last := int64(980_000) - int64(j)*4500
+			blocks = append(blocks, span(last-15, 16))
+		}
+		snap := makeTimeBlocksPart(t, blocks, nil)
+		all := func(*part.Part, int64) bool { return true }
+		ref, _ := scanFirst(t, snap, ScanOptions{ByTime: -1, Workers: 1}, want, all, 0)
+
+		for seed := uint64(0); seed < 8; seed++ {
+			got, stats := scanFirst(t, snap, ScanOptions{ByTime: -1, Workers: workers}, want, all, seed)
+			if !slices.Equal(got, ref) {
+				t.Fatalf("seed %d: got %v, want %v", seed, got, ref)
+			}
+			if stats.Blocks != 4 {
+				t.Fatalf("seed %d: opened %d blocks, want 4", seed, stats.Blocks)
+			}
+			if stats.Blocks+stats.SkippedByTime+stats.SkippedByToken != int64(len(blocks)) {
+				t.Fatalf("seed %d: stats %+v do not sum to %d", seed, stats, len(blocks))
+			}
+		}
+	})
+
+	t.Run("newest first wide first block", func(t *testing.T) {
+		t.Parallel()
+		blocks := make([][]int64, 0, 200)
+		blk0 := append([]int64{0}, span(500_000, 63)...)
+		blk0 = append(blk0, top)
+		blocks = append(blocks, blk0)
+		for j := range 3 {
+			blocks = append(blocks, span(990_000+int64(j)*100, 30))
+		}
+		for j := range 196 {
+			last := int64(980_000) - int64(j)*4500
+			blocks = append(blocks, span(last-15, 16))
+		}
+		snap := makeTimeBlocksPart(t, blocks, nil)
+		keep := func(_ *part.Part, n int64) bool { return n > 0 }
+		ref, _ := scanFirst(t, snap, ScanOptions{ByTime: -1, Workers: 1}, want, keep, 0)
+
+		for seed := uint64(0); seed < 8; seed++ {
+			got, stats := scanFirst(t, snap, ScanOptions{ByTime: -1, Workers: workers}, want, keep, seed)
+			if !slices.Equal(got, ref) {
+				t.Fatalf("seed %d: got %v, want %v", seed, got, ref)
+			}
+			if stats.Blocks != 4 {
+				t.Fatalf("seed %d: opened %d blocks, want 4", seed, stats.Blocks)
+			}
+		}
+	})
+
+	t.Run("oldest first alone loose bound", func(t *testing.T) {
+		t.Parallel()
+		blocks := make([][]int64, 0, 200)
+		// Block 0: earliest row at 0, 63 older rows at 500_000..500_062 -> loose bound 500_062.
+		blocks = append(blocks, append([]int64{0}, span(500_000, 63)...))
+		// Blocks 1..3 tighten bound down to <= 10_000.
+		for j := range 3 {
+			blocks = append(blocks, span(1_000+int64(j)*100, 30))
+		}
+		// Blocks 4..199 start from 20_000 up to 900_000 (many <= 500_062, all > 10_000).
+		for j := range 196 {
+			first := int64(20_000) + int64(j)*4500
+			blocks = append(blocks, span(first, 16))
+		}
+		snap := makeTimeBlocksPart(t, blocks, nil)
+		all := func(*part.Part, int64) bool { return true }
+		ref, _ := scanFirst(t, snap, ScanOptions{ByTime: 1, Workers: 1}, want, all, 0)
+
+		for seed := uint64(0); seed < 8; seed++ {
+			got, stats := scanFirst(t, snap, ScanOptions{ByTime: 1, Workers: workers}, want, all, seed)
+			if !slices.Equal(got, ref) {
+				t.Fatalf("seed %d: got %v, want %v", seed, got, ref)
+			}
+			if stats.Blocks != 4 {
+				t.Fatalf("seed %d: opened %d blocks, want 4", seed, stats.Blocks)
+			}
+		}
+	})
+
+	t.Run("small candidate tail caps workers", func(t *testing.T) {
+		t.Parallel()
+		blocks := make([][]int64, 0, 60)
+		// Block 0 fills want=64 with loose bound 500_000.
+		blocks = append(blocks, append(span(500_000, 63), top))
+		// Exactly 7 candidate blocks survive 500_000 (<= slidingSmallCap), none tighten bound.
+		for j := range 7 {
+			blocks = append(blocks, span(600_000+int64(j)*1000, 8))
+		}
+		// 52 older blocks below 500_000 so alone == true.
+		for j := range 52 {
+			blocks = append(blocks, span(100_000+int64(j)*1000, 8))
+		}
+		snap := makeTimeBlocksPart(t, blocks, nil)
+		k := newFirstKept(want, true)
+		var maxWorker atomic.Int32
+		maxWorker.Store(-1)
+		cols := make([]vec.Column, workers)
+		stats, err := snap.Scan(context.Background(), ScanOptions{
+			ByTime:  -1,
+			Workers: workers,
+			Bound:   &k.bound,
+			Kept:    k.kept,
+		}, func(w int, p *part.Part, b *part.Block) error {
+			for {
+				cur := maxWorker.Load()
+				if int32(w) <= cur || maxWorker.CompareAndSwap(cur, int32(w)) {
+					break
+				}
+			}
+			id, _ := p.PathID("n")
+			ref, _ := b.Column(id, vec.KindInt)
+			if err := b.Decode(ref, &cols[w]); err != nil {
+				return err
+			}
+			if b.Index() == 0 {
+				var times []int64
+				for i := 0; i < b.Rows; i++ {
+					times = append(times, cols[w].Int(i))
+				}
+				k.offer(times)
+			}
+			time.Sleep(50 * time.Microsecond)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stats.Blocks != 8 {
+			t.Fatalf("opened %d blocks, want 8", stats.Blocks)
+		}
+		if got := maxWorker.Load(); got >= rampFrom {
+			t.Fatalf("max worker id = %d, want < %d for small candidate tail", got, rampFrom)
+		}
+	})
+}
+
+func TestScanByTimeSlidingRampsAndOrdersLazily(t *testing.T) {
+	t.Parallel()
+	const (
+		top     = int64(10_000_000)
+		total   = 700 // > 2*orderedAhead to exercise lazy ensureOrdered and sortRest
+		workers = 16
+		want    = 64
+	)
+	span := func(from int64, n int) []int64 {
+		out := make([]int64, n)
+		for i := range n {
+			out[i] = from + int64(i)
+		}
+		return out
+	}
+
+	blocks := make([][]int64, total)
+	tags := make([]string, total)
+	blocks[0] = append(span(100_000, 63), top)
+	tags[0] = "hit"
+	for j := 1; j < total; j++ {
+		perm := (j*2654435761)%(total-1) + 1
+		last := int64(9_900_000) - int64(perm)*12_000
+		blocks[j] = span(last-7, 8)
+		// Every 5th block holds the token, so sliding scan crosses >500 units.
+		if perm%5 == 0 {
+			tags[j] = "hit"
+		} else {
+			tags[j] = "miss"
+		}
+	}
+	snap := makeTimeBlocksPart(t, blocks, tags)
+	hashes := tokenfilter.AppendHashes(nil, []byte("hit"))
+	keep := func(_ *part.Part, n int64) bool { return n == top || n%2 == 0 }
+	ref, _ := scanFirst(t, snap, ScanOptions{ByTime: -1, Workers: 1, Tokens: hashes}, want, keep, 0)
+
+	var sawRamp bool
+	for seed := uint64(0); seed < 4; seed++ {
+		k := newFirstKept(want, true)
+		var maxWorker atomic.Int32
+		cols := make([]vec.Column, workers)
+		stats, err := snap.Scan(context.Background(), ScanOptions{
+			ByTime:  -1,
+			Workers: workers,
+			Tokens:  hashes,
+			Bound:   &k.bound,
+			Kept:    k.kept,
+		}, func(w int, p *part.Part, b *part.Block) error {
+			for {
+				cur := maxWorker.Load()
+				if int32(w) <= cur || maxWorker.CompareAndSwap(cur, int32(w)) {
+					break
+				}
+			}
+			id, _ := p.PathID("n")
+			ref, _ := b.Column(id, vec.KindInt)
+			if err := b.Decode(ref, &cols[w]); err != nil {
+				return err
+			}
+			var times []int64
+			for i := 0; i < b.Rows; i++ {
+				if n := cols[w].Int(i); keep(p, n) {
+					times = append(times, n)
+				}
+			}
+			if seed != 0 {
+				time.Sleep(50 * time.Microsecond)
+			}
+			if len(times) > 0 {
+				k.offer(times)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(k.times, ref) {
+			t.Fatalf("seed %d: got %v, want %v", seed, k.times, ref)
+		}
+		if stats.Blocks+stats.SkippedByTime+stats.SkippedByToken != total {
+			t.Fatalf("seed %d: stats %+v do not sum to %d", seed, stats, total)
+		}
+		if maxWorker.Load() >= rampFrom {
+			sawRamp = true
+		}
+	}
+	if !sawRamp {
+		t.Fatal("expected sliding concurrency to scale above rampFrom on multi-hundred-unit scan")
+	}
+}
+
+func TestScanByTimeSlidingCancelErrorAndPanicNeverHang(t *testing.T) {
+	t.Parallel()
+	const (
+		top     = int64(1_000_000)
+		workers = 16
+		want    = 64
+	)
+	span := func(from int64, n int) []int64 {
+		out := make([]int64, n)
+		for i := range n {
+			out[i] = from + int64(i)
+		}
+		return out
+	}
+	blocks := make([][]int64, 0, 40)
+	blocks = append(blocks, append(span(500_000, 63), top))
+	for j := range 39 {
+		blocks = append(blocks, span(900_000+int64(j)*1000, 20))
+	}
+	snap := makeTimeBlocksPart(t, blocks, nil)
+
+	t.Run("error on initial probe unblocks waiting workers", func(t *testing.T) {
+		t.Parallel()
+		k := newFirstKept(want, true)
+		wantErr := errors.New("boom")
+		var opened atomic.Int32
+		_, err := snap.Scan(context.Background(), ScanOptions{
+			ByTime:  -1,
+			Workers: workers,
+			Bound:   &k.bound,
+			Kept:    k.kept,
+		}, func(_ int, _ *part.Part, b *part.Block) error {
+			n := opened.Add(1)
+			if n == 1 {
+				k.offer(span(500_000, want))
+				return nil
+			}
+			if n == 2 {
+				// Tighten bound so this worker parks on waitGate.
+				k.offer(span(990_000, 10))
+				return nil
+			}
+			time.Sleep(100 * time.Microsecond)
+			return wantErr
+		})
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("err = %v, want %v", err, wantErr)
+		}
+	})
+
+	t.Run("cancel on initial probe unblocks waiting workers", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		k := newFirstKept(want, true)
+		var opened atomic.Int32
+		_, err := snap.Scan(ctx, ScanOptions{
+			ByTime:  -1,
+			Workers: workers,
+			Bound:   &k.bound,
+			Kept:    k.kept,
+		}, func(_ int, _ *part.Part, _ *part.Block) error {
+			n := opened.Add(1)
+			if n == 1 {
+				k.offer(span(500_000, want))
+				return nil
+			}
+			if n == 2 {
+				k.offer(span(990_000, 10))
+				return nil
+			}
+			time.Sleep(100 * time.Microsecond)
+			cancel()
+			return nil
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want %v", err, context.Canceled)
+		}
+	})
+
+	t.Run("panic on initial probe unblocks waiting workers", func(t *testing.T) {
+		t.Parallel()
+		k := newFirstKept(want, true)
+		var opened atomic.Int32
+		_, err := snap.Scan(context.Background(), ScanOptions{
+			ByTime:  -1,
+			Workers: workers,
+			Bound:   &k.bound,
+			Kept:    k.kept,
+		}, func(_ int, _ *part.Part, _ *part.Block) error {
+			n := opened.Add(1)
+			if n == 1 {
+				k.offer(span(500_000, want))
+				return nil
+			}
+			if n == 2 {
+				k.offer(span(990_000, 10))
+				return nil
+			}
+			time.Sleep(100 * time.Microsecond)
+			panic("probe panic")
+		})
+		if err == nil {
+			t.Fatal("expected error from worker panic, got nil")
+		}
+	})
+}
