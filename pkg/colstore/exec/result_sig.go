@@ -31,7 +31,7 @@ type resultReuseSig struct {
 // isCacheableAgg reports whether q.agg uses only algebraically associative,
 // order-independent, compactly mergeable aggregate states.
 func isCacheableAgg(q *query) bool {
-	if q == nil || q.agg == nil || q.agg.chartDrop || q.least != nil || q.ordered != nil || q.dedup != nil {
+	if q == nil || q.agg == nil || q.agg.chartDrop || q.least != nil || q.ordered != nil || q.dedup != nil || q.stream != nil {
 		return false
 	}
 	if q.snap != nil && q.snap.HasKeyFilter() {

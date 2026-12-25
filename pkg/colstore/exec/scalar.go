@@ -495,6 +495,8 @@ func (w *worker) evalOperand(e *sexpr, n int, idx []uint32) (operand, error) {
 		return w.evalLength(e, n, idx)
 	case e.op == OpLookup:
 		return w.evalLookup(e, n, idx)
+	case e.op == OpStreamCol:
+		return w.streamCols[e.streamCol], nil
 	case e.op == OpRegexpReplace:
 		return w.evalRegexpReplace(e, n, idx)
 	case e.op == OpLower || e.op == OpUpper:

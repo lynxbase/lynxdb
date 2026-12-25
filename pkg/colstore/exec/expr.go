@@ -136,6 +136,9 @@ const (
 	// (or true on match when LookupCol == LookupMatchCol), giving no value on
 	// null keys or unmatched rows.
 	OpLookup
+	// OpStreamCol reads column StreamCol produced by a StreamStats stage for
+	// the open block.
+	OpStreamCol
 
 	// opPlace is where a row is in the table, for reading its fields once
 	// the rows of the result are known.
@@ -233,7 +236,10 @@ type Expr struct {
 	// Lookup, LookupCol, and LookupField configure an OpLookup node.
 	Lookup    *LookupTable
 	LookupCol int
-	Args      []*Expr
+	// StreamCol and StreamKinds configure an OpStreamCol node.
+	StreamCol   int
+	StreamKinds uint8
+	Args        []*Expr
 	// Packed small fields to minimize per-Expr allocation size.
 	Op   Op
 	Kind vec.Kind
@@ -537,6 +543,12 @@ func LookupField(table *LookupTable, col int, keys ...*Expr) *Expr {
 	return &Expr{Op: OpLookup, Lookup: table, LookupCol: col, LookupField: true, Args: keys}
 }
 
+// StreamCol returns an OpStreamCol node reading column col produced by a
+// StreamStats stage with result kind bitmask kinds.
+func StreamCol(col int, kinds uint8) *Expr {
+	return &Expr{Op: OpStreamCol, StreamCol: col, StreamKinds: kinds}
+}
+
 // Total is the sum of the numbers that a column of an aggregate holds over
 // its groups: all of them in the filter above the aggregate, and those that
 // pass that filter in the projection. The groups are then all held until it
@@ -558,7 +570,7 @@ func EvalConst(e *Expr) (Value, bool) {
 		return e.Value, true
 	case OpColumn, OpMatchAny, opPlace, opShredJSON, OpTotal,
 		OpIn, OpInNum, OpInSet, OpAtLeast,
-		OpExtract, OpRegexpReplace, OpJSONExtract, OpLookup:
+		OpExtract, OpRegexpReplace, OpJSONExtract, OpLookup, OpStreamCol:
 		return Value{}, false
 	case OpFunc:
 		// Volatile functions are left unnamed by irplan and must not fold.

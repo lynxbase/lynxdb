@@ -178,7 +178,7 @@ func TestRun(t *testing.T) {
 				"COLUMN_NAME=host ORDINAL_POSITION=3 TYPE_NAME=string; COLUMN_NAME=ts ORDINAL_POSITION=4 TYPE_NAME=bigint", false},
 		{"the types of a table's fields", `describe logs | where COLUMN_NAME in ('dur', 'tags', 'status') | fields COLUMN_NAME, TYPE_NAME, TABLE_NAME`,
 			"COLUMN_NAME=dur TABLE_NAME=logs TYPE_NAME=double; COLUMN_NAME=status TABLE_NAME=logs TYPE_NAME=bigint; COLUMN_NAME=tags TABLE_NAME=logs TYPE_NAME=array", false},
-		{"rows numbered as they come and cut short", `source=logs | where status < 500 | streamstats count() as i | where i <= 2 | stats count() as n`, "n=2", false},
+		{"rows numbered as they come and cut short", `source=logs | where status < 500 | streamstats count() as i | where i <= 2 | stats count() as n`, "n=2", true},
 		{"a field taken out of text and a limit", `source=logs | rex field=msg "(?<first>\\w+)" | where first = 'request' | head 1 | fields first, status`,
 			"first=request status=200", true},
 	} {

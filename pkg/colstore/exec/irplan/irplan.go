@@ -175,10 +175,12 @@ type translator struct {
 	// unseen holds the columns that order the rows and that an operator
 	// above the sort left out of the output.
 	unseen    []exec.Named
-	agg       *exec.Aggregate
-	aggGroups []ir.NamedExpr
-	having    []*exec.Expr
-	sort      *exec.Sort
+	agg              *exec.Aggregate
+	aggGroups        []ir.NamedExpr
+	having           []*exec.Expr
+	stream           *exec.StreamStats
+	postStreamFilter []*exec.Expr
+	sort             *exec.Sort
 	// dedup holds the keys whose every combination keeps its first row.
 	dedup []exec.Named
 	// totals is set once a column stands for a total over the groups, which
@@ -228,6 +230,8 @@ func (t *translator) node(n ir.Node) error {
 		}
 		if t.agg != nil {
 			t.having = append(t.having, p)
+		} else if t.stream != nil {
+			t.postStreamFilter = append(t.postStreamFilter, p)
 		} else {
 			t.filter = append(t.filter, p)
 		}
@@ -252,9 +256,13 @@ func (t *translator) node(n ir.Node) error {
 	case *ir.ChartSeries:
 		return t.chartSeries(n)
 	case *ir.Window:
+		if t.agg == nil && n.Frame.Kind == ir.FrameRunning {
+			return t.streamStats(n)
+		}
+
 		return t.total(n)
 	case *ir.Dedup:
-		if n.Count < 1 || n.Consecutive || len(n.Keys) == 0 || t.agg != nil || t.dedup != nil {
+		if n.Count < 1 || n.Consecutive || len(n.Keys) == 0 || t.agg != nil || t.dedup != nil || t.stream != nil {
 			return unsupported("%s", n.Label())
 		}
 		if n.Count == 1 && n.Nulls == ir.DedupDropNulls {
@@ -336,7 +344,7 @@ func (t *translator) aboveSort(n ir.Node) error {
 	case *ir.Limit:
 		return t.limit(n)
 	case *ir.Filter:
-		if t.restricted || t.sort.Limit != 0 || t.sort.Dedup != nil || t.agg != nil || t.dedup != nil {
+		if t.restricted || t.sort.Limit != 0 || t.sort.Dedup != nil || t.agg != nil || t.dedup != nil || t.stream != nil {
 			return refused
 		}
 		p, err := t.pred(n.Cond, false, true)
@@ -346,7 +354,7 @@ func (t *translator) aboveSort(n ir.Node) error {
 		t.filter = append(t.filter, p)
 		return nil
 	case *ir.Dedup:
-		if n.Count < 1 || n.Consecutive || len(n.Keys) == 0 || t.sort.Limit != 0 || t.sort.Dedup != nil || t.agg != nil || t.dedup != nil || len(t.sort.By) != 1 {
+		if n.Count < 1 || n.Consecutive || len(n.Keys) == 0 || t.sort.Limit != 0 || t.sort.Dedup != nil || t.agg != nil || t.dedup != nil || t.stream != nil || len(t.sort.By) != 1 {
 			return refused
 		}
 		by, err := t.ordering(t.sort.By[0].Column)
@@ -483,17 +491,69 @@ func (t *translator) total(n *ir.Window) error {
 	return nil
 }
 
+// streamStats translates a running window (PPL streamstats without ORDER BY)
+// into a parallel-prefix exec.StreamStats node over the scan.
+func (t *translator) streamStats(n *ir.Window) error {
+	if t.agg != nil || t.dedup != nil || t.stream != nil {
+		return unsupported("%s above an aggregate, streamstats, or dedup", n.Label())
+	}
+	if len(n.OrderBy) != 0 || n.DropNullPartitions || len(n.Funcs) == 0 || n.Frame.Rows < 0 || n.Frame.Rows > 4096 {
+		return unsupported("%s", n.Label())
+	}
+	keys := make([]exec.Named, len(n.PartitionBy))
+	for i, p := range n.PartitionBy {
+		e, err := t.expr(p.Expr)
+		if err != nil {
+			return err
+		}
+		keys[i] = exec.Named{Name: p.Name, Expr: e}
+	}
+	aggs := make([]exec.Agg, len(n.Funcs))
+	for i, f := range n.Funcs {
+		if f.Agg == nil || f.Agg.Func == nil || f.Agg.Func.Kind != ir.AggregateFunc {
+			return unsupported("%s", n.Label())
+		}
+		out, err := t.aggCall(f)
+		if err != nil {
+			return err
+		}
+		switch out.Func {
+		case exec.Count, exec.Sum, exec.Avg, exec.Min, exec.Max, exec.Var, exec.Stdev, exec.VarPop, exec.StdevPop:
+		default:
+			return unsupported("streamstats function %s", f.Agg.Func.Name)
+		}
+		aggs[i] = out
+	}
+	t.stream = &exec.StreamStats{
+		Keys:           keys,
+		Aggs:           aggs,
+		Window:         n.Frame.Rows,
+		ExcludeCurrent: n.Frame.ExcludeCurrent,
+	}
+	for i, f := range n.Funcs {
+		t.set(f.Name, exec.StreamCol(i, exec.StreamColKinds(aggs[i].Func)))
+	}
+
+	return nil
+}
+
 // addPresent appends a filter requiring e to be non-null and present, omitting
 // tautological non-null literals and collapsing null literals to false.
 func (t *translator) addPresent(e *exec.Expr) {
+	var pred *exec.Expr
 	if e.Op == exec.OpLiteral {
-		if e.Value.IsNull() {
-			t.filter = append(t.filter, exec.Bool(false))
+		if !e.Value.IsNull() {
+			return
 		}
-
-		return
+		pred = exec.Bool(false)
+	} else {
+		pred = present(e)
 	}
-	t.filter = append(t.filter, present(e))
+	if t.stream != nil {
+		t.postStreamFilter = append(t.postStreamFilter, pred)
+	} else {
+		t.filter = append(t.filter, pred)
+	}
 }
 
 // present is true for the rows in which e has a value that is not null.
@@ -927,12 +987,24 @@ func (t *translator) plan() (exec.Node, error) {
 	default:
 		scan.Filter = exec.And(t.filter...)
 	}
+	base := exec.Node(scan)
+	if t.stream != nil {
+		t.stream.Input = scan
+		switch len(t.postStreamFilter) {
+		case 0:
+		case 1:
+			t.stream.PostFilter = t.postStreamFilter[0]
+		default:
+			t.stream.PostFilter = exec.And(t.postStreamFilter...)
+		}
+		base = t.stream
+	}
 	// The columns of the plan: the output, then what only orders it.
 	cols := append(t.cols[:len(t.cols):len(t.cols)], t.unseen...)
 	var node exec.Node
 	switch {
 	case t.agg != nil:
-		t.agg.Input = scan
+		t.agg.Input = base
 		node = t.agg
 		if len(t.having) != 0 {
 			node = &exec.Filter{Input: node, Cond: exec.And(t.having...)}
@@ -999,12 +1071,12 @@ func (t *translator) plan() (exec.Node, error) {
 						objects = append(objects, c.Name)
 					}
 				}
-				node = &exec.Project{Input: scan, Exprs: cols, Rest: len(objects) > 0, Under: objects, Except: t.gone}
+				node = &exec.Project{Input: base, Exprs: cols, Rest: len(objects) > 0, Under: objects, Except: t.gone}
 			}
 		} else if t.dedup != nil {
 			node = t.firstRows(scan, cols, true)
 		} else {
-			node = &exec.Project{Input: scan, Exprs: cols, Rest: true, Except: t.gone}
+			node = &exec.Project{Input: base, Exprs: cols, Rest: true, Except: t.gone}
 		}
 	case t.dedup != nil:
 		node = t.firstRows(scan, cols, false)
@@ -1017,7 +1089,7 @@ func (t *translator) plan() (exec.Node, error) {
 				objects = append(objects, c.Name)
 			}
 		}
-		node = &exec.Project{Input: scan, Exprs: cols, Rest: len(objects) > 0, Under: objects}
+		node = &exec.Project{Input: base, Exprs: cols, Rest: len(objects) > 0, Under: objects}
 	}
 	if t.sort != nil {
 		for _, by := range t.sort.By {

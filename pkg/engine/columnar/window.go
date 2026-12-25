@@ -22,21 +22,25 @@ const MaxEventStatsGroups = 1_000_000
 // maxEventStatsGroups is overridden in unit tests to exercise cap fallback.
 var maxEventStatsGroups = MaxEventStatsGroups
 
-func planHasPartitionWindow(n ir.Node) bool {
+func planHasWindow(n ir.Node) bool {
 	if n == nil {
 		return false
 	}
-	if w, ok := n.(*ir.Window); ok && isPartitionWindow(w) {
+	if w, ok := n.(*ir.Window); ok && (isPartitionWindow(w) || isRunningWindow(w)) {
 		return true
 	}
 	var buf [2]ir.Node
 	for _, in := range ir.AppendInputs(buf[:0], n) {
-		if planHasPartitionWindow(in) {
+		if planHasWindow(in) {
 			return true
 		}
 	}
 
 	return false
+}
+
+func isRunningWindow(w *ir.Window) bool {
+	return w != nil && w.Frame.Kind == ir.FrameRunning && len(w.OrderBy) == 0 && len(w.Funcs) > 0
 }
 
 func isPartitionWindow(w *ir.Window) bool {
@@ -130,13 +134,12 @@ func planHasVolatile(n ir.Node) bool {
 	return found
 }
 
-// resolveWindows walks n bottom-up and rewrites eligible partition-wide Window
-// operators (PPL eventstats and SQL OVER (PARTITION BY ...) without ORDER BY)
-// into a multi-core columnar Aggregate pass followed by vectorized Compute
-// assignments (literals for ungrouped scalar windows, LookupTable probes for
-// grouped or variant windows).
+// resolveWindows walks n bottom-up, rewriting eligible partition-wide Window
+// operators into a multi-core columnar Aggregate pass + Compute lookups, and
+// pushing outer Limits through causal running Windows (streamstats | head N)
+// onto the underlying Sort so TopN executes in the columnar engine.
 func (r *run) resolveWindows(n ir.Node) (ir.Node, error) {
-	if r.opts.rows || n == nil || !planHasPartitionWindow(n) {
+	if r.opts.rows || n == nil || !planHasWindow(n) {
 		return n, nil
 	}
 	if err := r.ctx.Err(); err != nil {
@@ -160,12 +163,82 @@ func (r *run) resolveWindows(n ir.Node) (ir.Node, error) {
 		}
 	}
 
+	if l, ok := n.(*ir.Limit); ok {
+		return pushLimitBelowRunningWindow(l), nil
+	}
+
 	w, ok := n.(*ir.Window)
 	if !ok || !isPartitionWindow(w) || isAggregateTotalWindow(w) {
 		return n, nil
 	}
 
 	return r.resolvePartitionWindow(w)
+}
+
+// pushLimitBelowRunningWindow pushes Limit(count, offset) through a chain of
+// 1-to-1 causal operators containing at least one FrameRunning Window without
+// ORDER BY, turning a direct underlying Sort into a TopN(count+offset).
+func pushLimitBelowRunningWindow(l *ir.Limit) ir.Node {
+	if l.Count < 0 || l.Offset < 0 {
+		return l
+	}
+	need := l.Count + l.Offset
+	if need < l.Count || need == 0 {
+		return l
+	}
+	var chain []ir.Node
+	crossedWindow := false
+	cur := l.Input
+	for cur != nil {
+		switch x := cur.(type) {
+		case *ir.Window:
+			if !isRunningWindow(x) {
+				return l
+			}
+			crossedWindow = true
+			chain = append(chain, x)
+			cur = x.Input
+		case *ir.Project, *ir.RenameColumns, *ir.Compute, *ir.FillNull, *ir.Extract:
+			chain = append(chain, x)
+			cur = x.Inputs()[0]
+		default:
+			goto done
+		}
+	}
+done:
+	if !crossedWindow || cur == nil {
+		return l
+	}
+	var bottom ir.Node
+	switch b := cur.(type) {
+	case *ir.Sort:
+		bottom = &ir.TopN{Input: b.Input, Keys: b.Keys, Count: need}
+	case *ir.TopN:
+		if b.Offset != 0 || b.Count <= need {
+			return l
+		}
+		cp := *b
+		cp.Count = need
+		bottom = &cp
+	case *ir.Limit:
+		if b.Offset != 0 || b.Count <= need {
+			return l
+		}
+		cp := *b
+		cp.Count = need
+		bottom = &cp
+	default:
+		bottom = &ir.Limit{Input: cur, Count: need}
+	}
+	rebuilt := bottom
+	for i := len(chain) - 1; i >= 0; i-- {
+		rebuilt = chain[i].WithInputs([]ir.Node{rebuilt})
+	}
+	if l.Offset == 0 {
+		return rebuilt
+	}
+
+	return &ir.Limit{Input: rebuilt, Count: l.Count, Offset: l.Offset}
 }
 
 func (r *run) resolvePartitionWindow(w *ir.Window) (ir.Node, error) {

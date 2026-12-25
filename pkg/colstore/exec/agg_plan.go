@@ -275,6 +275,9 @@ func sameExpr(a, b *sexpr) bool {
 	if a.op == OpLookup && (a.lookup != b.lookup || a.lookupCol != b.lookupCol || a.lookupField != b.lookupField) {
 		return false
 	}
+	if a.op == OpStreamCol && a.streamCol != b.streamCol {
+		return false
+	}
 	for i := range a.args {
 		if !sameExpr(a.args[i], b.args[i]) {
 			return false
@@ -337,7 +340,7 @@ func evalConst(e *sexpr) (Value, bool) {
 		}
 
 		return e.lit, true
-	case OpColumn, OpMatchAny, opPlace, opShredJSON, OpLookup:
+	case OpColumn, OpMatchAny, opPlace, opShredJSON, OpLookup, OpStreamCol:
 		return Value{}, false
 	}
 	var stack [4]Value

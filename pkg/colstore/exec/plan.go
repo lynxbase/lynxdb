@@ -185,8 +185,24 @@ type Sort struct {
 	Hide  []string
 }
 
-func (*Scan) node()      {}
-func (*Aggregate) node() {}
-func (*Filter) node()    {}
-func (*Project) node()   {}
-func (*Sort) node()      {}
+// StreamStats computes running aggregates over its Scan input in snapshot
+// order, optionally partitioned by Keys and optionally bounded to a trailing
+// window of Window rows per group (0 means unbounded running prefix).
+// ExcludeCurrent omits the current row from its own window (current=false).
+// PostFilter, when set, filters rows after running aggregates are computed.
+// Downstream operators read its outputs via OpStreamCol.
+type StreamStats struct {
+	Input          Node
+	Keys           []Named
+	Aggs           []Agg
+	Window         int
+	ExcludeCurrent bool
+	PostFilter     *Expr
+}
+
+func (*Scan) node()        {}
+func (*StreamStats) node() {}
+func (*Aggregate) node()   {}
+func (*Filter) node()      {}
+func (*Project) node()     {}
+func (*Sort) node()        {}

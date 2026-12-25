@@ -134,6 +134,7 @@ type query struct {
 	// groups' earliest or latest times.
 	least        *leastPlan
 	dedup        *dedupPlan
+	stream       *streamPlan
 	firstRowSkip *firstRowSkipPlan
 	fusedDC      *fusedDCPlan
 	// ranked is the order that a sort with a limit keeps its rows in: the
@@ -193,6 +194,7 @@ type sexpr struct {
 	lookup *LookupTable
 	// Packed small fields to avoid alignment padding on every scalar node.
 	lookupCol   int32
+	streamCol   int32
 	lookupField bool
 	op          Op
 	kind        vec.Kind
@@ -243,9 +245,16 @@ func compilePlanWithExt(ctx context.Context, snap *colstore.Snapshot, plan Node,
 	if flt != nil && agg == nil {
 		return nil, unsupported("a filter node goes above an aggregate; a scan carries its own")
 	}
+	ss, _ := n.(*StreamStats)
+	if ss != nil {
+		if extPaths != nil {
+			return nil, unsupported("streamstats over external source")
+		}
+		n = ss.Input
+	}
 	scan, ok := n.(*Scan)
 	if !ok || scan == nil {
-		return nil, unsupported("a plan is a scan, then an optional aggregate, projection and sort")
+		return nil, unsupported("a plan is a scan, then an optional streamstats, aggregate, projection and sort")
 	}
 	q.excluded = scan.Hidden
 	// An object with partially visible members needs recursive projection.
@@ -286,19 +295,24 @@ func compilePlanWithExt(ctx context.Context, snap *colstore.Snapshot, plan Node,
 
 		return q, nil
 	}
+	if ss != nil {
+		if err := q.planStreamStats(ss); err != nil {
+			return nil, err
+		}
+	}
 
 	switch {
 	case agg != nil:
 		if err := q.aggregate(agg); err != nil {
 			return nil, err
 		}
-		if q.agg.chart == nil && !q.agg.chartDrop && q.restPath < 0 {
+		if q.stream == nil && q.agg.chart == nil && !q.agg.chartDrop && q.restPath < 0 {
 			q.ordered = q.planOrdered(ctx, snap, filter)
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
-		if !q.agg.chartDrop {
+		if q.stream == nil && !q.agg.chartDrop {
 			if keys := timeKeysOf(q); keys != nil {
 				if err := q.planTimeCut(filter); err != nil {
 					return nil, err
@@ -371,7 +385,7 @@ func compilePlanWithExt(ctx context.Context, snap *colstore.Snapshot, plan Node,
 		}
 	}
 	q.ranked = q.order
-	if agg != nil && q.limit > 0 && len(q.order) > 0 {
+	if agg != nil && q.stream == nil && q.limit > 0 && len(q.order) > 0 {
 		q.ranked = tiesBroken(q.order, len(q.names))
 		if q.agg.chart == nil && !q.agg.chartDrop {
 			if q.least = q.planLeast(); q.least != nil {
@@ -380,7 +394,7 @@ func compilePlanWithExt(ctx context.Context, snap *colstore.Snapshot, plan Node,
 		}
 	}
 	if agg == nil {
-		if len(q.order) > 0 && (q.limit > 0 || (srt != nil && srt.Dedup != nil)) {
+		if q.stream == nil && len(q.order) > 0 && (q.limit > 0 || (srt != nil && srt.Dedup != nil)) {
 			by := q.order[0]
 			if e := q.rowExprs[by.col]; e.op == OpColumn && q.paths[e.path] == part.TimePath && (e.kind == vec.KindInt || e.kind == KindAny) {
 				q.byTime, q.timeCol = 1, by.col
@@ -390,6 +404,9 @@ func compilePlanWithExt(ctx context.Context, snap *colstore.Snapshot, plan Node,
 			}
 		}
 		if srt != nil && srt.Dedup != nil {
+			if q.stream != nil {
+				return nil, unsupported("dedup above streamstats")
+			}
 			if err := q.planDedup(scan.Filter, srt.Dedup); err != nil {
 				return nil, err
 			}
@@ -406,7 +423,7 @@ func compilePlanWithExt(ctx context.Context, snap *colstore.Snapshot, plan Node,
 			q.order = append(q.order, orderSpec{col: len(q.names) - 1})
 			q.ranked = q.order
 		}
-		if q.restPath < 0 {
+		if q.stream == nil && q.restPath < 0 {
 			q.planRowTop()
 		}
 	}
@@ -418,10 +435,10 @@ func compilePlanWithExt(ctx context.Context, snap *colstore.Snapshot, plan Node,
 		}
 		q.hide = srt.Hide
 	}
-	if q.agg != nil && q.agg.chart == nil && !q.agg.chartDrop && q.restPath < 0 {
+	if q.stream == nil && q.agg != nil && q.agg.chart == nil && !q.agg.chartDrop && q.restPath < 0 {
 		q.firstRowSkip = q.planFirstRowSkip(scan.Filter)
 	}
-	if q.restPath < 0 {
+	if q.stream == nil && q.restPath < 0 {
 		if q.fusedDC = q.planFusedDC(); q.fusedDC != nil {
 			q.ordered = nil
 			q.timeKeys = nil
@@ -442,7 +459,7 @@ func (q *query) markScanAhead() {
 	if q.agg != nil && q.located == nil {
 		return
 	}
-	if q.agg == nil && q.filter == nil && q.dedup == nil && q.final == nil {
+	if q.agg == nil && q.filter == nil && q.dedup == nil && q.stream == nil && q.final == nil {
 		return
 	}
 	q.ahead = make([]bool, len(q.paths))
@@ -451,6 +468,17 @@ func (q *query) markScanAhead() {
 	if q.filter != nil {
 		q.filterAhead = make([]bool, len(q.paths))
 		markPredAhead(q.filter, q.filterAhead, q.values, q.lengths)
+	}
+	if q.stream != nil {
+		for _, k := range q.stream.keys {
+			markExprAhead(k, q.ahead, q.values, q.lengths)
+		}
+		for _, a := range q.stream.args {
+			markExprAhead(a.expr, q.ahead, q.values, q.lengths)
+		}
+		if q.stream.postFilter != nil {
+			markExprAhead(q.stream.postFilter, q.ahead, q.values, q.lengths)
+		}
 	}
 	switch {
 	case q.dedup != nil:
@@ -1187,6 +1215,26 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 			}
 			s.args = append(s.args, arg)
 		}
+
+		return s, nil
+	}
+	if e.Op == OpStreamCol {
+		if q.stream == nil || e.StreamCol < 0 || e.StreamCol >= len(q.stream.outs) {
+			return nil, unsupported("invalid stream column %d", e.StreamCol)
+		}
+		kinds := e.StreamKinds
+		if kinds == 0 {
+			kinds = allKinds
+		}
+		s := &sexpr{
+			op:        OpStreamCol,
+			streamCol: int32(e.StreamCol),
+			depth:     depth,
+			slot:      q.slots,
+			kinds:     kinds,
+			ints:      kinds == kindBit(vec.KindInt),
+		}
+		q.slots++
 
 		return s, nil
 	}
