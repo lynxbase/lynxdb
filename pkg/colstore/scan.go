@@ -681,6 +681,43 @@ type scanUnit struct {
 	first, last int64
 }
 
+// slidingSmallCap is the candidate count at or below which a post-bound
+// time-ordered scan stays capped at rampFrom workers rather than scaling up
+// to all workers.
+const slidingSmallCap = 2 * rampFrom
+
+// scanSliding holds the synchronization state for pacedSliding, pooled inside
+// scanLists so a paced scan does not heap-allocate it or its worker closures.
+type scanSliding struct {
+	r       *scanRun
+	q       *unitQueue
+	units   []scanUnit
+	waiting []int32
+	done    int
+	end     int
+	rest    int
+	maxG    int
+	initG   int
+
+	wg           sync.WaitGroup
+	qMu          sync.Mutex
+	gateMu       sync.Mutex
+	gateCond     sync.Cond
+	runFn        func()
+	gateOpen     atomic.Bool
+	inFlightInit atomic.Int32
+	workerID     atomic.Int32
+	active       atomic.Int32
+	filled       atomic.Int64
+}
+
+func (s *scanSliding) clearRefs() {
+	s.r = nil
+	s.q = nil
+	s.units = nil
+	s.waiting = nil
+}
+
 // scanLists holds the lists a scan makes of its blocks, kept between scans.
 type scanLists struct {
 	units []scanUnit
@@ -696,7 +733,8 @@ type scanLists struct {
 	checked []bool
 	// run is reused across scans to avoid heap-allocating the padded scanRun
 	// struct on every scanParts call; cleared before returning lists to the pool.
-	run scanRun
+	run     scanRun
+	sliding scanSliding
 	// winBuf reuses per-block time window bounds from Part.WindowBlocks.
 	winBuf part.WindowBlocksBuf
 }
@@ -856,6 +894,7 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 	defer func() {
 		clear(lists.empties)
 		lists.run = scanRun{}
+		lists.sliding.clearRefs()
 		if cap(lists.winBuf.Bounds) > 65536 {
 			lists.winBuf = part.WindowBlocksBuf{}
 		}
@@ -1367,6 +1406,9 @@ func (r *scanRun) each(g, lo, hi int, do func(worker int, b *part.Block, fc *par
 	}
 	bounded := r.opts.Bound != nil
 	n := hi - lo
+	if g > n {
+		g = n
+	}
 	var bulkUnits int
 	var bulkTickets, totalTickets int64
 	if g > 1 && !bounded && !r.opts.Ramp {
@@ -1599,11 +1641,12 @@ const orderedAhead = 256
 //
 // The first round opens one block when alone is set, which says that some
 // block lies wholly beyond the first: one block may then rule out others,
-// and where none lies beyond it the first round opens a block for each
-// goroutine. When the one block holds every row the caller keeps, the
-// bound has moved and the goroutines take what it leaves at once, each
-// unit unless the bound rules it out as its turn comes: blocks that fill
-// the result one by one move the bound faster than rounds follow it.
+// and where none lies beyond it the first round opens up to rampFrom blocks
+// rather than waking every worker against an unmoved bound. When that first
+// round fills the result, the bound has moved and pacedSliding takes what it
+// leaves under a sliding concurrency cap, checking the bound before every
+// unit and waking additional workers only when open blocks fail to tighten
+// the bound past the queued units.
 // Otherwise, while the caller has fewer rows than it wants, a round opens
 // half again as many blocks as the rows so far say are still needed, going
 // by all of them or by those of the last round, whichever came slower, and
@@ -1633,7 +1676,7 @@ func (r *scanRun) paced(q *unitQueue, lists *scanLists, alone bool) {
 			end = e
 		}
 	}
-	round, opened, had := r.workers, 0, 0
+	round, opened, had := min(rampFrom, r.workers), 0, 0
 	// openedRows counts the rows of the units opened so far, and full the
 	// most rows of a block among them and their neighbours.
 	openedRows, full := 0, 0
@@ -1644,6 +1687,7 @@ func (r *scanRun) paced(q *unitQueue, lists *scanLists, alone bool) {
 	if alone {
 		round = 1
 	}
+	firstRound := true
 	for r.ctx.Err() == nil {
 		bound = r.opts.Bound.Load()
 		given := min(end, len(q.out))
@@ -1653,29 +1697,13 @@ func (r *scanRun) paced(q *unitQueue, lists *scanLists, alone bool) {
 		for len(waiting) > head && int(waiting[len(waiting)-1]) >= end {
 			waiting = waiting[:len(waiting)-1]
 		}
-		if fresh && bound != unmoved && opened == 1 {
-			for len(q.out) < end {
-				if r.ctx.Err() != nil {
-					return
-				}
-				give(len(q.out) + orderedAhead)
-			}
-			rest := len(waiting) - head
-			r.each(r.workers, 0, rest+max(end-done, 0), func(worker int, b *part.Block, fc *part.FilterCursor, counts *scanCounts, i int) bool {
-				if i >= rest {
-					return r.one(worker, b, fc, counts, i, &units[done+i-rest])
-				}
-				u := &units[waiting[head+i]]
-				if r.ruledOut(u, r.opts.Bound.Load()) {
-					r.halt(i)
-
-					return true
-				}
-
-				return r.open(worker, b, counts, u)
-			})
+		if fresh && bound != unmoved && opened > 0 && firstRound {
+			r.pacedSliding(q, lists, units, waiting[head:], done, end, opened, bound)
 
 			break
+		}
+		if opened > 0 {
+			firstRound = false
 		}
 		for len(waiting)-head < round && done < end && r.ctx.Err() == nil {
 			run := round - (len(waiting) - head)
@@ -1761,6 +1789,274 @@ func (r *scanRun) paced(q *unitQueue, lists *scanLists, alone bool) {
 		had = have
 	}
 	lists.waiting, lists.checked = waiting, checked
+}
+
+// pacedSliding drains the remaining time-ordered candidates after the first
+// round has established a bound. It starts with a small concurrency cap and
+// wakes additional workers without barrier round-trips as soon as a block
+// fails to tighten the bound or the initial probe completes with eligible
+// candidates remaining. Ordering of q beyond the initial orderedAhead window
+// is deferred until workers actually reach it.
+func (r *scanRun) pacedSliding(q *unitQueue, lists *scanLists, units []scanUnit, waiting []int32, done, end, opened int, bound int64) {
+	if target := min(done+orderedAhead, end); len(q.out) < target {
+		from := len(q.out)
+		to := q.fill(target)
+		if r.ctx.Err() != nil {
+			return
+		}
+		if e := from + sort.Search(max(to-from, 0), func(i int) bool { return r.ruledOut(&units[from+i], bound) }); e < to {
+			end = e
+		}
+	}
+	rest := len(waiting)
+	total := rest + max(end-done, 0)
+	if total == 0 {
+		return
+	}
+	maxG := min(r.workers, total)
+	if total <= slidingSmallCap {
+		maxG = min(maxG, rampFrom)
+	}
+	initG := min(max(rampFrom-opened, 1), maxG)
+	if opened > 1 {
+		initG = min(2*rampFrom, maxG)
+	}
+	r.next.Store(0)
+	r.stop.Store(int64(total))
+
+	s := &lists.sliding
+	s.r = r
+	s.q = q
+	s.units = units
+	s.waiting = waiting
+	s.done = done
+	s.end = end
+	s.rest = rest
+	s.maxG = maxG
+	s.initG = initG
+	if s.gateCond.L == nil {
+		s.gateCond.L = &s.gateMu
+	}
+	if s.runFn == nil {
+		s.runFn = s.runWorker
+	}
+	s.gateOpen.Store(opened > 1 || initG <= 1)
+	s.inFlightInit.Store(int32(initG))
+	s.workerID.Store(0)
+	s.active.Store(int32(initG))
+	s.filled.Store(int64(len(q.out)))
+
+	if maxG <= 1 {
+		s.work(0)
+		return
+	}
+	s.wg.Add(initG)
+	for range initG {
+		go s.runFn()
+	}
+	s.wg.Wait()
+}
+
+func (s *scanSliding) runWorker() {
+	defer s.wg.Done()
+	s.work(int(s.workerID.Add(1) - 1))
+}
+
+func (s *scanSliding) unitAt(i int) *scanUnit {
+	if i < s.rest {
+		return &s.units[s.waiting[i]]
+	}
+	return &s.units[s.done+i-s.rest]
+}
+
+func (s *scanSliding) openGate() {
+	if s.gateOpen.CompareAndSwap(false, true) {
+		s.gateMu.Lock()
+		s.gateCond.Broadcast()
+		s.gateMu.Unlock()
+	}
+}
+
+func (s *scanSliding) waitGate() {
+	if s.gateOpen.Load() {
+		return
+	}
+	s.gateMu.Lock()
+	for !s.gateOpen.Load() {
+		s.gateCond.Wait()
+	}
+	s.gateMu.Unlock()
+}
+
+func (s *scanSliding) ensureOrdered(uIdx int) bool {
+	s.qMu.Lock()
+	defer s.qMu.Unlock()
+	r := s.r
+	if r.ctx.Err() != nil || s.rest+uIdx-s.done >= int(r.stop.Load()) {
+		return false
+	}
+	if uIdx < len(s.q.out) {
+		return uIdx < s.end
+	}
+	curBound := r.opts.Bound.Load()
+	from := len(s.q.out)
+	to := s.q.fill(min(max(uIdx+1, from+orderedAhead), s.end))
+	if r.ctx.Err() != nil {
+		return false
+	}
+	if e := from + sort.Search(max(to-from, 0), func(j int) bool { return r.ruledOut(&s.units[from+j], curBound) }); e < to {
+		s.end = e
+		r.halt(s.rest + max(s.end-s.done, 0))
+	}
+	s.filled.Store(int64(len(s.q.out)))
+	return uIdx < s.end && uIdx < len(s.q.out)
+}
+
+func (s *scanSliding) wake(stopIdx, nextIdx int) {
+	rem := stopIdx - nextIdx
+	if rem <= 0 {
+		return
+	}
+	capG := min(s.maxG, rem)
+	for {
+		cur := int(s.active.Load())
+		if cur >= capG || s.r.ctx.Err() != nil {
+			return
+		}
+		next := min(max(cur*2, 2*rampFrom), capG)
+		if s.active.CompareAndSwap(int32(cur), int32(next)) {
+			s.wg.Add(next - cur)
+			for range next - cur {
+				go s.runFn()
+			}
+			return
+		}
+	}
+}
+
+func (s *scanSliding) work(worker int) {
+	r := s.r
+	initPending := worker < s.initG && !s.gateOpen.Load()
+	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
+	defer func() {
+		if initPending {
+			s.openGate()
+		}
+		if v := recover(); v != nil {
+			if pre, ok := recoverPartFault(v, r.parts); ok {
+				r.cancel(pre)
+				return
+			}
+			r.panics.Record(v, r.cancel)
+		}
+	}()
+	sw := blockPool.Get()
+	b, fc, counts := &sw.block, &sw.fc, &sw.counts
+	b.SetContext(r.ctx)
+	defer func() {
+		r.flush(counts)
+		blockPool.Put(sw)
+	}()
+	admitMisses := 0
+	for r.ctx.Err() == nil {
+		i := int(r.next.Add(1) - 1)
+		stopIdx := int(r.stop.Load())
+		if i >= stopIdx {
+			return
+		}
+		var u *scanUnit
+		if i < s.rest {
+			u = &s.units[s.waiting[i]]
+		} else {
+			uIdx := s.done + i - s.rest
+			if int64(uIdx) >= s.filled.Load() && !s.ensureOrdered(uIdx) {
+				return
+			}
+			u = &s.units[uIdx]
+		}
+		bBefore := r.opts.Bound.Load()
+		if r.ruledOut(u, bBefore) {
+			r.halt(i)
+			return
+		}
+		if i >= s.rest {
+			if !r.admit(fc, counts, u) {
+				if r.ctx.Err() != nil {
+					return
+				}
+				admitMisses++
+				if admitMisses >= checksEach && int(s.active.Load()) < s.maxG {
+					admitMisses = 0
+					if initPending {
+						initPending = false
+						s.openGate()
+					}
+					nextIdx := int(r.next.Load())
+					curStop := int(r.stop.Load())
+					if nextIdx < curStop {
+						s.wake(curStop, nextIdx)
+					}
+				}
+				continue
+			}
+			admitMisses = 0
+		}
+		if !r.open(worker, b, counts, u) {
+			return
+		}
+		bAfter := r.opts.Bound.Load()
+		nextIdx := int(r.next.Load())
+		curStop := int(r.stop.Load())
+		if nextIdx >= curStop {
+			return
+		}
+		filledIdx := int(s.filled.Load())
+		if nextIdx < s.rest || s.done+nextIdx-s.rest < filledIdx {
+			if r.ruledOut(s.unitAt(nextIdx), bAfter) {
+				r.halt(nextIdx)
+				return
+			}
+		}
+		if initPending {
+			initPending = false
+			if bAfter != bBefore && !s.gateOpen.Load() {
+				// This block tightened the bound; let the other initial
+				// blocks finish before claiming more units so a fast probe
+				// does not overshoot past a bound they are about to tighten.
+				if s.inFlightInit.Add(-1) > 0 {
+					s.waitGate()
+					if r.ctx.Err() != nil {
+						return
+					}
+					nextIdx = int(r.next.Load())
+					curStop = int(r.stop.Load())
+					if nextIdx >= curStop {
+						return
+					}
+					bAfter = r.opts.Bound.Load()
+					filledIdx = int(s.filled.Load())
+					if nextIdx < s.rest || s.done+nextIdx-s.rest < filledIdx {
+						if r.ruledOut(s.unitAt(nextIdx), bAfter) {
+							r.halt(nextIdx)
+							return
+						}
+					}
+					continue
+				}
+			}
+			s.openGate()
+		}
+		if cur := int(s.active.Load()); cur < s.maxG {
+			lookIdx := nextIdx + cur
+			if lookIdx < curStop {
+				if lookIdx >= s.rest && s.done+lookIdx-s.rest >= filledIdx {
+					s.wake(curStop, nextIdx)
+				} else if !r.ruledOut(s.unitAt(lookIdx), bAfter) {
+					s.wake(curStop, nextIdx)
+				}
+			}
+		}
+	}
 }
 
 func mayContainAll(fc *part.FilterCursor, block int, tokens []uint64) (bool, error) {
