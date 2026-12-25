@@ -1,0 +1,27 @@
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: lynxdb-prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: true
+    jsonData:
+      httpMethod: POST
+      timeInterval: 5s
+
+  - name: LynxDB SQL
+    uid: lynxdb-sql
+    type: yesoreyeram-infinity-datasource
+    access: proxy
+    isDefault: false
+    editable: true
+    jsonData:
+      global_queries: []
+      allowedHosts:
+        - http://host.docker.internal:3100
+        - http://host.docker.internal:3101
+        - http://localhost:3100
+        - http://localhost:3101

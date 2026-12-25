@@ -138,6 +138,7 @@ const sidebars: SidebarsConfig = {
       label: 'Operations',
       items: [
         'operations/monitoring',
+        'operations/grafana',
         'operations/backup-restore',
         'operations/retention',
         'operations/performance-tuning',
