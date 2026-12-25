@@ -174,7 +174,7 @@ type translator struct {
 	gone     []string
 	// unseen holds the columns that order the rows and that an operator
 	// above the sort left out of the output.
-	unseen    []exec.Named
+	unseen           []exec.Named
 	agg              *exec.Aggregate
 	aggGroups        []ir.NamedExpr
 	having           []*exec.Expr
