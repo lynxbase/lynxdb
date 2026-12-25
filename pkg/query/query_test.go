@@ -133,3 +133,29 @@ func TestCompileErrorInterfaceParity(t *testing.T) {
 		t.Error("expected typo suggestion on misspelled SELECT")
 	}
 }
+
+func TestUnorderedPPLSkipsTopLevelSortButPreservesHeadOrder(t *testing.T) {
+	// Unbounded PPL scans with Unordered: true omit the implicit _time DESC sort.
+	for _, q := range []string{
+		"source=logs",
+		"source=logs | where status >= 400 | fields _time, host, status",
+	} {
+		c, err := CompileWith(q, Options{Unordered: true})
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		rendered := ir.Render(c.Plan)
+		if strings.Contains(rendered, "Sort(") || strings.Contains(rendered, "TopN(") {
+			t.Fatalf("%s with Unordered=true injected Sort/TopN:\n%s", q, rendered)
+		}
+	}
+
+	// PPL head still orders newest-first via TopN even when Unordered is set.
+	cHead, err := CompileWith("source=logs | fields host | head 10", Options{Unordered: true})
+	if err != nil {
+		t.Fatalf("head query: %v", err)
+	}
+	if rendered := ir.Render(cHead.Plan); !strings.Contains(rendered, "TopN(10, _time DESC") {
+		t.Fatalf("head with Unordered=true lost newest-first order:\n%s", rendered)
+	}
+}

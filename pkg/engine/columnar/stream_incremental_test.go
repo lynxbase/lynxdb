@@ -83,8 +83,9 @@ func TestStream_ParityWithRun(t *testing.T) {
 	cases := []struct {
 		name      string
 		query     string
+		dialect   query.Dialect
 		unordered bool
-		ordered   bool // assert exact row order (e.g. explicit sort)
+		ordered   bool // assert exact row order (e.g. explicit sort or head)
 	}{
 		{
 			name:      "direct scan all fields",
@@ -117,16 +118,22 @@ func TestStream_ParityWithRun(t *testing.T) {
 			unordered: true,
 		},
 		{
-			name:      "direct limit",
+			name:      "ppl head newest first",
 			query:     `source=logs | fields host, status | head 3`,
 			unordered: true,
+			ordered:   true,
+		},
+		{
+			name:    "sql direct limit",
+			query:   `SELECT host, status FROM logs LIMIT 3`,
+			dialect: query.DialectSQL,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			c, err := query.CompileWith(tc.query, query.Options{Unordered: tc.unordered})
+			c, err := query.CompileWith(tc.query, query.Options{Dialect: tc.dialect, Unordered: tc.unordered})
 			if err != nil {
 				t.Fatalf("compile: %v", err)
 			}
@@ -147,7 +154,7 @@ func TestStream_ParityWithRun(t *testing.T) {
 				t.Fatalf("meta.Rows = %d, got %d lines", meta.Rows, len(gotLines))
 			}
 
-			if tc.name == "direct limit" {
+			if tc.name == "sql direct limit" {
 				if len(gotLines) != 3 {
 					t.Fatalf("limit 3: got %d rows", len(gotLines))
 				}
