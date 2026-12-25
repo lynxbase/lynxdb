@@ -1843,7 +1843,7 @@ func (w *worker) matchSelected(p *pred, s *selection, share int) (bool, error) {
 				return true, err
 			}
 		}
-		if ref.Paged() && !ref.Dict() {
+		if (ref.Paged() || ref.Blob()) && !ref.Dict() {
 			if slot := p.path*kindSlots + int(vec.KindString) - 1; w.state[slot] != slotDecoded {
 				if ref.Count < w.rows {
 					valid, err := w.presence(p.path, vec.KindString)
@@ -2385,7 +2385,7 @@ func (w *worker) inSetSelected(p *pred, s *selection, negateAll bool) (bool, err
 			}
 		}
 	}
-	if ref.Paged() {
+	if ref.Paged() || ref.Blob() {
 		read, pages, err := w.b.TextOf(ref, s.list, &w.candText)
 		if err != nil {
 			return false, err
@@ -2933,7 +2933,7 @@ func (w *worker) filterSelectedStrings(path int, s *selection, match func([]byte
 	if ref.Dict() {
 		return w.filterSelectedDict(path, ref, s, match)
 	}
-	if ref.Paged() {
+	if ref.Paged() || ref.Blob() {
 		if ref.Count < w.rows {
 			valid, err := w.presence(path, vec.KindString)
 			if err != nil {

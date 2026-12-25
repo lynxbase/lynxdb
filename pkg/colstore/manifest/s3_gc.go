@@ -146,6 +146,9 @@ func (s *S3Store) SweepOrphans(ctx context.Context) (int, error) {
 		if _, isLive := s.live[k]; isLive {
 			continue
 		}
+		if s.sidecarRefs[k] > 0 {
+			continue
+		}
 		if _, isPending := s.pendingGC[k]; isPending {
 			continue
 		}

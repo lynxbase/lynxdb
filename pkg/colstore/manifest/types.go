@@ -66,26 +66,35 @@ type PartKeyBounds struct {
 	LastKey  string
 }
 
+// BlobSidecarRef identifies an immutable .lxblob sidecar object referenced by
+// a part's SEC_BLOB_TIER footer section for ref-counted LXMF v1 GC.
+type BlobSidecarRef struct {
+	Name         string
+	Size         uint64
+	SHA256Prefix [16]byte
+}
+
 // PartEntry stores self-describing metadata for one live immutable part so
 // cold nodes populate colstore.Table with 0 .part GETs.
-// Pointer-bearing fields (Key, ETag, KeyBounds) are grouped at the start of
-// the struct to minimize GC pointer-scan prefix (ptrdata).
+// Pointer-bearing fields (Key, ETag, KeyBounds, BlobSidecar) are grouped at
+// the start of the struct to minimize GC pointer-scan prefix (ptrdata).
 type PartEntry struct {
-	Key       string
-	ETag      string
-	KeyBounds *PartKeyBounds
-	PartID    uint64
-	SHA256    [32]byte
-	Size      uint64
-	Run       uint64
-	Tier      int
-	Partition int64
-	Rows      uint64
-	RawBytes  uint64
-	MinTime   int64
-	MaxTime   int64
-	Tail      TailHint
-	Location  Location
+	Key         string
+	ETag        string
+	KeyBounds   *PartKeyBounds
+	BlobSidecar *BlobSidecarRef
+	PartID      uint64
+	SHA256      [32]byte
+	Size        uint64
+	Run         uint64
+	Tier        int
+	Partition   int64
+	Rows        uint64
+	RawBytes    uint64
+	MinTime     int64
+	MaxTime     int64
+	Tail        TailHint
+	Location    Location
 }
 
 // KeyRange returns the optional encoded (FirstKey, LastKey) bounds of e, or
@@ -125,6 +134,10 @@ const (
 	// out-of-order flush commits ahead of an older in-flight WAL record.
 	// Even tag (bit0 == 0) keeps LXMF v1 forward-compatible with older readers.
 	ExtTagWALCommittedSeqs uint64 = 8
+	// ExtTagPartBlobSidecars carries optional per-Add-entry .lxblob sidecar
+	// descriptors (Name, Size, SHA256Prefix) for ref-counted manifest GC.
+	// Even tag (bit0 == 0) keeps LXMF v1 forward-compatible with older readers.
+	ExtTagPartBlobSidecars uint64 = 10
 )
 
 // EncodeWALCommittedSeqs encodes seqs as delta-uvarints in an optional LXMF v1

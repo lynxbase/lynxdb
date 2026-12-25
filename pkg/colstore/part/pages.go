@@ -469,6 +469,9 @@ func (b *Block) checkedCodesSlice(ref *ColumnRef, codes []byte) bool {
 // the chunk's front and of each page. It returns the pages it decoded and
 // the pages of the column.
 func (b *Block) TextOf(ref *ColumnRef, ids []uint32, dst *vec.Column) (read, pages int, err error) {
+	if ref.Blob() {
+		return b.BlobTextOf(ref, ids, dst)
+	}
 	if ref.bad || ref.flags&flagPaged == 0 || ref.Kind != vec.KindString {
 		return 0, 0, ErrCorrupt
 	}

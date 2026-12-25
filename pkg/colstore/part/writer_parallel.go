@@ -2,6 +2,7 @@ package part
 
 import (
 	"cmp"
+	"encoding/binary"
 	"hash/crc32"
 	"slices"
 	"sync"
@@ -46,6 +47,8 @@ type colEncodeResult struct {
 	idxTo        int
 	pfFrom       int
 	pfTo         int
+	blobFrom     int
+	blobTo       int
 }
 
 func columnWeight(c *shred.Column) int {
@@ -175,6 +178,7 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 		bufs.owned = bufs.owned[:0]
 		bufs.ngramKeys = bufs.ngramKeys[:0]
 		bufs.ownedNgrams = bufs.ownedNgrams[:0]
+		bufs.blobParBuf = bufs.blobParBuf[:0]
 		saved[k] = savedBufs{
 			sums:     bufs.sums,
 			presence: bufs.presenceGroups,
@@ -232,6 +236,7 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 			colIdx := tasks[tIdx]
 			c := cols[colIdx]
 			chunkFrom := len(wk.block)
+			blobFrom := len(wk.blobParBuf)
 			ixBefore := len(wk.ix.cols)
 			smallBefore := len(wk.small.cols)
 			wk.encodeColumn(c, rows, w.presenceOf[colIdx])
@@ -246,6 +251,8 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 				smallColIdx:  -1,
 				chunkFrom:    chunkFrom,
 				chunkTo:      len(wk.block),
+				blobFrom:     blobFrom,
+				blobTo:       len(wk.blobParBuf),
 				tokFrom:      wk.lastTokFrom,
 				tokTo:        wk.lastTokTo,
 				ngFrom:       wk.lastNgFrom,
@@ -292,8 +299,9 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 	}
 
 	preIndexBlockLen := len(w.block)
-	indexedTextLen := 0
-	smallTextLen := 0
+	preIndexBlobLen := uint64(0)
+	indexedTextLen := int64(0)
+	smallTextLen := int64(0)
 	smallRawLen := 0
 	numIndexed := 0
 	dupIndexedPath := false
@@ -301,10 +309,11 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 	for tIdx := range results {
 		res := &results[tIdx]
 		preIndexBlockLen += res.chunkTo - res.chunkFrom
+		preIndexBlobLen += uint64(res.blobTo - res.blobFrom)
 		if res.smallColIdx >= 0 {
 			wk := &workers[res.worker]
 			sc := &wk.small.cols[res.smallColIdx]
-			smallTextLen += int(sc.length)
+			smallTextLen += int64(sc.length)
 			smallRawLen += sc.rawBytes
 		}
 		if res.ixColIdx < 0 {
@@ -312,7 +321,7 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 		}
 		wk := &workers[res.worker]
 		ent := &wk.ents[res.entIdx]
-		indexedTextLen += int(ent.length)
+		indexedTextLen += int64(ent.length) + int64(ent.blobLen)
 		numIndexed++
 		if seenIndexed == nil {
 			seenIndexed = make(vec.Bitmap, vec.BitmapWords(len(w.paths)))
@@ -327,6 +336,7 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 		smallTextLen = 0
 	}
 	totalTextLen := indexedTextLen + smallTextLen
+	effectiveBlockLen := int64(preIndexBlockLen) + int64(preIndexBlobLen)
 
 	var smallIdx []byte
 	buildSmall := func() {
@@ -359,7 +369,7 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 			sc := &workers[k].small.cols[res.smallColIdx]
 			mergeSmallFromWorker(&w.small, &workers[k].small, sc, workerReps[k], workerMap[k])
 		}
-		smallBudget := int(int64(preIndexBlockLen/indexShare) * int64(smallTextLen) / int64(max(totalTextLen, 1)))
+		smallBudget := int((effectiveBlockLen / indexShare) * smallTextLen / max(totalTextLen, 1))
 		smallIdx = w.buildSmallIndex(smallBudget)
 	}
 
@@ -379,7 +389,8 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 			wk := &workers[res.worker]
 			ic := &wk.ix.cols[res.ixColIdx]
 			ent := &wk.ents[ic.ent]
-			budget := int(int64(preIndexBlockLen/indexShare) * int64(ent.length) / int64(max(totalTextLen, 1)))
+			colBytes := int64(ent.length) + int64(ent.blobLen)
+			budget := int((effectiveBlockLen / indexShare) * colBytes / max(totalTextLen, 1))
 			idxBytes, pfBytes := wk.columnIndex(ic, budget)
 			if len(pfBytes) > 0 {
 				res.pfFrom = len(wk.ix.pageFilterBuf)
@@ -475,6 +486,22 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 				ent.crc = crc32.Checksum(w.block[ent.off:ent.off+ent.length], castagnoli)
 			}
 			w.hasPageFilter = true
+		} else if res.blobTo > res.blobFrom {
+			relOff := w.blobStage.total
+			if err := w.blobStage.appendBytes(wk.blobParBuf[res.blobFrom:res.blobTo]); err != nil && w.err == nil {
+				w.err = err
+			}
+			w.blobStage.cols++
+			w.hasBlobTier = true
+			w.blockBlobBytes += uint64(res.blobTo - res.blobFrom)
+			chunkStart := len(w.block)
+			w.block = append(w.block, wk.block[res.chunkFrom:res.chunkTo]...)
+			hdrOff := chunkStart
+			if ent.flags&flagSparse != 0 && ent.flags&flagSharedPresence == 0 {
+				hdrOff += int(ent.presence)
+			}
+			binary.LittleEndian.PutUint64(w.block[hdrOff:hdrOff+8], relOff)
+			ent.crc = crc32.Checksum(w.block[chunkStart:], castagnoli)
 		} else {
 			w.block = append(w.block, wk.block[res.chunkFrom:res.chunkTo]...)
 		}

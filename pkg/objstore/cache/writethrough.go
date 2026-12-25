@@ -334,9 +334,11 @@ const (
 	lxptSecFilters             uint16 = 0x0004
 	lxptSecTotals              uint16 = 0x0005
 	lxptSecDictionaries        uint16 = 0x0008
+	lxptSecBlobTier            uint16 = 0x000E
 	lxptFlagZstd               uint16 = 1 << 1
 	lxptIncompatPartDict       uint64 = 1 << 0
 	lxptIncompatGroupWordIndex uint64 = 1 << 3
+	lxptIncompatBlobTier       uint64 = 1 << 10
 )
 
 func extractSectionsFromFile(f *os.File, totalSize int64) []SectionClass {
@@ -439,10 +441,10 @@ func ExtractLXPTSections(tail []byte, tailOff, totalSize int64) ([]SectionClass,
 	}
 
 	var (
-		dirsOff      uint64
-		hasTotals    bool
-		indexRegions [][2]uint64
-		minDictOff   uint64 = ^uint64(0)
+		dirsOff        uint64
+		hasTotals      bool
+		specialRegions []SectionClass
+		minDictOff     uint64 = ^uint64(0)
 	)
 
 	for i := range secCount {
@@ -509,7 +511,11 @@ func ExtractLXPTSections(tail []byte, tailOff, totalSize int64) ([]SectionClass,
 					}
 				}
 				if gLen > 0 && gEnd <= footerOff {
-					indexRegions = append(indexRegions, [2]uint64{gStart, gEnd})
+					specialRegions = append(specialRegions, SectionClass{
+						Offset: int64(gStart),
+						Length: int64(gEnd - gStart),
+						Class:  objstore.ClassIndex,
+					})
 				}
 			}
 
@@ -535,6 +541,26 @@ func ExtractLXPTSections(tail []byte, tailOff, totalSize int64) ([]SectionClass,
 					minDictOff = firstOff
 				}
 			}
+
+		case lxptSecBlobTier:
+			if incompat&lxptIncompatBlobTier == 0 {
+				continue
+			}
+			payload, ok := decodeTLV(flags, off, storedLen, rawLen)
+			if !ok || len(payload) < 2 || payload[0] != 1 || payload[1]&1 == 0 {
+				continue
+			}
+			var r lxptVarReader
+			r.buf = payload[2:]
+			coldOff := r.uvarint()
+			coldLen := r.uvarint()
+			if !r.bad && coldLen > 0 && coldOff >= lxptHeaderBytes && coldOff <= footerOff && coldLen <= footerOff-coldOff {
+				specialRegions = append(specialRegions, SectionClass{
+					Offset: int64(coldOff),
+					Length: int64(coldLen),
+					Class:  objstore.ClassTextBlob,
+				})
+			}
 		}
 	}
 
@@ -544,19 +570,23 @@ func ExtractLXPTSections(tail []byte, tailOff, totalSize int64) ([]SectionClass,
 
 	metaStart := dirsOff
 	if minDictOff < dirsOff {
-		indexRegions = append(indexRegions, [2]uint64{minDictOff, dirsOff})
+		specialRegions = append(specialRegions, SectionClass{
+			Offset: int64(minDictOff),
+			Length: int64(dirsOff - minDictOff),
+			Class:  objstore.ClassIndex,
+		})
 	}
-	slices.SortFunc(indexRegions, func(a, b [2]uint64) int {
-		return cmp.Compare(a[0], b[0])
+	slices.SortFunc(specialRegions, func(a, b SectionClass) int {
+		return cmp.Compare(a.Offset, b.Offset)
 	})
 
 	var out []SectionClass
 	out = append(out, SectionClass{Offset: 0, Length: lxptHeaderBytes, Class: objstore.ClassMetadata})
 
 	cursor := uint64(lxptHeaderBytes)
-	for _, ir := range indexRegions {
-		start := max(cursor, ir[0])
-		end := min(metaStart, ir[1])
+	for _, sr := range specialRegions {
+		start := max(cursor, uint64(sr.Offset))
+		end := min(metaStart, uint64(sr.Offset+sr.Length))
 		if end <= start {
 			continue
 		}
@@ -570,7 +600,7 @@ func ExtractLXPTSections(tail []byte, tailOff, totalSize int64) ([]SectionClass,
 		out = append(out, SectionClass{
 			Offset: int64(start),
 			Length: int64(end - start),
-			Class:  objstore.ClassIndex,
+			Class:  sr.Class,
 		})
 		cursor = end
 	}

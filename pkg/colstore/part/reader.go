@@ -163,6 +163,10 @@ type Part struct {
 	timeSlices       atomic.Pointer[timeSlicesDir]
 	timeSlicesErr    error
 
+	// Cold blob tier metadata (SEC_BLOB_TIER) and lazy sidecar/verification state.
+	// Remains nil on non-blob parts (0 bytes allocated).
+	blob *partBlobState
+
 	// cacheID uniquely identifies this immutable part within the process for
 	// result reuse; assigned monotonically on open.
 	cacheID uint64
@@ -397,15 +401,18 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 	if err != nil {
 		return nil, err
 	}
-	var sec [secTimeSlices + 1]sectionDesc
-	var has [secTimeSlices + 1]bool
+	var sec [secBlobTier + 1]sectionDesc
+	var has [secBlobTier + 1]bool
 	for _, d := range descs {
-		if d.id >= secPaths && d.id <= secTimeSlices {
+		if d.id >= secPaths && d.id <= secBlobTier {
 			sec[d.id] = d
 			has[d.id] = true
 		}
 	}
 	if !has[secPaths] || !has[secBlockIndex] || !has[secTotals] {
+		return nil, ErrCorrupt
+	}
+	if (tr.incompatFlags&IncompatBlobTier != 0) != has[secBlobTier] {
 		return nil, ErrCorrupt
 	}
 	if tr.incompatFlags&IncompatPartDict != 0 && !has[secDictionaries] {
@@ -952,6 +959,25 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 		}
 	}
 
+	// 14. SEC_BLOB_TIER (required iff IncompatBlobTier).
+	if has[secBlobTier] {
+		blobPayload, releaseBlob, err := decodeSectionPayload(footer, sec[secBlobTier], acctPtr, true)
+		if err != nil {
+			return nil, err
+		}
+		meta, berr := decodeBlobTierSection(blobPayload, dirsOff)
+		if releaseBlob != nil {
+			releaseBlob()
+		}
+		if berr != nil {
+			return nil, ErrCorrupt
+		}
+		p.blob = &partBlobState{
+			tier:  meta,
+			sound: make([]atomic.Pointer[blobSoundBits], 64*len(p.sound)),
+		}
+	}
+
 	return p, nil
 }
 
@@ -1442,6 +1468,18 @@ func (p *Part) Close() error {
 			_ = small.Close()
 		}
 	}
+	if bs := p.blob; bs != nil {
+		bs.srcMu.Lock()
+		owned := bs.sourceOwned
+		bsrc := bs.source
+		bs.source = nil
+		bs.direct = nil
+		bs.sourceOwned = false
+		bs.srcMu.Unlock()
+		if owned && bsrc != nil {
+			_ = bsrc.Close()
+		}
+	}
 
 	return nil
 }
@@ -1824,6 +1862,10 @@ func (c *ColumnRef) ConstBytes() []byte { return c.constVal }
 // Paged reports whether the column's text or dictionary entries are stored in
 // independently decodable pages.
 func (c *ColumnRef) Paged() bool { return !c.bad && c.flags&flagPaged != 0 }
+
+// Blob reports whether the column's payload frames are stored out-of-line in
+// the part's cold blob tier ([COLD REGION] or .lxblob sidecar).
+func (c *ColumnRef) Blob() bool { return !c.bad && c.extFlags&flagBlob != 0 }
 
 // HasPageFilter reports whether the paged column carries an unlisted-token
 // page-mask filter at the end of its front section.
@@ -2607,12 +2649,19 @@ func readStats(stats []byte, at uint32, c *ColumnRef, hasIndexDirLen, groupWordI
 		r.bad = true
 	}
 	if c.extFlags&flagWordRows != 0 {
-		if c.Kind != vec.KindString || c.enc != encFlat || c.flags&flagIndexed != 0 {
+		if c.Kind != vec.KindString || c.enc != encFlat || c.flags&flagIndexed != 0 || c.extFlags&flagBlob != 0 {
 			r.bad = true
 		} else if wr := r.uvarint(); wr < wordRowsFooterSize || wr > uint64(c.length) {
 			r.bad = true
 		} else {
 			c.wordRows = uint32(wr)
+		}
+	}
+	if c.extFlags&flagBlob != 0 {
+		if (c.Kind != vec.KindString && c.Kind != vec.KindVariant) ||
+			c.enc != encFlat ||
+			c.flags&(flagPaged|flagPageFilter|flagCounts) != 0 {
+			r.bad = true
 		}
 	}
 	if r.bad {
@@ -2649,7 +2698,7 @@ func (b *Block) col(i int) *ColumnRef {
 	indexOK := true
 	if c.flags&flagIndexed != 0 {
 		if groupWI {
-			if (c.flags&flagPaged == 0 && c.enc != encDict) || len(b.part.groups) == 0 {
+			if (c.flags&flagPaged == 0 && c.extFlags&flagBlob == 0 && c.enc != encDict) || len(b.part.groups) == 0 {
 				indexOK = false
 			} else {
 				g := &b.part.groups[b.part.groupOf(b.index)]
@@ -2669,6 +2718,7 @@ func (b *Block) col(i int) *ColumnRef {
 			(c.enc == encDict && c.presence > c.head || c.flags&flagPaged != 0 && c.presence > c.front ||
 				c.extFlags&flagWordRows != 0 && uint64(c.presence)+uint64(c.wordRows) > uint64(c.length))) ||
 		(c.extFlags&flagWordRows != 0 && c.flags&flagPaged != 0 && uint64(c.front)+uint64(c.wordRows) > uint64(c.length)) ||
+		(c.extFlags&flagBlob != 0 && !b.part.HasBlobTier()) ||
 		!indexOK {
 		*c = ColumnRef{PathID: c.PathID, Kind: c.Kind, bad: true}
 	}
@@ -3514,6 +3564,15 @@ func (p *Part) Recheck() {
 	}
 	for i := range p.soundListSecs {
 		p.soundListSecs[i].Store(0)
+	}
+	if bs := p.blob; bs != nil {
+		for i := range bs.sound {
+			if sb := bs.sound[i].Load(); sb != nil {
+				for j := range sb.words {
+					sb.words[j].Store(0)
+				}
+			}
+		}
 	}
 	for i := range p.groups {
 		for j := range p.groups[i].sound {
@@ -4411,6 +4470,9 @@ func (b *Block) DecodeLengths(ref *ColumnRef, dst *vec.Column) (bool, error) {
 
 		return true, nil
 	case encFlat:
+		if ref.Blob() {
+			return false, nil
+		}
 		paged := ref.flags&flagPaged != 0
 		var src []byte
 		var err error
@@ -5093,6 +5155,9 @@ func (b *Block) decodeBytes(ref *ColumnRef, chunk []byte, sparse bool, rows int,
 
 		return nil
 	case encFlat:
+		if ref.Blob() {
+			return b.decodeBlob(ref, chunk, sparse, rows, dst)
+		}
 		lens, rest, err := readInts(b.d.ints, chunk, count, b.d)
 		if err != nil {
 			return err
@@ -5152,7 +5217,7 @@ func (b *Block) decodeBytes(ref *ColumnRef, chunk []byte, sparse bool, rows int,
 // dataSize returns the bytes Decode puts in Data for a string or variant
 // column, or 0 when the chunk does not say.
 func (b *Block) dataSize(ref *ColumnRef) uint32 {
-	if ref.bad || ref.Kind != vec.KindString && ref.Kind != vec.KindVariant {
+	if ref.bad || ref.Blob() || ref.Kind != vec.KindString && ref.Kind != vec.KindVariant {
 		return 0
 	}
 	switch ref.enc {
@@ -5595,6 +5660,9 @@ func (r *reader) uint64() uint64 {
 func (b *Block) FindEqual(ref *ColumnRef, want []byte, dst []uint32) ([]uint32, bool, error) {
 	if ref.bad {
 		return dst, false, ErrCorrupt
+	}
+	if ref.Blob() {
+		return dst, false, nil
 	}
 	if ref.Kind == vec.KindString && ref.enc == encShared {
 		return b.findShared(ref, want, dst)

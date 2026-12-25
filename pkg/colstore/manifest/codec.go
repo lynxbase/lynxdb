@@ -248,7 +248,7 @@ func EncodeRecordWithPool(dst []byte, rec *DeltaRecord, compress bool, pool *mem
 		flags |= FlagColumnarPayload
 	}
 
-	estRaw, hasKeyBounds, keyBoundsLen := estimatePayloadSize(rec)
+	estRaw, hasKeyBounds, keyBoundsLen, hasBlobSidecars, blobSidecarsLen := estimatePayloadSize(rec)
 	if !compress {
 		start := len(dst)
 		need := start + HeaderSize + estRaw + TrailerSize
@@ -259,7 +259,7 @@ func EncodeRecordWithPool(dst []byte, rec *DeltaRecord, compress bool, pool *mem
 		}
 		dst = append(dst, make([]byte, HeaderSize)...)
 		payloadStart := len(dst)
-		dst = appendPayloadRowMajor(dst, rec, hasKeyBounds, keyBoundsLen)
+		dst = appendPayloadRowMajor(dst, rec, hasKeyBounds, keyBoundsLen, hasBlobSidecars, blobSidecarsLen)
 		payloadLen := len(dst) - payloadStart
 		if payloadLen > maxPayloadBytes {
 			return nil, fmt.Errorf("%w: payload length %d exceeds limit", ErrCorrupt, payloadLen)
@@ -285,9 +285,9 @@ func EncodeRecordWithPool(dst []byte, rec *DeltaRecord, compress bool, pool *mem
 		raw = make([]byte, 0, estRaw)
 	}
 	if columnar {
-		raw = appendPayloadColumnar(raw, rec, hasKeyBounds, keyBoundsLen)
+		raw = appendPayloadColumnar(raw, rec, hasKeyBounds, keyBoundsLen, hasBlobSidecars, blobSidecarsLen)
 	} else {
-		raw = appendPayloadRowMajor(raw, rec, hasKeyBounds, keyBoundsLen)
+		raw = appendPayloadRowMajor(raw, rec, hasKeyBounds, keyBoundsLen, hasBlobSidecars, blobSidecarsLen)
 	}
 	if len(raw) > maxPayloadBytes {
 		putScratch(rawHolder, raw)
@@ -327,13 +327,16 @@ func putScratch(holder *[]byte, buf []byte) {
 	}
 }
 
-func estimatePayloadSize(rec *DeltaRecord) (size int, hasKeyBounds bool, keyBoundsLen int) {
+func estimatePayloadSize(rec *DeltaRecord) (size int, hasKeyBounds bool, keyBoundsLen int, hasBlobSidecars bool, blobSidecarsLen int) {
 	n := 32
 	for i := range rec.Add {
 		p := &rec.Add[i]
 		n += 76 + len(p.Key) + len(p.ETag)
 		if kb := p.KeyBounds; kb != nil && (len(kb.FirstKey) > 0 || len(kb.LastKey) > 0) {
 			hasKeyBounds = true
+		}
+		if bs := p.BlobSidecar; bs != nil && len(bs.Name) > 0 {
+			hasBlobSidecars = true
 		}
 	}
 	if hasKeyBounds {
@@ -345,6 +348,16 @@ func estimatePayloadSize(rec *DeltaRecord) (size int, hasKeyBounds bool, keyBoun
 			keyBoundsLen += uvarintSize(uint64(fkLen)) + fkLen + uvarintSize(uint64(lkLen)) + lkLen
 		}
 		n += 12 + keyBoundsLen
+	}
+	if hasBlobSidecars {
+		for i := range rec.Add {
+			if bs := rec.Add[i].BlobSidecar; bs != nil && len(bs.Name) > 0 {
+				blobSidecarsLen += uvarintSize(uint64(len(bs.Name))) + len(bs.Name) + uvarintSize(bs.Size) + 16
+			} else {
+				blobSidecarsLen++
+			}
+		}
+		n += 12 + blobSidecarsLen
 	}
 	for i := range rec.Remove {
 		n += 24 + len(rec.Remove[i].Key)
@@ -359,7 +372,7 @@ func estimatePayloadSize(rec *DeltaRecord) (size int, hasKeyBounds bool, keyBoun
 		n += 12 + len(rec.Extensions[i].Value)
 	}
 
-	return n, hasKeyBounds, keyBoundsLen
+	return n, hasKeyBounds, keyBoundsLen, hasBlobSidecars, blobSidecarsLen
 }
 
 func writeHeader(hdr []byte, rec *DeltaRecord, flags uint16, payloadLen uint32) {
@@ -380,7 +393,7 @@ func writeHeader(hdr []byte, rec *DeltaRecord, flags uint16, payloadLen uint32) 
 	binary.LittleEndian.PutUint32(hdr[offHeaderCRC:], crc32.Checksum(hdr[:offHeaderCRC], castagnoli))
 }
 
-func appendPayloadRowMajor(dst []byte, rec *DeltaRecord, hasKeyBounds bool, keyBoundsLen int) []byte {
+func appendPayloadRowMajor(dst []byte, rec *DeltaRecord, hasKeyBounds bool, keyBoundsLen int, hasBlobSidecars bool, blobSidecarsLen int) []byte {
 	dst = binary.AppendUvarint(dst, uint64(len(rec.Add)))
 	for i := range rec.Add {
 		p := &rec.Add[i]
@@ -405,13 +418,13 @@ func appendPayloadRowMajor(dst []byte, rec *DeltaRecord, hasKeyBounds bool, keyB
 		dst = binary.AppendUvarint(dst, p.Tail.DirsLen)
 	}
 
-	return appendPayloadTail(dst, rec, hasKeyBounds, keyBoundsLen)
+	return appendPayloadTail(dst, rec, hasKeyBounds, keyBoundsLen, hasBlobSidecars, blobSidecarsLen)
 }
 
 // appendPayloadColumnar encodes Add in field-grouped SoA order with common key
 // prefix factoring, compact SHA256 presence bitmap, and delta-encoded monotonic
 // integers so Zstd Huffman tables stay pure per field.
-func appendPayloadColumnar(dst []byte, rec *DeltaRecord, hasKeyBounds bool, keyBoundsLen int) []byte {
+func appendPayloadColumnar(dst []byte, rec *DeltaRecord, hasKeyBounds bool, keyBoundsLen int, hasBlobSidecars bool, blobSidecarsLen int) []byte {
 	parts := rec.Add
 	n := len(parts)
 	dst = binary.AppendUvarint(dst, uint64(n))
@@ -558,7 +571,7 @@ func appendPayloadColumnar(dst []byte, rec *DeltaRecord, hasKeyBounds bool, keyB
 		}
 	}
 
-	return appendPayloadTail(dst, rec, hasKeyBounds, keyBoundsLen)
+	return appendPayloadTail(dst, rec, hasKeyBounds, keyBoundsLen, hasBlobSidecars, blobSidecarsLen)
 }
 
 func commonKeyPrefix(parts []PartEntry) string {
@@ -580,7 +593,7 @@ func commonKeyPrefix(parts []PartEntry) string {
 	return prefix
 }
 
-func appendPayloadTail(dst []byte, rec *DeltaRecord, hasKeyBounds bool, keyBoundsLen int) []byte {
+func appendPayloadTail(dst []byte, rec *DeltaRecord, hasKeyBounds bool, keyBoundsLen int, hasBlobSidecars bool, blobSidecarsLen int) []byte {
 	dst = binary.AppendUvarint(dst, uint64(len(rec.Remove)))
 	for i := range rec.Remove {
 		dst = appendRetiredEntry(dst, &rec.Remove[i])
@@ -599,6 +612,9 @@ func appendPayloadTail(dst []byte, rec *DeltaRecord, hasKeyBounds bool, keyBound
 
 	extCount := len(rec.Extensions)
 	if hasKeyBounds {
+		extCount++
+	}
+	if hasBlobSidecars {
 		extCount++
 	}
 	dst = binary.AppendUvarint(dst, uint64(extCount))
@@ -620,6 +636,20 @@ func appendPayloadTail(dst []byte, rec *DeltaRecord, hasKeyBounds bool, keyBound
 			dst = append(dst, fk...)
 			dst = binary.AppendUvarint(dst, uint64(len(lk)))
 			dst = append(dst, lk...)
+		}
+	}
+	if hasBlobSidecars {
+		dst = binary.AppendUvarint(dst, ExtTagPartBlobSidecars)
+		dst = binary.AppendUvarint(dst, uint64(blobSidecarsLen))
+		for i := range rec.Add {
+			if bs := rec.Add[i].BlobSidecar; bs != nil && len(bs.Name) > 0 {
+				dst = binary.AppendUvarint(dst, uint64(len(bs.Name)))
+				dst = append(dst, bs.Name...)
+				dst = binary.AppendUvarint(dst, bs.Size)
+				dst = append(dst, bs.SHA256Prefix[:]...)
+			} else {
+				dst = append(dst, 0)
+			}
 		}
 	}
 
@@ -1281,6 +1311,10 @@ func decodePayloadTail(r *payloadReader, arena *stringArena, rec *DeltaRecord) e
 				if err := decodePartKeyBounds(val, arena, rec.Add); err != nil {
 					return err
 				}
+			case ExtTagPartBlobSidecars:
+				if err := decodePartBlobSidecars(val, arena, rec.Add); err != nil {
+					return err
+				}
 			default:
 				// Unknown mandatory tags (bit0 == 1) fail decode; optional tags
 				// (bit0 == 0) are skipped by length for forward compatibility.
@@ -1323,6 +1357,39 @@ func decodePartKeyBounds(val []byte, arena *stringArena, added []PartEntry) erro
 	}
 	if len(kr.buf) != 0 {
 		return fmt.Errorf("%w: %d trailing bytes in part key bounds", ErrCorrupt, len(kr.buf))
+	}
+	return nil
+}
+
+func decodePartBlobSidecars(val []byte, arena *stringArena, added []PartEntry) error {
+	br := payloadReader{buf: val}
+	var slab []BlobSidecarRef
+	for i := range added {
+		nameLen := br.uvarint()
+		name := br.readBytes(nameLen)
+		if br.bad {
+			return fmt.Errorf("%w: truncated part blob sidecar at %d", ErrCorrupt, i)
+		}
+		if len(name) == 0 {
+			continue
+		}
+		size := br.uvarint()
+		pfx := br.readBytes(16)
+		if br.bad || len(pfx) != 16 {
+			return fmt.Errorf("%w: truncated part blob sidecar payload at %d", ErrCorrupt, i)
+		}
+		if slab == nil {
+			slab = make([]BlobSidecarRef, len(added))
+		}
+		slab[i] = BlobSidecarRef{
+			Name: arena.clone(name),
+			Size: size,
+		}
+		copy(slab[i].SHA256Prefix[:], pfx)
+		added[i].BlobSidecar = &slab[i]
+	}
+	if len(br.buf) != 0 {
+		return fmt.Errorf("%w: %d trailing bytes in part blob sidecars", ErrCorrupt, len(br.buf))
 	}
 	return nil
 }

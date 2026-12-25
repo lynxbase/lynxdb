@@ -8,6 +8,7 @@ import (
 	"hash/crc32"
 
 	"github.com/lynxbase/lynxdb/pkg/mem"
+	"github.com/lynxbase/lynxdb/pkg/objstore"
 )
 
 // PartID uniquely identifies an immutable part object for cache keying.
@@ -112,6 +113,14 @@ type RangeInvalidator interface {
 	InvalidateRange(off, length int64)
 }
 
+// ClassPartSource is an optional extension on PartSource that accepts an
+// explicit objstore.PriorityClass so cold blob reads and external .lxblob
+// sidecars are tagged objstore.ClassTextBlob independently of section maps.
+type ClassPartSource interface {
+	PinSectionClass(ctx context.Context, off, length int64, class objstore.PriorityClass) (SectionView, error)
+	PrefetchSectionClass(ctx context.Context, ranges []ByteRange, class objstore.PriorityClass)
+}
+
 // DirectPartSource is implemented by local mmap and in-memory byte sources.
 // When present, Part binds direct slices with zero copies and zero virtual
 // dispatch on hot decode and filter paths.
@@ -150,6 +159,9 @@ func OpenSource(ctx context.Context, src PartSource, hint TailHint) (*Part, erro
 		if blocks := ds.DirectBlocks(); len(blocks) == len(data) {
 			p.SetBlockData(blocks)
 			p.SetReadAhead(ds.Advise)
+		}
+		if opener, ok := src.(BlobSidecarOpener); ok && p.HasBlobSidecar() {
+			p.blob.opener = opener
 		}
 
 		return p, nil
@@ -351,6 +363,9 @@ func finalizeRemotePart(p *Part, src PartSource, policy IOPolicy, totalSize int6
 			d.source = src
 			d.policy = &p.policy
 		}
+	}
+	if opener, ok := src.(BlobSidecarOpener); ok && p.HasBlobSidecar() {
+		p.blob.opener = opener
 	}
 }
 

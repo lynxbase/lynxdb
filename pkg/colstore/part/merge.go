@@ -544,6 +544,7 @@ func (m *merger) canCopy(src *Part) bool {
 		(m.w.opts.NoWordIndex && !src.hasGroupWordIndex()) ||
 		(!m.w.opts.NoWordIndex && (!src.NoWordIndex() || !src.HasStringColumns()))
 	return wordIndexMatch &&
+		(!src.HasBlobTier() || m.w.opts.BlobTier) &&
 		m.w.opts.Level != LevelCompact && m.w.opts.Codec == CodecZstd &&
 		(m.w.opts.NoTokenFilter || len(src.groups) > 0) &&
 		(m.w.opts.Stored == nil || m.w.opts.Stored(src))

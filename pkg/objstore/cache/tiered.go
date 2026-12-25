@@ -18,9 +18,10 @@ const (
 )
 
 // Compile-time assertions that *TieredReader implements part.PartSource,
-// part.RangeInvalidator, and part.RangeReleaser.
+// part.ClassPartSource, part.RangeInvalidator, and part.RangeReleaser.
 var (
 	_ part.PartSource       = (*TieredReader)(nil)
+	_ part.ClassPartSource  = (*TieredReader)(nil)
 	_ part.RangeInvalidator = (*TieredReader)(nil)
 	_ part.RangeReleaser    = (*TieredReader)(nil)
 )
@@ -766,6 +767,31 @@ func (r *TieredReader) PrefetchRanges(ctx context.Context, ranges []part.ByteRan
 		if len(byClass[c]) > 0 {
 			_ = r.PrefetchRangesClass(ctx, byClass[c], objstore.PriorityClass(c))
 		}
+	}
+}
+
+// PrefetchSectionClass implements part.ClassPartSource.PrefetchSectionClass,
+// prefetching part.ByteRange spans under an explicit objstore.PriorityClass
+// without heap-allocating the range slice for common batch sizes.
+func (r *TieredReader) PrefetchSectionClass(ctx context.Context, ranges []part.ByteRange, class objstore.PriorityClass) {
+	if len(ranges) == 0 || r.closed.Load() {
+		return
+	}
+	var stack [64]objstore.ByteRange
+	var objRanges []objstore.ByteRange
+	if len(ranges) <= len(stack) {
+		objRanges = stack[:0]
+	} else {
+		objRanges = make([]objstore.ByteRange, 0, len(ranges))
+	}
+	for _, pr := range ranges {
+		if pr.Off < 0 || pr.Len <= 0 {
+			continue
+		}
+		objRanges = append(objRanges, objstore.ByteRange{Offset: pr.Off, Length: pr.Len})
+	}
+	if len(objRanges) > 0 {
+		_ = r.PrefetchRangesClass(ctx, objRanges, class)
 	}
 }
 
