@@ -98,19 +98,19 @@ type keyPart struct {
 
 // aggScratch is the aggregation memory a worker keeps between queries.
 type aggScratch struct {
-	parts []keyPart
-	time  timeScratch
+	parts   []keyPart
+	time    timeScratch
 	gid     []uint32
 	gid2    []uint32
 	idx2    []uint32
 	locRows []uint32
 	codes   []uint16
-	tmp   []uint16
-	hist  []uint32
-	cache []int32
-	key   []byte
-	rec   []byte
-	dense []int64
+	tmp     []uint16
+	hist    []uint32
+	cache   []int32
+	key     []byte
+	rec     []byte
+	dense   []int64
 	// textInts and textFloats hold the numbers that strings of a block
 	// hold, for the groups in textIntGroups and textFloatGroups.
 	textInts        []int64

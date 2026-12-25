@@ -739,22 +739,22 @@ var dedupScratchPool = mem.Pool[dedupWorkerScratch]{Reset: func(s *dedupWorkerSc
 
 // dedupWorkerScratch holds reusable per-worker buffers for dedupBlock.
 type dedupWorkerScratch struct {
-	rows        []uint32
-	rem         []uint32
-	probeRows   []uint32
-	probeHeap   []dedupProbeItem
-	cands       []dedupCand
-	keyBytes    []byte
-	cols        []vec.Column
-	colUsed     []bool
-	opers       []operand
-	codeBestU   []int64
-	codeBestR   []uint32
-	codeCnt     []uint16
-	codeSlotU   []int64
-	codeSlotR   []uint32
-	seenCodes   []uint32
-	local       dedupLocal
+	rows      []uint32
+	rem       []uint32
+	probeRows []uint32
+	probeHeap []dedupProbeItem
+	cands     []dedupCand
+	keyBytes  []byte
+	cols      []vec.Column
+	colUsed   []bool
+	opers     []operand
+	codeBestU []int64
+	codeBestR []uint32
+	codeCnt   []uint16
+	codeSlotU []int64
+	codeSlotR []uint32
+	seenCodes []uint32
+	local     dedupLocal
 }
 
 func (s *dedupWorkerScratch) empty() {

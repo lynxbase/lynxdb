@@ -349,20 +349,6 @@ func (b *streamOutBuf) putFloat(r int, v float64, rows int) {
 	}
 }
 
-func (b *streamOutBuf) putNull(r int, rows int) {
-	if b.allInt {
-		b.allInt = false
-		b.intValid = sized(b.intValid, vec.BitmapWords(rows))
-		// Mark all earlier rows valid? For non-count outputs allInt is false anyway.
-		clear(b.intValid)
-	}
-	if b.allFloat {
-		b.allFloat = false
-		b.floatValid = sized(b.floatValid, vec.BitmapWords(rows))
-		clear(b.floatValid)
-	}
-}
-
 func (b *streamOutBuf) putStr(r int, s []byte, rows int) {
 	if !b.hasStr {
 		b.ensureStr(rows)

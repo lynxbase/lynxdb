@@ -47,7 +47,7 @@ type LookupTable struct {
 	numKeys   int
 	keyMode   lookupKeyMode
 	matchNull bool
-	nullRow   int32 // dense row index for NULL single-key partition when matchNull is set; -1 if none
+	nullRow   int32    // dense row index for NULL single-key partition when matchNull is set; -1 if none
 	tags      []uint8  // (hash>>56)|1; 0 means empty slot
 	slots     []uint32 // dense row index 0..Entries-1
 
