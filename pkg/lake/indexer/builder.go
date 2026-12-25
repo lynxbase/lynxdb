@@ -39,6 +39,12 @@ const (
 )
 
 var (
+	tailBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, speculativeParquetFooterBytes)
+			return &b
+		},
+	}
 	readAheadBufPool = sync.Pool{
 		New: func() any {
 			b := make([]byte, DefaultReadAheadBytes)
@@ -214,14 +220,17 @@ func BuildSidecar(
 		task.SourceETag = sourceETag
 	}
 
-	// 1. Read Parquet footer in 1-2 tail GETs under mem.Budget.
-	fileMeta, footerOff, footerLen, err := readParquetFooter(ctx, sourceStore, sourceKey, sourceSize, sourceETag, budget, retry)
+	// 1. Read Parquet footer in 1-2 tail GETs under mem.Budget and retain the
+	// speculative tail buffer so readAheadReader never re-fetches [tailOff, size).
+	fileMeta, footerOff, footerLen, tail, err := readParquetFooterWithTail(ctx, sourceStore, sourceKey, sourceSize, sourceETag, budget, retry)
 	if err != nil {
 		return BuildResult{}, budget.Check(err)
 	}
 
 	schema, err := parquetpage.SchemaFromFileMetaData(fileMeta, opts.BinaryAsString)
 	if err != nil {
+		tail.Release()
+
 		return BuildResult{}, fmt.Errorf("parse parquet schema %s: %w", canonicalURI, err)
 	}
 	schemaHash := computeSchemaHash(fileMeta.Schema)
@@ -233,8 +242,9 @@ func BuildSidecar(
 	}
 	colPlan := buildColumnPlan(schema, task.IcebergMeta, timeFields)
 
-	// 3. Allocate 4 MiB sequential read-ahead buffer charged upfront to mem.Budget.
-	ra, err := newReadAheadReader(ctx, sourceStore, sourceKey, sourceSize, sourceETag, readAheadBytes, budget, retry)
+	// 3. Open sequential read-ahead stream (reusing tail directly for <= 128 KiB
+	// files and capping remote GETs at tail.off for larger files).
+	ra, err := newReadAheadReader(ctx, sourceStore, sourceKey, sourceSize, sourceETag, readAheadBytes, budget, retry, tail)
 	if err != nil {
 		return BuildResult{}, budget.Check(err)
 	}
@@ -412,15 +422,18 @@ func BuildSidecar(
 		}
 	}
 
-	// Release streaming decode scratch and read-ahead buffer before finalizing
-	// Close() so HOTCACHE encoding has maximum headroom under mem.Budget.
+	// Release streaming decode scratch and the 4 MiB read-ahead buffer before
+	// finalizing Close() so HOTCACHE encoding has maximum headroom under
+	// mem.Budget; keep the footer tail buffer alive until lxWriter.Close()
+	// finishes reading zero-copy schema strings decoded from FileMetaData.
 	streamScratch.ReleaseBudget()
-	ra.Close()
+	ra.ReleaseReadAhead()
 
 	if err := lxWriter.Close(); err != nil {
 		return BuildResult{}, budget.Check(err)
 	}
 	writerClosed = true
+	ra.Close()
 	if err := lxBufW.Flush(); err != nil {
 		return BuildResult{}, err
 	}
@@ -673,6 +686,25 @@ func computeSchemaHash(elems []format.SchemaElement) uint64 {
 	return h.Sum64()
 }
 
+type parquetTail struct {
+	acct   mem.Account
+	buf    []byte
+	pooled *[]byte
+	off    int64
+}
+
+func (t *parquetTail) Release() {
+	if t == nil {
+		return
+	}
+	if t.pooled != nil {
+		tailBufPool.Put(t.pooled)
+		t.pooled = nil
+	}
+	t.buf = nil
+	t.acct.ReleaseAll()
+}
+
 func readParquetFooter(
 	ctx context.Context,
 	store objstore.Store,
@@ -682,19 +714,54 @@ func readParquetFooter(
 	budget *mem.Budget,
 	retry func(context.Context, func() error) error,
 ) (meta *format.FileMetaData, footerOff uint64, footerLen uint32, err error) {
-	if size < 12 {
-		return nil, 0, 0, fmt.Errorf("parquet object %s too small (%d bytes)", key, size)
+	meta, footerOff, footerLen, tail, err := readParquetFooterWithTail(ctx, store, key, size, etag, budget, retry)
+	if err == nil && meta != nil {
+		// Clone zero-copy Thrift schema strings before returning tail.pooled to
+		// tailBufPool when callers discard the tail buffer immediately.
+		for i := range meta.Schema {
+			meta.Schema[i].Name = strings.Clone(meta.Schema[i].Name)
+		}
 	}
+	tail.Release()
 
-	acct := mem.NewAccount(budget, "indexer.parquet_footer")
-	defer acct.ReleaseAll()
+	return meta, footerOff, footerLen, err
+}
+
+func readParquetFooterWithTail(
+	ctx context.Context,
+	store objstore.Store,
+	key string,
+	size int64,
+	etag string,
+	budget *mem.Budget,
+	retry func(context.Context, func() error) error,
+) (*format.FileMetaData, uint64, uint32, parquetTail, error) {
+	if size < 12 {
+		return nil, 0, 0, parquetTail{}, fmt.Errorf("parquet object %s too small (%d bytes)", key, size)
+	}
 
 	tailLen := min(size, int64(speculativeParquetFooterBytes))
-	if err := acct.ReserveNow(tailLen); err != nil {
-		return nil, 0, 0, err
+	tailAcct := mem.NewAccount(budget, "indexer.parquet_tail")
+	if err := tailAcct.ReserveNow(tailLen); err != nil {
+		tailAcct.ReleaseAll()
+
+		return nil, 0, 0, parquetTail{}, err
 	}
-	tailBuf := make([]byte, tailLen)
+	pooled := tailBufPool.Get().(*[]byte)
+	tailBuf := (*pooled)[:tailLen]
 	tailOff := size - tailLen
+	tail := parquetTail{
+		acct:   tailAcct,
+		buf:    tailBuf,
+		pooled: pooled,
+		off:    tailOff,
+	}
+	retainTail := false
+	defer func() {
+		if !retainTail {
+			tail.Release()
+		}
+	}()
 
 	getOpts := objstore.GetOptions{
 		IfMatchETag: etag,
@@ -711,17 +778,20 @@ func readParquetFooter(
 
 		return nil
 	}); err != nil {
-		return nil, 0, 0, fmt.Errorf("read parquet tail %s: %w", key, err)
+		return nil, 0, 0, parquetTail{}, fmt.Errorf("read parquet tail %s: %w", key, err)
 	}
 
 	if string(tailBuf[tailLen-4:]) != parquetMagic {
-		return nil, 0, 0, fmt.Errorf("parquet object %s missing PAR1 trailer magic", key)
+		return nil, 0, 0, parquetTail{}, fmt.Errorf("parquet object %s missing PAR1 trailer magic", key)
 	}
 	fLen := binary.LittleEndian.Uint32(tailBuf[tailLen-8 : tailLen-4])
 	if fLen == 0 || int64(fLen) > maxParquetFooterBytes || int64(fLen)+12 > size {
-		return nil, 0, 0, fmt.Errorf("parquet object %s invalid footer length %d for size %d", key, fLen, size)
+		return nil, 0, 0, parquetTail{}, fmt.Errorf("parquet object %s invalid footer length %d for size %d", key, fLen, size)
 	}
 	fOff := size - 8 - int64(fLen)
+
+	footerAcct := mem.NewAccount(budget, "indexer.parquet_footer")
+	defer footerAcct.ReleaseAll()
 
 	var footerBytes []byte
 	if fOff >= tailOff {
@@ -729,8 +799,8 @@ func readParquetFooter(
 		footerBytes = tailBuf[rel : rel+int64(fLen)]
 	} else {
 		missing := tailOff - fOff
-		if err := acct.ReserveNow(int64(fLen)); err != nil {
-			return nil, 0, 0, err
+		if err := footerAcct.ReserveNow(int64(fLen)); err != nil {
+			return nil, 0, 0, parquetTail{}, err
 		}
 		combined := make([]byte, fLen)
 		if err := retry(ctx, func() error {
@@ -744,18 +814,20 @@ func readParquetFooter(
 
 			return nil
 		}); err != nil {
-			return nil, 0, 0, fmt.Errorf("read parquet footer prefix %s: %w", key, err)
+			return nil, 0, 0, parquetTail{}, fmt.Errorf("read parquet footer prefix %s: %w", key, err)
 		}
 		copy(combined[missing:], tailBuf[:tailLen-8])
 		footerBytes = combined
 	}
 
-	meta, err = decodeParquetFileMetaData(footerBytes)
+	meta, err := decodeParquetFileMetaData(footerBytes)
 	if err != nil {
-		return nil, 0, 0, fmt.Errorf("decode parquet footer %s: %w", key, err)
+		return nil, 0, 0, parquetTail{}, fmt.Errorf("decode parquet footer %s: %w", key, err)
 	}
 
-	return meta, uint64(fOff), fLen, nil
+	retainTail = true
+
+	return meta, uint64(fOff), fLen, tail, nil
 }
 
 func decodeParquetFileMetaData(raw []byte) (meta *format.FileMetaData, err error) {
@@ -776,22 +848,25 @@ func decodeParquetFileMetaData(raw []byte) (meta *format.FileMetaData, err error
 }
 
 // readAheadReader streams an object sequentially through a fixed-size read-ahead
-// buffer (default 4 MiB) charged against mem.Budget.
+// buffer (default 4 MiB) charged against mem.Budget while serving any retained
+// speculative footer tail bytes [tail.off, fileSize) directly without S3 re-fetch.
 type readAheadReader struct {
-	ctx      context.Context
-	store    objstore.Store
-	key      string
-	fileSize int64
-	etag     string
-	retry    func(context.Context, func() error) error
+	ctx         context.Context
+	store       objstore.Store
+	key         string
+	fileSize    int64
+	remoteLimit int64
+	etag        string
+	retry       func(context.Context, func() error) error
 
+	tail     parquetTail
 	acct     mem.Account
-	buf      []byte
+	readBuf  []byte
 	pooled   *[]byte
-	bufStart int64 // file offset of buf[0]
-	bufLen   int   // valid bytes in buf
-	pos      int   // current read cursor within buf
-	nextOff  int64 // file offset for next refill
+	window   []byte // currently active slice (either a prefix of readBuf or tail.buf)
+	winStart int64  // file offset of window[0]
+	pos      int    // current read cursor within window
+	nextOff  int64  // file offset for next refill
 }
 
 func newReadAheadReader(
@@ -803,64 +878,104 @@ func newReadAheadReader(
 	bufSize int,
 	budget *mem.Budget,
 	retry func(context.Context, func() error) error,
+	tail parquetTail,
 ) (*readAheadReader, error) {
+	remoteLimit := fileSize
+	if len(tail.buf) > 0 && tail.off >= 0 && tail.off < fileSize {
+		remoteLimit = tail.off
+	}
+	// Entire file is already resident in tail.buf (e.g. Parquet object <= 128 KiB):
+	// reuse tail.buf directly with zero extra memory reservation and zero S3 GETs.
+	if remoteLimit <= 0 && len(tail.buf) > 0 {
+		return &readAheadReader{
+			ctx:         ctx,
+			store:       store,
+			key:         key,
+			fileSize:    fileSize,
+			remoteLimit: 0,
+			etag:        etag,
+			retry:       retry,
+			tail:        tail,
+			window:      tail.buf,
+			winStart:    0,
+			pos:         0,
+			nextOff:     fileSize,
+		}, nil
+	}
+
 	if bufSize <= 0 {
 		bufSize = DefaultReadAheadBytes
 	}
 	effSize := bufSize
-	if fileSize > 0 && fileSize < int64(effSize) {
-		effSize = int(fileSize)
+	if remoteLimit > 0 && remoteLimit < int64(effSize) {
+		effSize = int(remoteLimit)
 	}
 	acct := mem.NewAccount(budget, "indexer.readahead")
 	if err := acct.ReserveNow(int64(effSize)); err != nil {
 		acct.ReleaseAll()
+		tail.Release()
 
 		return nil, err
 	}
 
-	var buf []byte
+	var readBuf []byte
 	var pooled *[]byte
 	if effSize <= DefaultReadAheadBytes {
 		pooled = readAheadBufPool.Get().(*[]byte)
-		buf = (*pooled)[:effSize]
+		readBuf = (*pooled)[:effSize]
 	} else {
-		buf = make([]byte, effSize)
+		readBuf = make([]byte, effSize)
 	}
 
 	return &readAheadReader{
-		ctx:      ctx,
-		store:    store,
-		key:      key,
-		fileSize: fileSize,
-		etag:     etag,
-		retry:    retry,
-		acct:     acct,
-		buf:      buf,
-		pooled:   pooled,
+		ctx:         ctx,
+		store:       store,
+		key:         key,
+		fileSize:    fileSize,
+		remoteLimit: remoteLimit,
+		etag:        etag,
+		retry:       retry,
+		tail:        tail,
+		acct:        acct,
+		readBuf:     readBuf,
+		pooled:      pooled,
 	}, nil
 }
 
-func (r *readAheadReader) Close() {
+func (r *readAheadReader) ReleaseReadAhead() {
 	if r.pooled != nil {
 		readAheadBufPool.Put(r.pooled)
 		r.pooled = nil
 	}
-	r.buf = nil
-	r.bufLen = 0
+	r.readBuf = nil
+	r.window = nil
 	r.pos = 0
 	r.acct.ReleaseAll()
 }
 
+func (r *readAheadReader) Close() {
+	r.ReleaseReadAhead()
+	r.tail.Release()
+}
+
 // SeekTo repositions the stream cursor to absolute file offset off, reusing
-// already-buffered bytes whenever off falls within the current read-ahead window.
+// already-buffered read-ahead or footer-tail bytes whenever off falls within them.
 func (r *readAheadReader) SeekTo(off int64) {
-	if off >= r.bufStart && off <= r.bufStart+int64(r.bufLen) {
-		r.pos = int(off - r.bufStart)
+	if rel := off - r.winStart; rel >= 0 && rel < int64(len(r.window)) {
+		r.pos = int(rel)
 
 		return
 	}
-	r.bufStart = off
-	r.bufLen = 0
+	if len(r.tail.buf) > 0 && off >= r.tail.off && off <= r.fileSize {
+		r.winStart = r.tail.off
+		r.window = r.tail.buf
+		r.pos = int(off - r.tail.off)
+		r.nextOff = r.fileSize
+
+		return
+	}
+	r.winStart = off
+	r.window = nil
 	r.pos = 0
 	r.nextOff = off
 }
@@ -869,12 +984,12 @@ func (r *readAheadReader) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if r.pos >= r.bufLen {
+	if r.pos >= len(r.window) {
 		if err := r.refill(); err != nil {
 			return 0, err
 		}
 	}
-	n := copy(p, r.buf[r.pos:r.bufLen])
+	n := copy(p, r.window[r.pos:])
 	r.pos += n
 
 	return n, nil
@@ -887,7 +1002,17 @@ func (r *readAheadReader) refill() error {
 	if r.nextOff >= r.fileSize {
 		return io.EOF
 	}
-	want := min(int64(len(r.buf)), r.fileSize-r.nextOff)
+	if len(r.tail.buf) > 0 && r.nextOff >= r.tail.off {
+		rel := int(r.nextOff - r.tail.off)
+		r.winStart = r.nextOff
+		r.window = r.tail.buf[rel:]
+		r.pos = 0
+		r.nextOff = r.fileSize
+
+		return nil
+	}
+
+	want := min(int64(len(r.readBuf)), r.remoteLimit-r.nextOff)
 	opts := objstore.GetOptions{
 		IfMatchETag: r.etag,
 		Class:       objstore.ClassColumnar,
@@ -897,7 +1022,7 @@ func (r *readAheadReader) refill() error {
 		n, err := r.store.GetRange(r.ctx, r.key, objstore.ByteRange{
 			Offset: r.nextOff,
 			Length: want,
-		}, r.buf[:want], opts)
+		}, r.readBuf[:want], opts)
 		if err != nil {
 			return err
 		}
@@ -911,8 +1036,8 @@ func (r *readAheadReader) refill() error {
 		return err
 	}
 
-	r.bufStart = r.nextOff
-	r.bufLen = got
+	r.winStart = r.nextOff
+	r.window = r.readBuf[:got]
 	r.pos = 0
 	r.nextOff += int64(got)
 
