@@ -458,6 +458,90 @@ func TestLakeIndexersControlPlaneRESTAndAuthAndMetrics(t *testing.T) {
 	if c, _ := doInProcessHTTP(t, h, http.MethodGet, "/api/v1/lake/indexers/otel-sqs-local", rootKey.Token, ""); c != http.StatusNotFound {
 		t.Fatalf("GET deleted indexer = %d, want 404", c)
 	}
+
+	// 9. SQL Control Plane: inline secret rejection, RBAC, CREATE/ALTER/SYSTEM/SHOW/DROP across /api/v1/sql, /api/v1/query/stream, and /ch.
+	badSecretSQL := `{"query":"CREATE LAKE INDEXER bad_sql SOURCE SQS (queue_url = 'https://sqs.eu-north-1.amazonaws.com/1/q', secret_access_key = 'plaintext') READ FROM S3 (bucket = 'my-lake') STORE SIDECARS LOCAL (dir = 'bad')"}`
+	if c, raw := doInProcessHTTP(t, h, http.MethodPost, "/api/v1/sql", rootKey.Token, badSecretSQL); c != http.StatusBadRequest || !strings.Contains(string(raw), "inline secret literal") {
+		t.Fatalf("expected 400 inline secret rejection, got %d: %s", c, raw)
+	}
+
+	createSQL := `CREATE LAKE INDEXER sql_otel
+SOURCE SQS (
+    queue_url = 'https://sqs.eu-north-1.amazonaws.com/123456789012/sql-otel',
+    region = 'eu-north-1',
+    format = 'aws_eventbridge',
+    credentials = 'prod_s3'
+)
+READ FROM S3 (
+    bucket = 'my-lake',
+    prefix = 'otel/',
+    credentials = 'prod_s3'
+)
+STORE SIDECARS LOCAL (
+    dir = 'sql_otel'
+)
+SETTINGS (
+    workers = 2,
+    max_memory = '64mb',
+    max_overhead = 0.5,
+    ack_mode = 'manifest',
+    manifest_flush_every = 4,
+    manifest_flush_interval = '1s'
+)`
+
+	// Query-scoped key cannot execute CREATE LAKE INDEXER on /api/v1/sql or /ch.
+	if c, _ := doInProcessHTTP(t, h, http.MethodPost, "/api/v1/sql", queryKey.Token, `{"query":`+quoteJSON(createSQL)+`}`); c != http.StatusForbidden {
+		t.Fatalf("query key CREATE LAKE INDEXER on /api/v1/sql = %d, want 403", c)
+	}
+	if c, _ := doInProcessHTTP(t, h, http.MethodPost, "/ch", queryKey.Token, createSQL); c != http.StatusForbidden {
+		t.Fatalf("query key CREATE LAKE INDEXER on /ch = %d, want 403", c)
+	}
+
+	// Admin creates dynamic indexer via SQL.
+	if c, raw := doInProcessHTTP(t, h, http.MethodPost, "/api/v1/sql", rootKey.Token, `{"query":`+quoteJSON(createSQL)+`}`); c != http.StatusOK {
+		t.Fatalf("admin CREATE LAKE INDEXER = %d, body=%s", c, raw)
+	}
+
+	// Query-scoped key can run SHOW LAKE INDEXERS and SHOW CREATE LAKE INDEXER (redacted!), including over /api/v1/query/stream and /ch.
+	if c, raw := doInProcessHTTP(t, h, http.MethodPost, "/api/v1/sql", queryKey.Token, `{"query":"SHOW LAKE INDEXERS LIKE 'sql_%'"}`); c != http.StatusOK || !strings.Contains(string(raw), "sql_otel") {
+		t.Fatalf("SHOW LAKE INDEXERS LIKE = %d, body=%s", c, raw)
+	}
+	if c, raw := doInProcessHTTP(t, h, http.MethodPost, "/api/v1/query/stream", queryKey.Token, `{"query":"SHOW CREATE LAKE INDEXER iceberg-kafka-s3","lang":"auto"}`); c != http.StatusOK || strings.Contains(string(raw), "super-secret") || !strings.Contains(string(raw), "CREATE LAKE INDEXER iceberg-kafka-s3") {
+		t.Fatalf("stream SHOW CREATE LAKE INDEXER = %d, body=%s", c, raw)
+	}
+	if c, raw := doInProcessHTTP(t, h, http.MethodPost, "/ch?default_format=JSONCompact", queryKey.Token, "SHOW LAKE INDEXERS"); c != http.StatusOK || !strings.Contains(string(raw), "sql_otel") {
+		t.Fatalf("/ch SHOW LAKE INDEXERS = %d, body=%s", c, raw)
+	}
+
+	// SQL introspection over system.lake_indexer_offsets (Kafka partition watermarks).
+	if c, raw := doInProcessHTTP(t, h, http.MethodPost, "/api/v1/sql", queryKey.Token,
+		`{"query":"SELECT indexer, partition, committed_offset, high_watermark, lag FROM system.lake_indexer_offsets WHERE indexer = 'iceberg-kafka-s3'"}`); c != http.StatusOK || !strings.Contains(string(raw), "iceberg-kafka-s3") {
+		t.Fatalf("SELECT system.lake_indexer_offsets = %d, body=%s", c, raw)
+	}
+
+	// ALTER, SYSTEM PAUSE, SYSTEM RESUME, SYSTEM FLUSH, SYSTEM BACKFILL, and DROP via SQL.
+	for _, stmt := range []string{
+		"ALTER LAKE INDEXER sql_otel SET workers = 4, max_memory = '128mb'",
+		"SYSTEM PAUSE LAKE INDEXER sql_otel",
+		"SYSTEM RESUME LAKE INDEXER sql_otel",
+		"SYSTEM FLUSH LAKE INDEXER sql_otel",
+		"SYSTEM BACKFILL LAKE INDEXER sql_otel",
+	} {
+		if c, raw := doInProcessHTTP(t, h, http.MethodPost, "/api/v1/query", rootKey.Token, `{"query":`+quoteJSON(stmt)+`,"lang":"auto"}`); c != http.StatusOK {
+			t.Fatalf("SQL %q = %d, body=%s", stmt, c, raw)
+		}
+	}
+
+	// Dropping a YAML config-defined indexer via SQL returns 409 Conflict.
+	if c, _ := doInProcessHTTP(t, h, http.MethodPost, "/api/v1/sql", rootKey.Token, `{"query":"DROP LAKE INDEXER iceberg-kafka-s3"}`); c != http.StatusConflict {
+		t.Fatalf("SQL DROP config indexer = %d, want 409", c)
+	}
+	if c, raw := doInProcessHTTP(t, h, http.MethodPost, "/api/v1/sql", rootKey.Token, `{"query":"DROP LAKE INDEXER sql_otel"}`); c != http.StatusOK {
+		t.Fatalf("SQL DROP dynamic indexer = %d, body=%s", c, raw)
+	}
+	if c, raw := doInProcessHTTP(t, h, http.MethodPost, "/api/v1/sql", rootKey.Token, `{"query":"DROP LAKE INDEXER IF EXISTS sql_otel"}`); c != http.StatusOK {
+		t.Fatalf("SQL DROP IF EXISTS = %d, body=%s", c, raw)
+	}
 }
 
 type nopCloseStore struct {

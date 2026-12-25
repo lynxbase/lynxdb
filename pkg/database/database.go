@@ -1204,6 +1204,14 @@ func (db *DB) query(ctx context.Context, c *query.Compiled, opts QueryOptions, b
 
 		return columnar.NewTableResult(&exec.Result{}, c.Plan.Root.Schema(), c.Plan.Root.Schema().Names()), 0, nil
 	}
+	if c != nil && c.LakeIndexerOp != nil {
+		tbl, schema, cols, err := db.execLakeIndexerOp(ctx, c.LakeIndexerOp)
+		if err != nil {
+			return nil, 0, err
+		}
+
+		return columnar.NewTableResult(tbl, schema, cols), 0, nil
+	}
 	if opts.Now.IsZero() {
 		opts.Now = time.Now()
 	}

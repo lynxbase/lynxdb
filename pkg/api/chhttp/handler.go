@@ -23,6 +23,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/engine/physical"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/lake"
+	"github.com/lynxbase/lynxdb/pkg/lake/indexer"
 	"github.com/lynxbase/lynxdb/pkg/load"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
@@ -465,12 +466,14 @@ func mapCHError(err error, restricted bool) (status, code int, msg string) {
 	case errors.Is(err, transport.ErrAuthRequired), errors.Is(err, transport.ErrInvalidToken):
 		return http.StatusUnauthorized, chCodeAuthenticationFailed, err.Error()
 	case errors.Is(err, transport.ErrForbidden), errors.Is(err, load.ErrForbidden),
-		errors.Is(err, database.ErrSystemFlushForbidden):
+		errors.Is(err, database.ErrSystemFlushForbidden), errors.Is(err, database.ErrLakeIndexerForbidden):
 		return http.StatusForbidden, chCodeAccessDenied, err.Error()
 	case errors.Is(err, transport.ErrValidation), errors.Is(err, transport.ErrQueryTooLarge),
 		errors.Is(err, database.ErrTimeRangeTooWide),
 		errors.Is(err, load.ErrNoMatch), errors.Is(err, load.ErrInvalidSpec),
-		errors.Is(err, lake.ErrInvalidTable), errors.Is(err, lake.ErrUnsupportedFormat):
+		errors.Is(err, lake.ErrInvalidTable), errors.Is(err, lake.ErrUnsupportedFormat),
+		errors.Is(err, indexer.ErrIndexerExists), errors.Is(err, indexer.ErrIndexerReadOnly),
+		errors.Is(err, indexer.ErrInvalidIndexer):
 		if restricted && errors.Is(err, database.ErrTimeRangeTooWide) {
 			if tre, ok := errors.AsType[*database.TimeRangeError](err); ok && tre.Index != "" {
 				cp := *tre
@@ -501,7 +504,8 @@ func mapCHError(err error, restricted bool) (status, code int, msg string) {
 		return http.StatusInternalServerError, chCodeMemoryLimitExceeded, err.Error()
 	case errors.As(err, &ue):
 		return http.StatusBadRequest, chCodeNotImplemented, err.Error()
-	case errors.Is(err, columnar.ErrNoIndex), errors.Is(err, lake.ErrTableNotFound):
+	case errors.Is(err, columnar.ErrNoIndex), errors.Is(err, lake.ErrTableNotFound),
+		errors.Is(err, indexer.ErrIndexerNotFound):
 		return http.StatusNotFound, chCodeUnknownTable, err.Error()
 	case errors.Is(err, colstore.ErrS3Unavailable), errors.Is(err, objstore.ErrUnavailable),
 		errors.Is(err, columnar.ErrIndexUnavailable):

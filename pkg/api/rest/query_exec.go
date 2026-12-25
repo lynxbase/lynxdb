@@ -15,6 +15,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
 	"github.com/lynxbase/lynxdb/pkg/lake"
 	lakecatalog "github.com/lynxbase/lynxdb/pkg/lake/catalog"
+	"github.com/lynxbase/lynxdb/pkg/lake/indexer"
 	"github.com/lynxbase/lynxdb/pkg/load"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
@@ -64,6 +65,9 @@ func (s *Server) compileQueryWithOptions(w http.ResponseWriter, r *http.Request,
 		return nil, false
 	}
 	if c.SystemFlushLogs && s != nil && !s.requireScope(w, r, auth.ScopeAdmin) {
+		return nil, false
+	}
+	if c.LakeIndexerOp != nil && c.LakeIndexerOp.IsMutation() && s != nil && !s.requireScope(w, r, auth.ScopeAdmin) {
 		return nil, false
 	}
 	principal := auth.PrincipalFromContext(r.Context())
@@ -315,12 +319,19 @@ func queryErrorCode(err error) (ErrorCode, int) {
 	case errors.Is(err, columnar.ErrIndexUnavailable):
 		return ErrCodeIndexUnavailable, http.StatusServiceUnavailable
 	case errors.Is(err, columnar.ErrNoIndex), errors.Is(err, lake.ErrTableNotFound),
-		errors.Is(err, lakecatalog.ErrTableNotFound), errors.Is(err, lakecatalog.ErrSnapshotNotFound):
+		errors.Is(err, lakecatalog.ErrTableNotFound), errors.Is(err, lakecatalog.ErrSnapshotNotFound),
+		errors.Is(err, indexer.ErrIndexerNotFound):
 		return ErrCodeNotFound, http.StatusNotFound
-	case errors.Is(err, load.ErrForbidden), errors.Is(err, database.ErrSystemFlushForbidden):
+	case errors.Is(err, indexer.ErrIndexerExists), errors.Is(err, indexer.ErrIndexerReadOnly):
+		return ErrCodeConflict, http.StatusConflict
+	case errors.Is(err, database.ErrLakeIndexerUnavailable):
+		return ErrCodeStartingUp, http.StatusServiceUnavailable
+	case errors.Is(err, load.ErrForbidden), errors.Is(err, database.ErrSystemFlushForbidden),
+		errors.Is(err, database.ErrLakeIndexerForbidden):
 		return ErrCodeForbidden, http.StatusForbidden
 	case errors.Is(err, load.ErrNoMatch), errors.Is(err, load.ErrInvalidSpec),
-		errors.Is(err, lake.ErrInvalidTable), errors.Is(err, lake.ErrUnsupportedFormat):
+		errors.Is(err, lake.ErrInvalidTable), errors.Is(err, lake.ErrUnsupportedFormat),
+		errors.Is(err, indexer.ErrInvalidIndexer):
 		return ErrCodeValidationError, http.StatusBadRequest
 	}
 

@@ -616,14 +616,24 @@ func (p *parser) parseTopStatement() ast.Statement {
 	case lexer.KWShow:
 		return p.parseShow()
 	default:
-		if t.Kind == lexer.Ident && !t.Quoted && strings.EqualFold(p.tokRaw(t), "SYSTEM") {
-			return p.parseSystem()
+		if t.Kind == lexer.Ident && !t.Quoted {
+			raw := p.tokRaw(t)
+			switch {
+			case strings.EqualFold(raw, "SYSTEM"):
+				return p.parseSystem()
+			case strings.EqualFold(raw, "CREATE"):
+				return p.parseCreateLakeIndexer()
+			case strings.EqualFold(raw, "ALTER"):
+				return p.parseAlterLakeIndexer()
+			case strings.EqualFold(raw, "DROP"):
+				return p.parseDropLakeIndexer()
+			}
 		}
 		hint := ""
 		if t.Kind == lexer.Ident && !t.Quoted {
 			hint = formatHint(p.tokRaw(t), statementKeywords)
 		}
-		p.failHint(t, "", hint, "SELECT", "WITH", "EXPLAIN", "DESCRIBE", "SHOW", "SYSTEM")
+		p.failHint(t, "", hint, "SELECT", "WITH", "EXPLAIN", "DESCRIBE", "SHOW", "SYSTEM", "CREATE", "ALTER", "DROP")
 		return nil
 	}
 }
