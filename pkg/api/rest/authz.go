@@ -164,13 +164,6 @@ func (s *Server) canCancelJob(r *http.Request, ownerKeyID string) bool {
 // unions, CTEs, and expression subqueries) with zero heap allocations and
 // verifies that p may read every concrete source index. Wildcard sources are
 // permitted here and intersected with p's read permissions at execution time.
-func checkPlanReadAccess(p *auth.Principal, root ir.Node, defaultSource string) (deniedIndex string, ok bool) {
-	if p == nil || root == nil {
-		return "", true
-	}
-	return checkNodeReadAccess(p, root, defaultSource, nil)
-}
-
 func (s *Server) checkPlanReadAccess(p *auth.Principal, root ir.Node, defaultSource string) (deniedIndex string, ok bool) {
 	if p == nil || root == nil {
 		return "", true

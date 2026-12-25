@@ -10,7 +10,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
@@ -42,9 +41,8 @@ type directQueryProc struct {
 }
 
 type directProcTracker struct {
-	mu    sync.RWMutex
-	byID  map[string]*directQueryProc
-	nextN atomic.Uint64
+	mu   sync.RWMutex
+	byID map[string]*directQueryProc
 }
 
 func (t *directProcTracker) add(p *directQueryProc) {

@@ -236,7 +236,7 @@ func (m *Manager) Bootstrap(ctx context.Context) error {
 			tableDir := filepath.Join(sysDir, spec.Name)
 			store, s3MStore, err := m.openOrRecoverPersistedStore(ctx, spec, prof, tableDir, now)
 			if err != nil {
-				m.closeAllLocked(ctx)
+				_ = m.closeAllLocked(ctx)
 
 				return err
 			}
@@ -354,7 +354,7 @@ func (m *Manager) Bootstrap(ctx context.Context) error {
 	if mf != nil && manifestDirty {
 		mf.UpdatedAt = nowStr
 		if err := WriteManifestAtomic(sysDir, mf); err != nil {
-			m.closeAllLocked(ctx)
+			_ = m.closeAllLocked(ctx)
 
 			return err
 		}

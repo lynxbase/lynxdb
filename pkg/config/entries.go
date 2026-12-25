@@ -440,7 +440,6 @@ func settingDescriptions() map[string]string {
 			comment := ""
 			if hashIdx := strings.IndexByte(afterColon, '#'); hashIdx >= 0 {
 				comment = strings.TrimSpace(afterColon[hashIdx+1:])
-				afterColon = afterColon[:hashIdx]
 			}
 			for len(pathStack) > 0 && pathStack[len(pathStack)-1].indent >= indent {
 				pathStack = pathStack[:len(pathStack)-1]
