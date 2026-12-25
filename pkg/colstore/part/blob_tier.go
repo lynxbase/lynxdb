@@ -85,20 +85,23 @@ type BlobFrameTable struct {
 }
 
 // FindFrame returns the 0-based frame index containing present-value ordinal
-// valIdx using binary search over strictly ascending FrameFirstVal.
+// valIdx using branchless binary search over strictly ascending FrameFirstVal.
 func (t *BlobFrameTable) FindFrame(valIdx uint32) int {
 	fv := t.FrameFirstVal
-	lo, hi := 0, len(fv)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if fv[mid] <= valIdx {
-			lo = mid + 1
-		} else {
-			hi = mid
+	n := len(fv)
+	if n == 0 || valIdx < fv[0] {
+		return -1
+	}
+	base := 0
+	for n > 1 {
+		half := n >> 1
+		if fv[base+half] <= valIdx {
+			base += half
 		}
+		n -= half
 	}
 
-	return lo - 1
+	return base
 }
 
 // FrameValues returns the number of present values packed in frame f for a
@@ -190,6 +193,31 @@ func appendBlobFrameTable(dst []byte, tbl *BlobFrameTable, bc *blobCodec, rawTmp
 	return append(dst, raw...)
 }
 
+//go:noinline
+func readMultiByteUvarint(b []byte) (uint64, int) {
+	if len(b) == 0 {
+		return 0, 0
+	}
+	b0 := b[0]
+	if b0 < 0x80 {
+		return uint64(b0), 1
+	}
+	if len(b) >= 2 {
+		b1 := b[1]
+		if b1 < 0x80 {
+			return uint64(b0&0x7f) | uint64(b1)<<7, 2
+		}
+		if len(b) >= 3 {
+			b2 := b[2]
+			if b2 < 0x80 {
+				return uint64(b0&0x7f) | uint64(b1&0x7f)<<7 | uint64(b2)<<14, 3
+			}
+		}
+	}
+
+	return binary.Uvarint(b)
+}
+
 // parseBlobFrameTable decodes and validates a BlobFrameTable from src (which
 // must end immediately after the table section) into dst, reusing dst's slices.
 func parseBlobFrameTable(src []byte, frameCount uint32, blobLen uint64, colCount int, zbuf *[]byte, dst *BlobFrameTable) error {
@@ -205,63 +233,110 @@ func parseBlobFrameTable(src []byte, frameCount uint32, blobLen uint64, colCount
 	if len(payload) < f*7 {
 		return ErrCorrupt
 	}
-	dst.FrameFirstVal = grow(dst.FrameFirstVal, f)
-	dst.FrameCompLen = grow(dst.FrameCompLen, f)
-	dst.FrameRawLen = grow(dst.FrameRawLen, f)
-	dst.FrameCRC = grow(dst.FrameCRC, f)
-	dst.FrameOffs = grow(dst.FrameOffs, f)
+	firstVal := grow(dst.FrameFirstVal, f)
+	compLen := grow(dst.FrameCompLen, f)
+	rawLen := grow(dst.FrameRawLen, f)
+	crcs := grow(dst.FrameCRC, f)
+	offs := grow(dst.FrameOffs, f)
+	dst.FrameFirstVal = firstVal
+	dst.FrameCompLen = compLen
+	dst.FrameRawLen = rawLen
+	dst.FrameCRC = crcs
+	dst.FrameOffs = offs
 
 	b := payload
+	maxCol := uint64(colCount)
 	var cur uint64
-	for i := range f {
-		d, n := binary.Uvarint(b)
-		if n <= 0 {
-			return ErrCorrupt
+	for i := range firstVal {
+		var d uint64
+		if len(b) > 0 && b[0] < 0x80 {
+			d = uint64(b[0])
+			b = b[1:]
+		} else {
+			var n int
+			d, n = readMultiByteUvarint(b)
+			if n <= 0 {
+				return ErrCorrupt
+			}
+			b = b[n:]
 		}
-		b = b[n:]
 		if i == 0 {
 			if d != 0 {
 				return ErrCorrupt
 			}
 			cur = 0
 		} else {
-			if d == 0 || d > uint64(colCount)-cur {
+			if d == 0 || d > maxCol-cur {
 				return ErrCorrupt
 			}
 			cur += d
 		}
-		if cur >= uint64(colCount) {
+		if cur >= maxCol {
 			return ErrCorrupt
 		}
-		dst.FrameFirstVal[i] = uint32(cur)
+		firstVal[i] = uint32(cur)
 	}
 	var sumComp uint64
-	for i := range f {
-		cl, n := binary.Uvarint(b)
-		if n <= 0 || cl == 0 || cl > maxSectionSize || cl > blobLen-sumComp {
+	_ = offs[len(compLen)-1]
+	for i := range compLen {
+		var cl uint64
+		if len(b) > 0 && b[0] < 0x80 {
+			cl = uint64(b[0])
+			b = b[1:]
+		} else if len(b) >= 2 && b[1] < 0x80 {
+			cl = uint64(b[0]&0x7f) | uint64(b[1])<<7
+			b = b[2:]
+		} else if len(b) >= 3 && b[2] < 0x80 {
+			cl = uint64(b[0]&0x7f) | uint64(b[1]&0x7f)<<7 | uint64(b[2])<<14
+			b = b[3:]
+		} else {
+			var n int
+			cl, n = binary.Uvarint(b)
+			if n <= 0 {
+				return ErrCorrupt
+			}
+			b = b[n:]
+		}
+		if cl == 0 || cl > maxSectionSize || cl > blobLen-sumComp {
 			return ErrCorrupt
 		}
-		b = b[n:]
-		dst.FrameOffs[i] = sumComp
-		dst.FrameCompLen[i] = uint32(cl)
+		offs[i] = sumComp
+		compLen[i] = uint32(cl)
 		sumComp += cl
 	}
 	if sumComp != blobLen {
 		return ErrCorrupt
 	}
-	for i := range f {
-		rl, n := binary.Uvarint(b)
-		if n <= 0 || rl == 0 || rl > maxSectionSize {
+	for i := range rawLen {
+		var rl uint64
+		if len(b) > 0 && b[0] < 0x80 {
+			rl = uint64(b[0])
+			b = b[1:]
+		} else if len(b) >= 2 && b[1] < 0x80 {
+			rl = uint64(b[0]&0x7f) | uint64(b[1])<<7
+			b = b[2:]
+		} else if len(b) >= 3 && b[2] < 0x80 {
+			rl = uint64(b[0]&0x7f) | uint64(b[1]&0x7f)<<7 | uint64(b[2])<<14
+			b = b[3:]
+		} else {
+			var n int
+			rl, n = binary.Uvarint(b)
+			if n <= 0 {
+				return ErrCorrupt
+			}
+			b = b[n:]
+		}
+		if rl == 0 || rl > maxSectionSize {
 			return ErrCorrupt
 		}
-		b = b[n:]
-		dst.FrameRawLen[i] = uint32(rl)
+		rawLen[i] = uint32(rl)
 	}
 	if len(b) != f*4 {
 		return ErrCorrupt
 	}
-	for i := range f {
-		dst.FrameCRC[i] = binary.LittleEndian.Uint32(b[4*i:])
+	for i := range crcs {
+		crcs[i] = binary.LittleEndian.Uint32(b[:4])
+		b = b[4:]
 	}
 
 	return nil
@@ -1036,38 +1111,55 @@ func (b *Block) pinColdFrame(
 	return SectionView{}, nil, ErrCorrupt
 }
 
+// blobFrameLease holds the pooled scratch buffer and optional memory budget
+// reservation returned by decompressBlobFrame as a stack value (zero allocs).
+type blobFrameLease struct {
+	pooled   *blobFrameBuf
+	acct     mem.Account
+	reserved int64
+}
+
+func (l *blobFrameLease) release() {
+	if l.pooled != nil {
+		blobFrameBufPool.Put(l.pooled)
+		l.pooled = nil
+	}
+	if l.reserved > 0 {
+		l.acct.ReleaseAll()
+		l.reserved = 0
+	}
+}
+
 // decompressBlobFrame decompresses a verified cold blob frame into a pooled
 // buffer (or returns sec directly with zero copies when stored uncompressed).
 // Payloads > blobBudgetThreshold (1 MiB) are charged against query Budget.
-func decompressBlobFrame(ctx context.Context, codecID uint8, sec []byte, rawLen uint32) (raw []byte, release func(), err error) {
+func decompressBlobFrame(ctx context.Context, codecID uint8, sec []byte, rawLen uint32) (raw []byte, lease blobFrameLease, err error) {
 	if rawLen == 0 || rawLen > maxSectionSize {
-		return nil, nil, ErrCorrupt
+		return nil, blobFrameLease{}, ErrCorrupt
 	}
 	switch codecID {
 	case blobCodecStored:
 		if uint32(len(sec)) != rawLen {
-			return nil, nil, ErrCorrupt
+			return nil, blobFrameLease{}, ErrCorrupt
 		}
 
-		return sec, nil, nil
+		return sec, blobFrameLease{}, nil
 	case blobCodecZstd, blobCodecLZ4:
 		if uint32(len(sec)) == rawLen {
-			return sec, nil, nil
+			return sec, blobFrameLease{}, nil
 		}
 	case blobCodecZstdDict:
-		return nil, nil, ErrUnsupportedFeature
+		return nil, blobFrameLease{}, ErrUnsupportedFeature
 	default:
-		return nil, nil, ErrCorrupt
+		return nil, blobFrameLease{}, ErrCorrupt
 	}
 
-	var acct mem.Account
-	var reserved int64
 	if rawLen > blobBudgetThreshold {
 		if budget := mem.BudgetFrom(ctx); budget != nil {
-			acct = mem.NewAccount(budget, "part.blob")
-			reserved = int64(rawLen)
-			if err := acct.ReserveNow(reserved); err != nil {
-				return nil, nil, err
+			lease.acct = mem.NewAccount(budget, "part.blob")
+			lease.reserved = int64(rawLen)
+			if err := lease.acct.ReserveNow(lease.reserved); err != nil {
+				return nil, blobFrameLease{}, err
 			}
 		}
 	}
@@ -1084,59 +1176,87 @@ func decompressBlobFrame(ctx context.Context, codecID uint8, sec []byte, rawLen 
 		if derr != nil || uint32(len(out)) != rawLen {
 			pooled.b = out[:0]
 			blobFrameBufPool.Put(pooled)
-			if reserved > 0 {
-				acct.ReleaseAll()
-			}
+			lease.release()
 
-			return nil, nil, ErrCorrupt
+			return nil, blobFrameLease{}, ErrCorrupt
 		}
 	} else {
 		got, derr := lz4.UncompressBlock(sec, pooled.b[:rawLen])
 		if derr != nil || uint32(got) != rawLen {
 			pooled.b = pooled.b[:0]
 			blobFrameBufPool.Put(pooled)
-			if reserved > 0 {
-				acct.ReleaseAll()
-			}
+			lease.release()
 
-			return nil, nil, ErrCorrupt
+			return nil, blobFrameLease{}, ErrCorrupt
 		}
 		out = pooled.b[:got]
 	}
 	pooled.b = out
+	lease.pooled = pooled
 
-	return out, func() {
-		blobFrameBufPool.Put(pooled)
-		if reserved > 0 {
-			acct.ReleaseAll()
-		}
-	}, nil
+	return out, lease, nil
 }
 
 // extractBlobFrameValues parses the decompressed frame wire format
 // [uvarint rowCount][uvarint len_0 .. len_{k-1}][concatenated values] and
 // appends the values at ascending localIdxs (each in [0, wantRows)) to dst.
 func extractBlobFrameValues(frameRaw []byte, wantRows int, localIdxs []uint32, dst *vec.Column, lenScratch *[]uint32) error {
-	rowCount, n := binary.Uvarint(frameRaw)
-	if n <= 0 || rowCount != uint64(wantRows) {
+	return extractBlobFrameInto(frameRaw, wantRows, localIdxs, nil, nil, dst, lenScratch)
+}
+
+// extractBlobFrameInto extracts values at ascending localIdxs directly into
+// dst.Data. When rowIDs == nil (BlobTextOf), offsets are appended densely to
+// dst.Offsets; when rowIDs != nil (ReadBlobRows), dst.Offsets[*at..rowIDs[j]]
+// are populated in place so callers avoid an intermediate copy.
+func extractBlobFrameInto(frameRaw []byte, wantRows int, localIdxs []uint32, rowIDs []uint32, at *int, dst *vec.Column, lenScratch *[]uint32) error {
+	var rowCount uint64
+	var rest []byte
+	if len(frameRaw) > 0 && frameRaw[0] < 0x80 {
+		rowCount = uint64(frameRaw[0])
+		rest = frameRaw[1:]
+	} else {
+		var n int
+		rowCount, n = readMultiByteUvarint(frameRaw)
+		if n <= 0 {
+			return ErrCorrupt
+		}
+		rest = frameRaw[n:]
+	}
+	if rowCount != uint64(wantRows) {
 		return ErrCorrupt
 	}
-	rest := frameRaw[n:]
 
 	// Fast path for dedicated 1-row frames (heavy prompts >= 32 KiB): zero
 	// length-table slice or offset scan.
 	if wantRows == 1 {
-		vLen, m := binary.Uvarint(rest)
+		vLen, m := readMultiByteUvarint(rest)
 		if m <= 0 || vLen != uint64(len(rest)-m) {
 			return ErrCorrupt
 		}
 		val := rest[m:]
-		for range localIdxs {
-			if uint64(len(dst.Data))+uint64(len(val)) > math.MaxUint32 {
-				return ErrCorrupt
+		if rowIDs == nil {
+			for range localIdxs {
+				if uint64(len(dst.Data))+uint64(len(val)) > math.MaxUint32 {
+					return ErrCorrupt
+				}
+				dst.Data = append(dst.Data, val...)
+				dst.Offsets = append(dst.Offsets, uint32(len(dst.Data)))
 			}
-			dst.Data = append(dst.Data, val...)
-			dst.Offsets = append(dst.Offsets, uint32(len(dst.Data)))
+		} else {
+			curAt := *at
+			offsets := dst.Offsets
+			for j := range localIdxs {
+				r := int(rowIDs[j])
+				off32 := uint32(len(dst.Data))
+				for ; curAt <= r; curAt++ {
+					offsets[curAt] = off32
+				}
+				if uint64(len(dst.Data))+uint64(len(val)) > math.MaxUint32 {
+					return ErrCorrupt
+				}
+				dst.Data = append(dst.Data, val...)
+			}
+			*at = curAt
 		}
 
 		return nil
@@ -1147,12 +1267,25 @@ func extractBlobFrameValues(frameRaw []byte, wantRows int, localIdxs []uint32, d
 	}
 	lens := grow(*lenScratch, wantRows)
 	var sum uint64
-	for i := range wantRows {
-		l, m := binary.Uvarint(rest)
-		if m <= 0 || l > uint64(len(rest)-m) {
+	for i := range lens {
+		var l uint64
+		if len(rest) > 0 && rest[0] < 0x80 {
+			l = uint64(rest[0])
+			rest = rest[1:]
+		} else if len(rest) >= 2 && rest[1] < 0x80 {
+			l = uint64(rest[0]&0x7f) | uint64(rest[1])<<7
+			rest = rest[2:]
+		} else {
+			var m int
+			l, m = readMultiByteUvarint(rest)
+			if m <= 0 {
+				return ErrCorrupt
+			}
+			rest = rest[m:]
+		}
+		if l > uint64(len(rest)) {
 			return ErrCorrupt
 		}
-		rest = rest[m:]
 		lens[i] = uint32(l)
 		sum += l
 	}
@@ -1163,20 +1296,45 @@ func extractBlobFrameValues(frameRaw []byte, wantRows int, localIdxs []uint32, d
 
 	var off uint64
 	cur := 0
-	for _, want := range localIdxs {
-		w := int(want)
-		if w < cur || w >= wantRows {
-			return ErrCorrupt
+	if rowIDs == nil {
+		for _, want := range localIdxs {
+			w := int(want)
+			if w < cur || w >= wantRows {
+				return ErrCorrupt
+			}
+			for ; cur < w; cur++ {
+				off += uint64(lens[cur])
+			}
+			vLen := uint64(lens[w])
+			if uint64(len(dst.Data))+vLen > math.MaxUint32 {
+				return ErrCorrupt
+			}
+			dst.Data = append(dst.Data, rest[off:off+vLen]...)
+			dst.Offsets = append(dst.Offsets, uint32(len(dst.Data)))
 		}
-		for ; cur < w; cur++ {
-			off += uint64(lens[cur])
+	} else {
+		curAt := *at
+		offsets := dst.Offsets
+		for j, want := range localIdxs {
+			w := int(want)
+			if w < cur || w >= wantRows {
+				return ErrCorrupt
+			}
+			for ; cur < w; cur++ {
+				off += uint64(lens[cur])
+			}
+			vLen := uint64(lens[w])
+			r := int(rowIDs[j])
+			off32 := uint32(len(dst.Data))
+			for ; curAt <= r; curAt++ {
+				offsets[curAt] = off32
+			}
+			if uint64(len(dst.Data))+vLen > math.MaxUint32 {
+				return ErrCorrupt
+			}
+			dst.Data = append(dst.Data, rest[off:off+vLen]...)
 		}
-		vLen := uint64(lens[w])
-		if uint64(len(dst.Data))+vLen > math.MaxUint32 {
-			return ErrCorrupt
-		}
-		dst.Data = append(dst.Data, rest[off:off+vLen]...)
-		dst.Offsets = append(dst.Offsets, uint32(len(dst.Data)))
+		*at = curAt
 	}
 
 	return nil
@@ -1294,12 +1452,16 @@ func (b *Block) BlobTextOf(ref *ColumnRef, ids []uint32, dst *vec.Column) (read,
 	}
 	d.vals = vals
 
-	return b.blobValuesOf(ref, rest, vals, dst)
+	return b.blobDecodeSelected(ref, rest, vals, nil, dst)
 }
 
-// blobValuesOf decodes the values at ascending present-value ordinals vals from
-// rest (the HOT chunk slice starting at BlobChunkHeader) into dst.
-func (b *Block) blobValuesOf(ref *ColumnRef, rest []byte, vals []uint32, dst *vec.Column) (read, frames int, err error) {
+// blobDecodeSelected decodes the values at ascending present-value ordinals
+// vals from rest (the HOT chunk slice starting at BlobChunkHeader) directly
+// into dst. When rowIDs == nil, dst receives dense Offsets for len(vals)
+// entries; when rowIDs != nil (same length as vals), dst.Offsets must already
+// have length b.Rows+1 and values are placed directly at rowIDs without an
+// intermediate buffer copy.
+func (b *Block) blobDecodeSelected(ref *ColumnRef, rest []byte, vals []uint32, rowIDs []uint32, dst *vec.Column) (read, frames int, err error) {
 	hdr, afterHdr, err := parseBlobChunkHeader(rest)
 	if err != nil {
 		return 0, 0, err
@@ -1315,9 +1477,13 @@ func (b *Block) blobValuesOf(ref *ColumnRef, rest []byte, vals []uint32, dst *ve
 	}
 	frames = len(tbl.FrameFirstVal)
 
-	dst.Kind, dst.Rows, dst.Layout, dst.Valid = ref.Kind, len(vals), vec.Flat, nil
-	dst.Codes8, dst.Codes16 = dst.Codes8[:0], dst.Codes16[:0]
-	dst.Data, dst.Offsets = dst.Data[:0], append(dst.Offsets[:0], 0)
+	if rowIDs == nil {
+		dst.Kind, dst.Rows, dst.Layout, dst.Valid = ref.Kind, len(vals), vec.Flat, nil
+		dst.Codes8, dst.Codes16 = dst.Codes8[:0], dst.Codes16[:0]
+		dst.Data, dst.Offsets = dst.Data[:0], append(dst.Offsets[:0], 0)
+	} else {
+		dst.Data = dst.Data[:0]
+	}
 	if len(vals) == 0 {
 		return 0, frames, nil
 	}
@@ -1351,12 +1517,14 @@ func (b *Block) blobValuesOf(ref *ColumnRef, rest []byte, vals []uint32, dst *ve
 	sound := b.part.blobSoundFor(ref.slot, hdr.FrameCount)
 	ctx := b.context()
 	k := 0
+	at := 0
 	for _, f32 := range needFrames {
 		f := int(f32)
 		firstVal := tbl.FrameFirstVal[f]
 		wantRows := tbl.FrameValues(f, ref.Count)
 		endVal := firstVal + uint32(wantRows)
 
+		startK := k
 		localIdxs := d.blobLocalIdxs[:0]
 		for ; k < len(vals) && vals[k] < endVal; k++ {
 			localIdxs = append(localIdxs, vals[k]-firstVal)
@@ -1367,16 +1535,18 @@ func (b *Block) blobValuesOf(ref *ColumnRef, rest []byte, vals []uint32, dst *ve
 		if perr != nil {
 			return read, frames, perr
 		}
-		frameRaw, rel, derr := decompressBlobFrame(ctx, hdr.Codec, sec, tbl.FrameRawLen[f])
+		frameRaw, lease, derr := decompressBlobFrame(ctx, hdr.Codec, sec, tbl.FrameRawLen[f])
 		if derr != nil {
 			view.Release()
 
 			return read, frames, derr
 		}
-		xerr := extractBlobFrameValues(frameRaw, wantRows, localIdxs, dst, &d.blobLens)
-		if rel != nil {
-			rel()
+		var sliceRowIDs []uint32
+		if rowIDs != nil {
+			sliceRowIDs = rowIDs[startK:k]
 		}
+		xerr := extractBlobFrameInto(frameRaw, wantRows, localIdxs, sliceRowIDs, &at, dst, &d.blobLens)
+		lease.release()
 		view.Release()
 		if xerr != nil {
 			return read, frames, xerr
@@ -1385,6 +1555,13 @@ func (b *Block) blobValuesOf(ref *ColumnRef, rest []byte, vals []uint32, dst *ve
 	}
 	if k != len(vals) {
 		return read, frames, ErrCorrupt
+	}
+	if rowIDs != nil {
+		endOff := uint32(len(dst.Data))
+		offsets := dst.Offsets
+		for ; at <= b.Rows; at++ {
+			offsets[at] = endOff
+		}
 	}
 
 	return read, frames, nil
@@ -1411,27 +1588,42 @@ func (b *Block) ReadBlobRows(ref *ColumnRef, rows []uint32, dst *vec.Column) err
 			return err
 		}
 	}
-	b.pos = append(b.pos[:0], rows...)
-	slices.Sort(b.pos)
-	b.pos = slices.Compact(b.pos)
 	d := b.d
 	vals := d.vals[:0]
-	n, v, prevRow := 0, 0, 0
-	for _, row := range b.pos {
+	if len(rows) == 1 {
+		row := rows[0]
 		r := int(row)
 		if r < b.Rows && dst.IsValid(r) {
-			b.pos[n] = row
-			n++
+			b.pos = append(b.pos[:0], row)
 			if dst.Valid != nil {
-				v += bitsBetween(dst.Valid, prevRow, r)
-				prevRow = r
-				vals = append(vals, uint32(v))
+				vals = append(vals, uint32(bitsBetween(dst.Valid, 0, r)))
 			} else {
 				vals = append(vals, row)
 			}
+		} else {
+			b.pos = b.pos[:0]
 		}
+	} else {
+		b.pos = append(b.pos[:0], rows...)
+		slices.Sort(b.pos)
+		b.pos = slices.Compact(b.pos)
+		n, v, prevRow := 0, 0, 0
+		for _, row := range b.pos {
+			r := int(row)
+			if r < b.Rows && dst.IsValid(r) {
+				b.pos[n] = row
+				n++
+				if dst.Valid != nil {
+					v += bitsBetween(dst.Valid, prevRow, r)
+					prevRow = r
+					vals = append(vals, uint32(v))
+				} else {
+					vals = append(vals, row)
+				}
+			}
+		}
+		b.pos = b.pos[:n]
 	}
-	b.pos = b.pos[:n]
 	d.vals = vals
 	dst.Offsets = grow(dst.Offsets, b.Rows+1)
 	if len(b.pos) == 0 {
@@ -1440,25 +1632,9 @@ func (b *Block) ReadBlobRows(ref *ColumnRef, rows []uint32, dst *vec.Column) err
 
 		return nil
 	}
-	if _, _, err := b.blobValuesOf(ref, rest, vals, &b.present); err != nil {
-		return err
-	}
-	src := &b.present
-	data := dst.Data[:0]
-	at := 0
-	for k, row := range b.pos {
-		r := int(row)
-		for ; at <= r; at++ {
-			dst.Offsets[at] = uint32(len(data))
-		}
-		data = append(data, src.Data[src.Offsets[k]:src.Offsets[k+1]]...)
-	}
-	for ; at <= b.Rows; at++ {
-		dst.Offsets[at] = uint32(len(data))
-	}
-	dst.Data = data
+	_, _, err = b.blobDecodeSelected(ref, rest, vals, b.pos, dst)
 
-	return nil
+	return err
 }
 
 // decodeBlob decodes every frame of a flagBlob column into dst (either dense
@@ -1511,7 +1687,7 @@ func (b *Block) decodeBlob(ref *ColumnRef, rest []byte, sparse bool, rows int, d
 		if perr != nil {
 			return perr
 		}
-		frameRaw, rel, derr := decompressBlobFrame(ctx, hdr.Codec, sec, tbl.FrameRawLen[f])
+		frameRaw, lease, derr := decompressBlobFrame(ctx, hdr.Codec, sec, tbl.FrameRawLen[f])
 		if derr != nil {
 			view.Release()
 
@@ -1519,11 +1695,9 @@ func (b *Block) decodeBlob(ref *ColumnRef, rest []byte, sparse bool, rows int, d
 		}
 
 		// Parse frame wire format and scatter into dst.Data / dst.Offsets.
-		rc, n := binary.Uvarint(frameRaw)
+		rc, n := readMultiByteUvarint(frameRaw)
 		if n <= 0 || rc != uint64(wantRows) {
-			if rel != nil {
-				rel()
-			}
+			lease.release()
 			view.Release()
 
 			return ErrCorrupt
@@ -1532,8 +1706,8 @@ func (b *Block) decodeBlob(ref *ColumnRef, rest []byte, sparse bool, rows int, d
 		lens := grow(d.blobLens, wantRows)
 		var sum uint64
 		bad := false
-		for i := range wantRows {
-			l, m := binary.Uvarint(fRest)
+		for i := range lens {
+			l, m := readMultiByteUvarint(fRest)
 			if m <= 0 || l > uint64(len(fRest)-m) {
 				bad = true
 
@@ -1545,9 +1719,7 @@ func (b *Block) decodeBlob(ref *ColumnRef, rest []byte, sparse bool, rows int, d
 		}
 		d.blobLens = lens
 		if bad || sum != uint64(len(fRest)) || uint64(len(dst.Data))+sum > math.MaxUint32 {
-			if rel != nil {
-				rel()
-			}
+			lease.release()
 			view.Release()
 
 			return ErrCorrupt
@@ -1556,34 +1728,30 @@ func (b *Block) decodeBlob(ref *ColumnRef, rest []byte, sparse bool, rows int, d
 		dst.Data = append(dst.Data, fRest...)
 		valOff := baseDataOff
 		if !sparse {
-			for i := range wantRows {
+			for _, l := range lens {
 				dst.Offsets[outRow] = valOff
-				valOff += lens[i]
+				valOff += l
 				outRow++
 			}
 		} else {
-			for i := range wantRows {
+			for _, l := range lens {
 				for outRow < rows && !dst.Valid.Get(outRow) {
 					dst.Offsets[outRow] = valOff
 					outRow++
 				}
 				if outRow >= rows {
-					if rel != nil {
-						rel()
-					}
+					lease.release()
 					view.Release()
 
 					return ErrCorrupt
 				}
 				dst.Offsets[outRow] = valOff
-				valOff += lens[i]
+				valOff += l
 				outRow++
 			}
 		}
 
-		if rel != nil {
-			rel()
-		}
+		lease.release()
 		view.Release()
 	}
 	for ; outRow <= rows; outRow++ {
