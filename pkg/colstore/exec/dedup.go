@@ -732,6 +732,11 @@ func localSlotDown(ks []dedupKeySlot, i int) {
 	}
 }
 
+var dedupScratchPool = mem.Pool[dedupWorkerScratch]{Reset: func(s *dedupWorkerScratch) bool {
+	s.release()
+	return s.held() <= poolScratchCap
+}}
+
 // dedupWorkerScratch holds reusable per-worker buffers for dedupBlock.
 type dedupWorkerScratch struct {
 	rows        []uint32
@@ -923,7 +928,7 @@ func (x *execution) trySingleKeyConst(w *worker, tc *vec.Column, count int, rows
 			singleKind, singleRef = kind, ref
 		}
 	}
-	s := &w.dedup
+	s := w.dedup
 	pickBest := func(take int) {
 		if d.plan.byLoc {
 			// Rows are already in ascending loc order; take the first `take` rows.
@@ -1010,7 +1015,7 @@ func (x *execution) trySingleKeyConst(w *worker, tc *vec.Column, count int, rows
 // Block.DecodeRows and stages candidate winners in s.
 func (x *execution) stageSparseRows(w *worker, tc *vec.Column, rows []uint32) error {
 	d := x.dedup
-	s := &w.dedup
+	s := w.dedup
 	keys := d.plan.keys
 	need := len(keys) * (kindSlots + 1)
 	s.cols = fit(s.cols, need)
@@ -1145,7 +1150,7 @@ func (x *execution) dedupBlock(w *worker, count int, idx []uint32) error {
 		}
 	}
 
-	s := &w.dedup
+	s := w.dedup
 	rows := idx
 	if !d.plan.unbounded && !d.plan.byLoc && d.full.Load() {
 		boundU := d.bound.Load() ^ d.flip
@@ -1497,7 +1502,7 @@ func (x *execution) mergeUnboundedWinners() ([]dedupRow, error) {
 
 	var nonEmpty []*dedupLocal
 	for _, w := range x.workers {
-		if w == nil {
+		if w == nil || w.dedup == nil {
 			continue
 		}
 		l := &w.dedup.local

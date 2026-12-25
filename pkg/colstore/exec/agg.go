@@ -1514,7 +1514,11 @@ func (a *aggWorker) feedArg(i int, t *target, n int, idx []uint32) error {
 		gid := t.gid
 		locRows := idx
 		if valid != nil {
-			vals, gid, locRows = a.compactDenseWithRows(vals[:n], valid, t.gid, idx)
+			if len(arg.states) != 0 {
+				vals, gid, locRows = a.compactDenseWithRows(vals[:n], valid, t.gid, idx)
+			} else {
+				vals, gid = a.compactDense(vals[:n], valid, t.gid)
+			}
 		}
 		a.feedInts(arg, t, gid, vals, nil, locRows, len(vals), intRange{})
 
@@ -1753,7 +1757,7 @@ func (a *aggWorker) feedValues(i int, kind vec.Kind, c *vec.Column, t *target, n
 		count = len(rows)
 	}
 	locRows := rows
-	if dense && origIdx != nil {
+	if len(arg.states) != 0 && dense && origIdx != nil {
 		if rows == nil {
 			locRows = origIdx
 		} else {
@@ -1841,6 +1845,27 @@ func (a *aggWorker) compactValid(valid vec.Bitmap, gid []uint32, n int, idx []ui
 	}
 
 	return s.gid2, s.idx2
+}
+
+// compactDense returns the values that valid marks and their groups.
+func (a *aggWorker) compactDense(vals []int64, valid []uint8, gid []uint32) ([]int64, []uint32) {
+	s := a.s
+	s.dense = s.dense[:0]
+	s.gid2 = s.gid2[:0]
+	for j, v := range vals {
+		if valid[j] == 0 {
+			continue
+		}
+		s.dense = append(s.dense, v)
+		if gid != nil {
+			s.gid2 = append(s.gid2, gid[j])
+		}
+	}
+	if gid == nil {
+		return s.dense, nil
+	}
+
+	return s.dense, s.gid2
 }
 
 // compactDenseWithRows returns the values that valid marks, their groups, and

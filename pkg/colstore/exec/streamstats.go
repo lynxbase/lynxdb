@@ -289,44 +289,32 @@ func (b *streamOutBuf) reset(rows int, pureInt, pureFloat bool) {
 	b.allInt, b.allFloat = pureInt, pureFloat
 	if pureInt {
 		b.ints = sized(b.ints, rows)
-		b.intValid = nil
-	} else {
-		b.intValid = sized(b.intValid, vec.BitmapWords(rows))
-		clear(b.intValid)
 	}
 	if pureFloat {
 		b.floats = sized(b.floats, rows)
-		b.floatValid = nil
-	} else {
-		b.floatValid = sized(b.floatValid, vec.BitmapWords(rows))
-		clear(b.floatValid)
 	}
 	b.strValid = b.strValid[:0]
 	b.strOffs = b.strOffs[:0]
 	b.strData = b.strData[:0]
 }
 
-func (b *streamOutBuf) ensureInt(rows int) {
+func (b *streamOutBuf) initInt(rows int) {
+	b.hasInt = true
 	if len(b.ints) < rows {
 		b.ints = sized(b.ints, rows)
 	}
-	if b.allInt {
-		return
-	}
-	if len(b.intValid) < vec.BitmapWords(rows) {
+	if !b.allInt {
 		b.intValid = sized(b.intValid, vec.BitmapWords(rows))
 		clear(b.intValid)
 	}
 }
 
-func (b *streamOutBuf) ensureFloat(rows int) {
+func (b *streamOutBuf) initFloat(rows int) {
+	b.hasFloat = true
 	if len(b.floats) < rows {
 		b.floats = sized(b.floats, rows)
 	}
-	if b.allFloat {
-		return
-	}
-	if len(b.floatValid) < vec.BitmapWords(rows) {
+	if !b.allFloat {
 		b.floatValid = sized(b.floatValid, vec.BitmapWords(rows))
 		clear(b.floatValid)
 	}
@@ -343,8 +331,7 @@ func (b *streamOutBuf) ensureStr(rows int) {
 
 func (b *streamOutBuf) putInt(r int, v int64, rows int) {
 	if !b.hasInt {
-		b.ensureInt(rows)
-		b.hasInt = true
+		b.initInt(rows)
 	}
 	b.ints[r] = v
 	if !b.allInt {
@@ -354,8 +341,7 @@ func (b *streamOutBuf) putInt(r int, v int64, rows int) {
 
 func (b *streamOutBuf) putFloat(r int, v float64, rows int) {
 	if !b.hasFloat {
-		b.ensureFloat(rows)
-		b.hasFloat = true
+		b.initFloat(rows)
 	}
 	b.floats[r] = v
 	if !b.allFloat {
@@ -433,8 +419,17 @@ func (b *streamOutBuf) finish(rows int) operand {
 	return o
 }
 
+var streamScratchPool = mem.Pool[streamWorkerScratch]{Reset: func(s *streamWorkerScratch) bool {
+	s.blk.Release()
+	s.blk.SetContext(context.Background())
+	s.release()
+
+	return s.held() <= poolScratchCap
+}}
+
 // streamWorkerScratch holds reusable per-worker buffers for StreamStats phases.
 type streamWorkerScratch struct {
+	blk       part.Block
 	keyOpers  []operand
 	argOpers  []operand
 	keyBuf    []byte
@@ -445,6 +440,7 @@ type streamWorkerScratch struct {
 	outs      []streamOutBuf
 	vals      []Value
 	localGids []uint32
+	seedInts  []int64
 }
 
 func (s *streamWorkerScratch) empty() {
@@ -457,17 +453,22 @@ func (s *streamWorkerScratch) empty() {
 	s.postIdx = s.postIdx[:0]
 	s.vals = s.vals[:0]
 	s.localGids = s.localGids[:0]
+	s.seedInts = s.seedInts[:0]
 }
 
 func (s *streamWorkerScratch) release() {
 	clear(s.keyOpers[:cap(s.keyOpers)])
 	clear(s.argOpers[:cap(s.argOpers)])
-	s.outs = nil
+	for i := range s.outs {
+		s.outs[i].intCol = vec.Column{}
+		s.outs[i].floatCol = vec.Column{}
+		s.outs[i].strCol = vec.Column{}
+	}
 }
 
 func (s *streamWorkerScratch) held() int {
 	n := used(s.keyBuf) + 4*used(s.codeMap) + 8*used(s.codeWords) + 8*used(s.codeCnt) +
-		4*used(s.postIdx) + 4*used(s.localGids)
+		4*used(s.postIdx) + 4*used(s.localGids) + 8*used(s.seedInts)
 	for i := range s.outs {
 		o := &s.outs[i]
 		n += 8*cap(o.ints) + 8*cap(o.floats) + 8*cap(o.intValid) + 8*cap(o.floatValid) +
@@ -495,6 +496,10 @@ type streamBlockSummary struct {
 	keyOffs   []uint32
 	keyData   []byte
 	keyHashes []uint64
+	// dictCodes maps local group index -> dict code (or dictLen for NULL) when
+	// Phase 1 summarized a single dict-encoded key column, letting Phase 3
+	// rebuild codeToLocal without hashing or allocating a ByteTable.
+	dictCodes []int32
 	// Per-group block delta words (released after Phase 2) and prefix words
 	// before this block. For ungrouped mode, len = stride.
 	words       []int64
@@ -896,7 +901,7 @@ func (x *execution) runStreamStats(ctx context.Context, snap *colstore.Snapshot,
 			w = newWorker(x)
 			x.workers[i] = w
 		}
-		var blk part.Block
+		blk := &w.stream.blk
 		blk.SetContext(ctx)
 		defer blk.Release()
 		for bi := start; bi < end; bi++ {
@@ -904,10 +909,10 @@ func (x *execution) runStreamStats(ctx context.Context, snap *colstore.Snapshot,
 				return err
 			}
 			sum := summaries[bi]
-			if err := sum.p.OpenBlock(sum.blockIdx, &blk); err != nil {
+			if err := sum.p.OpenBlock(sum.blockIdx, blk); err != nil {
 				return err
 			}
-			w.open(sum.p, &blk)
+			w.open(sum.p, blk)
 			if w.filtered < len(w.wants) {
 				blk.Ahead(w.wants[w.filtered:])
 			}
@@ -954,7 +959,7 @@ func (x *execution) streamSummarizeBlock(w *worker, p *part.Part, b *part.Block,
 		return sum, nil
 	}
 
-	s := &w.stream
+	s := w.stream
 	s.argOpers = fit(s.argOpers, numArgs)
 	for i := range sp.args {
 		op, err := w.operand(sp.args[i].expr, count, idx)
@@ -1085,7 +1090,7 @@ func (x *execution) streamSummarizeBlock(w *worker, p *part.Part, b *part.Block,
 
 func (x *execution) streamSummarizeSingleDict(w *worker, sum *streamBlockSummary, only *vec.Column, count int, idx []uint32) error {
 	sp := x.q.stream
-	s := &w.stream
+	s := w.stream
 	dictLen := only.DictLen()
 	slots := dictLen + 1 // slot dictLen represents NULL/missing keys
 	stride := len(sp.words)
@@ -1121,6 +1126,7 @@ func (x *execution) streamSummarizeSingleDict(w *worker, sum *streamBlockSummary
 		}
 		sum.keyOffs = make([]uint32, 1, nGroups+1)
 		sum.keyHashes = make([]uint64, 0, nGroups)
+		sum.dictCodes = make([]int32, 0, nGroups)
 		sum.words = make([]int64, 0, nGroups)
 		tag := bytesTag(only.Kind)
 		for code := 0; code < slots; code++ {
@@ -1135,6 +1141,7 @@ func (x *execution) streamSummarizeSingleDict(w *worker, sum *streamBlockSummary
 			}
 			sum.keyOffs = append(sum.keyOffs, uint32(len(sum.keyData)))
 			sum.keyHashes = append(sum.keyHashes, keyHash(sum.keyData[start:]))
+			sum.dictCodes = append(sum.dictCodes, int32(code))
 			sum.words = append(sum.words, cnts[code])
 		}
 
@@ -1146,9 +1153,49 @@ func (x *execution) streamSummarizeSingleDict(w *worker, sum *streamBlockSummary
 	for i := range codeToLocal {
 		codeToLocal[i] = -1
 	}
-	var seenCodes []int
+	var seenCodes []int32
 	var words []int64
 	var strExts [][]byte
+
+	// Fast path: single flat non-null KindInt argument without spread/string words.
+	if len(sp.args) == 1 && numStr == 0 && !s.argOpers[0].dense {
+		if ac := s.argOpers[0].onlyNonNull(); ac != nil && ac.Kind == vec.KindInt && ac.Layout == vec.Flat && ac.Valid == nil && streamWordsPureInt(sp) {
+			vals := ac.Ints[:w.rows]
+			for j := 0; j < count; j++ {
+				r := j
+				if idx != nil {
+					r = int(idx[j])
+				}
+				code := dictLen
+				if only.IsValid(r) {
+					code = only.Code(r)
+				}
+				lg := int(codeToLocal[code])
+				if lg < 0 {
+					lg = len(seenCodes)
+					codeToLocal[code] = int32(lg)
+					seenCodes = append(seenCodes, int32(code))
+					words = append(words, sp.init...)
+				}
+				gw := words[lg*stride : (lg+1)*stride]
+				v := vals[r]
+				for wi, wspec := range sp.words {
+					switch wspec.op {
+					case wordRows, wordCount, wordCountInt:
+						gw[wi]++
+					case wordSumInt:
+						addInt64Words(gw[wi:wi+2], v)
+					case wordMinInt:
+						gw[wi] = min(gw[wi], v)
+					case wordMaxInt:
+						gw[wi] = max(gw[wi], v)
+					}
+				}
+			}
+			goto emitSummary
+		}
+	}
+
 	for j := 0; j < count; j++ {
 		if j&1023 == 0 {
 			if err := x.check(); err != nil {
@@ -1167,7 +1214,7 @@ func (x *execution) streamSummarizeSingleDict(w *worker, sum *streamBlockSummary
 		if lg < 0 {
 			lg = len(seenCodes)
 			codeToLocal[code] = int32(lg)
-			seenCodes = append(seenCodes, code)
+			seenCodes = append(seenCodes, int32(code))
 			words = append(words, sp.init...)
 			if numStr > 0 {
 				strExts = append(strExts, make([][]byte, numStr)...)
@@ -1193,16 +1240,18 @@ func (x *execution) streamSummarizeSingleDict(w *worker, sum *streamBlockSummary
 		}
 	}
 
+emitSummary:
 	nGroups := len(seenCodes)
 	sum.keyOffs = make([]uint32, 1, nGroups+1)
 	sum.keyHashes = make([]uint64, nGroups)
+	sum.dictCodes = seenCodes
 	tag := bytesTag(only.Kind)
 	for lg, code := range seenCodes {
 		start := len(sum.keyData)
-		if code == dictLen {
+		if int(code) == dictLen {
 			sum.keyData = append(sum.keyData, tagNull)
 		} else {
-			sum.keyData = appendKeyBytes(sum.keyData, tag, only.DictValue(code), false)
+			sum.keyData = appendKeyBytes(sum.keyData, tag, only.DictValue(int(code)), false)
 		}
 		sum.keyOffs = append(sum.keyOffs, uint32(len(sum.keyData)))
 		sum.keyHashes[lg] = keyHash(sum.keyData[start:])
@@ -1213,9 +1262,19 @@ func (x *execution) streamSummarizeSingleDict(w *worker, sum *streamBlockSummary
 	return nil
 }
 
+func streamWordsPureInt(sp *streamPlan) bool {
+	for _, w := range sp.words {
+		if w.op == wordVarN {
+			return false
+		}
+	}
+
+	return true
+}
+
 func (x *execution) streamSummarizeWindow(w *worker, sum *streamBlockSummary, count int, idx []uint32) error {
 	sp := x.q.stream
-	s := &w.stream
+	s := w.stream
 	win := sp.window
 	numArgs := len(sp.args)
 	sum.blockFloats = make([]bool, numArgs)
@@ -1502,7 +1561,7 @@ func (x *execution) streamPrefixWindow(sp *streamPlan, summaries []*streamBlockS
 
 func (x *execution) streamEvalBlock(w *worker, sum *streamBlockSummary) error {
 	sp := x.q.stream
-	s := &w.stream
+	s := w.stream
 	count := sum.rows
 	var idx []uint32
 	if !sum.allRows {
@@ -1625,7 +1684,7 @@ func (x *execution) streamEvalBlock(w *worker, sum *streamBlockSummary) error {
 
 func (x *execution) streamEvalRunningBlock(w *worker, sum *streamBlockSummary, count int, idx []uint32) error {
 	sp := x.q.stream
-	s := &w.stream
+	s := w.stream
 	stride := len(sp.words)
 	numArgs := len(sp.args)
 	numStr := len(sp.strExts)
@@ -1801,42 +1860,23 @@ func (x *execution) streamEvalRunningBlock(w *worker, sum *streamBlockSummary, c
 
 func (x *execution) streamEvalSingleDict(w *worker, sum *streamBlockSummary, only *vec.Column, count int, idx []uint32, seenFloats []bool) error {
 	sp := x.q.stream
-	s := &w.stream
+	s := w.stream
 	dictLen := only.DictLen()
 	slots := dictLen + 1
 	stride := len(sp.words)
 	numStr := len(sp.strExts)
 
 	// Map each dict code (and dictLen for NULL) directly to its local group index
-	// in sum.prefixWords via a single O(dictLen) lookup.
-	arena := mem.NewArenaWithBudget(x.budget, x.op)
-	defer arena.Free()
-	tbl := vec.NewByteTable(arena)
-	defer tbl.Release()
-	ng := sum.numGroups()
-	for lg := 0; lg < ng; lg++ {
-		tbl.IDHashed(sum.keyData[sum.keyOffs[lg]:sum.keyOffs[lg+1]], sum.keyHashes[lg])
-	}
-
+	// in sum.prefixWords using sum.dictCodes recorded during Phase 1 (zero hashing
+	// and zero allocations).
 	s.codeMap = fit(s.codeMap, slots)
 	codeToLocal := s.codeMap[:slots]
-	tag := bytesTag(only.Kind)
-	keyBuf := s.keyBuf[:0]
-	for code := 0; code < dictLen; code++ {
-		keyBuf = appendKeyBytes(keyBuf[:0], tag, only.DictValue(code), false)
-		if lg, ok := tbl.LookupHashed(keyBuf, keyHash(keyBuf)); ok {
-			codeToLocal[code] = int32(lg)
-		} else {
-			codeToLocal[code] = -1
-		}
+	for i := range codeToLocal {
+		codeToLocal[i] = -1
 	}
-	keyBuf = append(keyBuf[:0], tagNull)
-	if lg, ok := tbl.LookupHashed(keyBuf, keyHash(keyBuf)); ok {
-		codeToLocal[dictLen] = int32(lg)
-	} else {
-		codeToLocal[dictLen] = -1
+	for lg, code := range sum.dictCodes {
+		codeToLocal[code] = int32(lg)
 	}
-	s.keyBuf = keyBuf
 
 	// Ultra-hot inner loop: single count() by dict-encoded key.
 	if sp.countOnly {
@@ -1926,6 +1966,51 @@ func (x *execution) streamEvalSingleDict(w *worker, sum *streamBlockSummary, onl
 
 	words := sum.prefixWords
 	strExts := sum.prefixStrExts
+
+	// Fast path: single flat non-null KindInt argument, no float seen yet,
+	// no string extremes or spread words.
+	if len(sp.args) == 1 && numStr == 0 && !seenFloats[0] && !s.argOpers[0].dense && streamWordsPureInt(sp) {
+		if ac := s.argOpers[0].onlyNonNull(); ac != nil && ac.Kind == vec.KindInt && ac.Layout == vec.Flat && ac.Valid == nil {
+			vals := ac.Ints[:w.rows]
+			for j := 0; j < count; j++ {
+				r := j
+				if idx != nil {
+					r = int(idx[j])
+				}
+				code := dictLen
+				if only.IsValid(r) {
+					code = only.Code(r)
+				}
+				lg := int(codeToLocal[code])
+				if lg < 0 {
+					continue
+				}
+				gw := words[lg*stride : (lg+1)*stride]
+				if sp.excludeCurrent {
+					streamEmitPureIntOuts(sp, gw, s.outs, r, w.rows)
+				}
+				v := vals[r]
+				for wi, wspec := range sp.words {
+					switch wspec.op {
+					case wordRows, wordCount, wordCountInt:
+						gw[wi]++
+					case wordSumInt:
+						addInt64Words(gw[wi:wi+2], v)
+					case wordMinInt:
+						gw[wi] = min(gw[wi], v)
+					case wordMaxInt:
+						gw[wi] = max(gw[wi], v)
+					}
+				}
+				if !sp.excludeCurrent {
+					streamEmitPureIntOuts(sp, gw, s.outs, r, w.rows)
+				}
+			}
+
+			return nil
+		}
+	}
+
 	for j := 0; j < count; j++ {
 		if j&1023 == 0 {
 			if err := x.check(); err != nil {
@@ -2021,7 +2106,7 @@ func (r *streamWinRing) adjustArg(ai int, v Value, sp *streamPlan, add bool) {
 		if add {
 			r.intSum[ai].AddInt64(v.Int)
 		} else {
-			subInt64FromInt128(&r.intSum[ai], v.Int)
+			r.intSum[ai] = subInt64FromInt128(r.intSum[ai], v.Int)
 		}
 	case vec.KindFloat:
 		r.floatCnt[ai] += sign
@@ -2033,7 +2118,7 @@ func (r *streamWinRing) adjustArg(ai int, v Value, sp *streamPlan, add bool) {
 					if add {
 						r.intSum[ai].AddInt64(nv.Int)
 					} else {
-						subInt64FromInt128(&r.intSum[ai], nv.Int)
+						r.intSum[ai] = subInt64FromInt128(r.intSum[ai], nv.Int)
 					}
 				} else {
 					r.floatCnt[ai] += sign
@@ -2043,7 +2128,7 @@ func (r *streamWinRing) adjustArg(ai int, v Value, sp *streamPlan, add bool) {
 	}
 }
 
-func subInt64FromInt128(dst *vec.Int128, v int64) {
+func subInt64FromInt128(dst vec.Int128, v int64) vec.Int128 {
 	// dst -= v: handle MinInt64 safely using unsigned subtraction with borrow.
 	uv := uint64(v)
 	var hi int64
@@ -2056,6 +2141,8 @@ func subInt64FromInt128(dst *vec.Int128, v int64) {
 	}
 	dst.Lo -= uv
 	dst.Hi -= hi + int64(borrow)
+
+	return dst
 }
 
 func (r *streamWinRing) push(row []Value, sp *streamPlan) {
@@ -2158,17 +2245,49 @@ func (r *streamWinRing) emit(sp *streamPlan, seenFloats []bool, outs []streamOut
 	}
 }
 
+func streamEmitPureIntOuts(sp *streamPlan, gw []int64, outs []streamOutBuf, r, rows int) {
+	for oi := range sp.outs {
+		o := &sp.outs[oi]
+		out := &outs[oi]
+		switch o.fn {
+		case Count:
+			i := o.rows
+			if i < 0 {
+				i = o.count
+			}
+			out.putInt(r, gw[i], rows)
+		case Sum:
+			if gw[o.countInt] == 0 {
+				continue
+			}
+			s := vec.Int128{Lo: uint64(gw[o.ints]), Hi: gw[o.ints+1]}
+			if iv, ok := s.Int64(); ok {
+				out.putInt(r, iv, rows)
+			} else {
+				out.putFloat(r, s.Float64(), rows)
+			}
+		case Avg:
+			ni := gw[o.countInt]
+			if ni == 0 {
+				continue
+			}
+			s := vec.Int128{Lo: uint64(gw[o.ints]), Hi: gw[o.ints+1]}
+			out.putFloat(r, s.Float64()/float64(ni), rows)
+		case Min, Max:
+			if gw[o.countInt] == 0 {
+				continue
+			}
+			out.putInt(r, gw[o.ints], rows)
+		}
+	}
+}
+
 func (x *execution) streamEvalWindowBlock(w *worker, sum *streamBlockSummary, count int, idx []uint32) error {
 	sp := x.q.stream
-	s := &w.stream
+	s := w.stream
 	win := sp.window
 	numArgs := len(sp.args)
 	seenFloats := slices.Clone(sum.floatBefore)
-	tmpWords := make([]int64, len(sp.words))
-	var tmpStrs [][]byte
-	if len(sp.strExts) > 0 {
-		tmpStrs = make([][]byte, len(sp.strExts))
-	}
 
 	s.argOpers = fit(s.argOpers, numArgs)
 	for i := range sp.args {
@@ -2177,6 +2296,25 @@ func (x *execution) streamEvalWindowBlock(w *worker, sum *streamBlockSummary, co
 			return err
 		}
 		s.argOpers[i] = op
+	}
+
+	// Fast path: ungrouped sliding window Sum/Avg/Count over a single flat
+	// non-null KindInt column with no prior floats and all rows selected.
+	if len(sp.keys) == 0 && numArgs == 1 && len(sp.outs) == 1 && !seenFloats[0] && sum.allRows && !s.argOpers[0].dense {
+		o := &sp.outs[0]
+		if o.fn == Sum || o.fn == Avg || o.fn == Count {
+			if ac := s.argOpers[0].onlyNonNull(); ac != nil && ac.Kind == vec.KindInt && ac.Layout == vec.Flat && ac.Valid == nil {
+				if x.streamEvalWindowFlatInt(w, sum, ac.Ints[:count], o) {
+					return nil
+				}
+			}
+		}
+	}
+
+	tmpWords := make([]int64, len(sp.words))
+	var tmpStrs [][]byte
+	if len(sp.strExts) > 0 {
+		tmpStrs = make([][]byte, len(sp.strExts))
 	}
 
 	readRow := func(j, r int, dst []Value) []Value {
@@ -2300,4 +2438,233 @@ func (x *execution) streamEvalWindowBlock(w *worker, sum *streamBlockSummary, co
 	s.keyBuf = keyBuf
 
 	return nil
+}
+
+// streamEvalWindowFlatInt evaluates an ungrouped sliding window Sum/Avg/Count
+// directly over a flat non-null int64 column without per-row Value/ring overhead.
+// Returns false if any prefix element is non-int or a Sum overflows int64,
+// falling back to the general streamWinRing path.
+func (x *execution) streamEvalWindowFlatInt(w *worker, sum *streamBlockSummary, src []int64, o *streamOut) bool {
+	sp := x.q.stream
+	s := w.stream
+	win := sp.window
+	count := len(src)
+	seed := sum.prefixTail[0]
+	seedLen := len(seed)
+	if seedLen > win {
+		return false
+	}
+
+	s.seedInts = fit(s.seedInts, seedLen)
+	seedInts := s.seedInts[:seedLen]
+	var acc vec.Int128
+	for i, row := range seed {
+		if len(row) == 0 || row[0].Kind != vec.KindInt {
+			return false
+		}
+		v := row[0].Int
+		seedInts[i] = v
+		acc.AddInt64(v)
+	}
+
+	out := &s.outs[0]
+	switch o.fn {
+	case Count:
+		out.allInt = true
+		out.hasInt = true
+		out.ints = sized(out.ints, count)
+		dst := out.ints[:count]
+		if sp.excludeCurrent {
+			for j := range dst {
+				n := seedLen + j
+				if n > win {
+					n = win
+				}
+				dst[j] = int64(n)
+			}
+		} else {
+			for j := range dst {
+				n := seedLen + j + 1
+				if n > win {
+					n = win
+				}
+				dst[j] = int64(n)
+			}
+		}
+
+		return true
+
+	case Sum:
+		allValid := !sp.excludeCurrent || seedLen > 0
+		out.allInt = allValid
+		out.initInt(count)
+		dst := out.ints[:count]
+		if !allValid && count > 1 {
+			// Every row except row 0 has at least 1 element in its window.
+			setValidFromOne(out.intValid, count)
+		}
+		warm := min(count, win)
+		if sp.excludeCurrent {
+			for j := 0; j < warm; j++ {
+				if seedLen+j > 0 {
+					iv, ok := acc.Int64()
+					if !ok {
+						out.reset(w.rows, false, false)
+
+						return false
+					}
+					dst[j] = iv
+				}
+				acc.AddInt64(src[j])
+				if ev := seedLen + j - win; ev >= 0 {
+					if ev < seedLen {
+						acc = subInt64FromInt128(acc, seedInts[ev])
+					} else {
+						acc = subInt64FromInt128(acc, src[ev-seedLen])
+					}
+				}
+			}
+			if count > win {
+				tailDst := dst[win:count]
+				curSrc := src[win:count]
+				prevSrc := src[:count-win]
+				_ = prevSrc[len(tailDst)-1]
+				_ = curSrc[len(tailDst)-1]
+				for k := range tailDst {
+					iv, ok := acc.Int64()
+					if !ok {
+						out.reset(w.rows, false, false)
+
+						return false
+					}
+					tailDst[k] = iv
+					acc.AddInt64(curSrc[k])
+					acc = subInt64FromInt128(acc, prevSrc[k])
+				}
+			}
+		} else {
+			for j := 0; j < warm; j++ {
+				acc.AddInt64(src[j])
+				if ev := seedLen + j - win; ev >= 0 {
+					if ev < seedLen {
+						acc = subInt64FromInt128(acc, seedInts[ev])
+					} else {
+						acc = subInt64FromInt128(acc, src[ev-seedLen])
+					}
+				}
+				iv, ok := acc.Int64()
+				if !ok {
+					out.reset(w.rows, false, false)
+
+					return false
+				}
+				dst[j] = iv
+			}
+			if count > win {
+				tailDst := dst[win:count]
+				curSrc := src[win:count]
+				prevSrc := src[:count-win]
+				_ = prevSrc[len(tailDst)-1]
+				_ = curSrc[len(tailDst)-1]
+				for k := range tailDst {
+					acc.AddInt64(curSrc[k])
+					acc = subInt64FromInt128(acc, prevSrc[k])
+					iv, ok := acc.Int64()
+					if !ok {
+						out.reset(w.rows, false, false)
+
+						return false
+					}
+					tailDst[k] = iv
+				}
+			}
+		}
+
+		return true
+
+	case Avg:
+		allValid := !sp.excludeCurrent || seedLen > 0
+		out.allFloat = allValid
+		out.initFloat(count)
+		dst := out.floats[:count]
+		if !allValid && count > 1 {
+			setValidFromOne(out.floatValid, count)
+		}
+		warm := min(count, win)
+		fwin := float64(win)
+		if sp.excludeCurrent {
+			for j := 0; j < warm; j++ {
+				if n := seedLen + j; n > 0 {
+					if n > win {
+						n = win
+					}
+					dst[j] = acc.Float64() / float64(n)
+				}
+				acc.AddInt64(src[j])
+				if ev := seedLen + j - win; ev >= 0 {
+					if ev < seedLen {
+						acc = subInt64FromInt128(acc, seedInts[ev])
+					} else {
+						acc = subInt64FromInt128(acc, src[ev-seedLen])
+					}
+				}
+			}
+			if count > win {
+				tailDst := dst[win:count]
+				curSrc := src[win:count]
+				prevSrc := src[:count-win]
+				_ = prevSrc[len(tailDst)-1]
+				_ = curSrc[len(tailDst)-1]
+				for k := range tailDst {
+					tailDst[k] = acc.Float64() / fwin
+					acc.AddInt64(curSrc[k])
+					acc = subInt64FromInt128(acc, prevSrc[k])
+				}
+			}
+		} else {
+			for j := 0; j < warm; j++ {
+				acc.AddInt64(src[j])
+				if ev := seedLen + j - win; ev >= 0 {
+					if ev < seedLen {
+						acc = subInt64FromInt128(acc, seedInts[ev])
+					} else {
+						acc = subInt64FromInt128(acc, src[ev-seedLen])
+					}
+				}
+				n := seedLen + j + 1
+				if n > win {
+					n = win
+				}
+				dst[j] = acc.Float64() / float64(n)
+			}
+			if count > win {
+				tailDst := dst[win:count]
+				curSrc := src[win:count]
+				prevSrc := src[:count-win]
+				_ = prevSrc[len(tailDst)-1]
+				_ = curSrc[len(tailDst)-1]
+				for k := range tailDst {
+					acc.AddInt64(curSrc[k])
+					acc = subInt64FromInt128(acc, prevSrc[k])
+					tailDst[k] = acc.Float64() / fwin
+				}
+			}
+		}
+
+		return true
+	}
+
+	return false
+}
+
+// setValidFromOne marks bits [1, n) valid in bm (leaving bit 0 clear).
+func setValidFromOne(bm vec.Bitmap, n int) {
+	words := vec.BitmapWords(n)
+	for i := 0; i < words; i++ {
+		bm[i] = ^uint64(0)
+	}
+	bm[0] &^= 1
+	if rem := uint(n & 63); rem != 0 {
+		bm[words-1] &= (uint64(1) << rem) - 1
+	}
 }

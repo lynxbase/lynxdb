@@ -36,6 +36,11 @@ func isDedupCountAgg(agg *ir.Aggregate) bool {
 	if !ok || d.Count < 1 || d.Consecutive || len(d.Keys) == 0 {
 		return false
 	}
+	if d.Count == 1 && d.Nulls == ir.DedupDropNulls {
+		// Single-pass irplan firstRows / distinct_count handles dedup 1
+		// drop-nulls directly without an extra subplan wrapper.
+		return false
+	}
 	var keyStrs map[string]bool
 	for _, a := range agg.Aggs {
 		if a.Agg == nil || a.Agg.Func == nil || a.Agg.Func.Name != "count" || a.Agg.Filter != nil {
