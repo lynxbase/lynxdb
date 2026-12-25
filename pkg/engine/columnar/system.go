@@ -42,53 +42,218 @@ func planReferencesSystem(root ir.Node, defaultSource string) bool {
 	if auth.IsSystemIndex(defaultSource) {
 		return true
 	}
-	found := false
-	var checkNode func(n ir.Node)
-	checkNode = func(n ir.Node) {
-		if n == nil || found {
-			return
-		}
-		ir.WalkPlan(n, func(cur ir.Node) bool {
-			if found {
-				return false
-			}
-			switch x := cur.(type) {
-			case *ir.Scan:
-				for _, s := range x.Sources {
-					if auth.IsSystemIndex(s.Name) {
-						found = true
 
-						return false
-					}
-				}
-			case *ir.SourceSchema:
-				if auth.IsSystemIndex(x.Source.Name) {
-					found = true
+	return nodeReferencesSystem(root)
+}
 
-					return false
-				}
-			}
-			for _, e := range ir.NodeExprs(cur) {
-				ir.WalkExpr(e, func(ex ir.Expr) bool {
-					if sq, ok := ex.(*ir.Subquery); ok {
-						checkNode(sq.Plan)
-
-						return false
-					}
-
-					return !found
-				})
-				if found {
-					return false
-				}
-			}
-
-			return !found
-		})
+func nodeReferencesSystem(n ir.Node) bool {
+	if n == nil {
+		return false
 	}
-	checkNode(root)
+	switch x := n.(type) {
+	case *ir.Scan:
+		for i := range x.Sources {
+			if auth.IsSystemIndex(x.Sources[i].Name) {
+				return true
+			}
+		}
 
-	return found
+		return false
+	case *ir.SourceSchema:
+		if auth.IsSystemIndex(x.Source.Name) {
+			return true
+		}
+
+		return nodeReferencesSystem(x.Input)
+	case *ir.Filter:
+		return exprReferencesSystem(x.Cond) || nodeReferencesSystem(x.Input)
+	case *ir.Compute:
+		for i := range x.Assigns {
+			if exprReferencesSystem(x.Assigns[i].Expr) {
+				return true
+			}
+		}
+
+		return nodeReferencesSystem(x.Input)
+	case *ir.Aggregate:
+		for i := range x.Groups {
+			if exprReferencesSystem(x.Groups[i].Expr) {
+				return true
+			}
+		}
+		for i := range x.Aggs {
+			if exprReferencesSystem(x.Aggs[i].Agg) {
+				return true
+			}
+		}
+
+		return nodeReferencesSystem(x.Input)
+	case *ir.Window:
+		for i := range x.PartitionBy {
+			if exprReferencesSystem(x.PartitionBy[i].Expr) {
+				return true
+			}
+		}
+		for i := range x.OrderBy {
+			if exprReferencesSystem(x.OrderBy[i].Expr) {
+				return true
+			}
+		}
+		for i := range x.Funcs {
+			if exprReferencesSystem(x.Funcs[i].Agg) {
+				return true
+			}
+		}
+
+		return nodeReferencesSystem(x.Input)
+	case *ir.Sort:
+		for i := range x.Keys {
+			if exprReferencesSystem(x.Keys[i].Expr) {
+				return true
+			}
+		}
+
+		return nodeReferencesSystem(x.Input)
+	case *ir.TopN:
+		for i := range x.Keys {
+			if exprReferencesSystem(x.Keys[i].Expr) {
+				return true
+			}
+		}
+
+		return nodeReferencesSystem(x.Input)
+	case *ir.Dedup:
+		for _, k := range x.Keys {
+			if exprReferencesSystem(k) {
+				return true
+			}
+		}
+
+		return nodeReferencesSystem(x.Input)
+	case *ir.Join:
+		for _, k := range x.LeftKeys {
+			if exprReferencesSystem(k) {
+				return true
+			}
+		}
+		for _, k := range x.RightKeys {
+			if exprReferencesSystem(k) {
+				return true
+			}
+		}
+		if exprReferencesSystem(x.Cond) {
+			return true
+		}
+
+		return nodeReferencesSystem(x.Left) || nodeReferencesSystem(x.Right)
+	case *ir.Union:
+		for _, src := range x.Sources {
+			if nodeReferencesSystem(src) {
+				return true
+			}
+		}
+
+		return false
+	case *ir.ZipColumns:
+		return nodeReferencesSystem(x.Left) || nodeReferencesSystem(x.Right)
+	case *ir.With:
+		for i := range x.CTEs {
+			if nodeReferencesSystem(x.CTEs[i].Plan) {
+				return true
+			}
+		}
+
+		return nodeReferencesSystem(x.Body)
+	case *ir.Extract:
+		return exprReferencesSystem(x.Source) || nodeReferencesSystem(x.Input)
+	case *ir.Patterns:
+		if exprReferencesSystem(x.Source) {
+			return true
+		}
+		for _, g := range x.GroupBy {
+			if exprReferencesSystem(g) {
+				return true
+			}
+		}
+
+		return nodeReferencesSystem(x.Input)
+	case *ir.FillNull:
+		for i := range x.Fields {
+			if exprReferencesSystem(x.Fields[i].Expr) {
+				return true
+			}
+		}
+		if exprReferencesSystem(x.Default) {
+			return true
+		}
+
+		return nodeReferencesSystem(x.Input)
+	case *ir.Values:
+		for _, row := range x.Rows {
+			for _, cell := range row {
+				if exprReferencesSystem(cell) {
+					return true
+				}
+			}
+		}
+
+		return false
+	}
+
+	var inBuf [2]ir.Node
+	for _, in := range ir.AppendInputs(inBuf[:0], n) {
+		if nodeReferencesSystem(in) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func exprReferencesSystem(e ir.Expr) bool {
+	switch x := e.(type) {
+	case nil, *ir.Literal, *ir.FieldRef, *ir.RelativeTime, *ir.Search, *ir.LambdaParam:
+		return false
+	case *ir.Binary:
+		return exprReferencesSystem(x.L) || exprReferencesSystem(x.R)
+	case *ir.Unary:
+		return exprReferencesSystem(x.X)
+	case *ir.Call:
+		for _, a := range x.Args {
+			if exprReferencesSystem(a) {
+				return true
+			}
+		}
+
+		return false
+	case *ir.AggCall:
+		for _, a := range x.Args {
+			if exprReferencesSystem(a) {
+				return true
+			}
+		}
+
+		return exprReferencesSystem(x.Filter)
+	case *ir.Subquery:
+		if nodeReferencesSystem(x.Plan) {
+			return true
+		}
+		for _, a := range x.Args {
+			if exprReferencesSystem(a) {
+				return true
+			}
+		}
+
+		return false
+	}
+	var buf [4]ir.Expr
+	for _, c := range ir.AppendExprChildren(buf[:0], e) {
+		if exprReferencesSystem(c) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // bindSystemTables binds closed schemas, row-level key scoping, and wildcard

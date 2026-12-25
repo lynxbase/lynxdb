@@ -116,15 +116,25 @@ func (c *Column) ResetFlat(kind Kind, capRows int) {
 	}
 }
 
-func (c *Column) ensureValidForAppend(valid bool) {
-	row := c.Rows
-	if c.Valid == nil {
-		if valid {
-			return
-		}
+//go:noinline
+func (c *Column) markValidSlow(row int) {
+	words := BitmapWords(row + 1)
+	if len(c.Valid) < words {
 		c.growValid(row + 1)
-		for i := 0; i < row; i++ {
-			c.Valid.Set(i)
+	}
+	c.Valid[row>>6] |= uint64(1) << (uint(row) & 63)
+}
+
+//go:noinline
+func (c *Column) ensureNullValidSlow(row int) {
+	if c.Valid == nil {
+		c.growValid(row + 1)
+		fullWords := row >> 6
+		for i := 0; i < fullWords; i++ {
+			c.Valid[i] = ^uint64(0)
+		}
+		if rem := uint(row) & 63; rem != 0 {
+			c.Valid[fullWords] = (uint64(1) << rem) - 1
 		}
 
 		return
@@ -132,9 +142,6 @@ func (c *Column) ensureValidForAppend(valid bool) {
 	words := BitmapWords(row + 1)
 	if len(c.Valid) < words {
 		c.growValid(row + 1)
-	}
-	if valid {
-		c.Valid.Set(row)
 	}
 }
 
@@ -153,47 +160,104 @@ func (c *Column) growValid(rows int) {
 	c.Valid = c.validBuf
 }
 
+//go:noinline
+func (c *Column) growBoolsSlow(words int) {
+	if cap(c.Bools) >= words {
+		prev := len(c.Bools)
+		c.Bools = c.Bools[:words]
+		clear(c.Bools[prev:words])
+
+		return
+	}
+	next := make(Bitmap, words, max(words, max(4, cap(c.Bools)*2)))
+	copy(next, c.Bools)
+	c.Bools = next
+}
+
+//go:noinline
+func (c *Column) initOffsetsSlow() {
+	c.Offsets = append(c.Offsets, 0)
+}
+
 // AppendInt appends a non-null int64 value to a Flat KindInt column.
 func (c *Column) AppendInt(v int64) {
-	c.ensureValidForAppend(true)
+	if c.Valid != nil {
+		c.markValidSlow(c.Rows)
+	}
 	c.Ints = append(c.Ints, v)
 	c.Rows++
 }
 
 // AppendFloat appends a non-null float64 value to a Flat KindFloat column.
 func (c *Column) AppendFloat(v float64) {
-	c.ensureValidForAppend(true)
+	if c.Valid != nil {
+		c.markValidSlow(c.Rows)
+	}
 	c.Floats = append(c.Floats, v)
 	c.Rows++
 }
 
 // AppendBool appends a non-null boolean value to a Flat KindBool column.
 func (c *Column) AppendBool(v bool) {
-	c.ensureValidForAppend(true)
 	row := c.Rows
-	words := BitmapWords(row + 1)
-	if len(c.Bools) < words {
-		if cap(c.Bools) >= words {
-			prev := len(c.Bools)
-			c.Bools = c.Bools[:words]
-			clear(c.Bools[prev:words])
-		} else {
-			next := make(Bitmap, words, max(words, max(4, cap(c.Bools)*2)))
-			copy(next, c.Bools)
-			c.Bools = next
-		}
+	bools := c.Bools
+	wordIdx := row >> 6
+	if c.Valid != nil || uint(wordIdx) >= uint(len(bools)) {
+		c.appendBoolSlow(v)
+
+		return
 	}
 	if v {
-		c.Bools.Set(row)
+		bools[wordIdx] |= uint64(1) << (uint(row) & 63)
 	}
-	c.Rows++
+	c.Rows = row + 1
+}
+
+//go:noinline
+func (c *Column) appendBoolSlow(v bool) {
+	row := c.Rows
+	if c.Valid != nil {
+		c.markValidSlow(row)
+	}
+	wordIdx := row >> 6
+	if wordIdx >= len(c.Bools) {
+		c.growBoolsSlow(wordIdx + 1)
+	}
+	if v {
+		c.Bools[wordIdx] |= uint64(1) << (uint(row) & 63)
+	}
+	c.Rows = row + 1
 }
 
 // AppendString appends a non-null string value to a Flat KindString column.
 func (c *Column) AppendString(s string) {
-	c.ensureValidForAppend(true)
+	data := c.Data
+	offs := c.Offsets
+	oldDataLen := len(data)
+	dataCap := cap(data)
+	offLen := len(offs)
+	if c.Valid != nil || offLen == 0 || len(s) > dataCap-oldDataLen || offLen >= cap(offs) {
+		c.appendStringSlow(s)
+
+		return
+	}
+	newDataLen := oldDataLen + len(s)
+	offs = offs[:offLen+1]
+	offs[offLen] = uint32(newDataLen)
+	c.Offsets = offs
+	data = data[:newDataLen]
+	copy(data[oldDataLen:], s)
+	c.Data = data
+	c.Rows++
+}
+
+//go:noinline
+func (c *Column) appendStringSlow(s string) {
+	if c.Valid != nil {
+		c.markValidSlow(c.Rows)
+	}
 	if len(c.Offsets) == 0 {
-		c.Offsets = append(c.Offsets, 0)
+		c.initOffsetsSlow()
 	}
 	c.Data = append(c.Data, s...)
 	c.Offsets = append(c.Offsets, uint32(len(c.Data)))
@@ -202,9 +266,33 @@ func (c *Column) AppendString(s string) {
 
 // AppendBytes appends a non-null byte slice to a Flat KindString or KindVariant column.
 func (c *Column) AppendBytes(p []byte) {
-	c.ensureValidForAppend(true)
+	data := c.Data
+	offs := c.Offsets
+	oldDataLen := len(data)
+	dataCap := cap(data)
+	offLen := len(offs)
+	if c.Valid != nil || offLen == 0 || len(p) > dataCap-oldDataLen || offLen >= cap(offs) {
+		c.appendBytesSlow(p)
+
+		return
+	}
+	newDataLen := oldDataLen + len(p)
+	offs = offs[:offLen+1]
+	offs[offLen] = uint32(newDataLen)
+	c.Offsets = offs
+	data = data[:newDataLen]
+	copy(data[oldDataLen:], p)
+	c.Data = data
+	c.Rows++
+}
+
+//go:noinline
+func (c *Column) appendBytesSlow(p []byte) {
+	if c.Valid != nil {
+		c.markValidSlow(c.Rows)
+	}
 	if len(c.Offsets) == 0 {
-		c.Offsets = append(c.Offsets, 0)
+		c.initOffsetsSlow()
 	}
 	c.Data = append(c.Data, p...)
 	c.Offsets = append(c.Offsets, uint32(len(c.Data)))
@@ -214,30 +302,23 @@ func (c *Column) AppendBytes(p []byte) {
 // AppendNull appends a null value to c, lazily allocating the validity bitmap
 // only on the first null row.
 func (c *Column) AppendNull() {
-	c.ensureValidForAppend(false)
+	row := c.Rows
+	c.ensureNullValidSlow(row)
 	switch c.Kind {
 	case KindInt:
 		c.Ints = append(c.Ints, 0)
 	case KindFloat:
 		c.Floats = append(c.Floats, 0)
 	case KindBool:
-		words := BitmapWords(c.Rows + 1)
-		if len(c.Bools) < words {
-			if cap(c.Bools) >= words {
-				prev := len(c.Bools)
-				c.Bools = c.Bools[:words]
-				clear(c.Bools[prev:words])
-			} else {
-				next := make(Bitmap, words, max(words, max(4, cap(c.Bools)*2)))
-				copy(next, c.Bools)
-				c.Bools = next
-			}
+		wordIdx := row >> 6
+		if wordIdx >= len(c.Bools) {
+			c.growBoolsSlow(wordIdx + 1)
 		}
 	case KindString, KindVariant:
 		if len(c.Offsets) == 0 {
-			c.Offsets = append(c.Offsets, 0)
+			c.initOffsetsSlow()
 		}
 		c.Offsets = append(c.Offsets, uint32(len(c.Data)))
 	}
-	c.Rows++
+	c.Rows = row + 1
 }

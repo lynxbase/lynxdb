@@ -43,81 +43,153 @@ func (f LogRowFunc) WriteSysRow(w *RowWriter) { f(w) }
 // RowWriter writes typed column values directly into a columnar vec.Batch page
 // without intermediate interface boxing or map allocations.
 type RowWriter struct {
-	batch   *vec.Batch
-	specs   []ColumnSpec
-	timeIdx int
+	batch        *vec.Batch
+	specs        []ColumnSpec
+	secretMask   uint64
+	nullableMask uint64
+	writtenMask  uint64
+	allColsMask  uint64
+	hasSecret    bool
+	timeIdx      int
+}
+
+func initRowWriterMeta(specs []ColumnSpec, timeIdx int) RowWriter {
+	var secretMask, nullableMask, allColsMask uint64
+	hasSecret := false
+	for i, c := range specs {
+		if c.Secret {
+			hasSecret = true
+			if i < 64 {
+				secretMask |= uint64(1) << uint(i)
+			}
+		}
+		if c.Nullable && i < 64 {
+			nullableMask |= uint64(1) << uint(i)
+		}
+	}
+	if n := len(specs); n > 0 && n < 64 {
+		allColsMask = (uint64(1) << uint(n)) - 1
+	} else if n == 64 {
+		allColsMask = ^uint64(0)
+	}
+
+	return RowWriter{
+		specs:        specs,
+		secretMask:   secretMask,
+		nullableMask: nullableMask,
+		allColsMask:  allColsMask,
+		hasSecret:    hasSecret,
+		timeIdx:      timeIdx,
+	}
 }
 
 // PutString writes s to column colIdx for the active row, redacting Secret columns.
 func (w *RowWriter) PutString(colIdx int, s string) {
-	if colIdx < 0 || colIdx >= len(w.batch.Cols) {
+	if uint(colIdx) >= uint(len(w.batch.Cols)) {
 		return
 	}
-	if w.specs[colIdx].Secret && s != "" {
-		s = config.RedactedSecret
+	if colIdx < 64 {
+		w.writtenMask |= uint64(1) << uint(colIdx)
+	}
+	if w.hasSecret && s != "" {
+		if (colIdx < 64 && w.secretMask&(uint64(1)<<uint(colIdx)) != 0) || (colIdx >= 64 && w.specs[colIdx].Secret) {
+			s = config.RedactedSecret
+		}
 	}
 	w.batch.Cols[colIdx].AppendString(s)
 }
 
 // PutInt writes v to column colIdx for the active row.
 func (w *RowWriter) PutInt(colIdx int, v int64) {
-	if colIdx < 0 || colIdx >= len(w.batch.Cols) {
+	if uint(colIdx) >= uint(len(w.batch.Cols)) {
 		return
+	}
+	if colIdx < 64 {
+		w.writtenMask |= uint64(1) << uint(colIdx)
 	}
 	w.batch.Cols[colIdx].AppendInt(v)
 }
 
 // PutTimestamp writes t (as UTC Unix nanoseconds) to column colIdx for the active row.
 func (w *RowWriter) PutTimestamp(colIdx int, t time.Time) {
-	if colIdx < 0 || colIdx >= len(w.batch.Cols) {
+	if uint(colIdx) >= uint(len(w.batch.Cols)) {
 		return
 	}
-	if t.IsZero() && w.specs[colIdx].Nullable {
-		w.batch.Cols[colIdx].AppendNull()
+	if colIdx < 64 {
+		w.writtenMask |= uint64(1) << uint(colIdx)
+	}
+	if t.IsZero() {
+		nullable := (colIdx < 64 && w.nullableMask&(uint64(1)<<uint(colIdx)) != 0) || (colIdx >= 64 && w.specs[colIdx].Nullable)
+		if nullable {
+			w.batch.Cols[colIdx].AppendNull()
+
+			return
+		}
+		w.batch.Cols[colIdx].AppendInt(0)
 
 		return
 	}
-	var ns int64
-	if !t.IsZero() {
-		ns = t.UTC().UnixNano()
-	}
-	w.batch.Cols[colIdx].AppendInt(ns)
+	w.batch.Cols[colIdx].AppendInt(t.UTC().UnixNano())
 }
 
 // PutTimestampNs writes raw UTC Unix nanoseconds ns to column colIdx.
 func (w *RowWriter) PutTimestampNs(colIdx int, ns int64) {
-	if colIdx < 0 || colIdx >= len(w.batch.Cols) {
+	if uint(colIdx) >= uint(len(w.batch.Cols)) {
 		return
+	}
+	if colIdx < 64 {
+		w.writtenMask |= uint64(1) << uint(colIdx)
 	}
 	w.batch.Cols[colIdx].AppendInt(ns)
 }
 
 // PutFloat writes v to column colIdx for the active row.
 func (w *RowWriter) PutFloat(colIdx int, v float64) {
-	if colIdx < 0 || colIdx >= len(w.batch.Cols) {
+	if uint(colIdx) >= uint(len(w.batch.Cols)) {
 		return
+	}
+	if colIdx < 64 {
+		w.writtenMask |= uint64(1) << uint(colIdx)
 	}
 	w.batch.Cols[colIdx].AppendFloat(v)
 }
 
 // PutBool writes v to column colIdx for the active row.
 func (w *RowWriter) PutBool(colIdx int, v bool) {
-	if colIdx < 0 || colIdx >= len(w.batch.Cols) {
+	if uint(colIdx) >= uint(len(w.batch.Cols)) {
 		return
+	}
+	if colIdx < 64 {
+		w.writtenMask |= uint64(1) << uint(colIdx)
 	}
 	w.batch.Cols[colIdx].AppendBool(v)
 }
 
 // PutNull writes a NULL to column colIdx for the active row.
 func (w *RowWriter) PutNull(colIdx int) {
-	if colIdx < 0 || colIdx >= len(w.batch.Cols) {
+	if uint(colIdx) >= uint(len(w.batch.Cols)) {
 		return
+	}
+	if colIdx < 64 {
+		w.writtenMask |= uint64(1) << uint(colIdx)
 	}
 	w.batch.Cols[colIdx].AppendNull()
 }
 
 func (w *RowWriter) finishRow() {
 	next := w.batch.Rows + 1
+	if w.allColsMask != 0 && w.writtenMask == w.allColsMask {
+		w.writtenMask = 0
+		w.batch.Rows = next
+
+		return
+	}
+	w.writtenMask = 0
+	w.finishRowSlow(next)
+}
+
+//go:noinline
+func (w *RowWriter) finishRowSlow(next int) {
 	for i := range w.batch.Cols {
 		for w.batch.Cols[i].Rows < next {
 			if i == w.timeIdx {
@@ -133,20 +205,22 @@ func (w *RowWriter) finishRow() {
 // ringBuffer stores up to capacity rows across pre-structured columnar vec.Batch
 // pages, reusing page memory on wraparound with zero steady-state allocations.
 type ringBuffer struct {
-	mu       sync.Mutex
-	spec     TableSpec
-	names    []string
-	kinds    []vec.Kind
-	timeIdx  int
-	capacity int
-	pageCap  int
-	pages    []*vec.Batch
-	headPage int // index of oldest page
-	headOff  int // first live row offset in pages[headPage]
-	count    int // total live rows across pages
-	pool     *mem.BytePool
-	reserved int64
-	writer   RowWriter
+	mu           sync.Mutex
+	spec         TableSpec
+	names        []string
+	kinds        []vec.Kind
+	timeIdx      int
+	capacity     int
+	pageCap      int
+	pages        []*vec.Batch
+	headPage     int // index of oldest page
+	tailPage     int // index of active tail page
+	tailCapBytes int64
+	headOff      int // first live row offset in pages[headPage]
+	count        int // total live rows across pages
+	pool         *mem.BytePool
+	reserved     int64
+	writer       RowWriter
 }
 
 func newRingBuffer(spec TableSpec, capacity int, pool *mem.BytePool) *ringBuffer {
@@ -175,26 +249,25 @@ func newRingBuffer(spec TableSpec, capacity int, pool *mem.BytePool) *ringBuffer
 		pageCap:  pageCap,
 		pages:    make([]*vec.Batch, numPages),
 		pool:     pool,
-		writer: RowWriter{
-			specs:   spec.Columns,
-			timeIdx: timeIdx,
-		},
+		writer:   initRowWriterMeta(spec.Columns, timeIdx),
 	}
 }
 
 func (r *ringBuffer) activePageLocked() (*vec.Batch, bool) {
 	if r.count == 0 {
 		r.headPage = 0
+		r.tailPage = 0
 		r.headOff = 0
 		if r.pages[0] == nil {
 			p := vec.NewBatch(r.names, r.kinds, min(r.pageCap, 128))
-			if !r.accountDeltaLocked(p.RetainedBytes()) {
+			if !r.accountNewPageLocked(p.RetainedBytes()) {
 				return nil, false
 			}
 			r.pages[0] = p
 		} else {
 			r.pages[0].Reset()
 		}
+		r.tailCapBytes = r.pages[0].RetainedBytes()
 
 		return r.pages[0], true
 	}
@@ -206,70 +279,56 @@ func (r *ringBuffer) activePageLocked() (*vec.Batch, bool) {
 		head := r.pages[r.headPage]
 		if head != nil && r.headOff >= head.Rows {
 			head.Reset()
-			r.headPage = (r.headPage + 1) % len(r.pages)
+			r.headPage++
+			if r.headPage >= len(r.pages) {
+				r.headPage = 0
+			}
 			r.headOff = 0
 		}
 		if r.count == 0 {
 			r.headPage = 0
+			r.tailPage = 0
 			r.headOff = 0
 			r.pages[0].Reset()
+			r.tailCapBytes = r.pages[0].RetainedBytes()
 
 			return r.pages[0], true
 		}
 	}
 
-	// Locate tail page.
-	curIdx := r.headPage
-	rem := r.headOff + r.count
-	for rem > r.pageCap {
-		rem -= r.pageCap
-		curIdx = (curIdx + 1) % len(r.pages)
+	tail := r.pages[r.tailPage]
+	if tail != nil && tail.Rows < r.pageCap {
+		return tail, true
 	}
-	if rem == r.pageCap {
-		curIdx = (curIdx + 1) % len(r.pages)
-		if r.pages[curIdx] == nil {
-			p := vec.NewBatch(r.names, r.kinds, min(r.pageCap, 128))
-			if !r.accountDeltaLocked(p.RetainedBytes()) {
-				return nil, false
-			}
-			r.pages[curIdx] = p
-		} else {
-			r.pages[curIdx].Reset()
+	if tail != nil {
+		r.tailPage++
+		if r.tailPage >= len(r.pages) {
+			r.tailPage = 0
 		}
-	} else if r.pages[curIdx] == nil {
+	}
+	curIdx := r.tailPage
+	if r.pages[curIdx] == nil {
 		p := vec.NewBatch(r.names, r.kinds, min(r.pageCap, 128))
-		if !r.accountDeltaLocked(p.RetainedBytes()) {
+		if !r.accountNewPageLocked(p.RetainedBytes()) {
 			return nil, false
 		}
 		r.pages[curIdx] = p
+	} else {
+		r.pages[curIdx].Reset()
 	}
+	r.tailCapBytes = r.pages[curIdx].RetainedBytes()
 
 	return r.pages[curIdx], true
 }
 
-func (r *ringBuffer) accountDeltaLocked(totalNow int64) bool {
-	if r.pool == nil {
+func (r *ringBuffer) accountNewPageLocked(newPageBytes int64) bool {
+	if r.pool == nil || newPageBytes <= 0 {
 		return true
 	}
-	var sum int64
-	for _, p := range r.pages {
-		if p != nil {
-			sum += p.RetainedBytes()
-		}
+	if !r.pool.TryReserve(newPageBytes) {
+		return false
 	}
-	if totalNow > 0 && sum == 0 {
-		sum = totalNow
-	}
-	delta := sum - r.reserved
-	if delta > 0 {
-		if !r.pool.TryReserve(delta) {
-			return false
-		}
-		r.reserved += delta
-	} else if delta < 0 {
-		r.pool.Release(-delta)
-		r.reserved += delta
-	}
+	r.reserved += newPageBytes
 
 	return true
 }
@@ -291,17 +350,11 @@ func (r *ringBuffer) commitLocked() bool {
 	r.writer.finishRow()
 	r.count++
 	if r.pool != nil {
-		var sum int64
-		for _, p := range r.pages {
-			if p != nil {
-				sum += p.RetainedBytes()
-			}
-		}
-		if delta := sum - r.reserved; delta > 0 {
-			if !r.pool.TryReserve(delta) {
-				// Leave row in place if already written within existing slice cap, or evict oldest.
-			} else {
+		if curCap := r.writer.batch.RetainedBytes(); curCap > r.tailCapBytes {
+			delta := curCap - r.tailCapBytes
+			if r.pool.TryReserve(delta) {
 				r.reserved += delta
+				r.tailCapBytes = curCap
 			}
 		}
 	}
@@ -346,28 +399,15 @@ func (r *ringBuffer) Scan(ctx context.Context, req ScanRequest, emit func(*vec.B
 		}
 	}
 
-	// Copy projected slices out under r.mu so emit() runs completely lock-free.
-	builder := NewBatchBuilder(r.spec, req, DefaultBatchRows, emit)
-	defer builder.Close()
-
-	type pageSlice struct {
-		cols []vec.Column
-		from int
-		to   int
-	}
-
 	r.mu.Lock()
 	if r.count == 0 {
 		r.mu.Unlock()
 
 		return nil
 	}
-	// Materialize into builder directly or snapshot row ranges under short lock;
-	// since ringCapacity is bounded (e.g. <= 10k rows), copying projected columns
-	// into builder chunks and releasing r.mu before emit avoids holding r.mu across I/O.
+	// Copy projected slices under r.mu and release the lock before calling emit.
 	var chunks []*vec.Batch
-	var acct mem.Account
-	acct = mem.NewAccount(req.Budget, "sysdb.ring")
+	acct := mem.NewAccount(req.Budget, "sysdb.ring")
 	defer acct.ReleaseAll()
 
 	projCols := make([]int, 0, len(r.spec.Columns))
@@ -502,17 +542,21 @@ type LogSink struct {
 	flushInterval  time.Duration
 	flushBatchRows int
 	maxBufferRows  int
+	maxFreeChunks  int
 	active         *vec.Batch
+	activeCapBytes int64
 	activeSeq      uint64
 	nextSeq        uint64
 	flushedSeq     uint64
 	ready          []sinkChunk
+	draining       []sinkChunk
 	free           []*vec.Batch
 	pool           *mem.BytePool
 	poolReserved   int64
 	writer         RowWriter
 
 	flushCond     *sync.Cond
+	flushWaiters  int
 	notifyCh      chan struct{}
 	stopCh        chan struct{}
 	doneCh        chan struct{}
@@ -559,6 +603,8 @@ func newLogSink(spec TableSpec, cfg sinkConfig) *LogSink {
 		}
 	}
 
+	effectiveBatchRows := min(batchRows, DefaultBatchRows)
+	maxFree := max(4, (maxBuf+max(1, effectiveBatchRows)-1)/max(1, effectiveBatchRows))
 	s := &LogSink{
 		name:           spec.Name,
 		spec:           spec,
@@ -569,16 +615,14 @@ func newLogSink(spec TableSpec, cfg sinkConfig) *LogSink {
 		kinds:          kinds,
 		timeIdx:        timeIdx,
 		flushInterval:  flushInt,
-		flushBatchRows: min(batchRows, DefaultBatchRows),
+		flushBatchRows: effectiveBatchRows,
 		maxBufferRows:  maxBuf,
+		maxFreeChunks:  maxFree,
 		pool:           cfg.pool,
-		writer: RowWriter{
-			specs:   spec.Columns,
-			timeIdx: timeIdx,
-		},
-		notifyCh: make(chan struct{}, 1),
-		stopCh:   make(chan struct{}),
-		doneCh:   make(chan struct{}),
+		writer:         initRowWriterMeta(spec.Columns, timeIdx),
+		notifyCh:       make(chan struct{}, 1),
+		stopCh:         make(chan struct{}),
+		doneCh:         make(chan struct{}),
 	}
 	s.retention.Store(int64(cfg.retention))
 	s.flushCond = sync.NewCond(&s.mu)
@@ -710,10 +754,11 @@ func (s *LogSink) BeginRow() (*RowWriter, bool) {
 				s.active = s.free[n-1]
 				s.free = s.free[:n-1]
 				s.active.Reset()
+				s.activeCapBytes = s.active.RetainedBytes()
 			} else {
 				b := vec.NewBatch(s.names, s.kinds, min(s.flushBatchRows, 256))
+				need := b.RetainedBytes()
 				if s.pool != nil {
-					need := b.RetainedBytes()
 					if !s.pool.TryReserve(need) {
 						s.mu.Unlock()
 						s.recordDrop()
@@ -723,6 +768,7 @@ func (s *LogSink) BeginRow() (*RowWriter, bool) {
 					s.poolReserved += need
 				}
 				s.active = b
+				s.activeCapBytes = need
 			}
 			s.nextSeq++
 			s.activeSeq = s.nextSeq
@@ -750,13 +796,11 @@ func (s *LogSink) CommitRow(w *RowWriter) {
 		s.writer.batch = nil
 		s.bufferedRows.Add(1)
 		if s.pool != nil {
-			if grow := s.active.RetainedBytes(); grow > 0 {
-				// Recompute total retained bytes across active + ready + free chunks.
-				total := s.totalRetainedLocked()
-				if delta := total - s.poolReserved; delta > 0 {
-					if s.pool.TryReserve(delta) {
-						s.poolReserved += delta
-					}
+			if curCap := s.active.RetainedBytes(); curCap > s.activeCapBytes {
+				delta := curCap - s.activeCapBytes
+				if s.pool.TryReserve(delta) {
+					s.poolReserved += delta
+					s.activeCapBytes = curCap
 				}
 			}
 		}
@@ -764,6 +808,7 @@ func (s *LogSink) CommitRow(w *RowWriter) {
 		if s.active.Rows >= s.flushBatchRows {
 			s.ready = append(s.ready, sinkChunk{seq: s.activeSeq, batch: s.active})
 			s.active = nil
+			s.activeCapBytes = 0
 			s.activeSeq = 0
 			shouldSignal = true
 		}
@@ -832,14 +877,17 @@ func (s *LogSink) flushPersisted(ctx context.Context) error {
 	})
 	defer stopWake()
 
+	s.flushWaiters++
 	for s.flushedSeq < target && !s.closed {
 		if err := ctx.Err(); err != nil {
+			s.flushWaiters--
 			s.mu.Unlock()
 
 			return err
 		}
 		s.flushCond.Wait()
 	}
+	s.flushWaiters--
 	s.mu.Unlock()
 
 	if err := ctx.Err(); err != nil {
@@ -877,18 +925,21 @@ func (s *LogSink) drainAll(sealPartial bool) {
 		if len(s.ready) == 0 && sealPartial && s.active != nil && s.active.Rows > 0 {
 			s.ready = append(s.ready, sinkChunk{seq: s.activeSeq, batch: s.active})
 			s.active = nil
+			s.activeCapBytes = 0
 			s.activeSeq = 0
 		}
 		if len(s.ready) == 0 {
-			s.flushCond.Broadcast()
+			if s.flushWaiters > 0 {
+				s.flushCond.Broadcast()
+			}
 			s.mu.Unlock()
 
 			return
 		}
-		chunks := make([]sinkChunk, len(s.ready))
-		copy(chunks, s.ready)
+		s.draining = append(s.draining[:0], s.ready...)
 		clear(s.ready)
 		s.ready = s.ready[:0]
+		chunks := s.draining
 		s.mu.Unlock()
 
 		var maxSeq uint64
@@ -911,10 +962,12 @@ func (s *LogSink) drainAll(sealPartial bool) {
 		s.bufferedRows.Add(-rowsDrained)
 		for _, ch := range chunks {
 			ch.batch.Reset()
-			if len(s.free) < 4 {
+			if len(s.free) < s.maxFreeChunks {
 				s.free = append(s.free, ch.batch)
 			}
 		}
+		clear(s.draining)
+		s.draining = s.draining[:0]
 		if s.pool != nil {
 			total := s.totalRetainedLocked()
 			if delta := s.poolReserved - total; delta > 0 {
@@ -925,7 +978,9 @@ func (s *LogSink) drainAll(sealPartial bool) {
 		if maxSeq > s.flushedSeq {
 			s.flushedSeq = maxSeq
 		}
-		s.flushCond.Broadcast()
+		if s.flushWaiters > 0 {
+			s.flushCond.Broadcast()
+		}
 		s.mu.Unlock()
 
 		// Only seal active partial batch once per tick/stop pass.
@@ -1046,7 +1101,9 @@ func (s *LogSink) Close(ctx context.Context) error {
 
 		s.mu.Lock()
 		s.active = nil
+		s.activeCapBytes = 0
 		s.ready = nil
+		s.draining = nil
 		s.free = nil
 		if s.pool != nil && s.poolReserved > 0 {
 			s.pool.Release(s.poolReserved)

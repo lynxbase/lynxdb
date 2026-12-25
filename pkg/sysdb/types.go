@@ -511,6 +511,8 @@ type BatchBuilder struct {
 	spec       TableSpec
 	batch      *vec.Batch
 	colToBatch []int // TableSpec.Columns index -> batch.Cols index (-1 when pruned)
+	secretMask uint64
+	hasSecret  bool
 	chunkRows  int
 	acct       mem.Account
 	emit       func(*vec.Batch) error
@@ -524,7 +526,15 @@ func NewBatchBuilder(spec TableSpec, req ScanRequest, chunkRows int, emit func(*
 	colToBatch := make([]int, len(spec.Columns))
 	names := make([]string, 0, len(spec.Columns))
 	kinds := make([]vec.Kind, 0, len(spec.Columns))
+	var secretMask uint64
+	hasSecret := false
 	for i, c := range spec.Columns {
+		if c.Secret {
+			hasSecret = true
+			if i < 64 {
+				secretMask |= uint64(1) << uint(i)
+			}
+		}
 		if req.Wants(c.Name) {
 			colToBatch[i] = len(names)
 			names = append(names, c.Name)
@@ -541,6 +551,8 @@ func NewBatchBuilder(spec TableSpec, req ScanRequest, chunkRows int, emit func(*
 		spec:       spec,
 		batch:      batch,
 		colToBatch: colToBatch,
+		secretMask: secretMask,
+		hasSecret:  hasSecret,
 		chunkRows:  chunkRows,
 		acct:       mem.NewAccount(req.Budget, "sysdb.scan"),
 		emit:       emit,
@@ -559,8 +571,10 @@ func (b *BatchBuilder) PutString(colIdx int, s string) {
 	if slot < 0 {
 		return
 	}
-	if b.spec.Columns[colIdx].Secret && s != "" {
-		s = config.RedactedSecret
+	if b.hasSecret && s != "" {
+		if (colIdx < 64 && b.secretMask&(uint64(1)<<uint(colIdx)) != 0) || (colIdx >= 64 && b.spec.Columns[colIdx].Secret) {
+			s = config.RedactedSecret
+		}
 	}
 	b.batch.Cols[slot].AppendString(s)
 }

@@ -1,9 +1,7 @@
 package sysdb
 
 import (
-	"hash/fnv"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -446,17 +444,17 @@ func AppendErrorLog(sink *LogSink, r *ErrorLogRow) bool {
 	return true
 }
 
+const (
+	fnvOffset64 uint64 = 14695981039346656037
+	fnvPrime64  uint64 = 1099511628211
+)
+
 // QueryHash computes a deterministic 16-hex-character FNV-1a 64-bit fingerprint
 // over whitespace-normalized, literal-masked query text so queries differing
 // only in string/number literals or whitespace group under one query_hash.
 func QueryHash(q string) string {
 	q = strings.TrimSpace(q)
-	h := fnv.New64a()
-	var byteBuf [1]byte
-	writeByte := func(b byte) {
-		byteBuf[0] = b
-		_, _ = h.Write(byteBuf[:])
-	}
+	sum := fnvOffset64
 
 	inSpace := true
 	n := len(q)
@@ -465,7 +463,7 @@ func QueryHash(q string) string {
 		// Collapse whitespace.
 		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
 			if !inSpace {
-				writeByte(' ')
+				sum = (sum ^ uint64(' ')) * fnvPrime64
 				inSpace = true
 			}
 			i++
@@ -494,7 +492,7 @@ func QueryHash(q string) string {
 				}
 				i++
 			}
-			writeByte('?')
+			sum = (sum ^ uint64('?')) * fnvPrime64
 			inSpace = false
 
 			continue
@@ -505,7 +503,7 @@ func QueryHash(q string) string {
 				(q[i] >= 'a' && q[i] <= 'z') || (q[i] >= 'A' && q[i] <= 'Z')) {
 				i++
 			}
-			writeByte('#')
+			sum = (sum ^ uint64('#')) * fnvPrime64
 			inSpace = false
 
 			continue
@@ -514,20 +512,12 @@ func QueryHash(q string) string {
 		if c >= 'A' && c <= 'Z' {
 			c += 'a' - 'A'
 		}
-		writeByte(c)
+		sum = (sum ^ uint64(c)) * fnvPrime64
 		inSpace = false
 		i++
 	}
 
-	var hexBuf [16]byte
-	sum := h.Sum64()
-	const digits = "0123456789abcdef"
-	for i := 15; i >= 0; i-- {
-		hexBuf[i] = digits[sum&0xf]
-		sum >>= 4
-	}
-
-	return string(hexBuf[:])
+	return formatHex64(sum)
 }
 
 func isIdentChar(c byte) bool {
@@ -540,23 +530,23 @@ func StackHash(stack []byte) string {
 	if len(stack) == 0 {
 		return ""
 	}
-	h := fnv.New64a()
-	_, _ = h.Write(stack)
-	return formatHex64(h.Sum64())
+	sum := fnvOffset64
+	for _, b := range stack {
+		sum = (sum ^ uint64(b)) * fnvPrime64
+	}
+
+	return formatHex64(sum)
 }
 
-func formatHex64(v uint64) string {
-	s := strconv.FormatUint(v, 16)
-	if len(s) >= 16 {
-		return s
+func formatHex64(sum uint64) string {
+	const digits = "0123456789abcdef"
+	var hexBuf [16]byte
+	for i := 15; i >= 0; i-- {
+		hexBuf[i] = digits[sum&0xf]
+		sum >>= 4
 	}
-	var buf [16]byte
-	for i := range buf {
-		buf[i] = '0'
-	}
-	copy(buf[16-len(s):], s)
 
-	return string(buf[:])
+	return string(hexBuf[:])
 }
 
 // MetricSampler samples server health counters and memory/cache telemetry into
