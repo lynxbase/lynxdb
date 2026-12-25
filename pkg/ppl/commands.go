@@ -423,6 +423,8 @@ func (c *compiler) runCommand(st *pipe, cmd ast.Command) error {
 		err = c.xyseries(st, n)
 	case *ast.UnionCommand:
 		st.node, err = c.union(st.node, n)
+	case *ast.IntoCommand:
+		err = c.into(st, n)
 	case *ast.UnsupportedCommand:
 		return c.unsupportedCommand(n)
 	default:
@@ -881,4 +883,125 @@ func (c *compiler) sort(st *pipe, n *ast.SortCommand) error {
 		st.node = &ir.Limit{Input: st.node, Count: n.Count}
 	}
 	return nil
+}
+
+func (c *compiler) into(st *pipe, n *ast.IntoCommand) error {
+	if strings.TrimSpace(n.Destination) == "" {
+		return semanticErr(n, "into requires a non-empty destination URI")
+	}
+	format := strings.ToLower(strings.TrimSpace(n.Format))
+	switch format {
+	case "", "parquet":
+		format = "parquet"
+	case "ndjson", "jsonl":
+		format = "ndjson"
+	default:
+		return semanticErr(n, "unsupported export format %q (expected parquet or ndjson)", n.Format)
+	}
+	comp := strings.ToLower(strings.TrimSpace(n.Compression))
+	switch comp {
+	case "":
+		if format == "parquet" {
+			comp = "zstd"
+		} else {
+			comp = "uncompressed"
+		}
+	case "zstd", "snappy", "uncompressed":
+	case "none":
+		comp = "uncompressed"
+	default:
+		return semanticErr(n, "unsupported export compression %q (expected zstd, snappy, or uncompressed)", n.Compression)
+	}
+	if format == "ndjson" && comp == "snappy" {
+		return semanticErr(n, "ndjson export supports uncompressed or zstd compression")
+	}
+
+	var maxFileSize int64
+	if strings.TrimSpace(n.MaxFileSize) != "" {
+		sz, err := parseExportByteSize(n.MaxFileSize)
+		if err != nil {
+			return semanticErr(n, "%v", err)
+		}
+		if sz <= 0 {
+			return semanticErr(n, "max_file_size must be positive")
+		}
+		maxFileSize = sz
+	}
+	if n.RowGroupRows < 0 {
+		return semanticErr(n, "row_group_rows must not be negative")
+	}
+	if n.MaxOpenWriters < 0 {
+		return semanticErr(n, "max_open_writers must not be negative")
+	}
+
+	sch := st.schema()
+	var partCols []string
+	for _, f := range n.PartitionBy {
+		ref, err := c.resolveField(f, sch)
+		if err != nil {
+			return err
+		}
+		partCols = append(partCols, ref.Name)
+	}
+	var bloomCols []string
+	for _, f := range n.BloomColumns {
+		ref, err := c.resolveField(f, sch)
+		if err != nil {
+			return err
+		}
+		bloomCols = append(bloomCols, ref.Name)
+	}
+
+	writeManifest := true
+	if n.WriteSuccessManifest != nil {
+		writeManifest = *n.WriteSuccessManifest
+	}
+
+	st.node = &ir.Export{
+		Input:                st.node,
+		Destination:          n.Destination,
+		Format:               format,
+		Compression:          comp,
+		PartitionBy:          partCols,
+		MaxFileSize:          maxFileSize,
+		RowGroupRows:         n.RowGroupRows,
+		BloomColumns:         bloomCols,
+		MaxOpenWriters:       n.MaxOpenWriters,
+		WriteSuccessManifest: writeManifest,
+	}
+	return nil
+}
+
+func parseExportByteSize(raw string) (int64, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == 0 {
+		return 0, fmt.Errorf("invalid max_file_size %q", raw)
+	}
+	n, err := strconv.ParseInt(s[:i], 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("invalid max_file_size %q", raw)
+	}
+	var mult int64
+	switch strings.TrimSpace(s[i:]) {
+	case "", "b":
+		mult = 1
+	case "k", "kb", "kib":
+		mult = 1 << 10
+	case "m", "mb", "mib":
+		mult = 1 << 20
+	case "g", "gb", "gib":
+		mult = 1 << 30
+	case "t", "tb", "tib":
+		mult = 1 << 40
+	default:
+		return 0, fmt.Errorf("invalid max_file_size unit in %q", raw)
+	}
+	if n > (1<<62)/mult {
+		return 0, fmt.Errorf("max_file_size %q overflows int64", raw)
+	}
+	return n * mult, nil
 }

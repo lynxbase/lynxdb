@@ -1080,3 +1080,83 @@ func (p *parser) union() ast.Command {
 	c.Base = p.base(start)
 	return c
 }
+
+func (p *parser) into() ast.Command {
+	start := p.next().Pos
+	dest := p.stringLit()
+	c := &ast.IntoCommand{Destination: dest}
+
+	readFieldListArg := func() []*ast.Field {
+		if p.accept(lexer.LParen) {
+			var out []*ast.Field
+			if !p.at(lexer.RParen) {
+				out = append(out, p.field())
+				for p.accept(lexer.Comma) {
+					out = append(out, p.field())
+				}
+			}
+			p.expect(lexer.RParen)
+			return out
+		}
+		return []*ast.Field{p.field()}
+	}
+
+	readWordOrString := func() string {
+		t := p.peek()
+		switch t.Kind {
+		case lexer.String:
+			p.next()
+			return t.Value
+		case lexer.Ident, lexer.QuotedIdent, lexer.NumericIdent, lexer.Span, lexer.Integer:
+			p.next()
+			return t.Text
+		default:
+			p.fail(t, "expected option value", "value")
+			return ""
+		}
+	}
+
+	for {
+		name, ok := p.atArg(
+			"format", "compression", "partition_by", "max_file_size",
+			"row_group_rows", "bloom_columns", "max_open_writers", "write_success_manifest",
+		)
+		if !ok {
+			break
+		}
+		p.next() // key
+		p.next() // '='
+		switch name {
+		case "format":
+			c.Format = readWordOrString()
+		case "compression":
+			c.Compression = readWordOrString()
+		case "partition_by":
+			c.PartitionBy = readFieldListArg()
+		case "max_file_size":
+			c.MaxFileSize = readWordOrString()
+		case "row_group_rows":
+			c.RowGroupRows = p.intLit()
+		case "bloom_columns":
+			c.BloomColumns = readFieldListArg()
+		case "max_open_writers":
+			c.MaxOpenWriters = int(p.intLit())
+		case "write_success_manifest":
+			t := p.peek()
+			switch {
+			case t.Kind == lexer.Ident && t.Is("true"):
+				p.next()
+				v := true
+				c.WriteSuccessManifest = &v
+			case t.Kind == lexer.Ident && t.Is("false"):
+				p.next()
+				v := false
+				c.WriteSuccessManifest = &v
+			default:
+				p.fail(t, "write_success_manifest expects true or false", "boolean")
+			}
+		}
+	}
+	c.Base = p.base(start)
+	return c
+}

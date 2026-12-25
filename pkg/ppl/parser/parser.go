@@ -472,7 +472,7 @@ var commandNames = map[string]bool{
 	"appendcol": true, "appendpipe": true, "join": true, "inner": true, "left": true,
 	"right": true, "full": true, "cross": true, "outer": true, "semi": true, "anti": true,
 	"addtotals": true, "addcoltotals": true, "chart": true, "timechart": true,
-	"transpose": true, "xyseries": true, "union": true,
+	"transpose": true, "xyseries": true, "union": true, "into": true,
 }
 
 // missingSource is the error of a query that names no source.
@@ -549,6 +549,8 @@ func (p *parser) command() ast.Command {
 		return p.xyseries()
 	case "union":
 		return p.union()
+	case "into":
+		return p.into()
 	case "search":
 		p.fail(t, "search can only be the first command of a pipeline; use where to filter")
 	case "describe", "makeresults", "multisearch":

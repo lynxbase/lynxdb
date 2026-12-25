@@ -494,3 +494,19 @@ type UnsupportedCommand struct {
 }
 
 func (c *UnsupportedCommand) Name() string { return c.Command }
+
+// IntoCommand is `into "<uri>" [format=...] [compression=...] [partition_by=(...)] [max_file_size=...] [row_group_rows=...] [bloom_columns=(...)] [max_open_writers=...] [write_success_manifest=...]`.
+type IntoCommand struct {
+	Base
+	Destination          string
+	Format               string
+	Compression          string
+	PartitionBy          []*Field
+	MaxFileSize          string
+	RowGroupRows         int64
+	BloomColumns         []*Field
+	MaxOpenWriters       int
+	WriteSuccessManifest *bool
+}
+
+func (*IntoCommand) Name() string { return "into" }
