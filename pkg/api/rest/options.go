@@ -5,6 +5,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/api/transport"
 	"github.com/lynxbase/lynxdb/pkg/auth"
+	"github.com/lynxbase/lynxdb/pkg/export"
 	"github.com/lynxbase/lynxdb/pkg/lake"
 	"github.com/lynxbase/lynxdb/pkg/load"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
@@ -87,6 +88,24 @@ func WithLoadPolicyGuard(g load.PolicyGuard) ServerOption {
 func WithLoadS3Factory(fn load.S3ClientFactory) ServerOption {
 	return func(s *Server) error {
 		s.loadS3Factory = fn
+		return nil
+	}
+}
+
+// WithExportPolicyGuard replaces the default allowlist PolicyGuard for
+// server-side exports (/api/v1/export and PPL `into "<uri>"`).
+func WithExportPolicyGuard(g export.PolicyGuard) ServerOption {
+	return func(s *Server) error {
+		s.exportPolicyGuard = g
+		return nil
+	}
+}
+
+// WithExportS3Factory overrides S3 client construction for server-side exports,
+// supporting custom IAM/KMS brokers and deterministic tests.
+func WithExportS3Factory(fn export.S3ClientFactory) ServerOption {
+	return func(s *Server) error {
+		s.exportS3Factory = fn
 		return nil
 	}
 }

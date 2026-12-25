@@ -32,6 +32,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/event"
+	"github.com/lynxbase/lynxdb/pkg/export"
 	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/eshttp"
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
@@ -87,6 +88,7 @@ type Server struct {
 	requests               sync.WaitGroup
 	queryCfg               config.QueryConfig
 	ingestCfg              config.IngestConfig
+	exportCfg              config.ExportConfig
 	shutdownTimeout        time.Duration
 	rateLimiter            *RateLimiter // nil if rate limiting is disabled
 	tlsConfig              *tls.Config  // non-nil when TLS is enabled
@@ -110,6 +112,8 @@ type Server struct {
 	loadManager            *load.Manager
 	loadPolicyGuard        load.PolicyGuard
 	loadS3Factory          load.S3ClientFactory
+	exportPolicyGuard      export.PolicyGuard
+	exportS3Factory        export.S3ClientFactory
 	icebergHTTPClient      *http.Client
 	lakeCatalog            lake.Catalog
 	beforeQuery            func(*query.Compiled) // tests can inject a fault into a private plan
@@ -119,6 +123,11 @@ type Server struct {
 	lakeJobs         map[string]*lakeIndexJob
 	lakeJobsWG       sync.WaitGroup
 	lakeStoreFactory func(ctx context.Context, req LakeIndexRequest) (sourceStore, indexStore objstore.Store, cleanup func(), err error)
+
+	exportJobsMu sync.RWMutex
+	exportJobs   map[string]*exportJob
+	exportSem    chan struct{}
+	exportJobsWG sync.WaitGroup
 }
 
 // Config configures the API server.
@@ -138,6 +147,7 @@ type Config struct {
 	Storage      config.StorageConfig
 	Query        config.QueryConfig
 	Ingest       config.IngestConfig
+	Export       config.ExportConfig
 	HTTP         config.HTTPConfig
 	Syslog       config.SyslogConfig
 	SystemTables config.SystemTablesConfig
@@ -390,10 +400,13 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 		stopping:        make(chan struct{}),
 		queryCfg:        cfg.Query,
 		ingestCfg:       cfg.Ingest,
+		exportCfg:       cfg.Export,
 		shutdownTimeout: defaultShutdownTimeout(cfg.HTTP.ShutdownTimeout),
 		tlsConfig:       cfg.TLSConfig,
 		splunkAckStore:  splunkhec.NewAckStore(10000),
 		lakeJobs:        make(map[string]*lakeIndexJob),
+		exportJobs:      make(map[string]*exportJob),
+		exportSem:       make(chan struct{}, max(cfg.Export.MaxConcurrentJobs, defaultExportMaxJobs)),
 		levelVar:        cfg.LevelVar,
 		logger:          cfg.Logger,
 	}
@@ -659,6 +672,11 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 	mux.HandleFunc("GET /api/v1/query/jobs/{id}", s.handleGetJob)
 	mux.HandleFunc("DELETE /api/v1/query/jobs/{id}", s.handleCancelJob)
 	mux.HandleFunc("GET /api/v1/query/jobs", s.handleListJobs)
+
+	// Streaming columnar export jobs.
+	mux.HandleFunc("POST /api/v1/export", s.handleCreateExport)
+	mux.HandleFunc("GET /api/v1/export/{id}", s.handleGetExport)
+	mux.HandleFunc("DELETE /api/v1/export/{id}", s.handleCancelExport)
 
 	// External Parquet/Iceberg lake indexing.
 	mux.HandleFunc("POST /api/v1/lake/index", s.handleLakeIndex)
@@ -1279,6 +1297,7 @@ func (s *Server) shutdown() {
 	s.requestMu.Unlock()
 	s.stopReceivers()
 	s.cancelLakeJobs()
+	s.cancelExportJobs()
 
 	timeout := s.currentShutdownTimeout()
 	s.logger.Info("shutting down: draining in-flight requests", "timeout", timeout)

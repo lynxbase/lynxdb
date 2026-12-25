@@ -169,9 +169,9 @@ lakes. --file - reads standard input. Local input is loaded into table main.`
 			if err != nil {
 				return err
 			}
-			// An output file named *.parquet gets Parquet unless --format
-			// names another format.
-			if isParquetFile(outputFile) && (globalFormat == string(output.FormatAuto) || !cmd.Flags().Changed("format")) {
+			// An output file named *.parquet or s3://... gets Parquet unless
+			// --format names another format.
+			if (isParquetFile(outputFile) || isS3Output(outputFile)) && (globalFormat == string(output.FormatAuto) || !cmd.Flags().Changed("format")) {
 				globalFormat = string(output.FormatParquet)
 			}
 			if err := checkParquetStdout(outputFile); err != nil {
@@ -449,7 +449,11 @@ func runLocalParquetDirect(ctx context.Context, matches []string, lq localQuery)
 	start := time.Now()
 	st := &stats.QueryStats{}
 	compileStart := time.Now()
-	c, err := query.CompileWith(lq.query, lq.compileOptions())
+	compileOpts := lq.compileOptions()
+	if wantsStreamingParquetExport(lq.outputFile) {
+		compileOpts.Unordered = true
+	}
+	c, err := query.CompileWith(lq.query, compileOpts)
 	if err != nil {
 		return compileError(lq.query, err)
 	}
@@ -493,6 +497,9 @@ func runLocalParquetDirect(ctx context.Context, matches []string, lq localQuery)
 		paths:          matches,
 		binaryAsString: lq.binaryAsString,
 		metaCache:      parquetscan.NewMetadataCache(parquetscan.DefaultMetadataCacheBytes),
+	}
+	if _, isExport := plan.Root.(*ir.Export); isExport || wantsStreamingParquetExport(lq.outputFile) {
+		return streamLocalParquetDirect(ctx, plan, tables, opts.Now, lq, st, start)
 	}
 	execStart := time.Now()
 	res, err := columnar.Run(ctx, plan, tables, columnar.Options{
@@ -738,16 +745,23 @@ func runLocalQuery(ctx context.Context, db *database.DB, lq localQuery, start ti
 		st.ScannedRows += int64(ix.Rows)
 	}
 	compileStart := time.Now()
-	c, err := query.CompileWith(lq.query, lq.compileOptions())
+	compileOpts := lq.compileOptions()
+	if wantsStreamingParquetExport(lq.outputFile) {
+		compileOpts.Unordered = true
+	}
+	c, err := query.CompileWith(lq.query, compileOpts)
 	if err != nil {
 		return compileError(lq.query, err)
 	}
 	st.ParseDuration = time.Since(compileStart)
-	execStart := time.Now()
 	opts, err := lq.options()
 	if err != nil {
 		return err
 	}
+	if _, isExport := c.Plan.Root.(*ir.Export); isExport || wantsStreamingParquetExport(lq.outputFile) {
+		return streamLocalParquetDB(ctx, db, c, opts, lq, st, start)
+	}
+	execStart := time.Now()
 	res, err := db.Query(ctx, c, opts)
 	if err != nil {
 		return compileError(lq.query, err)
@@ -956,6 +970,9 @@ func resolveServerStreamFormat(format output.Format, outputFile string) output.F
 }
 
 func runQueryServer(parent context.Context, queryText string, dialect query.Dialect, langStr string, tr timeRange, timeout time.Duration, limit int, limitAll bool, outputFile string, failEmpty, analyze, copyFlag bool) error {
+	if isS3Output(outputFile) {
+		return runQueryServerExport(parent, queryText, dialect, langStr, tr, timeout, outputFile, failEmpty, analyze)
+	}
 	if limitAll {
 		return runQueryServerStream(parent, queryText, dialect, langStr, tr, timeout, outputFile, failEmpty, analyze, copyFlag)
 	}

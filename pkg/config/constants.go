@@ -149,6 +149,21 @@ const (
 	// LYNXDB_INGEST_LOAD_JOB_TTL sets retention duration for completed load job status entries.
 	// YAML key: ingest.load.job_ttl. Default: 24h.
 	LYNXDB_INGEST_LOAD_JOB_TTL = "LYNXDB_INGEST_LOAD_JOB_TTL"
+	// LYNXDB_EXPORT_ALLOWED_S3_BUCKETS sets comma-separated allowlisted S3 bucket/prefix patterns for export.
+	// YAML key: export.allowed_s3_buckets. Default: [].
+	LYNXDB_EXPORT_ALLOWED_S3_BUCKETS = "LYNXDB_EXPORT_ALLOWED_S3_BUCKETS"
+	// LYNXDB_EXPORT_ALLOWED_LOCAL_PATHS sets comma-separated allowlisted local directories for export.
+	// YAML key: export.allowed_local_paths. Default: [].
+	LYNXDB_EXPORT_ALLOWED_LOCAL_PATHS = "LYNXDB_EXPORT_ALLOWED_LOCAL_PATHS"
+	// LYNXDB_EXPORT_MAX_CONCURRENT_JOBS caps concurrent server-side export jobs.
+	// YAML key: export.max_concurrent_jobs. Default: 4.
+	LYNXDB_EXPORT_MAX_CONCURRENT_JOBS = "LYNXDB_EXPORT_MAX_CONCURRENT_JOBS"
+	// LYNXDB_EXPORT_JOB_TTL sets retention duration for completed export job status entries.
+	// YAML key: export.job_ttl. Default: 24h.
+	LYNXDB_EXPORT_JOB_TTL = "LYNXDB_EXPORT_JOB_TTL"
+	// LYNXDB_EXPORT_MAX_MEMORY_BYTES caps memory reserved by one streaming export job (0 = auto).
+	// YAML key: export.max_memory_bytes. Default: 0.
+	LYNXDB_EXPORT_MAX_MEMORY_BYTES = "LYNXDB_EXPORT_MAX_MEMORY_BYTES"
 	// LYNXDB_LISTEN is the listen address for the HTTP API server.
 	// YAML key: listen. Default: localhost:3100.
 	LYNXDB_LISTEN = "LYNXDB_LISTEN"

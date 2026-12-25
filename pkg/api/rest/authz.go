@@ -543,6 +543,7 @@ func (s *Server) policyResolverMiddleware(mux *http.ServeMux, next http.Handler)
 func isRestrictionAwareRoute(route string, extra map[string]struct{}) bool {
 	switch route {
 	case "GET /api/v1/query", "POST /api/v1/query", "POST /api/v1/query/stream", "GET /api/v1/query/explain",
+		"POST /api/v1/export",
 		"GET /api/v1/sql", "POST /api/v1/sql", "GET /api/v1/sql/explain", "POST /api/v1/sql/explain",
 		"GET /ch", "POST /ch", "GET /ch/{$}", "POST /ch/{$}",
 		"GET /api/v1/query/jobs", "GET /api/v1/query/jobs/{id}", "DELETE /api/v1/query/jobs/{id}",

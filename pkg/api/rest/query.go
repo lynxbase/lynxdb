@@ -177,6 +177,10 @@ func (s *Server) executeQueryWithDialect(w http.ResponseWriter, r *http.Request,
 		respondExplainCommand(w, cq.c)
 		return
 	}
+	if expNode, ok := cq.c.Plan.Root.(*ir.Export); ok {
+		s.executeInlineExport(w, r, cq, expNode)
+		return
+	}
 
 	if limit > 0 && (req.Wait == nil || *req.Wait > 0) {
 		offset := max(req.Offset, 0)

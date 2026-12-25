@@ -237,3 +237,37 @@ func TestParquetRefusedOutsideQuery(t *testing.T) {
 		t.Errorf("sent %d requests, want none", n)
 	}
 }
+
+func TestQueryFileIntoHivePartitionedParquet(t *testing.T) {
+	in := writeEvents(t,
+		`{"timestamp":"2026-11-20T10:00:00Z","service":"auth","status":500,"host":"web-01"}`,
+		`{"timestamp":"2026-11-20T10:00:01Z","service":"checkout","status":200,"host":"web-02"}`,
+		`{"timestamp":"2026-11-20T10:00:02Z","service":"auth","status":503,"host":"web-03"}`,
+	)
+	outDir := filepath.Join(t.TempDir(), "exported")
+	q := `source=main | fields _time, service, status, host | into "file://` + outDir + `" format=parquet compression=zstd partition_by=(service)`
+	if _, _, err := runCmd(t, "--quiet", "query", "--file", in, q); err != nil {
+		t.Fatalf("query into: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "_SUCCESS")); err != nil {
+		t.Fatalf("missing _SUCCESS manifest: %v", err)
+	}
+	var totalRows int
+	for _, svc := range []string{"auth", "checkout"} {
+		matches, err := filepath.Glob(filepath.Join(outDir, "service="+svc, "part-*.parquet"))
+		if err != nil || len(matches) == 0 {
+			t.Fatalf("expected parquet shard for service=%s, matches=%v err=%v", svc, matches, err)
+		}
+		for _, m := range matches {
+			b, err := os.ReadFile(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, rows := readParquetFile(t, b)
+			totalRows += len(rows)
+		}
+	}
+	if totalRows != 3 {
+		t.Fatalf("total exported rows = %d, want 3", totalRows)
+	}
+}

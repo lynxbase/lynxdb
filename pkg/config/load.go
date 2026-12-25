@@ -1051,6 +1051,48 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return c.Ingest.Load.JobTTL.String() }},
+	{LYNXDB_EXPORT_ALLOWED_S3_BUCKETS, "export.allowed_s3_buckets",
+		func(c *Config, v string) error {
+			c.Export.AllowedS3Buckets = splitNonEmptyCSV(v)
+			return nil
+		},
+		func(c *Config) string { return strings.Join(c.Export.AllowedS3Buckets, ",") }},
+	{LYNXDB_EXPORT_ALLOWED_LOCAL_PATHS, "export.allowed_local_paths",
+		func(c *Config, v string) error {
+			c.Export.AllowedLocalPaths = splitNonEmptyCSV(v)
+			return nil
+		},
+		func(c *Config) string { return strings.Join(c.Export.AllowedLocalPaths, ",") }},
+	{LYNXDB_EXPORT_MAX_CONCURRENT_JOBS, "export.max_concurrent_jobs",
+		func(c *Config, v string) error {
+			n, err := strconv.Atoi(strings.TrimSpace(v))
+			if err != nil {
+				return err
+			}
+			c.Export.MaxConcurrentJobs = n
+			return nil
+		},
+		func(c *Config) string { return strconv.Itoa(c.Export.MaxConcurrentJobs) }},
+	{LYNXDB_EXPORT_JOB_TTL, "export.job_ttl",
+		func(c *Config, v string) error {
+			d, err := ParseDuration(v)
+			if err != nil {
+				return err
+			}
+			c.Export.JobTTL = d
+			return nil
+		},
+		func(c *Config) string { return c.Export.JobTTL.String() }},
+	{LYNXDB_EXPORT_MAX_MEMORY_BYTES, "export.max_memory_bytes",
+		func(c *Config, v string) error {
+			b, err := ParseByteSize(v)
+			if err != nil {
+				return err
+			}
+			c.Export.MaxMemoryBytes = b
+			return nil
+		},
+		func(c *Config) string { return c.Export.MaxMemoryBytes.String() }},
 	{LYNXDB_INGEST_ES_COMPAT_ENABLED, "ingest.es_compat.enabled",
 		func(c *Config, v string) error {
 			b, err := strconv.ParseBool(v)
