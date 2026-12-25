@@ -3,8 +3,11 @@ package columnar
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"slices"
 	"sort"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -30,6 +33,11 @@ const streamChunkRows = 65536
 // or copy any retained bytes before returning.
 type BatchConsumer func(batch *exec.Result, schema ir.Schema) error
 
+// ParallelBatchConsumer receives columnar batches concurrently from execution
+// workers, each tagged with a stable workerID in [0, workers). The batch is
+// valid only until ParallelBatchConsumer returns.
+type ParallelBatchConsumer func(workerID int, batch *exec.Result, schema ir.Schema) error
+
 // StreamMeta summarizes a completed stream execution.
 type StreamMeta struct {
 	Rows     int64
@@ -45,6 +53,31 @@ func Stream(
 	tables Tables,
 	opts Options,
 	consume BatchConsumer,
+) (StreamMeta, error) {
+	return runStream(ctx, plan, tables, opts, consume, nil)
+}
+
+// StreamParallel executes plan over tables, invoking consume concurrently from
+// scan workers whenever the plan supports parallel columnar streaming. Blocking
+// unordered plans fan out zero-copy table chunks across workers; ordered plans
+// and row-pipeline fallbacks invoke consume sequentially on worker 0.
+func StreamParallel(
+	ctx context.Context,
+	plan *ir.Plan,
+	tables Tables,
+	opts Options,
+	consume ParallelBatchConsumer,
+) (StreamMeta, error) {
+	return runStream(ctx, plan, tables, opts, nil, consume)
+}
+
+func runStream(
+	ctx context.Context,
+	plan *ir.Plan,
+	tables Tables,
+	opts Options,
+	consume BatchConsumer,
+	parallel ParallelBatchConsumer,
 ) (StreamMeta, error) {
 	if opts.Now.IsZero() {
 		opts.Now = time.Now()
@@ -81,7 +114,12 @@ func Stream(
 			warnings = append(warnings, unavailWarnings...)
 		}
 		clearSystemFields(fused.table)
-		rows, err := emitTableChunks(ctx, fused.table, fused.schema, consume)
+		var rows int64
+		if parallel != nil {
+			rows, err = emitTableChunksParallel(ctx, fused.table, fused.schema, streamChunkWorkers(opts), hasTopOrder(planRoot), parallel)
+		} else {
+			rows, err = emitTableChunks(ctx, fused.table, fused.schema, consume)
+		}
 		meta := StreamMeta{Rows: rows, Warnings: warnings}
 		if st, ok := fused.Stats(); ok {
 			meta.Stats = st
@@ -144,7 +182,7 @@ func Stream(
 				var (
 					st           exec.Stats
 					restResolved []string
-					totalRows    int64
+					totalRows    atomic.Int64
 				)
 				execOpts := exec.Options{
 					ScanText:     r.opts.scanText,
@@ -155,23 +193,39 @@ func Stream(
 					RestResolved: &restResolved,
 					OnIdleFlush:  r.opts.OnIdleFlush,
 				}
-				emitFn := func(batch *exec.Result) error {
-					if batch == nil || batch.Rows == 0 {
-						return nil
+				if parallel != nil {
+					emitParallel := func(workerID int, batch *exec.Result) error {
+						if batch == nil || batch.Rows == 0 {
+							return nil
+						}
+						clearSystemFields(batch)
+						totalRows.Add(int64(batch.Rows))
+						return parallel(workerID, batch, schema)
 					}
-					clearSystemFields(batch)
-					totalRows += int64(batch.Rows)
-					return consume(batch, schema)
-				}
-				if p.ext != nil {
-					err = exec.EachExternal(ctx, p.ext, p.plan, execOpts, emitFn)
+					if p.ext != nil {
+						err = exec.EachExternalParallel(ctx, p.ext, p.plan, execOpts, emitParallel)
+					} else {
+						err = exec.EachParallel(ctx, p.snap, p.plan, execOpts, emitParallel)
+					}
 				} else {
-					err = exec.Each(ctx, p.snap, p.plan, execOpts, emitFn)
+					emitFn := func(batch *exec.Result) error {
+						if batch == nil || batch.Rows == 0 {
+							return nil
+						}
+						clearSystemFields(batch)
+						totalRows.Add(int64(batch.Rows))
+						return consume(batch, schema)
+					}
+					if p.ext != nil {
+						err = exec.EachExternal(ctx, p.ext, p.plan, execOpts, emitFn)
+					} else {
+						err = exec.Each(ctx, p.snap, p.plan, execOpts, emitFn)
+					}
 				}
 				appendRestWarnings(restResolved, p.maxColumns)
 				appendSkippedS3()
 				return StreamMeta{
-					Rows:     totalRows,
+					Rows:     totalRows.Load(),
 					Stats:    st,
 					HasStats: true,
 					Warnings: warnings,
@@ -180,7 +234,12 @@ func Stream(
 			// Mode 2: blocking columnar plan (sort, stats, dedup, etc.).
 			if p.table != nil {
 				clearSystemFields(p.table)
-				rows, err := emitTableChunks(ctx, p.table, schema, consume)
+				var rows int64
+				if parallel != nil {
+					rows, err = emitTableChunksParallel(ctx, p.table, schema, streamChunkWorkers(opts), hasTopOrder(planRoot), parallel)
+				} else {
+					rows, err = emitTableChunks(ctx, p.table, schema, consume)
+				}
 				appendSkippedS3()
 				return StreamMeta{
 					Rows:     rows,
@@ -240,7 +299,12 @@ func Stream(
 			}
 		}
 		totalRows += int64(res.Rows)
-		consumeErr := consume(res, batchSchema)
+		var consumeErr error
+		if parallel != nil {
+			consumeErr = parallel(0, res, batchSchema)
+		} else {
+			consumeErr = consume(res, batchSchema)
+		}
 		if charged > 0 {
 			budget.Release(charged)
 		}
@@ -285,6 +349,107 @@ func emitTableChunks(ctx context.Context, table *exec.Result, schema ir.Schema, 
 	}
 
 	return total, nil
+}
+
+func streamChunkWorkers(opts Options) int {
+	n := opts.Workers
+	if n <= 0 {
+		n = runtime.GOMAXPROCS(0)
+	}
+	if opts.MaxWorkers > 0 && n > opts.MaxWorkers {
+		n = opts.MaxWorkers
+	}
+	if n < 1 {
+		n = 1
+	}
+	return n
+}
+
+func hasTopOrder(root ir.Node) bool {
+	for n := root; n != nil; {
+		switch n.(type) {
+		case *ir.Sort, *ir.TopN, *ir.Reverse:
+			return true
+		case *ir.Project, *ir.Hide, *ir.RenameColumns, *ir.Compute, *ir.Limit:
+			ins := n.Inputs()
+			if len(ins) != 1 {
+				return false
+			}
+			n = ins[0]
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// emitTableChunksParallel fans out zero-copy 65,536-row chunks across workers
+// when the table is unordered and spans multiple chunks, preserving sequential
+// worker-0 delivery for ordered plans or single-chunk tables.
+func emitTableChunksParallel(
+	ctx context.Context,
+	table *exec.Result,
+	schema ir.Schema,
+	workers int,
+	ordered bool,
+	consume ParallelBatchConsumer,
+) (int64, error) {
+	if table == nil || table.Rows == 0 {
+		return 0, nil
+	}
+	if ordered || workers <= 1 || table.Rows <= streamChunkRows {
+		return emitTableChunks(ctx, table, schema, func(batch *exec.Result, sc ir.Schema) error {
+			return consume(0, batch, sc)
+		})
+	}
+	numChunks := (table.Rows + streamChunkRows - 1) / streamChunkRows
+	if workers > numChunks {
+		workers = numChunks
+	}
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		nextChunk atomic.Int64
+		total     atomic.Int64
+		firstErr  error
+		errOnce   sync.Once
+		wg        sync.WaitGroup
+	)
+	wg.Add(workers)
+	for wid := range workers {
+		go func(workerID int) {
+			defer wg.Done()
+			for {
+				if workCtx.Err() != nil {
+					return
+				}
+				c := int(nextChunk.Add(1) - 1)
+				if c >= numChunks {
+					return
+				}
+				from := c * streamChunkRows
+				to := min(from+streamChunkRows, table.Rows)
+				chunk := table.Slice(from, to)
+				if err := consume(workerID, chunk, schema); err != nil {
+					errOnce.Do(func() {
+						firstErr = err
+						cancel()
+					})
+					return
+				}
+				total.Add(int64(chunk.Rows))
+			}
+		}(wid)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return total.Load(), firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return total.Load(), err
+	}
+	return total.Load(), nil
 }
 
 // pipelineBatchToResult converts a row-pipeline columnar batch directly into

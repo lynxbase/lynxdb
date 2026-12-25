@@ -633,6 +633,138 @@ func Each(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options,
 	return budget.Err()
 }
 
+func (x *execution) workerIndex(w *worker) int {
+	for i, cand := range x.workers {
+		if cand == w {
+			return i
+		}
+	}
+	return 0
+}
+
+// EachParallel runs a non-aggregating, non-sorting plan and invokes fn
+// concurrently from each scan worker goroutine with its stable workerID
+// (0..workers-1). Unlike Each, fn is not serialized by a mutex; callers must
+// synchronize any state shared across workerIDs. The *Result passed to fn is
+// valid only until fn returns.
+func EachParallel(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, fn func(workerID int, res *Result) error) error {
+	if snap.NeedsPrepare() {
+		minT, maxT := scanTimeBounds(plan)
+		prepared, owned, err := snap.PrepareTimeRange(ctx, minT, maxT)
+		if err != nil {
+			return err
+		}
+		if owned {
+			defer prepared.Release()
+			snap = prepared
+		}
+	}
+	q, err := compileContext(ctx, snap, plan)
+	if err != nil {
+		return err
+	}
+	if q.agg != nil || len(q.order) != 0 || q.dedup != nil || q.stream != nil {
+		return unsupported("rows are handed over as they are scanned: without an aggregate, streamstats, dedup or a sort")
+	}
+	n, tracked := resolveWorkers(opts.Workers, opts.MaxWorkers)
+	if tracked {
+		defer running.Add(-1)
+	}
+	budget := opts.Budget
+	if budget == nil {
+		budget = mem.BudgetFrom(ctx)
+	}
+	scanCtx, scanCancel := context.WithCancel(ctx)
+	defer scanCancel()
+	x := &execution{ctx: scanCtx, budget: budget, op: q.memOp(), q: q, workers: make([]*worker, n)}
+	if q.restPath >= 0 {
+		x.restState = &restExecState{}
+	}
+	if q.places {
+		x.ords = map[*part.Part]int{}
+		for i, h := range snap.Parts() {
+			x.ords[h.Part] = i
+		}
+	}
+	defer x.release()
+
+	var handed atomic.Int64
+	x.streamProject = func(w *worker, count int, idx []uint32) error {
+		if q.limit > 0 {
+			rows := claimLimitRows(&handed, count, q.limit)
+			if rows <= 0 {
+				return errEnough
+			}
+			count = rows
+			if idx != nil {
+				idx = idx[:rows]
+			}
+		}
+		if w.filtered < len(w.wants) {
+			w.b.Ahead(w.wants[w.filtered:])
+		}
+		if err := w.projectInto(&w.row.batch, count, idx); err != nil {
+			return err
+		}
+		cols, _, err := x.shownWithWorkers(snap, w.row.batch, count, 1)
+		if err != nil {
+			return err
+		}
+		res := &Result{Columns: cols, Rows: count}
+		var charged int64
+		if budget != nil {
+			charged = res.RetainedBytes()
+			if err := budget.Reserve(charged, x.op); err != nil {
+				return err
+			}
+		}
+		callErr := fn(x.workerIndex(w), res)
+		if charged > 0 {
+			budget.Release(charged)
+		}
+		if callErr != nil {
+			scanCancel()
+			return callErr
+		}
+		if q.limit > 0 && x.taken.Add(int64(count)) >= int64(q.limit) {
+			return errEnough
+		}
+		return nil
+	}
+
+	scan := q.opts
+	scan.Workers = n
+	if opts.Forgetful {
+		scan.Condition = ""
+	}
+	if x.scanText = opts.ScanText; x.scanText {
+		scanText(q, &scan)
+	}
+	x.condition = scan.Condition
+	scan.Ramp = q.limit > 0 && len(q.order) == 0
+	scan.Kept = x.kept
+
+	scanStats, scanErr := snap.Scan(scanCtx, scan, x.block)
+
+	if opts.Stats != nil {
+		*opts.Stats = x.collectStats(scanStats, 0, 0, 0, "")
+	}
+	if opts.RestResolved != nil && q.restPath >= 0 {
+		active := x.workers[:0:0]
+		for _, w := range x.workers {
+			if w != nil {
+				active = append(active, w)
+			}
+		}
+		*opts.RestResolved = x.collectRestResolved(active)
+	}
+	if scanErr != nil && !errors.Is(scanErr, errEnough) {
+		return budget.Check(scanErr)
+	}
+
+	return budget.Err()
+}
+
 // Run executes plan over snap and returns its rows.
 func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) (*Result, error) {
 	return run(ctx, snap, plan, opts, true, defaultLimits())

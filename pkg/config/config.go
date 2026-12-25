@@ -35,6 +35,7 @@ type Config struct {
 	Storage      StorageConfig      `yaml:"storage"  json:"storage"`
 	Query        QueryConfig        `yaml:"query"    json:"query"`
 	Ingest       IngestConfig       `yaml:"ingest"   json:"ingest"`
+	Export       ExportConfig       `yaml:"export"   json:"export"`
 	HTTP         HTTPConfig         `yaml:"http"     json:"http"`
 	Syslog       SyslogConfig       `yaml:"syslog"        json:"syslog"`
 	TLS          TLSConfig          `yaml:"tls"           json:"tls"`
@@ -348,6 +349,16 @@ type LoadConfig struct {
 	LedgerRetention     Duration `yaml:"ledger_retention"      json:"ledger_retention"`
 	MaxConcurrentJobs   int      `yaml:"max_concurrent_jobs"   json:"max_concurrent_jobs"`
 	JobTTL              Duration `yaml:"job_ttl"               json:"job_ttl"`
+}
+
+// ExportConfig holds server-side streaming export allowlists and job limits
+// for POST /api/v1/export and PPL `into "<uri>"`.
+type ExportConfig struct {
+	AllowedS3Buckets  []string `yaml:"allowed_s3_buckets"  json:"allowed_s3_buckets"`
+	AllowedLocalPaths []string `yaml:"allowed_local_paths" json:"allowed_local_paths"`
+	MaxConcurrentJobs int      `yaml:"max_concurrent_jobs" json:"max_concurrent_jobs"`
+	JobTTL            Duration `yaml:"job_ttl"             json:"job_ttl"`
+	MaxMemoryBytes    ByteSize `yaml:"max_memory_bytes"    json:"max_memory_bytes"`
 }
 
 type IngestLimitsConfig struct {

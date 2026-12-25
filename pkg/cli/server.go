@@ -341,6 +341,7 @@ func runServer(app *App, cmd *cobra.Command, args []string) error {
 		Storage:         cfg.Storage,
 		Query:           cfg.Query,
 		Ingest:          cfg.Ingest,
+		Export:          cfg.Export,
 		HTTP:            cfg.HTTP,
 		Syslog:          cfg.Syslog,
 		SystemTables:    cfg.SystemTables,

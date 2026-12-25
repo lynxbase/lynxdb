@@ -257,25 +257,31 @@ func executeLakeQuery(
 	st.TotalDuration = time.Since(start)
 	st.ScannedRows = res.Stats.RowsMatched
 
-	rows := execResultToMaps(ctx, res)
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if opts.limit > 0 && len(rows) > opts.limit {
-		rows = rows[:opts.limit]
-	}
-
-	if len(rows) == 0 {
-		if opts.failEmpty {
-			printMeta("No results found.")
-
-			return noResultsError{}
+	if wantsStreamingParquetExport(opts.outputFile) {
+		if err := exportLakeExecResult(ctx, res, c.Plan.Schema(), opts.outputFile, opts.limit, opts.failEmpty, opts.analyze, st); err != nil {
+			return err
 		}
-		printHint("No results. Try a broader query.")
-	}
+	} else {
+		rows := execResultToMaps(ctx, res)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if opts.limit > 0 && len(rows) > opts.limit {
+			rows = rows[:opts.limit]
+		}
 
-	if err := printLocalResults(rows, nil, st, opts.outputFile, opts.analyze); err != nil {
-		return err
+		if len(rows) == 0 {
+			if opts.failEmpty {
+				printMeta("No results found.")
+
+				return noResultsError{}
+			}
+			printHint("No results. Try a broader query.")
+		}
+
+		if err := printLocalResults(rows, nil, st, opts.outputFile, opts.analyze); err != nil {
+			return err
+		}
 	}
 
 	if (opts.analyze || globalVerbose) && !globalQuiet {

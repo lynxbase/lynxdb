@@ -81,8 +81,9 @@ var splunkCommands = map[string]bool{
 	"xpath":          true,
 }
 
-// joinModifiers are keywords accepted before "join" in command(); they are
-// not standalone commands and are excluded from leading-word typo matching.
+// joinModifiers are keywords accepted before "join" in command(), plus
+// sink-only commands that cannot start a local query ("into" is also 1 edit
+// from the common log level search term "info").
 var joinModifiers = map[string]bool{
 	"inner": true,
 	"left":  true,
@@ -92,6 +93,7 @@ var joinModifiers = map[string]bool{
 	"outer": true,
 	"semi":  true,
 	"anti":  true,
+	"into":  true,
 }
 
 // sourceCommandNames lists standalone source commands and query prefixes

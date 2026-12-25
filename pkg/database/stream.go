@@ -20,6 +20,28 @@ func (db *DB) QueryStream(
 	opts QueryOptions,
 	consume columnar.BatchConsumer,
 ) (meta columnar.StreamMeta, err error) {
+	return db.queryStream(ctx, c, opts, consume, nil)
+}
+
+// QueryStreamParallel acquires a query slot and memory budget, runs c in
+// parallel across scan workers, and invokes consume concurrently with stable
+// workerIDs before releasing the slot.
+func (db *DB) QueryStreamParallel(
+	ctx context.Context,
+	c *query.Compiled,
+	opts QueryOptions,
+	consume columnar.ParallelBatchConsumer,
+) (meta columnar.StreamMeta, err error) {
+	return db.queryStream(ctx, c, opts, nil, consume)
+}
+
+func (db *DB) queryStream(
+	ctx context.Context,
+	c *query.Compiled,
+	opts QueryOptions,
+	consume columnar.BatchConsumer,
+	parallel columnar.ParallelBatchConsumer,
+) (meta columnar.StreamMeta, err error) {
 	if db.timeRangeLimitActive(opts) {
 		if err := db.checkTimeRangeAdmission(c, &opts); err != nil {
 			return columnar.StreamMeta{}, err
@@ -132,7 +154,7 @@ func (db *DB) QueryStream(
 		maxWorkers = db.core.QueryWorkersCapForBackground()
 	}
 
-	meta, err = db.core.QueryStream(execCtx, plan, columnar.Options{
+	colOpts := columnar.Options{
 		DefaultSource: DefaultSource,
 		Now:           opts.Now,
 		MaxWorkers:    maxWorkers,
@@ -142,7 +164,12 @@ func (db *DB) QueryStream(
 		OnUnavailable: db.cfg.OnUnavailable,
 		AllowIndex:    opts.AllowIndex,
 		OnIdleFlush:   opts.OnIdleFlush,
-	}, consume)
+	}
+	if parallel != nil {
+		meta, err = db.core.QueryStreamParallel(execCtx, plan, colOpts, parallel)
+	} else {
+		meta, err = db.core.QueryStream(execCtx, plan, colOpts, consume)
+	}
 	if err != nil {
 		if _, ok := errors.AsType[*panicerr.Error](err); ok {
 			err = db.reportPanics(queryID, err)

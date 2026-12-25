@@ -187,7 +187,14 @@ func (c *compiler) pipelineWithCorr(pl *ast.Pipeline, cs *corrScope) (ir.Node, e
 	if cs != nil {
 		cs.inPipeline = true
 	}
-	for _, cmd := range pl.Commands[1:] {
+	for i, cmd := range pl.Commands[1:] {
+		if _, isInto := cmd.(*ast.IntoCommand); isInto && i < len(pl.Commands[1:])-1 {
+			if cs != nil {
+				cs.inPipeline = false
+			}
+			c.st = enclosing
+			return nil, semanticErr(cmd, "into must be the final command in a pipeline")
+		}
 		if err := c.command(st, cmd); err != nil {
 			if cs != nil {
 				cs.inPipeline = false

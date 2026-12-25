@@ -533,3 +533,82 @@ func skipValue(v []byte) []byte {
 
 	return nil
 }
+
+// ArrayBody reports whether v starts with a variant array and returns its
+// concatenated element bytes without allocating.
+func ArrayBody(v []byte) ([]byte, bool) {
+	if len(v) < 5 || v[0] != tagArray {
+		return nil, false
+	}
+	size := int(binary.LittleEndian.Uint32(v[1:5]))
+	if size > len(v)-5 {
+		return nil, false
+	}
+	return v[5 : 5+size], true
+}
+
+// ElemKind classifies a decoded scalar variant element.
+type ElemKind uint8
+
+const (
+	ElemInvalid ElemKind = iota
+	ElemNull
+	ElemBool
+	ElemInt
+	ElemFloat
+	ElemString
+	ElemComplex // nested array, object, or big integer
+)
+
+// DecodeNext decodes the next element from a variant array body without
+// allocating, returning its kind, scalar payload, and remaining bytes.
+func DecodeNext(body []byte) (kind ElemKind, boolVal bool, intVal int64, floatVal float64, strVal []byte, rest []byte) {
+	if len(body) == 0 {
+		return ElemInvalid, false, 0, 0, nil, nil
+	}
+	tag, v := body[0], body[1:]
+	switch tag {
+	case tagNull:
+		return ElemNull, false, 0, 0, nil, v
+	case tagFalse:
+		return ElemBool, false, 0, 0, nil, v
+	case tagTrue:
+		return ElemBool, true, 0, 0, nil, v
+	case tagInt:
+		u, n := binary.Uvarint(v)
+		if n <= 0 {
+			return ElemInvalid, false, 0, 0, nil, nil
+		}
+		return ElemInt, false, int64(u>>1) ^ -int64(u&1), 0, nil, v[n:]
+	case tagFloat:
+		if len(v) < 8 {
+			return ElemInvalid, false, 0, 0, nil, nil
+		}
+		return ElemFloat, false, 0, math.Float64frombits(binary.LittleEndian.Uint64(v)), nil, v[8:]
+	case tagString:
+		u, n := binary.Uvarint(v)
+		if n <= 0 || u > uint64(len(v)-n) {
+			return ElemInvalid, false, 0, 0, nil, nil
+		}
+		end := n + int(u)
+		return ElemString, false, 0, 0, v[n:end], v[end:]
+	case tagNumber:
+		u, n := binary.Uvarint(v)
+		if n <= 0 || u > uint64(len(v)-n) {
+			return ElemInvalid, false, 0, 0, nil, nil
+		}
+		end := n + int(u)
+		return ElemComplex, false, 0, 0, v[n:end], v[end:]
+	case tagArray, tagObject:
+		if len(v) < 4 {
+			return ElemInvalid, false, 0, 0, nil, nil
+		}
+		size := int(binary.LittleEndian.Uint32(v))
+		if size > len(v)-4 {
+			return ElemInvalid, false, 0, 0, nil, nil
+		}
+		return ElemComplex, false, 0, 0, body[:5+size], v[4+size:]
+	default:
+		return ElemInvalid, false, 0, 0, nil, nil
+	}
+}

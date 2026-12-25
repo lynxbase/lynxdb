@@ -443,6 +443,99 @@ func EachExternal(ctx context.Context, src ExternalSource, plan Node, opts Optio
 	return budget.Err()
 }
 
+// EachExternalParallel streams projected batches from an ExternalSource
+// concurrently across scan workers, invoking fn with each worker's stable
+// workerID (0..workers-1) without serializing calls.
+func EachExternalParallel(ctx context.Context, src ExternalSource, plan Node, opts Options, fn func(workerID int, res *Result) error) error {
+	q, scanNode, err := compileExternal(ctx, src, plan)
+	if err != nil {
+		return err
+	}
+	if q.agg != nil || len(q.order) != 0 {
+		return unsupported("streaming external scan requires no aggregate or sort")
+	}
+	n, tracked := resolveWorkers(opts.Workers, opts.MaxWorkers)
+	if tracked {
+		defer running.Add(-1)
+	}
+	budget := opts.Budget
+	if budget == nil {
+		budget = mem.BudgetFrom(ctx)
+	}
+	scanCtx, scanCancel := context.WithCancel(ctx)
+	defer scanCancel()
+	x := &execution{
+		limits:  defaultLimits(),
+		ctx:     scanCtx,
+		budget:  budget,
+		op:      q.memOp(),
+		q:       q,
+		workers: make([]*worker, n),
+	}
+	defer x.release()
+
+	var handed atomic.Int64
+	x.streamProject = func(w *worker, count int, idx []uint32) error {
+		if q.limit > 0 {
+			rows := claimLimitRows(&handed, count, q.limit)
+			if rows <= 0 {
+				return errEnough
+			}
+			count = rows
+			if idx != nil {
+				idx = idx[:rows]
+			}
+		}
+		if err := w.projectInto(&w.row.batch, count, idx); err != nil {
+			return err
+		}
+		cols := make([]Column, 0, len(w.row.batch))
+		for i, name := range q.names {
+			if name == placeName || slices.Contains(q.hide, name) {
+				continue
+			}
+			c := w.row.batch[i].column(name)
+			c.Field = i < len(q.fields) && q.fields[i]
+			cols = append(cols, c)
+		}
+		res := &Result{Columns: cols, Rows: count, MatchedAll: true}
+		var charged int64
+		if budget != nil {
+			charged = res.RetainedBytes()
+			if err := budget.Reserve(charged, x.op); err != nil {
+				return err
+			}
+		}
+		callErr := fn(x.workerIndex(w), res)
+		if charged > 0 {
+			budget.Release(charged)
+		}
+		if callErr != nil {
+			scanCancel()
+			return callErr
+		}
+		if q.limit > 0 && x.taken.Add(int64(count)) >= int64(q.limit) {
+			return errEnough
+		}
+		return nil
+	}
+
+	req := buildExternalScanReq(x, q, scanNode, n, budget)
+	var batchSeq atomic.Int64
+	scanErr := src.Scan(scanCtx, req, func(workerID int, batch *ExternalBatch) error {
+		return x.externalBlock(workerID, batch, batchSeq.Add(1))
+	})
+
+	if opts.Stats != nil {
+		*opts.Stats = x.collectStats(colstore.ScanStats{Blocks: batchSeq.Load()}, 0, 0, 0, "")
+	}
+	if scanErr != nil && !errors.Is(scanErr, errEnough) {
+		return budget.Check(scanErr)
+	}
+
+	return budget.Err()
+}
+
 // RunExternal executes plan over an ExternalSource using the vectorized
 // columnar executor, returning the same *Result as Run.
 func RunExternal(ctx context.Context, src ExternalSource, plan Node, opts Options) (*Result, error) {

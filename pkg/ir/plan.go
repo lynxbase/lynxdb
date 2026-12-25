@@ -1607,3 +1607,70 @@ func (r *CTERef) WithInputs(in []Node) Node {
 func (r *CTERef) Schema() Schema { return r.Out }
 func (*CTERef) isNode()          {}
 func (r *CTERef) Label() string  { return "CTERef(" + QuoteName(r.Name) + ")" }
+
+// Export streams its input rows directly to an external destination URI
+// (s3://... or allowlisted file://...) as Parquet or NDJSON shards.
+type Export struct {
+	Input                Node
+	Destination          string
+	Format               string // "parquet" (default) | "ndjson"
+	Compression          string // "zstd" (default) | "snappy" | "uncompressed"
+	PartitionBy          []string
+	MaxFileSize          int64 // bytes; 0 uses default (256 MiB)
+	RowGroupRows         int64 // rows; 0 uses default (128K)
+	BloomColumns         []string
+	MaxOpenWriters       int // 0 uses default (32)
+	WriteSuccessManifest bool
+}
+
+func (e *Export) input() Node    { return e.Input }
+func (e *Export) Inputs() []Node { return []Node{e.Input} }
+func (e *Export) WithInputs(in []Node) Node {
+	c := *e
+	c.Input = one(in, "Export")
+	return &c
+}
+func (*Export) isNode() {}
+
+// Schema returns the summary schema produced when an Export statement finishes.
+func (*Export) Schema() Schema {
+	return ClosedSchema(
+		Column{Name: "destination", Type: String},
+		Column{Name: "format", Type: String},
+		Column{Name: "compression", Type: String},
+		Column{Name: "rows", Type: Int},
+		Column{Name: "bytes", Type: Int},
+		Column{Name: "files", Type: Int},
+		Column{Name: "manifest", Type: String},
+	)
+}
+
+func (e *Export) Label() string {
+	var b strings.Builder
+	b.WriteString("Export(")
+	b.WriteString(strconv.Quote(e.Destination))
+	if e.Format != "" {
+		b.WriteString(", format=")
+		b.WriteString(e.Format)
+	}
+	if e.Compression != "" {
+		b.WriteString(", compression=")
+		b.WriteString(e.Compression)
+	}
+	if len(e.PartitionBy) > 0 {
+		b.WriteString(", partition_by=(")
+		b.WriteString(strings.Join(e.PartitionBy, ", "))
+		b.WriteByte(')')
+	}
+	if e.MaxFileSize > 0 {
+		b.WriteString(", max_file_size=")
+		b.WriteString(strconv.FormatInt(e.MaxFileSize, 10))
+	}
+	if len(e.BloomColumns) > 0 {
+		b.WriteString(", bloom_columns=(")
+		b.WriteString(strings.Join(e.BloomColumns, ", "))
+		b.WriteByte(')')
+	}
+	b.WriteByte(')')
+	return b.String()
+}

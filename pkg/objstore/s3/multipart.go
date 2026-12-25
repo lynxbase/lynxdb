@@ -397,6 +397,81 @@ func (c *Client) abortMultipartUpload(ctx context.Context, fullKey, uploadID str
 	return err
 }
 
+var _ objstore.MultipartUploader = (*Client)(nil)
+
+// CreateMultipartUpload initiates an S3 multipart upload for key.
+func (c *Client) CreateMultipartUpload(ctx context.Context, key string, opts objstore.PutOptions) (objstore.MultipartUpload, error) {
+	if c.closed.Load() {
+		return objstore.MultipartUpload{}, objstore.ErrClosed
+	}
+	fullKey := c.FullKey(key)
+	uploadID, useCRC32C, err := c.createMultipartUpload(ctx, fullKey, opts.ContentType)
+	if err != nil {
+		return objstore.MultipartUpload{}, fmt.Errorf("s3 create multipart upload %s: %w", key, err)
+	}
+	return objstore.MultipartUpload{
+		Key:       key,
+		UploadID:  uploadID,
+		UseCRC32C: useCRC32C,
+	}, nil
+}
+
+// UploadPart uploads one part of an active S3 multipart upload.
+func (c *Client) UploadPart(ctx context.Context, upload objstore.MultipartUpload, partNumber int, data []byte) (objstore.CompletedPart, error) {
+	if c.closed.Load() {
+		return objstore.CompletedPart{}, objstore.ErrClosed
+	}
+	waitStart := c.now()
+	c.metrics.BeginOp(objstore.StoreOpMultipartPut)
+	defer func() {
+		c.endOp(objstore.StoreOpMultipartPut, objstore.SizeClassForBytes(int64(len(data))), waitStart)
+	}()
+
+	fullKey := c.FullKey(upload.Key)
+	info, err := c.uploadSinglePart(ctx, fullKey, upload.UploadID, partNumber, data, upload.UseCRC32C)
+	if err != nil {
+		return objstore.CompletedPart{}, err
+	}
+	return objstore.CompletedPart{
+		PartNumber: info.PartNumber,
+		ETag:       info.ETag,
+		CRC32C:     info.ChecksumCRC32C,
+	}, nil
+}
+
+// CompleteMultipartUpload finalizes an S3 multipart upload.
+func (c *Client) CompleteMultipartUpload(ctx context.Context, upload objstore.MultipartUpload, parts []objstore.CompletedPart, opts objstore.PutOptions) (objstore.ObjectMeta, error) {
+	if c.closed.Load() {
+		return objstore.ObjectMeta{}, objstore.ErrClosed
+	}
+	completed := make([]completedPartInfo, len(parts))
+	for i, p := range parts {
+		completed[i] = completedPartInfo{
+			PartNumber:     p.PartNumber,
+			ETag:           p.ETag,
+			ChecksumCRC32C: p.CRC32C,
+		}
+	}
+	fullKey := c.FullKey(upload.Key)
+	etag, lastMod, err := c.completeMultipartUpload(ctx, fullKey, upload.UploadID, completed, upload.UseCRC32C, opts)
+	if err != nil {
+		return objstore.ObjectMeta{}, fmt.Errorf("s3 complete multipart upload %s: %w", upload.Key, err)
+	}
+	return objstore.ObjectMeta{
+		Key:          upload.Key,
+		ETag:         etag,
+		LastModified: lastMod,
+	}, nil
+}
+
+// AbortMultipartUpload aborts an in-progress S3 multipart upload.
+func (c *Client) AbortMultipartUpload(ctx context.Context, upload objstore.MultipartUpload) error {
+	if c.closed.Load() {
+		return objstore.ErrClosed
+	}
+	return c.abortMultipartUpload(ctx, c.FullKey(upload.Key), upload.UploadID)
+}
+
 func readFullOrEOF(r io.Reader, dst []byte) (int, error) {
 	total := 0
 	for total < len(dst) {

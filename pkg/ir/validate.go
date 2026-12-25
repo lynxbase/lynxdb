@@ -3,6 +3,7 @@ package ir
 import (
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // ValidationError reports one violated IR invariant.
@@ -332,6 +333,41 @@ func (v *validator) check(n Node, in Schema, inputs []Schema) {
 		}
 		if !hasValue {
 			v.fail(n, "unknown value column %s", QuoteName(x.Value))
+		}
+	case *Export:
+		if strings.TrimSpace(x.Destination) == "" {
+			v.fail(n, "export destination must not be empty")
+		}
+		switch x.Format {
+		case "", "parquet", "ndjson":
+		default:
+			v.fail(n, "unsupported export format %q", x.Format)
+		}
+		switch x.Compression {
+		case "", "zstd", "snappy", "uncompressed":
+		default:
+			v.fail(n, "unsupported export compression %q", x.Compression)
+		}
+		if x.MaxFileSize < 0 {
+			v.fail(n, "negative export max_file_size %d", x.MaxFileSize)
+		}
+		if x.RowGroupRows < 0 {
+			v.fail(n, "negative export row_group_rows %d", x.RowGroupRows)
+		}
+		if x.MaxOpenWriters < 0 {
+			v.fail(n, "negative export max_open_writers %d", x.MaxOpenWriters)
+		}
+		if !in.Open {
+			for _, col := range x.PartitionBy {
+				if _, ok := in.Resolve(col); !ok {
+					v.fail(n, "export partition_by column %q not in schema", col)
+				}
+			}
+			for _, col := range x.BloomColumns {
+				if _, ok := in.Resolve(col); !ok {
+					v.fail(n, "export bloom_columns column %q not in schema", col)
+				}
+			}
 		}
 	}
 }
