@@ -197,7 +197,7 @@ func (s *Server) executeSQLStreamingFormat(w http.ResponseWriter, r *http.Reques
 	if !s.checkQueryLength(w, src) {
 		return
 	}
-	cq, ok := compileQueryWithDialect(w, r, src, req, dialect)
+	cq, ok := s.compileQueryWithDialect(w, r, src, req, dialect)
 	if !ok {
 		return
 	}

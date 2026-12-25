@@ -118,7 +118,7 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 	if !s.checkQueryLength(w, src) {
 		return
 	}
-	cq, ok := compileQueryWithOptions(w, r, src, req, query.Options{Dialect: dialect, Unordered: true})
+	cq, ok := s.compileQueryWithOptions(w, r, src, req, query.Options{Dialect: dialect, Unordered: true})
 	if !ok {
 		return
 	}

@@ -43,6 +43,7 @@ type SessionAuthenticator interface {
 
 // QueryRequest describes one protocol-neutral query submission.
 type QueryRequest struct {
+	QueryID   string
 	Text      string
 	Dialect   query.Dialect
 	From      string

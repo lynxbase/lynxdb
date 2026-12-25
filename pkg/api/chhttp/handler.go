@@ -165,6 +165,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	req := transport.QueryRequest{
+		QueryID:   queryID,
 		Text:      cleanSQL,
 		Dialect:   query.DialectSQL,
 		Timeout:   timeoutNS,
@@ -463,7 +464,8 @@ func mapCHError(err error, restricted bool) (status, code int, msg string) {
 	switch {
 	case errors.Is(err, transport.ErrAuthRequired), errors.Is(err, transport.ErrInvalidToken):
 		return http.StatusUnauthorized, chCodeAuthenticationFailed, err.Error()
-	case errors.Is(err, transport.ErrForbidden), errors.Is(err, load.ErrForbidden):
+	case errors.Is(err, transport.ErrForbidden), errors.Is(err, load.ErrForbidden),
+		errors.Is(err, database.ErrSystemFlushForbidden):
 		return http.StatusForbidden, chCodeAccessDenied, err.Error()
 	case errors.Is(err, transport.ErrValidation), errors.Is(err, transport.ErrQueryTooLarge),
 		errors.Is(err, database.ErrTimeRangeTooWide),

@@ -167,7 +167,7 @@ func (s *Server) executeQueryWithDialect(w http.ResponseWriter, r *http.Request,
 	if !s.checkQueryLength(w, src) {
 		return
 	}
-	cq, ok := compileQueryWithDialect(w, r, src, req, dialect)
+	cq, ok := s.compileQueryWithDialect(w, r, src, req, dialect)
 	if !ok {
 		return
 	}

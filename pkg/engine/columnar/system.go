@@ -18,10 +18,12 @@ type SchemaTables interface {
 	Schema(name string) (ir.Schema, bool)
 }
 
-// SystemTablesProvider supplies catalog names, closed schemas, persisted
-// snapshots, and virtual/ring ExternalSources for the system.* namespace.
+// SystemTablesProvider supplies catalog names, minimum RBAC scopes, closed
+// schemas, persisted snapshots, and virtual/ring ExternalSources for the
+// system.* namespace.
 type SystemTablesProvider interface {
 	TableNames() []string
+	MinScope(name string) (auth.Scope, bool)
 	Schema(name string) (ir.Schema, bool)
 	Snapshot(ctx context.Context, name string) (*colstore.Snapshot, bool, error)
 	ExternalSource(ctx context.Context, name string, scan *ir.Scan) (exec.ExternalSource, bool, error)

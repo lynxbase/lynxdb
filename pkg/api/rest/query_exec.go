@@ -35,16 +35,16 @@ type compiledQuery struct {
 // compileQuery compiles src as PPL and parses the from and to of its request;
 // it writes the error response and reports false when either fails.
 func compileQuery(w http.ResponseWriter, r *http.Request, src string, req QueryRequest) (*compiledQuery, bool) {
-	return compileQueryWithDialect(w, r, src, req, query.DialectPPL)
+	return ((*Server)(nil)).compileQueryWithDialect(w, r, src, req, query.DialectPPL)
 }
 
 // compileQueryWithDialect compiles src with dialect and parses the from and to
 // of its request; it writes the error response and reports false when either fails.
-func compileQueryWithDialect(w http.ResponseWriter, r *http.Request, src string, req QueryRequest, dialect query.Dialect) (*compiledQuery, bool) {
-	return compileQueryWithOptions(w, r, src, req, query.Options{Dialect: dialect})
+func (s *Server) compileQueryWithDialect(w http.ResponseWriter, r *http.Request, src string, req QueryRequest, dialect query.Dialect) (*compiledQuery, bool) {
+	return s.compileQueryWithOptions(w, r, src, req, query.Options{Dialect: dialect})
 }
 
-func compileQueryWithOptions(w http.ResponseWriter, r *http.Request, src string, req QueryRequest, compileOpts query.Options) (*compiledQuery, bool) {
+func (s *Server) compileQueryWithOptions(w http.ResponseWriter, r *http.Request, src string, req QueryRequest, compileOpts query.Options) (*compiledQuery, bool) {
 	p := requestPolicy(r)
 	if req.Restrict != nil {
 		var err error
@@ -64,9 +64,12 @@ func compileQueryWithOptions(w http.ResponseWriter, r *http.Request, src string,
 		}
 		return nil, false
 	}
+	if c.SystemFlushLogs && s != nil && !s.requireScope(w, r, auth.ScopeAdmin) {
+		return nil, false
+	}
 	principal := auth.PrincipalFromContext(r.Context())
 	if principal != nil {
-		if denied, ok := checkPlanReadAccess(principal, c.Logical.Root, database.DefaultSource); !ok {
+		if denied, ok := s.checkPlanReadAccess(principal, c.Logical.Root, database.DefaultSource); !ok {
 			respondError(w, ErrCodeForbidden, http.StatusForbidden,
 				"this key may not read the index "+denied)
 			return nil, false
@@ -89,6 +92,7 @@ func compileQueryWithOptions(w http.ResponseWriter, r *http.Request, src string,
 		opts.Weight = 1
 	}
 	if principal != nil {
+		opts.Principal = principal
 		opts.KeyID = principal.ID
 		if principal.HasReadRestriction() {
 			opts.AllowIndex = principal.CanReadIndexFunc()
@@ -302,7 +306,7 @@ func queryErrorCode(err error) (ErrorCode, int) {
 	case errors.Is(err, columnar.ErrNoIndex), errors.Is(err, lake.ErrTableNotFound),
 		errors.Is(err, lakecatalog.ErrTableNotFound), errors.Is(err, lakecatalog.ErrSnapshotNotFound):
 		return ErrCodeNotFound, http.StatusNotFound
-	case errors.Is(err, load.ErrForbidden):
+	case errors.Is(err, load.ErrForbidden), errors.Is(err, database.ErrSystemFlushForbidden):
 		return ErrCodeForbidden, http.StatusForbidden
 	case errors.Is(err, load.ErrNoMatch), errors.Is(err, load.ErrInvalidSpec),
 		errors.Is(err, lake.ErrInvalidTable), errors.Is(err, lake.ErrUnsupportedFormat):

@@ -340,6 +340,7 @@ func (s *Server) handleIngestEvents(w http.ResponseWriter, r *http.Request) {
 		s.handleIngestParquet(w, r, index, stream)
 		return
 	}
+	ingestStart := time.Now()
 	var accepted, rejected, expired int64
 	var maxWALSeq uint64
 	size := 0
@@ -369,15 +370,18 @@ func (s *Server) handleIngestEvents(w http.ResponseWriter, r *http.Request) {
 	if _, ok := errors.AsType[*panicerr.Error](readErr); ok {
 		panicerr.ReportAll(s.logger, "ingest panicked", readErr, "index", index, "path", r.URL.Path)
 		s.promMetrics.RecordIngestError()
+		s.recordIngestOutcome(r.Context(), "native", index, accepted, int64(size), rejected+expired, time.Since(ingestStart), readErr)
 		respondInternalError(w, "ingest failed: internal error"+linesTaken(accepted+rejected+expired, "the error"))
 		return
 	}
 	if appendErr != nil {
 		s.promMetrics.RecordIngestError()
+		s.recordIngestOutcome(r.Context(), "native", index, accepted, int64(size), rejected+expired, time.Since(ingestStart), appendErr)
 		respondIngestErrorAfter(w, appendErr, linesTaken(accepted+rejected+expired, "the error"))
 		return
 	}
 	if readErr != nil {
+		s.recordIngestOutcome(r.Context(), "native", index, accepted, int64(size), rejected+expired, time.Since(ingestStart), readErr)
 		var wire *http.MaxBytesError
 		var decoded *limits.TooLargeError
 		switch {
@@ -396,11 +400,13 @@ func (s *Server) handleIngestEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if accepted == 0 && rejected > 0 {
+		s.recordIngestOutcome(r.Context(), "native", index, 0, int64(size), rejected+expired, time.Since(ingestStart), errors.New("no valid JSON objects"))
 		respondError(w, ErrCodeInvalidRequest, http.StatusBadRequest,
 			fmt.Sprintf("none of the %d lines is a JSON object", rejected),
 			WithSuggestion("Send one JSON object per line, or send log text to /api/v1/ingest/raw."))
 		return
 	}
+	s.recordIngestOutcome(r.Context(), "native", index, accepted, int64(size), rejected+expired, time.Since(ingestStart), nil)
 	resp := map[string]interface{}{
 		"accepted": accepted,
 		"failed":   rejected,
@@ -480,7 +486,9 @@ func (s *Server) handleIngestRaw(w http.ResponseWriter, r *http.Request) {
 	}
 	conv.Source, conv.SourceType, conv.Host = source, sourceType, host
 
+	ingestStart := time.Now()
 	accepted, failed, expired := 0, 0, 0
+	var totalBytes int64
 	var maxWALSeq uint64
 	var appendErr error
 	readErr := conv.Read(stream, func(chunk []byte) error {
@@ -499,6 +507,7 @@ func (s *Server) handleIngestRaw(w http.ResponseWriter, r *http.Request) {
 		accepted += int(done.Rows)
 		failed += int(done.Rejected)
 		expired += int(done.Expired)
+		totalBytes += int64(len(chunk))
 		if done.Rows > 0 {
 			s.promMetrics.RecordIngest(int(done.Rows), len(chunk))
 		}
@@ -507,6 +516,7 @@ func (s *Server) handleIngestRaw(w http.ResponseWriter, r *http.Request) {
 	})
 	if appendErr != nil {
 		s.promMetrics.RecordIngestError()
+		s.recordIngestOutcome(r.Context(), "native", index, int64(accepted), totalBytes, int64(failed+expired), time.Since(ingestStart), appendErr)
 		respondIngestErrorAfter(w, appendErr, linesTaken(int64(accepted+failed+expired), "the error"))
 		return
 	}
@@ -516,27 +526,32 @@ func (s *Server) handleIngestRaw(w http.ResponseWriter, r *http.Request) {
 		var decoded *limits.TooLargeError
 		switch {
 		case errors.As(readErr, &wire):
+			s.recordIngestOutcome(r.Context(), "native", index, int64(accepted), totalBytes, int64(failed+expired), time.Since(ingestStart), readErr)
 			respondError(w, ErrCodeInvalidRequest, http.StatusRequestEntityTooLarge,
 				fmt.Sprintf("request body exceeds %d bytes", wire.Limit)+linesTaken(int64(accepted+failed+expired), "the limit"),
 				WithSuggestion("Send smaller batches or raise ingest.max_body_size."))
 			return
 		case errors.As(readErr, &decoded):
+			s.recordIngestOutcome(r.Context(), "native", index, int64(accepted), totalBytes, int64(failed+expired), time.Since(ingestStart), readErr)
 			respondError(w, ErrCodeInvalidRequest, http.StatusRequestEntityTooLarge,
 				decoded.Error()+linesTaken(int64(accepted+failed+expired), "the limit"),
 				WithSuggestion(tooLargeSuggestion(decoded.Setting)))
 			return
 		case stream.Codec != compress.CodecNone:
+			s.recordIngestOutcome(r.Context(), "native", index, int64(accepted), totalBytes, int64(failed+expired), time.Since(ingestStart), readErr)
 			respondError(w, ErrCodeInvalidRequest, http.StatusBadRequest,
 				"request body is cut short or does not decode"+linesTaken(int64(accepted+failed+expired), "that"))
 			return
 		}
 		if accepted == 0 {
+			s.recordIngestOutcome(r.Context(), "native", index, 0, totalBytes, int64(failed+expired), time.Since(ingestStart), readErr)
 			respondError(w, ErrCodeInvalidRequest, http.StatusBadRequest, "request body read error")
 			return
 		}
 		truncated = true
 		slog.Warn("ingest: request body truncated", "accepted_so_far", accepted, "error", readErr.Error()) //nolint:gosec // err is from the body reader, not user-controlled
 	}
+	s.recordIngestOutcome(r.Context(), "native", index, int64(accepted), totalBytes, int64(failed+expired), time.Since(ingestStart), nil)
 
 	resp := map[string]interface{}{
 		"accepted": accepted,
@@ -634,10 +649,12 @@ func (s *Server) handleIngestParquet(w http.ResponseWriter, r *http.Request, ind
 		}
 		opts.Cores = n
 	}
+	ingestStart := time.Now()
 	counted := &countingBody{r: body}
 	done, err := s.db.LoadParquetFrom(r.Context(), index, counted, opts)
 	if err != nil {
 		s.promMetrics.RecordIngestError()
+		s.recordIngestOutcome(r.Context(), "parquet_load", index, 0, counted.n, 0, time.Since(ingestStart), err)
 		var wire *http.MaxBytesError
 		var decoded *limits.TooLargeError
 		switch {
@@ -664,6 +681,7 @@ func (s *Server) handleIngestParquet(w http.ResponseWriter, r *http.Request, ind
 	}
 	s.promMetrics.recordProtocol("native", colstore.IngestTotals{Events: done.Rows, Bytes: counted.n, Refused: done.Expired})
 	s.promMetrics.RecordIngest(int(done.Rows), int(counted.n))
+	s.recordIngestOutcome(r.Context(), "parquet_load", index, done.Rows, counted.n, done.Expired, time.Since(ingestStart), nil)
 	resp := map[string]interface{}{
 		"accepted": done.Rows,
 		"failed":   0,

@@ -15,6 +15,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/lake/indexer"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/panicerr"
+	"github.com/lynxbase/lynxdb/pkg/sysdb"
 )
 
 // PrometheusMetrics holds the Prometheus collectors of the server.
@@ -658,6 +659,11 @@ var (
 		"Peak bytes reserved in a server memory pool since startup.",
 		[]string{"pool"}, nil,
 	)
+	memPoolRejectionsDesc = prometheus.NewDesc(
+		"lynxdb_memory_pool_rejections_total",
+		"Total failed memory reservation attempts in a server memory pool.",
+		[]string{"pool"}, nil,
+	)
 	cacheEvictedForQueryDesc = prometheus.NewDesc(
 		"lynxdb_cache_evicted_for_query_bytes_total",
 		"Total L1 cache bytes evicted on demand to satisfy query memory pressure.",
@@ -706,6 +712,7 @@ func (c memoryPoolCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- memPoolLimitDesc
 	ch <- memPoolUsedDesc
 	ch <- memPoolPeakDesc
+	ch <- memPoolRejectionsDesc
 	ch <- cacheEvictedForQueryDesc
 	ch <- queryMemoryUsedDesc
 	ch <- queryMemoryLimitDesc
@@ -721,6 +728,7 @@ func (c memoryPoolCollector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(memPoolLimitDesc, prometheus.GaugeValue, float64(p.Limit()), name)
 		ch <- prometheus.MustNewConstMetric(memPoolUsedDesc, prometheus.GaugeValue, float64(p.Used()), name)
 		ch <- prometheus.MustNewConstMetric(memPoolPeakDesc, prometheus.GaugeValue, float64(p.Peak()), name)
+		ch <- prometheus.MustNewConstMetric(memPoolRejectionsDesc, prometheus.CounterValue, float64(p.Rejections()), name)
 	}
 	ch <- prometheus.MustNewConstMetric(cacheEvictedForQueryDesc, prometheus.CounterValue, float64(c.root.EvictedForQueryBytes()))
 	ch <- prometheus.MustNewConstMetric(queryMemoryUsedDesc, prometheus.GaugeValue, float64(c.root.Query.Used()))
@@ -768,6 +776,38 @@ func (pm *PrometheusMetrics) registerResultCache(db *database.DB) {
 		return
 	}
 	pm.registry.MustRegister(resultCacheCollector{db: db})
+}
+
+var systemTableDroppedDesc = prometheus.NewDesc(
+	"lynxdb_system_table_dropped_rows_total",
+	"Total system.* log table rows dropped due to full buffers.",
+	[]string{"table"}, nil,
+)
+
+func (pm *PrometheusMetrics) registerSystemTables(db *database.DB) {
+	if pm == nil || db == nil {
+		return
+	}
+	pm.registry.MustRegister(systemTableCollector{db: db})
+}
+
+type systemTableCollector struct{ db *database.DB }
+
+func (c systemTableCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- systemTableDroppedDesc
+}
+
+func (c systemTableCollector) Collect(ch chan<- prometheus.Metric) {
+	mgr := c.db.SystemTables()
+	if mgr == nil {
+		return
+	}
+	for _, st := range mgr.TableStatuses() {
+		if st.Mode == sysdb.ModeVirtual {
+			continue
+		}
+		ch <- prometheus.MustNewConstMetric(systemTableDroppedDesc, prometheus.CounterValue, float64(st.DroppedRows), st.Name)
+	}
 }
 
 type resultCacheCollector struct{ db *database.DB }

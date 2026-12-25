@@ -280,7 +280,6 @@ func (db *DB) initSysDB() error {
 		StorageMode:  db.cfg.StorageMode,
 		ObjStore:     db.cfg.ObjStore,
 		Logger:       db.log,
-		OnDrop:       db.cfg.OnSystemTableDrop,
 		OnDamaged: func(table, asidePath string, err error) {
 			db.RecordSystemError("error", "sysdb", "DAMAGED_SYSTEM_TABLE",
 				fmt.Sprintf("system table %s damaged at startup (set aside to %s): %v", table, asidePath, err), nil)

@@ -90,7 +90,7 @@ func (s ExternalTableSpec) NormalizedFormat() string {
 
 // ValidTableName reports whether name is a valid registered external table name.
 func ValidTableName(name string) bool {
-	if len(name) == 0 || len(name) > 128 {
+	if len(name) == 0 || len(name) > 128 || auth.IsSystemIndex(name) {
 		return false
 	}
 	if name == "." || name == ".." || strings.Contains(name, "..") {

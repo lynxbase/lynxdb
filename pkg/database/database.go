@@ -234,9 +234,6 @@ type Config struct {
 	// RegisterSystemTables optionally registers additional declarative TableSpecs
 	// into the database's system.* catalog prior to Bootstrap.
 	RegisterSystemTables func(reg *sysdb.Registry)
-	// OnSystemTableDrop optionally receives a callback whenever a system.* log
-	// sink drops a row due to buffer saturation.
-	OnSystemTableDrop func(table string)
 	// ShutdownTimeout bounds how long Close waits to flush persisted system.*
 	// log buffers (0 defaults to 30s).
 	ShutdownTimeout time.Duration
@@ -1202,7 +1199,7 @@ func (db *DB) query(ctx context.Context, c *query.Compiled, opts QueryOptions, b
 			return nil, 0, err
 		}
 
-		return columnar.NewTableResult(&exec.Result{}, c.Plan.Root.Schema(), nil), 0, nil
+		return columnar.NewTableResult(&exec.Result{}, c.Plan.Root.Schema(), c.Plan.Root.Schema().Names()), 0, nil
 	}
 	if opts.Now.IsZero() {
 		opts.Now = time.Now()

@@ -72,7 +72,7 @@ func TestReadyWhileOpeningIndexes(t *testing.T) {
 	first, stop := startTestServerWithConfig(t, Config{DataDir: dir})
 	ingestNDJSON(t, first.Addr(), "broken", "{}\n")
 	stop()
-	parts := partFiles(t, dir)
+	parts := partFiles(t, indexDir(dir))
 	if len(parts) != 1 {
 		t.Fatalf("expected one part, got %v", parts)
 	}

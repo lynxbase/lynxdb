@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
@@ -1769,14 +1770,24 @@ func (db *DB) querySourcesAllowed(ctx context.Context, plan *ir.Plan, defaultSou
 				names = append(names, name)
 			}
 			if sysTables != nil {
-				names = append(names, sysTables.TableNames()...)
+				p := auth.PrincipalFromContext(ctx)
+				for _, sysName := range sysTables.TableNames() {
+					minScope, ok := sysTables.MinScope(sysName)
+					if !ok || minScope == "" {
+						minScope = auth.ScopeAdmin
+					}
+					if p != nil && !p.CanReadSystemTable(sysName, minScope) {
+						continue
+					}
+					names = append(names, sysName)
+				}
 			}
 			if allowIndex == nil {
 				return names
 			}
 			filtered := names[:0]
 			for _, name := range names {
-				if allowIndex(name) {
+				if auth.IsSystemIndex(name) || allowIndex(name) {
 					filtered = append(filtered, name)
 				}
 			}

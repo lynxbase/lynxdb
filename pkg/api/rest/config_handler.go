@@ -45,7 +45,7 @@ func (s *Server) handlePatchConfig(w http.ResponseWriter, r *http.Request) {
 
 	for key := range patch {
 		switch key {
-		case "listen", "data_dir", "retention", "log_level", "storage", "query", "ingest", "http", "syslog", "tls", "auth":
+		case "listen", "data_dir", "retention", "log_level", "storage", "query", "ingest", "http", "syslog", "tls", "auth", "system_tables":
 		default:
 			respondError(w, ErrCodeValidationError, http.StatusBadRequest, "unknown config key: "+key)
 

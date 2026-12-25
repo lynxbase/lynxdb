@@ -30,23 +30,7 @@ func Recover(err *error) {
 
 func (*Error) Error() string { return "internal error" }
 
-var (
-	recovered atomic.Uint64
-	observer  atomic.Pointer[ObserverFunc]
-)
-
-// ObserverFunc receives deduplicated recovered panics for operational error logging.
-type ObserverFunc func(msg string, p *Error, args ...any)
-
-// SetObserver installs or clears a process-wide recovered-panic observer.
-func SetObserver(fn ObserverFunc) {
-	if fn == nil {
-		observer.Store(nil)
-
-		return
-	}
-	observer.Store(&fn)
-}
+var recovered atomic.Uint64
 
 // Total counts panics reported by this process.
 func Total() uint64 { return recovered.Load() }
@@ -58,9 +42,6 @@ func Report(logger *slog.Logger, msg string, p *Error, args ...any) {
 		return
 	}
 	recovered.Add(1)
-	if obs := observer.Load(); obs != nil {
-		(*obs)(msg, p, args...)
-	}
 	if logger == nil {
 		logger = slog.Default()
 	}

@@ -55,9 +55,9 @@ func Entries(configPath string) []Entry {
 // EntriesWithCLI returns all config entries with sources, including CLI flag overrides.
 // CLI overrides take highest precedence: CLI > env > config file > default.
 func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
-	cfg, _, _ := Load(configPath)
+	cfg, resolvedPath, _ := Load(configPath)
 
-	return EntriesForRuntime(cfg, configPath, cli)
+	return EntriesForRuntime(cfg, resolvedPath, cli)
 }
 
 // EntriesForRuntime returns all config entries resolved against an active
@@ -66,8 +66,11 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 func EntriesForRuntime(runtimeCfg *Config, configPath string, cli []CLIOverride) []Entry {
 	dflt := DefaultConfig()
 	cfg := runtimeCfg
+	path := configPath
 	if cfg == nil {
-		cfg, _, _ = Load(configPath)
+		cfg, path, _ = Load(configPath)
+	} else if configPath != "" {
+		path, _ = resolveConfigPath(configPath)
 	}
 	if cfg == nil {
 		cfg = DefaultConfig()
@@ -78,8 +81,8 @@ func EntriesForRuntime(runtimeCfg *Config, configPath string, cli []CLIOverride)
 		cliMap[o.Key] = o
 	}
 
-	// Load file-only config (without env overlays) to detect file sources.
-	path, _ := resolveConfigPath(configPath)
+	// Load file-only config (without env overlays) when an explicit or loaded
+	// config file path was supplied.
 	fileCfg := DefaultConfig()
 	hasFile := false
 	if path != "" {

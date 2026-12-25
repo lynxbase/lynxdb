@@ -83,9 +83,12 @@ func (s *Server) executeExplain(
 
 		return
 	}
+	if c.SystemFlushLogs && !s.requireScope(w, r, auth.ScopeAdmin) {
+		return
+	}
 	principal := s.requestPrincipal(r)
 	if principal != nil {
-		if denied, ok := checkPlanReadAccess(principal, c.Logical.Root, database.DefaultSource); !ok {
+		if denied, ok := s.checkPlanReadAccess(principal, c.Logical.Root, database.DefaultSource); !ok {
 			s.emitAudit(r.Context(), r, auth.AuditEvent{
 				Action:     "query.reject",
 				Resource:   denied,
@@ -119,6 +122,7 @@ func (s *Server) executeExplain(
 		opts.Weight = 1
 		applyTenantQuota(&opts, quota)
 		if principal != nil {
+			opts.Principal = principal
 			opts.KeyID = principal.ID
 			if principal.HasReadRestriction() {
 				opts.AllowIndex = principal.CanReadIndexFunc()

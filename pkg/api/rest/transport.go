@@ -154,8 +154,11 @@ func (e *serverQueryExecutor) Compile(sess *transport.Session, req transport.Que
 	}
 
 	principal := sessionPrincipal(sess)
+	if c.SystemFlushLogs && e.s.authEnabled() && (principal == nil || !principal.Allows(auth.ScopeAdmin)) {
+		return nil, database.QueryOptions{}, fmt.Errorf("%w: SYSTEM FLUSH LOGS requires scope: %s", transport.ErrForbidden, auth.ScopeAdmin)
+	}
 	if principal != nil {
-		if denied, ok := checkPlanReadAccess(principal, c.Logical.Root, database.DefaultSource); !ok {
+		if denied, ok := e.s.checkPlanReadAccess(principal, c.Logical.Root, database.DefaultSource); !ok {
 			return nil, database.QueryOptions{}, fmt.Errorf("%w: this key may not read the index %s", transport.ErrForbidden, denied)
 		}
 	}
@@ -178,6 +181,7 @@ func (e *serverQueryExecutor) Compile(sess *transport.Session, req transport.Que
 			opts.MaxMemory = req.MaxMemory
 		}
 	}
+	opts.QueryID = req.QueryID
 	opts.NoCache = req.NoCache
 	opts.PageBound = req.PageBound
 	if DetectResultType(c.Plan) == ResultTypeAggregate {
@@ -186,6 +190,7 @@ func (e *serverQueryExecutor) Compile(sess *transport.Session, req transport.Que
 		opts.Weight = 1
 	}
 	if principal != nil {
+		opts.Principal = principal
 		opts.KeyID = principal.ID
 		if principal.HasReadRestriction() {
 			opts.AllowIndex = principal.CanReadIndexFunc()

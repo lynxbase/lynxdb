@@ -1079,6 +1079,11 @@ func appendCSVValue(dst []byte, v event.Value, nullText string) []byte {
 }
 
 func clickHouseTypeForSpec(s *colSpec, schema ir.Schema, name string) string {
+	if !schema.Open {
+		if col, ok := schema.Lookup(name); ok && col.Type.Kind != ir.KindAny {
+			return clickHouseTypeFromIR(schema, name)
+		}
+	}
 	switch s.mode {
 	case modeInt:
 		return "Int64"
