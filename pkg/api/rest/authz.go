@@ -25,7 +25,8 @@ func (s *Server) requestPrincipal(r *http.Request) *auth.Principal {
 func systemTableMinScope(table string) auth.Scope {
 	switch table {
 	case "system.tables", "system.columns", "system.parts", "system.processes",
-		"system.functions", "system.build_info", "system.system_tables", "system.query_log":
+		"system.functions", "system.build_info", "system.system_tables", "system.query_log",
+		"system.lake_indexers", "system.lake_indexer_offsets", "system.lake_indexer_errors":
 		return auth.ScopeQuery
 	default:
 		return auth.ScopeAdmin

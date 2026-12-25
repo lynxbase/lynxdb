@@ -11,6 +11,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec/irplan"
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/lake/indexer"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 )
 
@@ -130,8 +131,8 @@ func TestBuiltinCatalogAll17TablesAndProviders(t *testing.T) {
 
 	reg := NewRegistry()
 	RegisterBuiltinTables(reg, src)
-	if got := len(reg.List()); got != 17 {
-		t.Fatalf("registered builtin tables = %d, want 17", got)
+	if got := len(reg.List()); got != 20 {
+		t.Fatalf("registered builtin tables = %d, want 20", got)
 	}
 
 	mgr := NewManager(reg, ManagerOptions{
@@ -248,8 +249,100 @@ func TestBuiltinCatalogAll17TablesAndProviders(t *testing.T) {
 	if biRes := runVirtual(ctx, "system.build_info", nil); biRes.Rows != 1 || biRes.Value(0, 7).Int < 120 {
 		t.Fatalf("system.build_info rows=%d uptime=%d", biRes.Rows, biRes.Value(0, 7).Int)
 	}
-	if stRes := runVirtual(ctx, "system.system_tables", nil); stRes.Rows != 17 {
-		t.Fatalf("system.system_tables rows = %d, want 17", stRes.Rows)
+	if stRes := runVirtual(ctx, "system.system_tables", nil); stRes.Rows != 20 {
+		t.Fatalf("system.system_tables rows = %d, want 20", stRes.Rows)
+	}
+
+	// 5b. system.lake_indexers, system.lake_indexer_offsets, system.lake_indexer_errors.
+	startedAt := now.Add(-10 * time.Minute)
+	flushedAt := now.Add(-1 * time.Minute)
+	src.AttachServerHooks(ServerHooks{
+		LakeIndexers: func() []indexer.WorkerSnapshot {
+			return []indexer.WorkerSnapshot{
+				{
+					Name:    "otel_kafka",
+					Origin:  indexer.OriginDynamic,
+					Enabled: true,
+					State:   indexer.StateRunning,
+					Queue: indexer.WorkerQueueView{
+						Type:    "kafka",
+						Topic:   "lake.parquet.created",
+						GroupID: "lynx-otel",
+					},
+					Source: indexer.WorkerSourceView{
+						Bucket: "my-lake",
+						Prefix: "otel/",
+					},
+					SidecarStore: indexer.WorkerSidecarStoreView{
+						Type: "local",
+						Dir:  "/var/lib/lynxdb/lake_indexes/otel_kafka",
+					},
+					Options: indexer.WorkerOptionsView{
+						Workers: 8,
+						AckMode: "manifest",
+					},
+					Runtime: indexer.WorkerRuntimeStatus{
+						StartedAt:              &startedAt,
+						LastManifestFlushAt:    &flushedAt,
+						InFlight:               2,
+						PendingManifestEntries: 3,
+						ManifestEpoch:          42,
+						FilesIndexed:           120,
+						FilesDLQ:               1,
+						TotalLag:               15,
+						Partitions: []indexer.PartitionOffset{
+							{Partition: 0, CommittedOffset: 100, HighWatermark: 110, Lag: 10},
+							{Partition: 1, CommittedOffset: 200, HighWatermark: 205, Lag: 5},
+						},
+						RecentErrors: []indexer.RecentErrorEntry{
+							{
+								TS:        now,
+								SourceURI: "s3://my-lake/otel/corrupt.parquet",
+								Attempts:  3,
+								Action:    "sent_to_dlq",
+								Error:     "corrupt parquet page",
+							},
+						},
+					},
+				},
+				{
+					Name:    "billing_sqs",
+					Origin:  indexer.OriginConfig,
+					Enabled: false,
+					State:   indexer.StateStopped,
+					Queue:   indexer.WorkerQueueView{Type: "sqs"},
+					Source:  indexer.WorkerSourceView{Bucket: "my-lake", Prefix: "billing/"},
+					SidecarStore: indexer.WorkerSidecarStoreView{
+						Type:   "s3",
+						Bucket: "my-indexes",
+						Prefix: "billing/",
+					},
+					Options: indexer.WorkerOptionsView{Workers: 4, AckMode: "sidecar"},
+				},
+			}
+		},
+	})
+
+	liAll := runVirtual(aliceCtx, "system.lake_indexers", []string{"name", "state", "sidecar_location", "manifest_epoch"})
+	if liAll.Rows != 2 {
+		t.Fatalf("system.lake_indexers rows = %d, want 2", liAll.Rows)
+	}
+	liFiltered := runVirtual(aliceCtx, "system.lake_indexers", []string{"name", "total_lag"},
+		&ir.Binary{Op: ir.OpEq, L: &ir.FieldRef{Name: "state", T: ir.String}, R: ir.StringLit("running"), T: ir.Bool})
+	if liFiltered.Rows != 1 || string(liFiltered.Value(0, 0).Bytes) != "otel_kafka" || liFiltered.Value(0, 1).Int != 15 {
+		t.Fatalf("filtered system.lake_indexers mismatch: rows=%d", liFiltered.Rows)
+	}
+
+	offRes := runVirtual(aliceCtx, "system.lake_indexer_offsets", []string{"indexer", "topic", "partition", "lag"},
+		&ir.Binary{Op: ir.OpEq, L: &ir.FieldRef{Name: "indexer", T: ir.String}, R: ir.StringLit("otel_kafka"), T: ir.Bool})
+	if offRes.Rows != 2 || string(offRes.Value(0, 1).Bytes) != "lake.parquet.created" || offRes.Value(0, 3).Int != 10 {
+		t.Fatalf("system.lake_indexer_offsets mismatch: rows=%d", offRes.Rows)
+	}
+
+	errRes := runVirtual(aliceCtx, "system.lake_indexer_errors", []string{"indexer", "source_uri", "action"},
+		&ir.Binary{Op: ir.OpEq, L: &ir.FieldRef{Name: "action", T: ir.String}, R: ir.StringLit("sent_to_dlq"), T: ir.Bool})
+	if errRes.Rows != 1 || string(errRes.Value(0, 1).Bytes) != "s3://my-lake/otel/corrupt.parquet" {
+		t.Fatalf("system.lake_indexer_errors mismatch: rows=%d", errRes.Rows)
 	}
 
 	// 6. QueryHash normalization and all 5 typed operational log writers + Flush.

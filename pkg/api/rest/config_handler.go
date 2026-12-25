@@ -45,7 +45,7 @@ func (s *Server) handlePatchConfig(w http.ResponseWriter, r *http.Request) {
 
 	for key := range patch {
 		switch key {
-		case "listen", "data_dir", "retention", "log_level", "storage", "query", "ingest", "http", "syslog", "tls", "auth", "system_tables":
+		case "listen", "data_dir", "retention", "log_level", "storage", "query", "ingest", "http", "syslog", "tls", "auth", "system_tables", "lake":
 		default:
 			respondError(w, ErrCodeValidationError, http.StatusBadRequest, "unknown config key: "+key)
 
@@ -155,6 +155,10 @@ func (s *Server) ReloadConfig(updated *config.Config) ([]string, error) {
 		if applied.Ingest.MaxIndexes != old.Ingest.MaxIndexes {
 			s.db.SetMaxIndexes(applied.Ingest.MaxIndexes)
 		}
+	}
+	if s.lakeIndexerMgr != nil {
+		s.lakeIndexerMgr.SetMaxTotalMemory(int64(applied.Lake.MaxTotalMemory))
+		s.lakeIndexerMgr.SetShutdownTimeout(applied.Lake.ShutdownTimeout.Duration())
 	}
 	s.cfgMu.Unlock()
 

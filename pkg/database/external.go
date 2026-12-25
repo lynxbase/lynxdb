@@ -8,6 +8,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/lake"
+	"github.com/lynxbase/lynxdb/pkg/lake/indexer"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 )
 
@@ -67,4 +68,28 @@ func (db *DB) LakeCatalog() lake.Catalog {
 	db.lakeMu.RUnlock()
 
 	return cat
+}
+
+// SetLakeIndexerManager attaches the server-side LakeIndexerManager and an
+// optional teardown hook invoked when db closes.
+func (db *DB) SetLakeIndexerManager(mgr *indexer.LakeIndexerManager, cleanup func()) {
+	if db == nil {
+		return
+	}
+	db.lakeMu.Lock()
+	db.lakeIndexers = mgr
+	db.lakeCleanupFn = cleanup
+	db.lakeMu.Unlock()
+}
+
+// LakeIndexerManager returns the attached LakeIndexerManager, or nil if unset.
+func (db *DB) LakeIndexerManager() *indexer.LakeIndexerManager {
+	if db == nil {
+		return nil
+	}
+	db.lakeMu.RLock()
+	mgr := db.lakeIndexers
+	db.lakeMu.RUnlock()
+
+	return mgr
 }

@@ -26,6 +26,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/lake"
+	"github.com/lynxbase/lynxdb/pkg/lake/indexer"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
 	"github.com/lynxbase/lynxdb/pkg/objstore/cache"
@@ -292,6 +293,8 @@ type DB struct {
 	once            sync.Once
 	lakeMu          sync.RWMutex
 	lakeCatalog     lake.Catalog
+	lakeIndexers    *indexer.LakeIndexerManager
+	lakeCleanupFn   func()
 	startedAt       time.Time
 	sysMgr          atomic.Pointer[sysdb.Manager]
 	sysSources      atomic.Pointer[sysdb.DataSources]
@@ -1413,6 +1416,16 @@ func (db *DB) Close() error {
 		db.wg.Wait()
 		if db.tierManager != nil {
 			db.tierManager.Close()
+		}
+		if mgr := db.LakeIndexerManager(); mgr != nil {
+			err = errors.Join(err, mgr.Close())
+		}
+		db.lakeMu.Lock()
+		cleanupLake := db.lakeCleanupFn
+		db.lakeCleanupFn = nil
+		db.lakeMu.Unlock()
+		if cleanupLake != nil {
+			cleanupLake()
 		}
 		db.storageJobs.cancelAll()
 		db.jobs.cancelAll()
