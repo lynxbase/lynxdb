@@ -69,7 +69,6 @@ type inMemorySQSBroker struct {
 	queue        []*simSQSMsg
 	dlq          []*simSQSMsg
 	deletedCount int64
-	failErr      error
 }
 
 type simSQSMsg struct {
@@ -90,12 +89,6 @@ func (b *inMemorySQSBroker) send(id, body string) {
 	b.mu.Unlock()
 }
 
-func (b *inMemorySQSBroker) setFault(err error) {
-	b.mu.Lock()
-	b.failErr = err
-	b.mu.Unlock()
-}
-
 func (b *inMemorySQSBroker) counts() (queued, dlq int, deleted int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -108,13 +101,6 @@ func (b *inMemorySQSBroker) ReceiveMessages(ctx context.Context, req indexer.SQS
 		return nil, err
 	}
 	b.mu.Lock()
-	if b.failErr != nil {
-		err := b.failErr
-		b.mu.Unlock()
-
-		return nil, err
-	}
-
 	now := time.Now()
 	var out []indexer.SQSMessage
 	kept := b.queue[:0]
@@ -155,9 +141,6 @@ func (b *inMemorySQSBroker) ReceiveMessages(ctx context.Context, req indexer.SQS
 func (b *inMemorySQSBroker) DeleteMessage(_ context.Context, _, receiptHandle string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.failErr != nil {
-		return b.failErr
-	}
 	for i, m := range b.queue {
 		if m.handle == receiptHandle {
 			b.queue = slices.Delete(b.queue, i, i+1)
@@ -173,9 +156,6 @@ func (b *inMemorySQSBroker) DeleteMessage(_ context.Context, _, receiptHandle st
 func (b *inMemorySQSBroker) ChangeMessageVisibility(_ context.Context, _, receiptHandle string, visSec int) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.failErr != nil {
-		return b.failErr
-	}
 	for i, m := range b.queue {
 		if m.handle == receiptHandle {
 			if visSec <= 0 {
@@ -199,9 +179,6 @@ func (b *inMemorySQSBroker) ChangeMessageVisibility(_ context.Context, _, receip
 func (b *inMemorySQSBroker) GetQueueDepth(_ context.Context, _ string) (int64, int64, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.failErr != nil {
-		return 0, 0, b.failErr
-	}
 	now := time.Now()
 	var vis, notVis int64
 	for _, m := range b.queue {
