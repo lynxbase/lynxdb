@@ -32,6 +32,17 @@ func unsupported(format string, args ...any) error {
 // kindSlots is the number of column slots a path takes, one per kind.
 const kindSlots = 6
 
+// Per-path scan read-ahead flags packed into query.ahead so filter and
+// post-filter read modes stay distinct without extra heap allocations.
+const (
+	aheadFilter uint8 = 1 << iota
+	aheadFilterValues
+	aheadFilterLengths
+	aheadPost
+	aheadPostValues
+	aheadPostLengths
+)
+
 // query is a plan bound to the snapshot it runs over.
 type query struct {
 	excluded ir.HiddenFields
@@ -42,11 +53,13 @@ type query struct {
 	pathIdx  map[string]int
 	// values, words, and lengths mark, by path, the paths whose values the plan
 	// reads while scanning blocks, those whose words the filter looks up in an
-	// index, and those whose string byte lengths alone suffice. filterAhead and
-	// ahead mark the paths read by the surviving filter and by the post-filter
-	// block scan.
-	values, words, lengths, filterAhead, ahead []bool
-	filter                                     *pred
+	// index, and those whose string byte lengths alone suffice. ahead packs
+	// filter and post-filter read-ahead flags per path, backed by aheadBuf for
+	// queries with at most 24 paths.
+	values, words, lengths []bool
+	ahead                  []uint8
+	aheadBuf               [24]uint8
+	filter                 *pred
 	// filtered is the number of paths, first among paths, that the filter
 	// reads.
 	filtered   int
@@ -454,71 +467,84 @@ func compilePlanWithExt(ctx context.Context, snap *colstore.Snapshot, plan Node,
 
 // markScanAhead records which paths the surviving filter and post-filter block
 // scan read, recomputing q.values so late-projected (opPlace) or located-only
-// columns never enter read-ahead during block scanning.
+// columns never enter read-ahead during block scanning, and so post-filter
+// read-ahead covers filter columns that block statistics settle.
 func (q *query) markScanAhead() {
-	if q.agg != nil && q.located == nil {
-		return
-	}
 	if q.agg == nil && q.filter == nil && q.dedup == nil && q.stream == nil && q.final == nil {
 		return
 	}
-	q.ahead = make([]bool, len(q.paths))
-	clear(q.values)
-	clear(q.lengths)
+	n := len(q.paths)
+	if n <= len(q.aheadBuf) {
+		q.ahead = q.aheadBuf[:n]
+	} else {
+		q.ahead = make([]uint8, n)
+	}
 	if q.filter != nil {
-		q.filterAhead = make([]bool, len(q.paths))
-		markPredAhead(q.filter, q.filterAhead, q.values, q.lengths)
+		markPredAhead(q.filter, q.ahead)
+	}
+	if q.restPath >= 0 {
+		q.ahead[q.restPath] |= aheadPost | aheadPostValues
+		if q.filter != nil {
+			q.ahead[q.restPath] |= aheadFilter | aheadFilterValues
+		}
 	}
 	if q.stream != nil {
 		for _, k := range q.stream.keys {
-			markExprAhead(k, q.ahead, q.values, q.lengths)
+			markExprAhead(k, q.ahead, aheadPost, aheadPostValues, aheadPostLengths)
 		}
 		for _, a := range q.stream.args {
-			markExprAhead(a.expr, q.ahead, q.values, q.lengths)
+			markExprAhead(a.expr, q.ahead, aheadPost, aheadPostValues, aheadPostLengths)
 		}
 		if q.stream.postFilter != nil {
-			markExprAhead(q.stream.postFilter, q.ahead, q.values, q.lengths)
+			markExprAhead(q.stream.postFilter, q.ahead, aheadPost, aheadPostValues, aheadPostLengths)
 		}
 	}
 	switch {
 	case q.dedup != nil:
 		if q.dedup.timePath >= 0 {
-			q.ahead[q.dedup.timePath] = true
-			q.values[q.dedup.timePath] = true
+			q.ahead[q.dedup.timePath] |= aheadPost | aheadPostValues
 		}
 		for _, k := range q.dedup.keys {
-			markExprAhead(k, q.ahead, q.values, q.lengths)
+			markExprAhead(k, q.ahead, aheadPost, aheadPostValues, aheadPostLengths)
 		}
 	case q.agg != nil:
 		for _, k := range q.agg.keys {
-			markExprAhead(k, q.ahead, q.values, q.lengths)
+			markExprAhead(k, q.ahead, aheadPost, aheadPostValues, aheadPostLengths)
 		}
 		for _, a := range q.agg.args {
-			markExprAhead(a.expr, q.ahead, q.values, q.lengths)
+			if q.restPath < 0 && q.extPaths == nil && a.expr.op == OpColumn && (a.counted || a.placed) {
+				q.ahead[a.expr.path] |= aheadPost
+				for _, m := range a.expr.members {
+					q.ahead[m] |= aheadPost
+				}
+				continue
+			}
+			markExprAhead(a.expr, q.ahead, aheadPost, aheadPostValues, aheadPostLengths)
 		}
 		for _, o := range q.agg.orders {
-			markExprAhead(o.expr, q.ahead, q.values, q.lengths)
+			markExprAhead(o.expr, q.ahead, aheadPost, aheadPostValues, aheadPostLengths)
 		}
 		if q.agg.timePath >= 0 {
-			q.ahead[q.agg.timePath] = true
-			q.values[q.agg.timePath] = true
+			q.ahead[q.agg.timePath] |= aheadPost | aheadPostValues
 		}
 		if q.least != nil {
-			q.ahead[q.least.path] = true
-			q.values[q.least.path] = true
+			q.ahead[q.least.path] |= aheadPost | aheadPostValues
 		}
 		if q.cut != nil {
-			q.ahead[q.cut.path] = true
-			q.values[q.cut.path] = true
+			q.ahead[q.cut.path] |= aheadPost | aheadPostValues
 		}
 	default:
 		for _, e := range q.rowExprs {
-			markExprAhead(e, q.ahead, q.values, q.lengths)
+			markExprAhead(e, q.ahead, aheadPost, aheadPostValues, aheadPostLengths)
 		}
+	}
+	for i, f := range q.ahead {
+		q.values[i] = f&(aheadFilterValues|aheadPostValues) != 0
+		q.lengths[i] = f&(aheadFilterLengths|aheadPostLengths) != 0
 	}
 }
 
-func markExprAhead(e *sexpr, ahead, values, lengths []bool) {
+func markExprAhead(e *sexpr, flags []uint8, readBit, valBit, lenBit uint8) {
 	if e == nil {
 		return
 	}
@@ -526,33 +552,29 @@ func markExprAhead(e *sexpr, ahead, values, lengths []bool) {
 	case opPlace, OpLiteral:
 		return
 	case OpColumn:
-		ahead[e.path] = true
-		values[e.path] = true
+		flags[e.path] |= readBit | valBit
 		for _, m := range e.members {
-			ahead[m] = true
+			flags[m] |= readBit
 		}
 
 		return
 	case opShredJSON:
 		if e.shred.target >= 0 {
-			ahead[e.shred.target] = true
-			values[e.shred.target] = true
+			flags[e.shred.target] |= readBit | valBit
 		}
 		for _, pref := range e.shred.prefixes {
-			ahead[pref.path] = true
-			values[pref.path] = true
+			flags[pref.path] |= readBit | valBit
 		}
 		if e.shred.restPath >= 0 {
-			ahead[e.shred.restPath] = true
-			values[e.shred.restPath] = true
+			flags[e.shred.restPath] |= readBit | valBit
 		}
 		return
 	case OpIsNull, OpIsMissing:
 		if len(e.args) == 1 && e.args[0] != nil && e.args[0].op == OpColumn {
 			col := e.args[0]
-			ahead[col.path] = true
+			flags[col.path] |= readBit
 			for _, m := range col.members {
-				ahead[m] = true
+				flags[m] |= readBit
 			}
 
 			return
@@ -560,22 +582,21 @@ func markExprAhead(e *sexpr, ahead, values, lengths []bool) {
 	case OpByteLength:
 		if len(e.args) == 1 && e.args[0] != nil && e.args[0].op == OpColumn {
 			col := e.args[0]
-			ahead[col.path] = true
 			if col.kind == KindAny || col.kind == vec.KindString {
-				lengths[col.path] = true
+				flags[col.path] |= readBit | lenBit
 			} else {
-				values[col.path] = true
+				flags[col.path] |= readBit | valBit
 			}
 
 			return
 		}
 	}
 	for _, a := range e.args {
-		markExprAhead(a, ahead, values, lengths)
+		markExprAhead(a, flags, readBit, valBit, lenBit)
 	}
 }
 
-func markPredAhead(p *pred, ahead, values, lengths []bool) {
+func markPredAhead(p *pred, flags []uint8) {
 	if p == nil {
 		return
 	}
@@ -584,45 +605,44 @@ func markPredAhead(p *pred, ahead, values, lengths []bool) {
 		return
 	case predAnd, predOr, predAtLeast:
 		for _, a := range p.args {
-			markPredAhead(a, ahead, values, lengths)
+			markPredAhead(a, flags)
 		}
 	case predNot:
 		if p.within {
-			ahead[p.path] = true
+			flags[p.path] |= aheadFilter
 		}
 		for _, a := range p.args {
-			markPredAhead(a, ahead, values, lengths)
+			markPredAhead(a, flags)
 		}
 	case predStrEq:
-		ahead[p.path] = true
 		if len(p.lit.Bytes) == 0 {
-			lengths[p.path] = true
+			flags[p.path] |= aheadFilter | aheadFilterLengths
 		} else {
-			values[p.path] = true
+			flags[p.path] |= aheadFilter | aheadFilterValues
 		}
 	case predNum, predNumIn, predBool:
-		ahead[p.path] = true
-		values[p.path] = true
+		flags[p.path] |= aheadFilter | aheadFilterValues
 	case predStr:
 		if p.lowerFallback != nil {
-			markPredAhead(p.lowerFallback, ahead, values, lengths)
+			markPredAhead(p.lowerFallback, flags)
 		}
-		ahead[p.path] = true
 		if p.op == OpNe && p.lit.Kind == vec.KindString && len(p.lit.Bytes) == 0 {
-			lengths[p.path] = true
-		} else if p.op != OpMatch || !p.exact {
-			values[p.path] = true
+			flags[p.path] |= aheadFilter | aheadFilterLengths
+		} else if p.op != OpMatch || (!p.exact && !p.prefixed && !p.wordPat) {
+			flags[p.path] |= aheadFilter | aheadFilterValues
+		} else {
+			flags[p.path] |= aheadFilter
 		}
 	case predHas:
-		ahead[p.path] = true
+		flags[p.path] |= aheadFilter
 		for _, m := range p.members {
-			ahead[m] = true
+			flags[m] |= aheadFilter
 		}
 	case predInts:
-		markExprAhead(p.left, ahead, values, lengths)
-		markExprAhead(p.right, ahead, values, lengths)
+		markExprAhead(p.left, flags, aheadFilter, aheadFilterValues, aheadFilterLengths)
+		markExprAhead(p.right, flags, aheadFilter, aheadFilterValues, aheadFilterLengths)
 	case predExpr:
-		markExprAhead(p.left, ahead, values, lengths)
+		markExprAhead(p.left, flags, aheadFilter, aheadFilterValues, aheadFilterLengths)
 	}
 }
 
