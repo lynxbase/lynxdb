@@ -91,6 +91,7 @@ type scratch struct {
 	// 0 when not asked yet, -1 when it lists none, its number plus 1 else.
 	// prefixAt caches the WordIndex prefix range for a prefixed probe.
 	probed   []uint8
+	decided  []uint8
 	wordAt   []int32
 	prefixAt []prefixEntry
 	patAt    []patWordEntry
@@ -149,13 +150,15 @@ type scratch struct {
 	views  []vec.Window
 	viewed []bool
 
-	sels       []selection
-	ints       [][]int64
-	valids     [][]uint8
-	table      []uint8
-	idx        []uint32
-	dictCounts []uint32
-	entryBits  vec.Bitmap
+	sels        []selection
+	ints        [][]int64
+	valids      [][]uint8
+	table       []uint8
+	idx         []uint32
+	dictCounts  []uint32
+	entryBits   vec.Bitmap
+	entryStack  []vec.Bitmap
+	entryCounts [][]uint8
 	// anyCol and idx2 serve a match over every string column of a block;
 	// anyProbe holds, per probe of the filter, the block's ProbeSearch result
 	// when anyMayOK marks it (slot 0 is uncached scratch for unprobed
@@ -293,6 +296,7 @@ func newWorker(x *execution) *worker {
 	s.pathID = fit(s.pathID, len(q.paths))
 	s.pathOK = fit(s.pathOK, len(q.paths))
 	s.probed = fit(s.probed, q.probes+1)
+	s.decided = fit(s.decided, q.predCount+1)
 	s.wordAt = fit(s.wordAt, q.probes+1)
 	s.prefixAt = fit(s.prefixAt, q.probes+1)
 	s.patAt = fit(s.patAt, q.probes+1)
@@ -353,6 +357,12 @@ func newWorker(x *execution) *worker {
 		s.ints[i], s.valids[i] = s.ints[i][:0], s.valids[i][:0]
 	}
 	s.table, s.idx, s.entryBits, s.anyMask = s.table[:0], s.idx[:0], s.entryBits[:0], s.anyMask[:0]
+	for i := range s.entryStack {
+		s.entryStack[i] = s.entryStack[i][:0]
+	}
+	for i := range s.entryCounts {
+		s.entryCounts[i] = s.entryCounts[i][:0]
+	}
 	s.hexVals, s.fusedRows, s.fusedGids = s.hexVals[:0], s.fusedRows[:0], s.fusedGids[:0]
 	s.agg.empty()
 	s.dedup.empty()
@@ -518,6 +528,13 @@ func (w *worker) held() int {
 		w.reState.HeldBytes() +
 		int(unsafe.Sizeof((*part.ColumnRef)(nil)))*used(w.anyRefs)
 
+	for i := range w.entryStack {
+		n += 8 * used(w.entryStack[i])
+	}
+	for i := range w.entryCounts {
+		n += used(w.entryCounts[i])
+	}
+
 	return n + used(w.table) + 4*used(w.idx) + 8*used(w.entryBits) + w.anyCol.Retained() + w.anyCode.Retained() + w.hexCol.Retained() + w.hexRows.Retained() + 16*used(w.hexVals) + 4*(used(w.fusedRows)+used(w.fusedGids)) + 4*cap(w.idx2) + 4*cap(w.anyRows) + w.jsonScratch.held() + w.scratch.agg.held() + w.row.held() + w.dedup.held()
 }
 
@@ -569,6 +586,7 @@ func (w *worker) open(p *part.Part, b *part.Block) {
 	w.nextSelGen++
 	w.selGen = w.nextSelGen
 	clear(w.probed)
+	clear(w.decided)
 	clear(w.wordAt)
 	clear(w.prefixAt)
 	clear(w.patAt)

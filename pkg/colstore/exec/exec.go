@@ -812,6 +812,13 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 			if ok {
 				return x.finishSingleGroup(w, n, constKey, constDrop, miss, cut || q.timeGranule != 0)
 			}
+			n, ok, err = w.dictEntryCount(q.filter)
+			if err = w.faulted(err); err != nil {
+				return err
+			}
+			if ok {
+				return x.finishSingleGroup(w, n, constKey, constDrop, miss, cut || q.timeGranule != 0)
+			}
 			n, ok, err = w.dictCount(q.filter)
 			if err = w.faulted(err); err != nil {
 				return err

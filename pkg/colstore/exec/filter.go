@@ -236,6 +236,7 @@ const (
 	probeNot uint8 = iota
 	probeMay
 	probeNone
+	probeBatchNone
 )
 
 func (p *pred) filterProbe() part.FilterProbe {
@@ -263,6 +264,11 @@ func (w *worker) filtersRuleOut(p *pred) bool {
 		return false
 	case probeNone:
 		return true
+	case probeBatchNone:
+		w.probed[p.probe] = probeNone
+		w.wordsByFilter++
+
+		return true
 	}
 	may, err := true, error(nil)
 	if p.kind == predAny {
@@ -280,6 +286,78 @@ func (w *worker) filtersRuleOut(p *pred) bool {
 	}
 
 	return !may
+}
+
+// probeBatchArgs probes unprobed single-column predStr leaves in args that
+// share a present non-constant string column in one MayContainProbesIn call
+// per column, caching results in w.probed without counting unvisited misses.
+func (w *worker) probeBatchArgs(args []*pred) {
+	if w.shared != nil || w.b == nil || w.x.scanText || w.blockHasRest || len(args) < 2 {
+		return
+	}
+	var probesBuf [16]part.FilterProbe
+	var idxBuf [16]int
+	var outBuf [16]bool
+	var done uint64
+	for i, a := range args {
+		if i < 64 && done&(1<<i) != 0 {
+			continue
+		}
+		if a.kind != predStr || a.probe == 0 || w.probed[a.probe] != probeNot {
+			continue
+		}
+		if !w.pathOK[a.path] {
+			continue
+		}
+		ref := w.ref(a.path, vec.KindString)
+		if ref == nil || ref.Const() {
+			continue
+		}
+		fp0 := a.filterProbe()
+		if fp0.Empty() {
+			continue
+		}
+		path := a.path
+		probes := append(probesBuf[:0], fp0)
+		ids := append(idxBuf[:0], a.probe)
+		if i < 64 {
+			done |= 1 << i
+		}
+		for j := i + 1; j < len(args) && len(probes) < len(probesBuf); j++ {
+			b := args[j]
+			if b.kind != predStr || b.path != path || b.probe == 0 || w.probed[b.probe] != probeNot {
+				continue
+			}
+			fp := b.filterProbe()
+			if fp.Empty() {
+				continue
+			}
+			if j < 64 {
+				done |= 1 << j
+			}
+			probes = append(probes, fp)
+			ids = append(ids, b.probe)
+		}
+		if len(probes) < 2 {
+			continue
+		}
+		out := outBuf[:len(probes)]
+		if err := w.b.MayContainProbesIn(w.pathID[path], vec.KindString, probes, out); err != nil {
+			w.fault = err
+			for _, id := range ids {
+				w.probed[id] = probeMay
+			}
+
+			continue
+		}
+		for k, id := range ids {
+			if out[k] {
+				w.probed[id] = probeMay
+			} else {
+				w.probed[id] = probeBatchNone
+			}
+		}
+	}
 }
 
 func (w *worker) excludedBitmap() vec.Bitmap {
@@ -335,8 +413,23 @@ func (w *worker) anyMayHold(p *pred) (bool, error) {
 
 // decide settles a filter node from the block's column directory and
 // token filters alone: constant values, integer bounds, absent columns and
-// tokens that no string of a column holds.
+// tokens that no string of a column holds. Verdicts are cached per node for
+// the open block.
 func (w *worker) decide(p *pred) verdict {
+	if w.shared == nil && p.id > 0 {
+		if cached := w.decided[p.id]; cached != 0 {
+			return verdict(cached - 1)
+		}
+		v := w.decideUncached(p)
+		w.decided[p.id] = uint8(v) + 1
+
+		return v
+	}
+
+	return w.decideUncached(p)
+}
+
+func (w *worker) decideUncached(p *pred) verdict {
 	// The block of a range scan comes without a column directory.
 	if w.shared != nil && p.kind >= predStrEq {
 		return some
@@ -356,6 +449,27 @@ func (w *worker) decide(p *pred) verdict {
 
 		return none
 	case predAnd:
+		// Batch per-column token-filter checks across OR-of-columns clauses
+		// (multi_match(..., operator='AND')) so present secondary columns probe
+		// their filter entry once per block.
+		if w.shared == nil && w.b != nil && !w.x.scanText && !w.blockHasRest {
+			var flatBuf [32]*pred
+			flat := flatBuf[:0]
+			orCount := 0
+			for _, a := range p.args {
+				if a.kind == predOr {
+					orCount++
+					for _, b := range a.args {
+						if b.kind == predStr && len(flat) < len(flatBuf) {
+							flat = append(flat, b)
+						}
+					}
+				}
+			}
+			if orCount >= 2 && len(flat) >= 2 {
+				w.probeBatchArgs(flat)
+			}
+		}
 		v := all
 		for _, a := range p.args {
 			switch w.decide(a) {
@@ -368,6 +482,7 @@ func (w *worker) decide(p *pred) verdict {
 
 		return v
 	case predOr:
+		w.probeBatchArgs(p.args)
 		v := none
 		for _, a := range p.args {
 			switch w.decide(a) {
@@ -559,6 +674,7 @@ func (w *worker) decidePath(path int, kinds uint8) verdict {
 // beside those that pass every row of the open block, and how many of them
 // the block leaves open.
 func (w *worker) settled(p *pred) (need, open int) {
+	w.probeBatchArgs(p.args)
 	need = p.need
 	for _, a := range p.args {
 		switch w.decide(a) {
@@ -582,6 +698,9 @@ func (w *worker) evalAtLeast(p *pred, depth int) (verdict, error) {
 		return all, nil
 	case open < need:
 		return none, nil
+	}
+	if v, ok, err := w.evalDictEntry(p, depth); ok || err != nil {
+		return v, err
 	}
 	counts := w.mask(depth)
 	clear(counts)
@@ -664,6 +783,9 @@ func (w *worker) decideWithin(p *pred) verdict {
 func (w *worker) evalWithin(p *pred, depth int) (verdict, error) {
 	if !w.has(p.path, vec.KindString) {
 		return none, nil
+	}
+	if v, ok, err := w.evalDictEntry(p, depth); ok || err != nil {
+		return v, err
 	}
 	v, err := w.settle(p.args[0], depth)
 	if err != nil || v == all {
@@ -1440,6 +1562,11 @@ func (w *worker) evalAnd(p *pred, depth int, have bool) (verdict, error) {
 			return none, nil
 		}
 	}
+	if !have {
+		if v, ok, err := w.evalDictEntry(p, depth); ok || err != nil {
+			return v, err
+		}
+	}
 	acc, next := &w.sels[depth], &w.sels[depth+1]
 	var done uint64
 	if !w.blockHasRest {
@@ -1454,6 +1581,11 @@ func (w *worker) evalAnd(p *pred, depth int, have bool) (verdict, error) {
 			}
 			have = true
 		}
+		var empty bool
+		done, have, empty, err = w.andDictEntries(p, depth, have, done)
+		if err != nil || empty {
+			return none, err
+		}
 	}
 	// The words that the block lists go first: their lists cost no text, and
 	// the rows they leave, none at times, are all that the others search.
@@ -1467,20 +1599,22 @@ func (w *worker) evalAnd(p *pred, depth int, have bool) (verdict, error) {
 			}
 			var listed bool
 			var err error
+			eff := a
 			if !w.blockHasRest || a.restFallback == nil {
-				listed, err = w.isListed(a)
+				eff = w.unwrapSingleOpenOr(a)
+				listed, err = w.isListed(eff)
 				if err != nil {
 					return none, err
 				}
 			}
-			if listed != first || w.decide(a) == all {
+			if listed != first || w.decide(eff) == all {
 				continue
 			}
 			// Once the arguments before leave a few rows, the strings of those
 			// rows are searched one by one: cheaper than a pass over all of
 			// them.
-			if have && !listed && (!w.blockHasRest || a.restFallback == nil) {
-				if sp := w.openStrPred(a); sp != nil {
+			if have && !listed && (!w.blockHasRest || eff.restFallback == nil) {
+				if sp := w.openStrPred(eff); sp != nil {
 					var used bool
 					var err error
 					switch sp.op {
@@ -1506,9 +1640,16 @@ func (w *worker) evalAnd(p *pred, depth int, have bool) (verdict, error) {
 					if used {
 						continue
 					}
-				} else if a.kind == predNot && !a.within && len(a.args) == 1 {
-					if sp := w.openStrPred(a.args[0]); sp != nil && sp.op == OpInSet && !sp.not {
-						used, err := w.inSetSelected(sp, acc, true)
+				} else if eff.kind == predNot && len(eff.args) == 1 {
+					if sp := w.openStrPred(eff.args[0]); sp != nil {
+						var used bool
+						var err error
+						switch {
+						case sp.op == OpMatch && (sp.lowerFallback == nil || (sp.lowerASCIISafe && !(sp.lowerAnyKind && w.ref(sp.path, vec.KindVariant) != nil))):
+							used, err = w.matchNotSelected(sp, acc, w.selectedShare(sp), eff.within)
+						case !eff.within && sp.op == OpInSet && !sp.not:
+							used, err = w.inSetSelected(sp, acc, true)
+						}
 						if err != nil || used && len(acc.list) == 0 {
 							return none, err
 						}
@@ -1518,7 +1659,7 @@ func (w *worker) evalAnd(p *pred, depth int, have bool) (verdict, error) {
 					}
 				}
 			}
-			v, err := w.eval(a, depth+1)
+			v, err := w.eval(eff, depth+1)
 			switch {
 			case err != nil || v == none:
 				return none, err
@@ -1744,6 +1885,361 @@ func (w *worker) matchSelected(p *pred, s *selection, share int) (bool, error) {
 		}
 	}
 	s.list = out
+	return true, nil
+}
+
+// matchNotSelected refines a sparse ascending selection s in place for a
+// negated OpMatch (predNot{within: within, args: [p]}). When within is true,
+// rows without a string at p.path are dropped; when false, they are retained.
+func (w *worker) matchNotSelected(p *pred, s *selection, share int, within bool) (bool, error) {
+	if !w.toSparseList(s, w.rows/share) {
+		return false, nil
+	}
+	if len(s.list) == 0 {
+		return true, nil
+	}
+	if d, _ := w.dictionary(p.path); d != nil {
+		return false, nil
+	}
+	if w.shared != nil {
+		c := w.sharedColumn(p.path, vec.KindString)
+		if c == nil {
+			if within {
+				s.list = s.list[:0]
+			}
+
+			return true, nil
+		}
+		w.wordsByText++
+		m := p.pat.Matcher()
+		defer m.Close()
+		out := s.list[:0]
+		for _, r := range s.list {
+			ri := int(r)
+			if !c.IsValid(ri) {
+				if !within {
+					out = append(out, r)
+				}
+			} else if !m.Match(c.Bytes(ri)) {
+				out = append(out, r)
+			}
+		}
+		s.list = out
+
+		return true, nil
+	}
+	ref := w.ref(p.path, vec.KindString)
+	if ref == nil {
+		if within {
+			s.list = s.list[:0]
+		}
+
+		return true, nil
+	}
+	if ref.Const() {
+		matched := p.pat.Match(ref.ConstBytes())
+		if !matched {
+			if within && ref.Count < w.rows {
+				valid, err := w.presence(p.path, vec.KindString)
+				if err != nil {
+					return false, err
+				}
+				if valid != nil {
+					s.list = vec.IndexesAndBitmap(s.list, valid)
+				}
+			}
+
+			return true, nil
+		}
+		if within || ref.Count == w.rows {
+			s.list = s.list[:0]
+
+			return true, nil
+		}
+		valid, err := w.presence(p.path, vec.KindString)
+		if err != nil {
+			return false, err
+		}
+		if valid == nil {
+			s.list = s.list[:0]
+
+			return true, nil
+		}
+		out := s.list[:0]
+		for _, r := range s.list {
+			if !valid.Get(int(r)) {
+				out = append(out, r)
+			}
+		}
+		s.list = out
+
+		return true, nil
+	}
+	if !w.x.scanText && (p.lowerFallback == nil || p.lowerASCIISafe) && ref.SingleToken() && !ref.MayHoldMatch(p.tokenWords, p.prefix, p.exactSub) {
+		if within && ref.Count < w.rows {
+			valid, err := w.presence(p.path, vec.KindString)
+			if err != nil {
+				return false, err
+			}
+			if valid != nil {
+				s.list = vec.IndexesAndBitmap(s.list, valid)
+			}
+		}
+
+		return true, nil
+	}
+	if slot := p.path*kindSlots + int(vec.KindString) - 1; w.state[slot] == slotDecoded {
+		c := &w.cols[slot]
+		w.wordsByText++
+		m := p.pat.Matcher()
+		defer m.Close()
+		out := s.list[:0]
+		if c.Layout == vec.Dict {
+			n := c.DictLen()
+			w.table = sized(w.table, max(n, 256))
+			tab := w.table[:n]
+			clear(tab)
+			for _, r := range s.list {
+				ri := int(r)
+				if !c.IsValid(ri) {
+					if !within {
+						out = append(out, r)
+					}
+
+					continue
+				}
+				code := c.Code(ri)
+				st := tab[code]
+				if st == 0 {
+					if !m.Match(c.DictValue(code)) {
+						st = 2
+					} else {
+						st = 1
+					}
+					tab[code] = st
+				}
+				if st == 2 {
+					out = append(out, r)
+				}
+			}
+		} else {
+			for _, r := range s.list {
+				ri := int(r)
+				if !c.IsValid(ri) {
+					if !within {
+						out = append(out, r)
+					}
+				} else if !m.Match(c.Bytes(ri)) {
+					out = append(out, r)
+				}
+			}
+		}
+		s.list = out
+
+		return true, nil
+	}
+	if ref.Dict() {
+		return w.matchNotSelectedDict(p, ref, s, within)
+	}
+	if within && ref.Count < w.rows {
+		valid, err := w.presence(p.path, vec.KindString)
+		if err != nil {
+			return false, err
+		}
+		if valid != nil {
+			s.list = vec.IndexesAndBitmap(s.list, valid)
+			if len(s.list) == 0 {
+				return true, nil
+			}
+		}
+	}
+	if within || ref.Count == w.rows {
+		if ref.Paged() {
+			read, pages, err := w.b.TextOf(ref, s.list, &w.candText)
+			if err != nil {
+				return false, err
+			}
+			w.decoded = true
+			w.wordsByText++
+			w.pagesRead += int64(read)
+			w.pagesSkipped += int64(pages - read)
+			t := &w.candText
+			m := p.pat.Matcher()
+			defer m.Close()
+			out := s.list[:0]
+			for k, r := range s.list {
+				if !m.Match(t.Data[t.Offsets[k]:t.Offsets[k+1]]) {
+					out = append(out, r)
+				}
+			}
+			s.list = out
+
+			return true, nil
+		}
+		if used, err := w.b.PackedTextOf(ref, s.list, &w.candText); err != nil {
+			return false, err
+		} else if used {
+			w.decoded = true
+			w.wordsByText++
+			t := &w.candText
+			m := p.pat.Matcher()
+			defer m.Close()
+			out := s.list[:0]
+			for k, r := range s.list {
+				if !m.Match(t.Data[t.Offsets[k]:t.Offsets[k+1]]) {
+					out = append(out, r)
+				}
+			}
+			s.list = out
+
+			return true, nil
+		}
+	}
+	c, err := w.column(p.path, vec.KindString)
+	if err != nil {
+		return false, err
+	}
+	w.wordsByText++
+	out := s.list[:0]
+	if c != nil {
+		m := p.pat.Matcher()
+		defer m.Close()
+		for _, r := range s.list {
+			ri := int(r)
+			if !c.IsValid(ri) {
+				if !within {
+					out = append(out, r)
+				}
+			} else if !m.Match(c.Bytes(ri)) {
+				out = append(out, r)
+			}
+		}
+	} else if !within {
+		return true, nil
+	}
+	s.list = out
+
+	return true, nil
+}
+
+// matchNotSelectedDict refines s in place for a negated OpMatch against an
+// undecoded block-local encDict column, testing only dictionary entries
+// referenced by valid rows in s.
+func (w *worker) matchNotSelectedDict(p *pred, ref *part.ColumnRef, s *selection, within bool) (bool, error) {
+	c, err := w.entryCodes(p.path)
+	if err != nil {
+		return false, err
+	}
+	var validRows []uint32
+	if c.Valid != nil {
+		if within {
+			s.list = vec.IndexesAndBitmap(s.list, c.Valid)
+			if len(s.list) == 0 {
+				w.decoded = true
+
+				return true, nil
+			}
+			validRows = s.list
+		} else {
+			w.other = w.other[:0]
+			for _, r := range s.list {
+				if c.Valid.Get(int(r)) {
+					w.other = append(w.other, r)
+				}
+			}
+			if len(w.other) == 0 {
+				return true, nil
+			}
+			validRows = w.other
+		}
+	} else {
+		validRows = s.list
+	}
+	cands := w.collectDictCodes(c, validRows)
+	w.table = sized(w.table, max(int(cands[len(cands)-1])+1, 256))
+	tab := w.table
+	m := p.pat.Matcher()
+	defer m.Close()
+	if ref.Paged() {
+		read, pages, err := w.b.TextOf(ref, cands, &w.candText)
+		if err != nil {
+			return false, err
+		}
+		w.decoded = true
+		w.wordsByText++
+		w.pagesRead += int64(read)
+		w.pagesSkipped += int64(pages - read)
+		t := &w.candText
+		for k, code := range cands {
+			if !m.Match(t.Data[t.Offsets[k]:t.Offsets[k+1]]) {
+				tab[code] = 1
+			} else {
+				tab[code] = 0
+			}
+		}
+	} else if used, err := w.b.PackedTextOf(ref, cands, &w.candText); err != nil {
+		return false, err
+	} else if used {
+		w.decoded = true
+		w.wordsByText++
+		t := &w.candText
+		for k, code := range cands {
+			if !m.Match(t.Data[t.Offsets[k]:t.Offsets[k+1]]) {
+				tab[code] = 1
+			} else {
+				tab[code] = 0
+			}
+		}
+	} else {
+		ok, err := w.b.DecodeEntries(ref, &w.candText)
+		if err != nil || !ok {
+			return false, cmp.Or(err, part.ErrCorrupt)
+		}
+		w.decoded = true
+		w.wordsByText++
+		t := &w.candText
+		for _, code := range cands {
+			if !m.Match(t.Bytes(int(code))) {
+				tab[code] = 1
+			} else {
+				tab[code] = 0
+			}
+		}
+	}
+	out := s.list[:0]
+	if c.Valid != nil && !within {
+		if len(c.Codes8) != 0 {
+			codes := c.Codes8
+			for _, r := range s.list {
+				if !c.Valid.Get(int(r)) || tab[codes[r]] != 0 {
+					out = append(out, r)
+				}
+			}
+		} else {
+			codes := c.Codes16
+			for _, r := range s.list {
+				if !c.Valid.Get(int(r)) || tab[codes[r]] != 0 {
+					out = append(out, r)
+				}
+			}
+		}
+	} else if len(c.Codes8) != 0 {
+		codes := c.Codes8
+		for _, r := range s.list {
+			if tab[codes[r]] != 0 {
+				out = append(out, r)
+			}
+		}
+	} else {
+		codes := c.Codes16
+		for _, r := range s.list {
+			if tab[codes[r]] != 0 {
+				out = append(out, r)
+			}
+		}
+	}
+	s.list = out
+
 	return true, nil
 }
 
@@ -2708,6 +3204,9 @@ func (w *worker) evalOr(p *pred, depth int) (verdict, error) {
 		if w.decide(a) == all {
 			return all, nil
 		}
+	}
+	if v, ok, err := w.evalDictEntry(p, depth); ok || err != nil {
+		return v, err
 	}
 	acc, next := &w.sels[depth], &w.sels[depth+1]
 	have := false

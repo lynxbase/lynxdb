@@ -56,32 +56,51 @@ func TestMaskLookupKernels(t *testing.T) {
 
 		for _, size := range []int{256, 300} {
 			table := make([]uint8, size)
+			ctable := make([]uint8, size)
 			for i := range table {
 				if i%3 == 0 {
 					table[i] = 0xFF
+					ctable[i] = 1
 				}
 			}
 			got := make([]uint8, n)
 			MaskLookup8(got, codes8, table)
+			wantCount := 0
 			for i, c := range codes8 {
 				if got[i] != table[c] {
 					t.Fatalf("n=%d: MaskLookup8 at %d", n, i)
 				}
+				wantCount += int(ctable[c])
+			}
+			if gotCount := CountLookup8(codes8, ctable); gotCount != wantCount {
+				t.Fatalf("n=%d size=%d: CountLookup8 = %d, want %d", n, size, gotCount, wantCount)
 			}
 		}
 		table := make([]uint8, 1000)
+		ctable := make([]uint8, 1000)
 		counts := make([]uint32, 1000)
 		for i := range table {
 			table[i] = uint8(0) - uint8(i&1)
+			ctable[i] = uint8(i & 1)
 		}
 		got := make([]uint8, n)
 		MaskLookup16(got, codes16, table)
 		Histogram16(counts, codes16)
+		wantCount16 := 0
 		for i, c := range codes16 {
 			if got[i] != table[c] {
 				t.Fatalf("n=%d: MaskLookup16 at %d", n, i)
 			}
+			wantCount16 += int(ctable[c])
 			counts[c]--
+		}
+		if gotCount := CountLookup16(codes16, ctable); gotCount != wantCount16 {
+			t.Fatalf("n=%d: CountLookup16 = %d, want %d", n, gotCount, wantCount16)
+		}
+		ctable64k := make([]uint8, 65536)
+		copy(ctable64k, ctable)
+		if gotCount := CountLookup16(codes16, ctable64k); gotCount != wantCount16 {
+			t.Fatalf("n=%d: CountLookup16(64k) = %d, want %d", n, gotCount, wantCount16)
 		}
 		for c, left := range counts {
 			if left != 0 {

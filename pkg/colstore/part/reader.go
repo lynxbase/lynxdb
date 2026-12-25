@@ -2790,6 +2790,43 @@ func (b *Block) MayContainProbeIn(pathID uint32, kind vec.Kind, fp FilterProbe) 
 	return fc.MayContainProbeIn(b.index, pathID, kind, fp)
 }
 
+// MayContainProbesIn probes each entry in probes against (pathID, kind) of b in
+// a single filter-entry lookup, writing per-probe results into out
+// (len(out) == len(probes)).
+func (b *Block) MayContainProbesIn(pathID uint32, kind vec.Kind, probes []FilterProbe, out []bool) error {
+	if len(probes) == 0 {
+		return nil
+	}
+	var stRef *ColumnRef
+	if kind == vec.KindString {
+		if ref, ok := b.Column(pathID, kind); ok && ref.SingleToken() {
+			stRef = ref
+		}
+	}
+	if b.part.blocks != nil {
+		if err := b.part.MayContainProbesIn(b.index, pathID, kind, probes, out); err != nil {
+			return err
+		}
+	} else {
+		fc := FilterCursor{p: b.part, ctx: b.context(), groupIdx: -1}
+		defer fc.Close()
+		if err := fc.MayContainProbesIn(b.index, pathID, kind, probes, out); err != nil {
+			return err
+		}
+	}
+	if stRef != nil {
+		for k := range probes {
+			if out[k] && (len(probes[k].Words) > 0 || len(probes[k].Prefix) > 0 || len(probes[k].ExactSub) > 0) {
+				if !stRef.MayHoldMatch(probes[k].Words, probes[k].Prefix, probes[k].ExactSub) {
+					out[k] = false
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
 // NoWords reports whether the token filters leave out the strings of the
 // path: free-text search does not look at it.
 func (b *Block) NoWords(pathID uint32) bool { return b.part.NoWords(pathID) }
@@ -3252,6 +3289,125 @@ func (p *Part) MayContainProbeIn(i int, pathID uint32, kind vec.Kind, fp FilterP
 		}
 
 		return p.holdsNgrams(g, fn, fp.Ngrams, fp.Chars)
+	}
+
+	return true, nil
+}
+
+// MayContainProbesIn probes each entry in probes against (pathID, kind) of
+// block i in a single filter-entry lookup, writing per-probe results into out
+// (len(out) == len(probes)).
+func (p *Part) MayContainProbesIn(i int, pathID uint32, kind vec.Kind, probes []FilterProbe, out []bool) error {
+	if len(probes) == 0 {
+		return nil
+	}
+	if len(p.groups) == 0 || p.NoWords(pathID) {
+		for k := range probes {
+			out[k] = true
+		}
+
+		return nil
+	}
+	if p.blocks == nil {
+		fc := FilterCursor{p: p, groupIdx: -1}
+		defer fc.Close()
+
+		return fc.MayContainProbesIn(i, pathID, kind, probes, out)
+	}
+	g, first, end := p.blockFilters(i)
+	f, _ := p.columnFilter(first, end, pathID, kind)
+	if f < 0 {
+		clear(out[:len(probes)])
+
+		return nil
+	}
+	gi := p.groupOf(i)
+	e := p.filters[f*filterEntrySize:]
+	hasPrefix4 := e[6]&filterPrefix4 != 0
+	pieces, before := uint64(binary.LittleEndian.Uint32(e[8:])), uint64(binary.LittleEndian.Uint32(e[12:]))
+	cells := p.filterCells(f)
+	stripes := int(g.stripes)
+	perStripe := uint64(cells) / g.stripes
+	size := pieces / perStripe
+	fn := -2 // unresolved ngram filter index
+	for k := range probes {
+		fp := &probes[k]
+		may := true
+		wantWords := len(fp.Hashes) > 0 || (len(fp.Prefixes) > 0 && hasPrefix4)
+		if wantWords {
+			if p.readAhead != nil {
+				if h, ok := firstHash(fp.Hashes, fp.Prefixes); ok {
+					p.aheadColumn(gi, pathID, kind, h)
+				}
+			}
+			var err error
+			if len(fp.Hashes) > 0 {
+				may, err = p.holdsFilterHashes(g, before, cells, stripes, perStripe, size, fp.Hashes)
+				if err != nil {
+					return err
+				}
+			}
+			if may && hasPrefix4 && len(fp.Prefixes) > 0 {
+				may, err = p.holdsFilterHashes(g, before, cells, stripes, perStripe, size, fp.Prefixes)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		if may && p.hasNgrams && len(fp.Ngrams) > 0 {
+			if fn == -2 {
+				fn, _ = p.columnNgramFilter(first, end, pathID, kind)
+			}
+			if fn < 0 {
+				may = false
+			} else {
+				if p.readAhead != nil {
+					if p.filters[fn*filterEntrySize+6]&filterCharsOnly != 0 {
+						if len(fp.Chars) > 0 {
+							p.aheadColumnFilter(gi, pathID, kind, true, fp.Chars[0])
+						}
+					} else {
+						p.aheadColumnFilter(gi, pathID, kind, true, fp.Ngrams[0])
+					}
+				}
+				var err error
+				may, err = p.holdsNgrams(g, fn, fp.Ngrams, fp.Chars)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		out[k] = may
+	}
+
+	return nil
+}
+
+func (p *Part) holdsFilterHashes(g *filterGroup, before uint64, cells, stripes int, perStripe, size uint64, hashes []uint64) (bool, error) {
+	for _, h := range hashes {
+		stripe := uint64(tokenfilter.Block(h, stripes))
+		cell := uint64(tokenfilter.Block(h, cells))
+		n := stripe*g.stripe + before + (cell-stripe*perStripe)*size
+		pg := n / pageBlocks
+		at := n - pg*pageBlocks
+		var may bool
+		if at+size <= pageBlocks {
+			if g.sound[pg>>6].Load()>>(pg&63)&1 == 0 {
+				if err := p.checkPages(g, n, size); err != nil {
+					return false, err
+				}
+			}
+			from := g.off + pg*filterPage + (1+at)*tokenfilter.BlockBytes
+			may = tokenfilter.CellMayContain(p.blocks[from:from+size*tokenfilter.BlockBytes], h, cells)
+		} else {
+			if err := p.checkPages(g, n, size); err != nil {
+				return false, err
+			}
+			may = p.splitCellMayContain(g, n, size, h, cells)
+		}
+		if !may {
+			return false, nil
+		}
 	}
 
 	return true, nil
@@ -3879,33 +4035,8 @@ func (p *Part) holds(g *filterGroup, f int, hashes []uint64) (bool, error) {
 	stripes := int(g.stripes)
 	perStripe := uint64(cells) / g.stripes
 	size := pieces / perStripe
-	for _, h := range hashes {
-		stripe := uint64(tokenfilter.Block(h, stripes))
-		cell := uint64(tokenfilter.Block(h, cells))
-		n := stripe*g.stripe + before + (cell-stripe*perStripe)*size
-		pg := n / pageBlocks
-		at := n - pg*pageBlocks
-		var may bool
-		if at+size <= pageBlocks {
-			if g.sound[pg>>6].Load()>>(pg&63)&1 == 0 {
-				if err := p.checkPages(g, n, size); err != nil {
-					return false, err
-				}
-			}
-			from := g.off + pg*filterPage + (1+at)*tokenfilter.BlockBytes
-			may = tokenfilter.CellMayContain(p.blocks[from:from+size*tokenfilter.BlockBytes], h, cells)
-		} else {
-			if err := p.checkPages(g, n, size); err != nil {
-				return false, err
-			}
-			may = p.splitCellMayContain(g, n, size, h, cells)
-		}
-		if !may {
-			return false, nil
-		}
-	}
 
-	return true, nil
+	return p.holdsFilterHashes(g, before, cells, stripes, perStripe, size, hashes)
 }
 
 // holdsAny reports whether filter f of group g may hold at least one token of
@@ -4608,6 +4739,67 @@ func (b *Block) DecodeCodes(ref *ColumnRef, dst *vec.Column) (int, bool, error) 
 	}
 
 	return int(size), true, b.readDictCodes(codes, size, ref.Count, sparse, b.Rows, dst)
+}
+
+// CountDictCodes sums table[code] across the ref.Count valid rows of an encDict
+// column without materializing a row codes slice or reading column presence.
+// len(table) must equal the dictionary entry count, and each entry holds 0 or 1.
+func (b *Block) CountDictCodes(ref *ColumnRef, table []uint8) (int, error) {
+	if ref.bad || ref.enc != encDict || len(table) < 2 || len(table) > maxDictSize {
+		return 0, ErrCorrupt
+	}
+	b.aheadCodes(ref)
+	src, err := b.codesSpan(ref)
+	if err != nil {
+		return 0, err
+	}
+	if len(src) == 0 {
+		return 0, ErrCorrupt
+	}
+	mode, codes := src[0], src[1:]
+	size := len(table)
+	width := uint(bits.Len64(uint64(size - 1)))
+	if mode == codesPacked {
+		if len(codes) != packedSize(ref.Count, width) {
+			return 0, ErrCorrupt
+		}
+		var total int
+		var ok bool
+		if size <= 256 {
+			total, ok = countPacked8(codes, ref.Count, width, table)
+		} else {
+			total, ok = countPacked16(codes, ref.Count, width, table)
+		}
+		if !ok {
+			return 0, ErrCorrupt
+		}
+
+		return total, nil
+	}
+	if mode != codesRuns {
+		return 0, ErrCorrupt
+	}
+	n, total := 0, 0
+	for len(codes) > 0 {
+		code, a := binary.Uvarint(codes)
+		if a <= 0 {
+			return 0, ErrCorrupt
+		}
+		run, c := binary.Uvarint(codes[a:])
+		if c <= 0 || code >= uint64(size) || run == 0 || run > uint64(ref.Count-n) {
+			return 0, ErrCorrupt
+		}
+		codes = codes[a+c:]
+		if table[code] != 0 {
+			total += int(run)
+		}
+		n += int(run)
+	}
+	if n != ref.Count {
+		return 0, ErrCorrupt
+	}
+
+	return total, nil
 }
 
 // DecodeEntries fills dst with the distinct values of a string or variant

@@ -56,6 +56,62 @@ func TestPackedCodesRoundTrip(t *testing.T) {
 	}
 }
 
+func TestCountPackedCodesAgrees(t *testing.T) {
+	t.Parallel()
+	r := rand.New(rand.NewSource(29))
+	for width := uint(1); width <= 16; width++ {
+		for _, size := range []int{1 << width, 1<<width - 1, 1<<(width-1) + 1} {
+			table := make([]uint8, size)
+			for i := range table {
+				if r.Intn(3) == 0 {
+					table[i] = 1
+				}
+			}
+			rank := make([]uint32, size)
+			for i := range rank {
+				rank[i] = uint32(i)
+			}
+			for _, n := range []int{0, 1, 3, 4, 7, 8, 9, 15, 16, 17, 63, 64, 65, 1003} {
+				codes := make([]uint32, n)
+				want := 0
+				for i := range codes {
+					v := uint32(r.Intn(size))
+					codes[i] = v
+					want += int(table[v])
+				}
+				packed := appendPacked(nil, codes, rank, width)
+				var got int
+				var ok bool
+				if width <= 8 {
+					got, ok = countPacked8(packed, n, width, table)
+				} else {
+					got, ok = countPacked16(packed, n, width, table)
+				}
+				if !ok || got != want {
+					t.Fatalf("width %d size %d n %d: got (%d, %v), want (%d, true)", width, size, n, got, ok, want)
+				}
+				if size == 1<<width || n == 0 {
+					continue
+				}
+				for _, at := range []int{0, n / 2, n - 1} {
+					bad := append([]uint32(nil), codes...)
+					bad[at] = uint32(size)
+					wide := append(rank, uint32(size))
+					badPacked := appendPacked(nil, bad, wide, width)
+					if width <= 8 {
+						_, ok = countPacked8(badPacked, n, width, table)
+					} else {
+						_, ok = countPacked16(badPacked, n, width, table)
+					}
+					if ok {
+						t.Fatalf("width %d size %d n %d: out-of-range code at %d accepted", width, size, n, at)
+					}
+				}
+			}
+		}
+	}
+}
+
 func unpackAny(packed []byte, n int, width uint, size int) ([]uint32, bool) {
 	out := make([]uint32, n)
 	if width <= 8 {

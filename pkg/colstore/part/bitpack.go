@@ -111,6 +111,110 @@ func unpack16(dst []uint16, src []byte, width uint, size int) bool {
 	return ok
 }
 
+// countPacked8 sums table[v] for count values of width bits (1..8) packed in
+// src without writing an intermediate codes slice, reporting whether every
+// value is below len(table).
+func countPacked8(src []byte, count int, width uint, table []uint8) (int, bool) {
+	limit := uint64(len(table))
+	mask := uint64(1)<<width - 1
+	w2, w3, w4, w5, w6, w7 := 2*width, 3*width, 4*width, 5*width, 6*width, 7*width
+	var c0, c1, c2, c3 int
+	i, off := 0, 0
+	for ; i+8 <= count && off+8 <= len(src); i, off = i+8, off+int(width) {
+		word := binary.LittleEndian.Uint64(src[off:])
+		v0 := word & mask
+		v1 := (word >> width) & mask
+		v2 := (word >> w2) & mask
+		v3 := (word >> w3) & mask
+		v4 := (word >> w4) & mask
+		v5 := (word >> w5) & mask
+		v6 := (word >> w6) & mask
+		v7 := (word >> w7) & mask
+		if v0 >= limit || v1 >= limit || v2 >= limit || v3 >= limit ||
+			v4 >= limit || v5 >= limit || v6 >= limit || v7 >= limit {
+			return 0, false
+		}
+		c0 += int(table[v0]) + int(table[v4])
+		c1 += int(table[v1]) + int(table[v5])
+		c2 += int(table[v2]) + int(table[v6])
+		c3 += int(table[v3]) + int(table[v7])
+	}
+	var tail [24]byte
+	copy(tail[:], src[off:])
+	for bit := uint(0); i < count; i, bit = i+1, bit+width {
+		v := uint64(binary.LittleEndian.Uint16(tail[bit>>3:])) >> (bit & 7) & mask
+		if v >= limit {
+			return 0, false
+		}
+		c0 += int(table[v])
+	}
+
+	return c0 + c1 + c2 + c3, true
+}
+
+// countPacked16 sums table[v] for count values of width bits (9..16) packed in
+// src without writing an intermediate codes slice, reporting whether every
+// value is below len(table).
+func countPacked16(src []byte, count int, width uint, table []uint8) (int, bool) {
+	limit := uint64(len(table))
+	mask := uint64(1)<<width - 1
+	var c0, c1, c2, c3 int
+	i := 0
+	if width <= 14 {
+		// Four values of <= 14 bits span at most 56 bits; with <= 7 bit offset
+		// all four always fit inside one 64-bit little-endian load.
+		w2, w3, w4 := 2*width, 3*width, 4*width
+		bit := uint(0)
+		for ; i+4 <= count; i, bit = i+4, bit+w4 {
+			pos := int(bit >> 3)
+			if pos+8 > len(src) {
+				break
+			}
+			word := binary.LittleEndian.Uint64(src[pos:]) >> (bit & 7)
+			v0 := word & mask
+			v1 := (word >> width) & mask
+			v2 := (word >> w2) & mask
+			v3 := (word >> w3) & mask
+			if v0 >= limit || v1 >= limit || v2 >= limit || v3 >= limit {
+				return 0, false
+			}
+			c0 += int(table[v0])
+			c1 += int(table[v1])
+			c2 += int(table[v2])
+			c3 += int(table[v3])
+		}
+	} else {
+		for ; i < count; i++ {
+			bit := uint(i) * width
+			pos := int(bit >> 3)
+			if pos+4 > len(src) {
+				break
+			}
+			v := uint64(binary.LittleEndian.Uint32(src[pos:])) >> (bit & 7) & mask
+			if v >= limit {
+				return 0, false
+			}
+			c0 += int(table[v])
+		}
+	}
+	if i == count {
+		return c0 + c1 + c2 + c3, true
+	}
+	var tail [16]byte
+	origin := (uint(i) * width) >> 3
+	copy(tail[:], src[origin:])
+	for ; i < count; i++ {
+		bit := uint(i)*width - origin*8
+		v := uint64(binary.LittleEndian.Uint32(tail[bit>>3:])) >> (bit & 7) & mask
+		if v >= limit {
+			return 0, false
+		}
+		c0 += int(table[v])
+	}
+
+	return c0 + c1 + c2 + c3, true
+}
+
 // spread copies src, which holds one value per set bit of valid, to the
 // positions of those bits in dst.
 func spread[T any](dst, src []T, valid vec.Bitmap) {

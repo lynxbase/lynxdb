@@ -482,6 +482,77 @@ func (fc *FilterCursor) MayContainProbeIn(i int, pathID uint32, kind vec.Kind, f
 	return true, nil
 }
 
+// MayContainProbesIn probes each entry in probes against (pathID, kind) of
+// block i in a single filter-entry lookup, writing per-probe results into out
+// (len(out) == len(probes)).
+func (fc *FilterCursor) MayContainProbesIn(i int, pathID uint32, kind vec.Kind, probes []FilterProbe, out []bool) error {
+	if len(probes) == 0 {
+		return nil
+	}
+	p := fc.p
+	if p.blocks != nil {
+		return p.MayContainProbesIn(i, pathID, kind, probes, out)
+	}
+	if len(p.groups) == 0 || p.NoWords(pathID) {
+		for k := range probes {
+			out[k] = true
+		}
+
+		return nil
+	}
+	gi := p.groupOf(i)
+	g, first, end := p.blockFilters(i)
+	f, _ := p.columnFilter(first, end, pathID, kind)
+	if f < 0 {
+		clear(out[:len(probes)])
+
+		return nil
+	}
+	hasPrefix4 := p.filters[f*filterEntrySize+6]&filterPrefix4 != 0
+	var wordFrom, wordTo uint64
+	wordSpanOK := false
+	fn := -2
+	var ngFrom, ngTo uint64
+	for k := range probes {
+		fp := &probes[k]
+		may := true
+		wantWords := len(fp.Hashes) > 0 || (len(fp.Prefixes) > 0 && hasPrefix4)
+		if wantWords {
+			if !wordSpanOK {
+				key := uint64(pathID)<<9 | uint64(kind)<<1
+				wordFrom, wordTo = p.columnSpan(g, key, pathID, kind, false)
+				wordSpanOK = true
+			}
+			var err error
+			may, err = fc.holdsWithPrefixesSpan(gi, g, f, fp.Hashes, fp.Prefixes, wordFrom, wordTo)
+			if err != nil {
+				return err
+			}
+		}
+		if may && p.hasNgrams && len(fp.Ngrams) > 0 {
+			if fn == -2 {
+				fn, _ = p.columnNgramFilter(first, end, pathID, kind)
+				if fn >= 0 {
+					key := uint64(pathID)<<9 | uint64(kind)<<1 | 1
+					ngFrom, ngTo = p.columnSpan(g, key, pathID, kind, true)
+				}
+			}
+			if fn < 0 {
+				may = false
+			} else {
+				var err error
+				may, err = fc.holdsNgramsSpan(gi, g, fn, fp.Ngrams, fp.Chars, ngFrom, ngTo)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		out[k] = may
+	}
+
+	return nil
+}
+
 // MayContainAnyTokenIn reports whether (pathID, kind) of block i may contain
 // at least one hash in hashes.
 func (fc *FilterCursor) MayContainAnyTokenIn(i int, pathID uint32, kind vec.Kind, hashes []uint64) (bool, error) {
