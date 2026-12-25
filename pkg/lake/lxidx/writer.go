@@ -118,6 +118,39 @@ type countTrack struct {
 	index map[string]int
 	vals  [][]byte
 	rows  []uint64
+	arena []byte
+}
+
+func (ct *countTrack) disable() {
+	ct.off = true
+	if ct.index != nil {
+		clear(ct.index)
+	}
+	clear(ct.vals)
+	ct.vals = ct.vals[:0]
+	ct.rows = ct.rows[:0]
+	if cap(ct.arena) > part.MaxCountedBytes*2 {
+		ct.arena = nil
+	} else {
+		ct.arena = ct.arena[:0]
+	}
+}
+
+func (ct *countTrack) reset() {
+	ct.off = false
+	ct.bytes = 0
+	ct.held = 0
+	if ct.index != nil {
+		clear(ct.index)
+	}
+	clear(ct.vals)
+	ct.vals = ct.vals[:0]
+	ct.rows = ct.rows[:0]
+	if cap(ct.arena) > part.MaxCountedBytes*2 {
+		ct.arena = nil
+	} else {
+		ct.arena = ct.arena[:0]
+	}
 }
 
 type pendingFilterSpec struct {
@@ -690,8 +723,17 @@ func (w *Writer) Reset(out io.Writer, cols []ColumnDesc, opts WriterOptions) err
 	if cap(w.counts) < len(cols) {
 		w.counts = make([]countTrack, len(cols))
 	} else {
+		oldLen := len(w.counts)
 		w.counts = w.counts[:len(cols)]
-		clear(w.counts)
+		for i := range w.counts {
+			w.counts[i].reset()
+		}
+		if oldLen > len(cols) {
+			unused := w.counts[len(cols):oldLen]
+			for i := range unused {
+				unused[i] = countTrack{}
+			}
+		}
 	}
 	w.timeCountsBuf = w.timeCountsBuf[:0]
 	w.numRangesBuf = w.numRangesBuf[:0]
@@ -1192,18 +1234,20 @@ func (w *Writer) addCount(ct *countTrack, val []byte, rows uint64) {
 	at, ok := ct.index[string(val)]
 	if !ok {
 		if ct.bytes += len(val); len(ct.rows) == part.MaxCounted || ct.bytes > part.MaxCountedBytes {
-			ct.off = true
-			ct.index = nil
-			ct.vals = nil
-			ct.rows = nil
+			ct.disable()
 
 			return
 		}
 		if ct.index == nil {
-			ct.index = make(map[string]int)
+			ct.index = make(map[string]int, 16)
+		}
+		if ct.arena == nil && len(val) <= 256 {
+			ct.arena = make([]byte, 0, 256)
 		}
 		at = len(ct.rows)
-		cp := bytes.Clone(val)
+		off := len(ct.arena)
+		ct.arena = append(ct.arena, val...)
+		cp := ct.arena[off:len(ct.arena):len(ct.arena)]
 		ct.index[string(cp)] = at
 		ct.vals = append(ct.vals, cp)
 		ct.rows = append(ct.rows, 0)

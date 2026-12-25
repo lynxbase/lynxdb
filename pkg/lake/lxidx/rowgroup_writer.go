@@ -583,6 +583,7 @@ func (g *RowGroupWriter) indexDictStringCol(
 	}
 
 	totalBytes := 0
+	distinctBytes := 0
 	distinctUsed := 0
 	onlyCode := -1
 	for d, cnt := range counts {
@@ -592,6 +593,7 @@ func (g *RowGroupWriter) indexDictStringCol(
 		distinctUsed++
 		onlyCode = d
 		valLen := int(vc.DictOffs[d+1] - vc.DictOffs[d])
+		distinctBytes += valLen
 		totalBytes += valLen * int(cnt)
 	}
 
@@ -607,14 +609,18 @@ func (g *RowGroupWriter) indexDictStringCol(
 	if !w.opts.NoCounts {
 		ct := &w.counts[vc.ColID]
 		if !ct.off {
-			for d, cnt := range counts {
-				if cnt == 0 {
-					continue
+			if distinctUsed > part.MaxCounted || distinctBytes > part.MaxCountedBytes {
+				ct.disable()
+			} else {
+				for d, cnt := range counts {
+					if cnt == 0 {
+						continue
+					}
+					if ct.off {
+						break
+					}
+					w.addCount(ct, vc.DictData[vc.DictOffs[d]:vc.DictOffs[d+1]], uint64(cnt))
 				}
-				if ct.off {
-					break
-				}
-				w.addCount(ct, vc.DictData[vc.DictOffs[d]:vc.DictOffs[d+1]], uint64(cnt))
 			}
 		}
 	}
