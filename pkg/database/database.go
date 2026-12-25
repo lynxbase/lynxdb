@@ -293,8 +293,8 @@ type DB struct {
 	lakeMu          sync.RWMutex
 	lakeCatalog     lake.Catalog
 	startedAt       time.Time
-	sysMgr          *sysdb.Manager
-	sysSources      *sysdb.DataSources
+	sysMgr          atomic.Pointer[sysdb.Manager]
+	sysSources      atomic.Pointer[sysdb.DataSources]
 	directProcs     directProcTracker
 	logQueriesMinMs atomic.Int64
 }
@@ -1397,8 +1397,8 @@ func (db *DB) expire(now time.Time) {
 			}
 		}
 	}
-	if db.sysMgr != nil {
-		_ = db.sysMgr.ApplyRetention(now.UTC())
+	if mgr := db.sysMgr.Load(); mgr != nil {
+		_ = mgr.ApplyRetention(now.UTC())
 	}
 	db.jobs.expire(now.Add(-db.cfg.JobTTL))
 	db.storageJobs.expire(now.Add(-db.cfg.JobTTL))
@@ -1421,13 +1421,13 @@ func (db *DB) Close() error {
 		}
 		err = db.core.Close()
 		err = errors.Join(err, db.closeWAL(err == nil))
-		if db.sysMgr != nil {
+		if mgr := db.sysMgr.Load(); mgr != nil {
 			timeout := db.cfg.ShutdownTimeout
 			if timeout <= 0 {
 				timeout = 30 * time.Second
 			}
 			flushCtx, cancel := context.WithTimeout(context.Background(), timeout)
-			err = errors.Join(err, db.sysMgr.Close(flushCtx))
+			err = errors.Join(err, mgr.Close(flushCtx))
 			cancel()
 		}
 		if db.resultCache != nil {

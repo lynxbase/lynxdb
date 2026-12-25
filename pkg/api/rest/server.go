@@ -1085,7 +1085,6 @@ func (s *Server) openDatabase() error {
 			})
 		},
 	})
-	s.attachSystemHooks(db)
 	if s.lakeCatalog == nil {
 		guard := s.loadPolicyGuard
 		if guard == nil {
@@ -1144,6 +1143,7 @@ func (s *Server) openDatabase() error {
 	s.promMetrics.registry.MustRegister(healthCollector{db: db, desc: prometheus.NewDesc(
 		"lynxdb_health_reason", "Whether a server health problem is active.", []string{"reason"}, nil,
 	)})
+	s.attachSystemHooks(db)
 
 	return nil
 }

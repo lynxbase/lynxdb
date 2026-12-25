@@ -12,6 +12,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec/irplan"
+	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -196,9 +197,9 @@ func TestBootstrapSchemaEvolutionAndDamagedRecovery(t *testing.T) {
 		t.Fatalf("expected query_log dir preserved on disk when disabled: %v", err)
 	}
 
-	// 4. Corrupt the persisted directory's manifest file and verify Bootstrap
+	// 4. Corrupt the persisted directory's MANIFEST file and verify Bootstrap
 	// sets it aside and recreates a fresh store without failing startup.
-	if err := os.WriteFile(filepath.Join(dataDir, "system", "query_log", "manifest"), []byte("corrupt-bytes"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dataDir, "system", "query_log", manifest.LocalManifestName), []byte("corrupt-bytes"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var damagedTable, damagedAside string

@@ -104,11 +104,12 @@ func (s *Server) handleFlushSystemLogs(w http.ResponseWriter, r *http.Request) {
 	if !s.requireScope(w, r, auth.ScopeAdmin) {
 		return
 	}
-	if s.db == nil {
+	db := s.activeDB.Load()
+	if db == nil {
 		respondError(w, ErrCodeStartingUp, http.StatusServiceUnavailable, "database is still opening")
 		return
 	}
-	if err := s.db.FlushSystemLogs(r.Context()); err != nil {
+	if err := db.FlushSystemLogs(r.Context()); err != nil {
 		if respondIngestError(w, err) {
 			return
 		}
@@ -367,14 +368,18 @@ func (s *Server) recordIngestOutcome(
 	elapsed time.Duration,
 	err error,
 ) {
-	if s == nil || s.db == nil || auth.IsSystemIndex(table) {
+	if s == nil || auth.IsSystemIndex(table) {
+		return
+	}
+	db := s.activeDB.Load()
+	if db == nil {
 		return
 	}
 	var errMsg string
 	if err != nil {
 		errMsg = err.Error()
 	}
-	s.db.RecordIngestLog(sysdb.IngestLogRow{
+	db.RecordIngestLog(sysdb.IngestLogRow{
 		Time:         time.Now().UTC(),
 		Protocol:     protocol,
 		Table:        table,
@@ -395,7 +400,7 @@ func (s *Server) recordEventsIngestOutcome(
 	elapsed time.Duration,
 	err error,
 ) {
-	if s == nil || s.db == nil || len(events) == 0 {
+	if s == nil || s.activeDB.Load() == nil || len(events) == 0 {
 		return
 	}
 	firstIdx := events[0].Index

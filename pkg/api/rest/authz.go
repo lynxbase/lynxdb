@@ -33,10 +33,14 @@ func systemTableMinScope(table string) auth.Scope {
 }
 
 func (s *Server) sysManager() *sysdb.Manager {
-	if s == nil || s.db == nil {
+	if s == nil {
 		return nil
 	}
-	return s.db.SystemTables()
+	db := s.activeDB.Load()
+	if db == nil {
+		return nil
+	}
+	return db.SystemTables()
 }
 
 func (s *Server) resolveSystemTableMinScope(table string) auth.Scope {

@@ -260,9 +260,9 @@ func (db *DB) initSysDB() error {
 		Disks:        db.sysDisks,
 		BaseMetrics:  db.sysBaseMetrics,
 		HealthTotals: db.sysHealthTotals,
-		Manager:      func() *sysdb.Manager { return db.sysMgr },
+		Manager:      func() *sysdb.Manager { return db.sysMgr.Load() },
 	}
-	db.sysSources = src
+	db.sysSources.Store(src)
 
 	reg := sysdb.NewRegistry()
 	sysdb.RegisterBuiltinTables(reg, src)
@@ -287,7 +287,7 @@ func (db *DB) initSysDB() error {
 	if err := mgr.Bootstrap(context.Background()); err != nil {
 		return err
 	}
-	db.sysMgr = mgr
+	db.sysMgr.Store(mgr)
 	db.core.SetSystemTables(mgr)
 
 	if tblCfg, ok := db.cfg.SystemTables.Tables["query_log"]; ok && tblCfg.LogQueriesMinMs > 0 {
@@ -314,7 +314,7 @@ func (db *DB) SystemTables() *sysdb.Manager {
 		return nil
 	}
 
-	return db.sysMgr
+	return db.sysMgr.Load()
 }
 
 // SystemDataSources returns the live DataSources hub backing virtual system.* tables.
@@ -323,16 +323,20 @@ func (db *DB) SystemDataSources() *sysdb.DataSources {
 		return nil
 	}
 
-	return db.sysSources
+	return db.sysSources.Load()
 }
 
 // FlushSystemLogs synchronously flushes all persisted system.* log buffers.
 func (db *DB) FlushSystemLogs(ctx context.Context) error {
-	if db == nil || db.sysMgr == nil {
+	if db == nil {
+		return nil
+	}
+	mgr := db.sysMgr.Load()
+	if mgr == nil {
 		return nil
 	}
 
-	return db.sysMgr.Flush(ctx)
+	return mgr.Flush(ctx)
 }
 
 // RecordSystemError appends a structured error or panic entry to system.error_log.
@@ -368,11 +372,15 @@ func (db *DB) RecordIngestLog(row sysdb.IngestLogRow) {
 }
 
 func (db *DB) sysLogSink(name string) *sysdb.LogSink {
-	if db == nil || db.sysMgr == nil {
+	if db == nil {
+		return nil
+	}
+	mgr := db.sysMgr.Load()
+	if mgr == nil {
 		return nil
 	}
 
-	return db.sysMgr.LogSink(name)
+	return mgr.LogSink(name)
 }
 
 func (db *DB) sysTableSummary(name string, wantSnapshotExtras bool) (sysdb.UserTableSummary, bool) {
@@ -714,8 +722,8 @@ func (db *DB) sysBaseMetrics() []sysdb.MetricSample {
 			)
 		}
 	}
-	if db.sysMgr != nil {
-		for _, st := range db.sysMgr.TableStatuses() {
+	if mgr := db.sysMgr.Load(); mgr != nil {
+		for _, st := range mgr.TableStatuses() {
 			if st.Mode == sysdb.ModeVirtual {
 				continue
 			}
@@ -764,7 +772,7 @@ func (db *DB) sysHealthTotals() sysdb.HealthTotals {
 }
 
 func (db *DB) shouldLogQuery(opts QueryOptions, c *query.Compiled) bool {
-	if db == nil || db.sysMgr == nil || c == nil {
+	if db == nil || db.sysMgr.Load() == nil || c == nil {
 		return false
 	}
 	// Negative Timeout marks internal helper probes.
@@ -961,14 +969,18 @@ func classifyQueryErrorCode(err error) string {
 }
 
 func (db *DB) isTimelessSystemScan(s *ir.Scan) bool {
-	if db == nil || db.sysMgr == nil || s == nil || len(s.Sources) == 0 {
+	if db == nil || s == nil || len(s.Sources) == 0 {
+		return false
+	}
+	mgr := db.sysMgr.Load()
+	if mgr == nil {
 		return false
 	}
 	for _, src := range s.Sources {
 		if !auth.IsSystemIndex(src.Name) {
 			return false
 		}
-		schema, ok := db.sysMgr.Schema(src.Name)
+		schema, ok := mgr.Schema(src.Name)
 		if !ok || schema.Open {
 			return false
 		}
