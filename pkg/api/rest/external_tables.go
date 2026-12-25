@@ -9,6 +9,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/lake"
+	lakecatalog "github.com/lynxbase/lynxdb/pkg/lake/catalog"
 	"github.com/lynxbase/lynxdb/pkg/load"
 )
 
@@ -91,7 +92,7 @@ func (s *Server) respondExternalTableError(w http.ResponseWriter, err error) {
 		respondError(w, ErrCodeForbidden, http.StatusForbidden, err.Error())
 	case errors.Is(err, lake.ErrTableExists):
 		respondError(w, ErrCodeConflict, http.StatusConflict, err.Error())
-	case errors.Is(err, lake.ErrTableNotFound):
+	case errors.Is(err, lake.ErrTableNotFound), errors.Is(err, lakecatalog.ErrTableNotFound), errors.Is(err, lakecatalog.ErrSnapshotNotFound):
 		respondError(w, ErrCodeNotFound, http.StatusNotFound, err.Error())
 	case errors.Is(err, lake.ErrInvalidTable), errors.Is(err, lake.ErrUnsupportedFormat),
 		errors.Is(err, load.ErrInvalidSpec), errors.Is(err, load.ErrNoMatch):

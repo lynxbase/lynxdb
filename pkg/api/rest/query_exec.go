@@ -14,6 +14,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/engine/physical"
 	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
 	"github.com/lynxbase/lynxdb/pkg/lake"
+	lakecatalog "github.com/lynxbase/lynxdb/pkg/lake/catalog"
 	"github.com/lynxbase/lynxdb/pkg/load"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
@@ -294,7 +295,8 @@ func queryErrorCode(err error) (ErrorCode, int) {
 		return ErrCodeS3Unavailable, http.StatusServiceUnavailable
 	case errors.Is(err, columnar.ErrIndexUnavailable):
 		return ErrCodeIndexUnavailable, http.StatusServiceUnavailable
-	case errors.Is(err, columnar.ErrNoIndex), errors.Is(err, lake.ErrTableNotFound):
+	case errors.Is(err, columnar.ErrNoIndex), errors.Is(err, lake.ErrTableNotFound),
+		errors.Is(err, lakecatalog.ErrTableNotFound), errors.Is(err, lakecatalog.ErrSnapshotNotFound):
 		return ErrCodeNotFound, http.StatusNotFound
 	case errors.Is(err, load.ErrForbidden):
 		return ErrCodeForbidden, http.StatusForbidden

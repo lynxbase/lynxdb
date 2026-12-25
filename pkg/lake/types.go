@@ -3,6 +3,7 @@ package lake
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -60,18 +61,31 @@ func (s ExternalTableSpec) Validate() error {
 	if format != "" && format != FormatParquet && format != FormatIceberg {
 		return errors.Join(ErrInvalidTable, ErrUnsupportedFormat)
 	}
+	if _, _, _, err := SplitSnapshotSuffix(s.URI); err != nil {
+		return errors.Join(ErrInvalidTable, err)
+	}
+	if snapStr := strings.TrimSpace(s.Options["snapshot_id"]); snapStr != "" {
+		id, err := strconv.ParseInt(snapStr, 10, 64)
+		if err != nil || id <= 0 {
+			return errors.Join(ErrInvalidTable, errors.New("options.snapshot_id must be a positive integer"))
+		}
+	}
 
 	return nil
 }
 
-// NormalizedFormat returns the canonical lowercase format, defaulting to parquet.
+// NormalizedFormat returns the canonical lowercase format, inferring iceberg
+// for iceberg:// and iceberg:rest:// URIs and defaulting to parquet otherwise.
 func (s ExternalTableSpec) NormalizedFormat() string {
 	f := strings.ToLower(strings.TrimSpace(s.Format))
-	if f == "" {
-		return FormatParquet
+	if f != "" {
+		return f
+	}
+	if IsIcebergURI(s.URI) {
+		return FormatIceberg
 	}
 
-	return f
+	return FormatParquet
 }
 
 // ValidTableName reports whether name is a valid registered external table name.
@@ -94,12 +108,40 @@ func ValidTableName(name string) bool {
 	return true
 }
 
-// IsExternalURI reports whether raw looks like a direct external table URI
-// (`s3://...` or `file://...`).
-func IsExternalURI(raw string) bool {
-	lower := strings.ToLower(raw)
+// IsIcebergURI reports whether raw uses an Apache Iceberg URI scheme
+// (`iceberg://...`, `iceberg:rest://...`, `iceberg:rest+http://...`, or
+// `iceberg:rest+https://...`).
+func IsIcebergURI(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
 
-	return strings.HasPrefix(lower, "s3://") || strings.HasPrefix(lower, "file://")
+	return strings.HasPrefix(lower, "iceberg://") ||
+		strings.HasPrefix(lower, "iceberg:rest://") ||
+		strings.HasPrefix(lower, "iceberg:rest+http://") ||
+		strings.HasPrefix(lower, "iceberg:rest+https://")
+}
+
+// IsExternalURI reports whether raw looks like a direct external table URI
+// (`s3://...`, `file://...`, `iceberg://...`, or `iceberg:rest://...`).
+func IsExternalURI(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+
+	return strings.HasPrefix(lower, "s3://") || strings.HasPrefix(lower, "file://") || IsIcebergURI(lower)
+}
+
+// SplitSnapshotSuffix splits an optional `@snapshot=<id>` time-travel suffix
+// from a table name or URI.
+func SplitSnapshotSuffix(raw string) (base string, snapshotID int64, hasSnapshot bool, err error) {
+	idx := strings.LastIndex(raw, "@snapshot=")
+	if idx < 0 {
+		return raw, 0, false, nil
+	}
+	idStr := strings.TrimSpace(raw[idx+len("@snapshot="):])
+	id, parseErr := strconv.ParseInt(idStr, 10, 64)
+	if parseErr != nil || id <= 0 {
+		return "", 0, false, errors.New("invalid @snapshot= identifier")
+	}
+
+	return raw[:idx], id, true, nil
 }
 
 // RowFilter captures query-level pruning hints passed from an ir.Scan into

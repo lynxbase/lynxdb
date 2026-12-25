@@ -1,207 +1,461 @@
 package catalog
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/crc32"
-	"io"
+	"math"
 	"slices"
 	"strings"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/lynxbase/parquet-go/encoding/thrift"
 	"github.com/lynxbase/parquet-go/format"
-	"github.com/pierrec/lz4/v4"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/lake/lxidx"
 	"github.com/lynxbase/lynxdb/pkg/lake/parquetpage"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
-const (
-	// PuffinDeletionVectorBlobType is the Apache Iceberg v3 Puffin blob type
-	// carrying a portable 64-bit Roaring bitmap of deleted row positions.
-	PuffinDeletionVectorBlobType = "deletion-vector-v1"
-
-	// Iceberg v3 deletion-vector-v1 binary magic bytes (0xD1D33964).
-	dvMagic0 = 0xD1
-	dvMagic1 = 0xD3
-	dvMagic2 = 0x39
-	dvMagic3 = 0x64
-)
-
-var (
-	// ErrInvalidDeletionVector reports a corrupt or malformed Iceberg v3
-	// Puffin deletion-vector-v1 payload (bad length, magic, CRC32, or Roaring64 bytes).
-	ErrInvalidDeletionVector = errors.New("catalog: invalid deletion-vector-v1 payload")
-
-	dvMagicBytes = [4]byte{dvMagic0, dvMagic1, dvMagic2, dvMagic3}
-)
-
-// ParseDeletionVectorV1 validates and decodes an Apache Iceberg v3
-// deletion-vector-v1 blob payload into a *roaring64.Bitmap.
-//
-// Spec layout (iceberg.apache.org/puffin-spec/#deletion-vector-v1):
-//   - 4-byte big-endian int32: length of (magic + roaring64 bytes)
-//   - 4-byte magic: 0xD1 0xD3 0x39 0x64
-//   - N-byte portable 64-bit Roaring bitmap
-//   - 4-byte big-endian uint32: CRC-32 (IEEE) of (magic + roaring64 bytes)
-func ParseDeletionVectorV1(blob []byte) (*roaring64.Bitmap, error) {
-	if len(blob) < 4+4+4 {
-		return nil, fmt.Errorf("%w: truncated blob (%d bytes)", ErrInvalidDeletionVector, len(blob))
-	}
-	payloadLen := int(binary.BigEndian.Uint32(blob[0:4]))
-	if payloadLen < 4 || 4+payloadLen+4 > len(blob) {
-		return nil, fmt.Errorf("%w: length %d out of range for %d-byte blob", ErrInvalidDeletionVector, payloadLen, len(blob))
-	}
-	payload := blob[4 : 4+payloadLen]
-	if !bytes.Equal(payload[:4], dvMagicBytes[:]) {
-		return nil, fmt.Errorf("%w: bad magic %x", ErrInvalidDeletionVector, payload[:4])
-	}
-	wantCRC := binary.BigEndian.Uint32(blob[4+payloadLen : 4+payloadLen+4])
-	if gotCRC := crc32.ChecksumIEEE(payload); gotCRC != wantCRC {
-		return nil, fmt.Errorf("%w: crc32 mismatch got %#x want %#x", ErrInvalidDeletionVector, gotCRC, wantCRC)
-	}
-
-	bm := roaring64.New()
-	if _, err := bm.ReadFrom(bytes.NewReader(payload[4:])); err != nil {
-		return nil, fmt.Errorf("%w: roaring64 decode: %v", ErrInvalidDeletionVector, err)
-	}
-
-	return bm, nil
+// EqualityDeleteFilter is a frozen, memory-bounded exec.ValueSet anti-filter
+// representing one Apache Iceberg v2 equality delete file scoped to FieldIDs.
+type EqualityDeleteFilter struct {
+	SequenceNumber int64
+	FieldIDs       []int32
+	Values         *exec.ValueSet
 }
 
-// EncodeDeletionVectorV1 encodes bm into the Apache Iceberg v3 Puffin
-// deletion-vector-v1 wire format (length + magic + portable Roaring64 + CRC32).
-func EncodeDeletionVectorV1(bm *roaring64.Bitmap) ([]byte, error) {
-	if bm == nil {
-		bm = roaring64.New()
+// Release frees the underlying exec.ValueSet arena memory.
+func (f *EqualityDeleteFilter) Release() {
+	if f != nil && f.Values != nil {
+		f.Values.Release()
 	}
-	var rb bytes.Buffer
-	if _, err := bm.WriteTo(&rb); err != nil {
-		return nil, err
-	}
-	payloadLen := 4 + rb.Len()
-	out := make([]byte, 4+payloadLen+4)
-	binary.BigEndian.PutUint32(out[0:4], uint32(payloadLen))
-	copy(out[4:8], dvMagicBytes[:])
-	copy(out[8:4+payloadLen], rb.Bytes())
-	crc := crc32.ChecksumIEEE(out[4 : 4+payloadLen])
-	binary.BigEndian.PutUint32(out[4+payloadLen:], crc)
-
-	return out, nil
 }
 
-// PuffinDeletionVectorEntry describes one deletion-vector-v1 blob to wrap in a
-// Puffin (PFA1) container.
-type PuffinDeletionVectorEntry struct {
-	ReferencedDataFile string
-	SnapshotID         int64
-	SequenceNumber     int64
-	Bitmap             *roaring64.Bitmap
-}
+// MatchesRow reports whether the row values in cols (aligned with f.FieldIDs)
+// match any equality-delete tuple in f.Values. scratch is reused to keep the
+// per-row probe allocation-free.
+func (f *EqualityDeleteFilter) MatchesRow(cols []*vec.Column, row int, scratch []byte) (bool, []byte) {
+	if f == nil || f.Values == nil || len(cols) != len(f.FieldIDs) {
+		return false, scratch
+	}
+	if len(cols) == 1 {
+		col := cols[0]
+		if col != nil && col.Kind == vec.KindInt && col.IsValid(row) {
+			var k [9]byte
+			k[0] = 2
+			binary.LittleEndian.PutUint64(k[1:], uint64(col.Int(row)))
 
-// EncodePuffinDeletionVectors builds an Apache Iceberg v3 Puffin (PFA1) file
-// containing one or more deletion-vector-v1 blobs, returning the file bytes and
-// the per-blob (offset, length) coordinates.
-func EncodePuffinDeletionVectors(entries []PuffinDeletionVectorEntry) (fileBytes []byte, offsets [][2]int64, err error) {
-	var buf bytes.Buffer
-	buf.WriteString(lxidx.PuffinMagic)
-
-	blobs := make([]lxidx.PuffinBlobMetadata, 0, len(entries))
-	offsets = make([][2]int64, 0, len(entries))
-
-	for _, e := range entries {
-		payload, err := EncodeDeletionVectorV1(e.Bitmap)
-		if err != nil {
-			return nil, nil, err
+			return f.Values.ContainsBytes(k[:]), scratch
 		}
-		off := int64(buf.Len())
-		buf.Write(payload)
-		length := int64(len(payload))
-		offsets = append(offsets, [2]int64{off, length})
-
-		props := map[string]string{
-			"referenced-data-file": e.ReferencedDataFile,
-			"cardinality":          fmt.Sprintf("%d", e.Bitmap.GetCardinality()),
-		}
-		blobs = append(blobs, lxidx.PuffinBlobMetadata{
-			Type:             PuffinDeletionVectorBlobType,
-			SnapshotID:       e.SnapshotID,
-			SequenceNumber:   e.SequenceNumber,
-			Fields:           []int32{-1},
-			Offset:           off,
-			Length:           length,
-			CompressionCodec: "none",
-			Properties:       props,
-		})
 	}
+	scratch = encodeEqualityRowKey(scratch[:0], cols, row)
 
-	footerJSON, err := json.Marshal(lxidx.PuffinFileMetadata{Blobs: blobs})
-	if err != nil {
-		return nil, nil, err
-	}
-	buf.WriteString(lxidx.PuffinMagic)
-	buf.Write(footerJSON)
-	var tail [12]byte
-	binary.LittleEndian.PutUint32(tail[0:4], uint32(len(footerJSON)))
-	binary.LittleEndian.PutUint32(tail[4:8], 0)
-	copy(tail[8:12], lxidx.PuffinMagic)
-	buf.Write(tail[:])
-
-	return buf.Bytes(), offsets, nil
+	return f.Values.ContainsBytes(scratch), scratch
 }
 
-// ReadPuffinDeletionVectors extracts all deletion-vector-v1 bitmaps keyed by
-// their referenced-data-file URI from a Puffin (PFA1) file.
-func ReadPuffinDeletionVectors(puffinBytes []byte, defaultBucket string) (map[string]*roaring64.Bitmap, error) {
-	meta, err := lxidx.ParsePuffinFooter(puffinBytes)
-	if err != nil {
-		return nil, fmt.Errorf("catalog: parse puffin footer: %w", err)
-	}
-	out := make(map[string]*roaring64.Bitmap)
-	for _, b := range meta.Blobs {
-		if b.Type != PuffinDeletionVectorBlobType {
+// encodeEqualityRowKey appends a canonical, collision-free binary encoding of
+// one equality-delete tuple (IS NOT DISTINCT FROM semantics: NULL matches NULL).
+func encodeEqualityRowKey(dst []byte, cols []*vec.Column, row int) []byte {
+	for _, col := range cols {
+		if col == nil || col.Kind == 0 || col.Kind == vec.KindNull || !col.IsValid(row) {
+			dst = append(dst, 0)
+
 			continue
 		}
-		if b.Offset < 4 || b.Length <= 0 || b.Offset+b.Length > int64(len(puffinBytes)) {
-			return nil, fmt.Errorf("%w: blob [%d,+%d) out of bounds", ErrInvalidDeletionVector, b.Offset, b.Length)
-		}
-		raw := puffinBytes[b.Offset : b.Offset+b.Length]
-		if b.CompressionCodec == "lz4" {
-			zr := lz4.NewReader(bytes.NewReader(raw))
-			dec, err := io.ReadAll(io.LimitReader(zr, 64<<20))
-			if err != nil {
-				return nil, fmt.Errorf("%w: lz4 decompress: %v", ErrInvalidDeletionVector, err)
+		switch col.Kind {
+		case vec.KindBool:
+			if col.Bool(row) {
+				dst = append(dst, 1, 1)
+			} else {
+				dst = append(dst, 1, 0)
 			}
-			raw = dec
-		} else if b.CompressionCodec != "" && b.CompressionCodec != "none" {
-			return nil, fmt.Errorf("%w: unsupported codec %q", ErrInvalidDeletionVector, b.CompressionCodec)
+		case vec.KindInt:
+			dst = append(dst, 2)
+			dst = binary.LittleEndian.AppendUint64(dst, uint64(col.Int(row)))
+		case vec.KindFloat:
+			fv := col.Float(row)
+			var bits uint64
+			switch {
+			case math.IsNaN(fv):
+				bits = 0x7ff8000000000001
+			case fv == 0:
+				bits = 0 // normalize -0.0 and +0.0
+			default:
+				bits = math.Float64bits(fv)
+			}
+			dst = append(dst, 3)
+			dst = binary.LittleEndian.AppendUint64(dst, bits)
+		case vec.KindString, vec.KindVariant:
+			b := col.Bytes(row)
+			dst = append(dst, 4)
+			dst = binary.LittleEndian.AppendUint32(dst, uint32(len(b)))
+			dst = append(dst, b...)
+		default:
+			dst = append(dst, 0)
 		}
-		bm, err := ParseDeletionVectorV1(raw)
+	}
+
+	return dst
+}
+
+// LoadPositionDeletes loads and merges all Iceberg v2 positional delete Parquet
+// files and Iceberg v3 Puffin deletion-vector-v1 blobs referenced by tasks into
+// a per-DataFilePath *roaring64.Bitmap. Each unique delete file is read once
+// and cached in metaCache / L1 / NVMe.
+func LoadPositionDeletes(
+	ctx context.Context,
+	store objstore.Store,
+	bucket string,
+	keyPrefix string,
+	metaCache *MetadataCache,
+	tasks []FileScanTask,
+	budget *mem.Budget,
+) (map[string]*roaring64.Bitmap, error) {
+	if len(tasks) == 0 {
+		return nil, nil
+	}
+	var out map[string]*roaring64.Bitmap
+	addBM := func(dataPath string, bm *roaring64.Bitmap) {
+		if bm == nil || bm.IsEmpty() {
+			return
+		}
+		if out == nil {
+			out = make(map[string]*roaring64.Bitmap)
+		}
+		if existing := out[dataPath]; existing != nil {
+			existing.Or(bm)
+		} else {
+			out[dataPath] = bm.Clone()
+		}
+	}
+
+	// 1. Load Iceberg v3 Puffin deletion vectors (1 ranged GET per blob, cached).
+	for i := range tasks {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if tasks[i].DeletionVector == nil {
+			continue
+		}
+		bm, err := LoadDeletionVector(ctx, store, bucket, keyPrefix, metaCache, tasks[i].DeletionVector, budget)
 		if err != nil {
 			return nil, err
 		}
-		ref := b.Properties["referenced-data-file"]
-		if ref == "" {
-			continue
+		addBM(tasks[i].DataFilePath, bm)
+	}
+
+	// 2. Deduplicate Iceberg v2 positional delete Parquet files across tasks.
+	posCache := make(map[string]map[string]*roaring64.Bitmap)
+	for i := range tasks {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		canon := canonicalIcebergPath(ref, defaultBucket)
-		if existing := out[canon]; existing != nil {
-			existing.Or(bm)
-		} else {
-			out[canon] = bm
+		t := &tasks[i]
+		for _, del := range t.PosDeleteFiles {
+			if del.SequenceNumber < t.SequenceNumber {
+				continue
+			}
+			byFile, ok := posCache[del.FilePath]
+			if !ok {
+				var err error
+				byFile, err = loadPosDeleteParquetMap(ctx, store, bucket, keyPrefix, metaCache, del.FilePath, budget)
+				if err != nil {
+					return nil, err
+				}
+				posCache[del.FilePath] = byFile
+			}
+			if bm := byFile[t.DataFilePath]; bm != nil {
+				addBM(t.DataFilePath, bm)
+			}
 		}
 	}
 
 	return out, nil
 }
+
+func loadPosDeleteParquetMap(
+	ctx context.Context,
+	store objstore.Store,
+	bucket string,
+	keyPrefix string,
+	metaCache *MetadataCache,
+	delPath string,
+	budget *mem.Budget,
+) (map[string]*roaring64.Bitmap, error) {
+	canonURI := canonicalIcebergURI(delPath, bucket)
+	if metaCache != nil {
+		if cached, ok := metaCache.getPosDeleteMap(canonURI); ok {
+			return cached, nil
+		}
+	}
+	_, key, err := storeKeyFromURI(delPath, bucket, keyPrefix)
+	if err != nil {
+		return nil, err
+	}
+	raw, _, err := metaCache.getImmutableObject(ctx, store, canonURI, key, budget)
+	if err != nil {
+		return nil, fmt.Errorf("catalog: read positional delete file %q: %w", delPath, err)
+	}
+	fileMeta, schema, err := parseParquetBytes(raw)
+	if err != nil {
+		return nil, fmt.Errorf("catalog: parse positional delete parquet %q: %w", delPath, err)
+	}
+
+	// Iceberg positional delete schema: file_path (2147483546) and pos (2147483545).
+	pathLeaf, okPath := schema.LeafByFieldID(2147483546)
+	if !okPath {
+		if n, ok := schema.ByPath("file_path"); ok && n.Leaf != nil {
+			pathLeaf = n.Leaf
+			okPath = true
+		}
+	}
+	posLeaf, okPos := schema.LeafByFieldID(2147483545)
+	if !okPos {
+		if n, ok := schema.ByPath("pos"); ok && n.Leaf != nil {
+			posLeaf = n.Leaf
+			okPos = true
+		}
+	}
+	if !okPath || !okPos {
+		return nil, fmt.Errorf("catalog: positional delete file %q missing file_path/pos columns", delPath)
+	}
+
+	src := &memPartSource{data: raw}
+	reader := parquetpage.NewReader(src, schema, parquetpage.DecodeOptions{BinaryAsString: true, Budget: budget})
+	defer func() { _ = reader.Close() }()
+	sc := parquetpage.NewDecodeScratch(budget)
+	defer sc.Close()
+
+	out := make(map[string]*roaring64.Bitmap)
+	var pathCol, posCol vec.Column
+	for rgIdx := range fileMeta.RowGroups {
+		rg := &fileMeta.RowGroups[rgIdx]
+		if rg.NumRows <= 0 {
+			continue
+		}
+		spans, err := synthesizeDeleteSpans(raw, rg, uint32(rgIdx), []*parquetpage.Leaf{pathLeaf, posLeaf})
+		if err != nil {
+			return nil, fmt.Errorf("catalog: positional delete %q rg %d: %w", delPath, rgIdx, err)
+		}
+		rows := make([]uint32, rg.NumRows)
+		for i := range rows {
+			rows[i] = uint32(i)
+		}
+		if _, err := reader.DecodeColumnsWithScratch(ctx, sc, spans, rows, []*vec.Column{&pathCol, &posCol}); err != nil {
+			return nil, fmt.Errorf("catalog: decode positional delete %q rg %d: %w", delPath, rgIdx, err)
+		}
+		for i := range int(rg.NumRows) {
+			if !pathCol.IsValid(i) || !posCol.IsValid(i) {
+				continue
+			}
+			pos := posCol.Int(i)
+			if pos < 0 {
+				continue
+			}
+			targetURI := canonicalIcebergURI(string(pathCol.Bytes(i)), bucket)
+			bm := out[targetURI]
+			if bm == nil {
+				bm = roaring64.New()
+				out[targetURI] = bm
+			}
+			bm.Add(uint64(pos))
+		}
+	}
+
+	if metaCache != nil {
+		metaCache.putPosDeleteMap(canonURI, out, int64(len(raw)))
+	}
+
+	return out, nil
+}
+
+// LoadEqualityDeletes reads all unique Iceberg v2 equality delete Parquet files
+// referenced by tasks into compact exec.ValueSet anti-filters (keyed by Iceberg
+// FieldIDs) and maps each surviving DataFilePath to its applicable filters
+// (strictly enforcing deleteSeq > dataSeq). Call the returned release function
+// when scanning completes.
+func LoadEqualityDeletes(
+	ctx context.Context,
+	store objstore.Store,
+	bucket string,
+	keyPrefix string,
+	metaCache *MetadataCache,
+	tasks []FileScanTask,
+	budget *mem.Budget,
+) (map[string][]*EqualityDeleteFilter, func(), error) {
+	if len(tasks) == 0 {
+		return nil, func() {}, nil
+	}
+
+	unique := make(map[string]*EqualityDeleteFilter)
+	var allFilters []*EqualityDeleteFilter
+	releaseAll := func() {
+		for _, f := range allFilters {
+			f.Release()
+		}
+		allFilters = nil
+	}
+
+	var byFile map[string][]*EqualityDeleteFilter
+	for i := range tasks {
+		if err := ctx.Err(); err != nil {
+			releaseAll()
+
+			return nil, func() {}, err
+		}
+		t := &tasks[i]
+		for _, del := range t.EqDeleteFiles {
+			if del.SequenceNumber <= t.SequenceNumber {
+				continue
+			}
+			flt, ok := unique[del.FilePath]
+			if !ok {
+				var err error
+				flt, err = loadEqualityDeleteFilter(ctx, store, bucket, keyPrefix, metaCache, del, budget)
+				if err != nil {
+					releaseAll()
+
+					return nil, func() {}, err
+				}
+				unique[del.FilePath] = flt
+				if flt != nil {
+					allFilters = append(allFilters, flt)
+				}
+			}
+			if flt != nil {
+				if byFile == nil {
+					byFile = make(map[string][]*EqualityDeleteFilter)
+				}
+				byFile[t.DataFilePath] = append(byFile[t.DataFilePath], flt)
+			}
+		}
+	}
+
+	return byFile, releaseAll, nil
+}
+
+func loadEqualityDeleteFilter(
+	ctx context.Context,
+	store objstore.Store,
+	bucket string,
+	keyPrefix string,
+	metaCache *MetadataCache,
+	del DeleteFileRef,
+	budget *mem.Budget,
+) (*EqualityDeleteFilter, error) {
+	canonURI := canonicalIcebergURI(del.FilePath, bucket)
+	_, key, err := storeKeyFromURI(del.FilePath, bucket, keyPrefix)
+	if err != nil {
+		return nil, err
+	}
+	raw, _, err := metaCache.getImmutableObject(ctx, store, canonURI, key, budget)
+	if err != nil {
+		return nil, fmt.Errorf("catalog: read equality delete file %q: %w", del.FilePath, err)
+	}
+	fileMeta, schema, err := parseParquetBytes(raw)
+	if err != nil {
+		return nil, fmt.Errorf("catalog: parse equality delete parquet %q: %w", del.FilePath, err)
+	}
+
+	leaves, resolvedIDs, err := resolveEqualityLeaves(schema, del.EqualityIDs, del.FilePath)
+	if err != nil {
+		return nil, err
+	}
+
+	src := &memPartSource{data: raw}
+	reader := parquetpage.NewReader(src, schema, parquetpage.DecodeOptions{BinaryAsString: true, Budget: budget})
+	defer func() { _ = reader.Close() }()
+	sc := parquetpage.NewDecodeScratch(budget)
+	defer sc.Close()
+
+	outCols := make([]*vec.Column, len(leaves))
+	for i := range outCols {
+		outCols[i] = &vec.Column{}
+	}
+
+	vs := exec.NewValueSet(budget, "iceberg.eq_delete")
+	var keyScratch []byte
+	totalRows := 0
+	for rgIdx := range fileMeta.RowGroups {
+		rg := &fileMeta.RowGroups[rgIdx]
+		if rg.NumRows <= 0 {
+			continue
+		}
+		spans, err := synthesizeDeleteSpans(raw, rg, uint32(rgIdx), leaves)
+		if err != nil {
+			vs.Release()
+
+			return nil, fmt.Errorf("catalog: equality delete %q rg %d: %w", del.FilePath, rgIdx, err)
+		}
+		rows := make([]uint32, rg.NumRows)
+		for i := range rows {
+			rows[i] = uint32(i)
+		}
+		if _, err := reader.DecodeColumnsWithScratch(ctx, sc, spans, rows, outCols); err != nil {
+			vs.Release()
+
+			return nil, fmt.Errorf("catalog: decode equality delete %q rg %d: %w", del.FilePath, rgIdx, err)
+		}
+		for r := range int(rg.NumRows) {
+			keyScratch = encodeEqualityRowKey(keyScratch[:0], outCols, r)
+			if err := vs.AddBytes(keyScratch); err != nil {
+				vs.Release()
+
+				return nil, err
+			}
+			totalRows++
+		}
+	}
+	if totalRows == 0 {
+		vs.Release()
+
+		return nil, nil
+	}
+	if err := vs.Freeze(ctx); err != nil {
+		vs.Release()
+
+		return nil, err
+	}
+
+	return &EqualityDeleteFilter{
+		SequenceNumber: del.SequenceNumber,
+		FieldIDs:       resolvedIDs,
+		Values:         vs,
+	}, nil
+}
+
+func resolveEqualityLeaves(schema *parquetpage.Schema, eqIDs []int32, filePath string) ([]*parquetpage.Leaf, []int32, error) {
+	leaves := make([]*parquetpage.Leaf, 0, len(eqIDs))
+	resolvedIDs := make([]int32, 0, len(eqIDs))
+	if len(eqIDs) > 0 {
+		for _, fid := range eqIDs {
+			if lf, ok := schema.LeafByFieldID(fid); ok {
+				leaves = append(leaves, lf)
+				resolvedIDs = append(resolvedIDs, fid)
+			}
+		}
+	} else {
+		for _, lf := range schema.Leaves() {
+			if lf.FieldID > 0 {
+				leaves = append(leaves, lf)
+				resolvedIDs = append(resolvedIDs, lf.FieldID)
+			}
+		}
+	}
+	if len(leaves) == 0 {
+		return nil, nil, fmt.Errorf("catalog: equality delete file %q has no resolvable equality columns", filePath)
+	}
+
+	return leaves, resolvedIDs, nil
+}
+
+// --- Legacy IcebergCatalog.ListFiles delete attachment (used by pkg/lake/exec) ---
 
 func (c *IcebergCatalog) attachDeletes(
 	ctx context.Context,
@@ -219,7 +473,6 @@ func (c *IcebergCatalog) attachDeletes(
 		fileIdxByURI[files[i].URI] = i
 	}
 
-	// 1. Process delete manifest entries (positional Parquet, Puffin DV, equality Parquet).
 	for _, df := range deleteFiles {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -242,7 +495,6 @@ func (c *IcebergCatalog) attachDeletes(
 		}
 	}
 
-	// 2. Also inspect snapshot statistics Puffin files for deletion-vector-v1 blobs.
 	for _, sf := range statsFiles {
 		if sf.SnapshotID != snapshotID || sf.StatisticsPath == "" {
 			continue
@@ -292,7 +544,6 @@ func (c *IcebergCatalog) applyPuffinDVEntry(
 		return err
 	}
 
-	// Fast ranged fetch when manifest specifies content_offset & content_size_in_bytes.
 	if df.contentSizeInBytes > 0 && df.referencedDataFile != "" {
 		idx, ok := fileIdxByURI[df.referencedDataFile]
 		if !ok || df.sequenceNumber < files[idx].SequenceNumber {
@@ -341,84 +592,16 @@ func (c *IcebergCatalog) applyPositionalDeleteParquet(
 	files []LakeFile,
 	fileIdxByURI map[string]int,
 ) error {
-	_, key, err := objectKeyFromURI(df.filePath, bucket, c.KeyPrefix)
+	byFile, err := loadPosDeleteParquetMap(ctx, c.Store, bucket, c.KeyPrefix, nil, df.filePath, nil)
 	if err != nil {
 		return err
 	}
-	raw, _, err := objstore.GetObject(ctx, c.Store, key, objstore.GetOptions{})
-	if err != nil {
-		return fmt.Errorf("catalog: read positional delete file %q: %w", df.filePath, err)
-	}
-
-	fileMeta, schema, err := parseParquetBytes(raw)
-	if err != nil {
-		return fmt.Errorf("catalog: parse positional delete parquet %q: %w", df.filePath, err)
-	}
-
-	// Iceberg positional delete schema: file_path (field ID 2147483546) and pos (field ID 2147483545).
-	pathLeaf, okPath := schema.LeafByFieldID(2147483546)
-	if !okPath {
-		if n, ok := schema.ByPath("file_path"); ok && n.Leaf != nil {
-			pathLeaf = n.Leaf
-			okPath = true
-		}
-	}
-	posLeaf, okPos := schema.LeafByFieldID(2147483545)
-	if !okPos {
-		if n, ok := schema.ByPath("pos"); ok && n.Leaf != nil {
-			posLeaf = n.Leaf
-			okPos = true
-		}
-	}
-	if !okPath || !okPos {
-		return fmt.Errorf("catalog: positional delete file %q missing file_path/pos columns", df.filePath)
-	}
-
-	src := &memPartSource{data: raw}
-	reader := parquetpage.NewReader(src, schema, parquetpage.DecodeOptions{BinaryAsString: true})
-	defer reader.Close()
-	sc := parquetpage.NewDecodeScratch(nil)
-	defer sc.Close()
-
-	var pathCol, posCol vec.Column
-	for rgIdx := range fileMeta.RowGroups {
-		rg := &fileMeta.RowGroups[rgIdx]
-		if rg.NumRows <= 0 {
+	for targetURI, bm := range byFile {
+		idx, ok := fileIdxByURI[targetURI]
+		if !ok || df.sequenceNumber < files[idx].SequenceNumber {
 			continue
 		}
-		spans, err := synthesizeDeleteSpans(raw, rg, uint32(rgIdx), []*parquetpage.Leaf{pathLeaf, posLeaf})
-		if err != nil {
-			return fmt.Errorf("catalog: positional delete %q rg %d: %w", df.filePath, rgIdx, err)
-		}
-		rows := make([]uint32, rg.NumRows)
-		for i := range rows {
-			rows[i] = uint32(i)
-		}
-		if _, err := reader.DecodeColumnsWithScratch(ctx, sc, spans, rows, []*vec.Column{&pathCol, &posCol}); err != nil {
-			return fmt.Errorf("catalog: decode positional delete %q rg %d: %w", df.filePath, rgIdx, err)
-		}
-		for i := range int(rg.NumRows) {
-			if !pathCol.IsValid(i) || !posCol.IsValid(i) {
-				continue
-			}
-			targetURI := canonicalIcebergPath(string(pathCol.Bytes(i)), bucket)
-			idx, ok := fileIdxByURI[targetURI]
-			if !ok {
-				continue
-			}
-			// Iceberg spec: positional delete applies if deleteSeq >= dataSeq.
-			if df.sequenceNumber < files[idx].SequenceNumber {
-				continue
-			}
-			pos := posCol.Ints[i]
-			if pos < 0 {
-				continue
-			}
-			if files[idx].PositionalDeletes == nil {
-				files[idx].PositionalDeletes = roaring64.New()
-			}
-			files[idx].PositionalDeletes.Add(uint64(pos))
-		}
+		mergeDeleteBitmap(&files[idx].PositionalDeletes, bm)
 	}
 
 	return nil
@@ -430,8 +613,6 @@ func (c *IcebergCatalog) applyEqualityDeleteParquet(
 	df rawDeleteFile,
 	files []LakeFile,
 ) error {
-	// Identify data files whose SequenceNumber < df.sequenceNumber (strictly less
-	// per Apache Iceberg v2/v3 equality delete semantics).
 	var affected []int
 	for i := range files {
 		if df.sequenceNumber > files[i].SequenceNumber {
@@ -455,31 +636,14 @@ func (c *IcebergCatalog) applyEqualityDeleteParquet(
 		return fmt.Errorf("catalog: parse equality delete parquet %q: %w", df.filePath, err)
 	}
 
-	eqIDs := df.equalityIDs
-	leaves := make([]*parquetpage.Leaf, 0, len(eqIDs))
-	resolvedIDs := make([]int32, 0, len(eqIDs))
-	if len(eqIDs) > 0 {
-		for _, fid := range eqIDs {
-			if lf, ok := schema.LeafByFieldID(fid); ok {
-				leaves = append(leaves, lf)
-				resolvedIDs = append(resolvedIDs, fid)
-			}
-		}
-	} else {
-		for _, lf := range schema.Leaves() {
-			if lf.FieldID > 0 {
-				leaves = append(leaves, lf)
-				resolvedIDs = append(resolvedIDs, lf.FieldID)
-			}
-		}
-	}
-	if len(leaves) == 0 {
-		return fmt.Errorf("catalog: equality delete file %q has no resolvable equality columns", df.filePath)
+	leaves, resolvedIDs, err := resolveEqualityLeaves(schema, df.equalityIDs, df.filePath)
+	if err != nil {
+		return err
 	}
 
 	src := &memPartSource{data: raw}
 	reader := parquetpage.NewReader(src, schema, parquetpage.DecodeOptions{BinaryAsString: true})
-	defer reader.Close()
+	defer func() { _ = reader.Close() }()
 	sc := parquetpage.NewDecodeScratch(nil)
 	defer sc.Close()
 
@@ -540,11 +704,11 @@ func equalityValueFromCol(col *vec.Column, row int) EqualityValue {
 	}
 	switch col.Kind {
 	case vec.KindBool:
-		return EqualityValue{Kind: EqKindBool, Bool: col.Bools.Get(row)}
+		return EqualityValue{Kind: EqKindBool, Bool: col.Bool(row)}
 	case vec.KindInt:
-		return EqualityValue{Kind: EqKindInt, Int: col.Ints[row]}
+		return EqualityValue{Kind: EqKindInt, Int: col.Int(row)}
 	case vec.KindFloat:
-		return EqualityValue{Kind: EqKindFloat, Float: col.Floats[row]}
+		return EqualityValue{Kind: EqKindFloat, Float: col.Float(row)}
 	case vec.KindString, vec.KindVariant:
 		return EqualityValue{Kind: EqKindString, String: string(col.Bytes(row))}
 	default:

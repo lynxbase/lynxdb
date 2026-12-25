@@ -109,6 +109,7 @@ type CachedFileMeta struct {
 	BinaryAsString bool
 	Meta           *format.FileMetaData
 	Schema         *parquetpage.Schema
+	HasFieldIDs    bool                           // true if any Parquet schema element carries a positive FieldID
 	DupNodes       map[string][]*parquetpage.Node // non-nil only when >=2 schema sources share a dotted path
 	EstBytes       int64
 
@@ -354,6 +355,7 @@ func openLocalParquet(
 		BinaryAsString: binaryAsString,
 		Meta:           fm,
 		Schema:         schema,
+		HasFieldIDs:    schemaHasFieldIDs(schema),
 		DupNodes:       computeDupNodes(schema),
 		EstBytes:       max(int64(footerBytes)*3, 4096),
 	}
@@ -511,6 +513,7 @@ func openRemoteParquet(
 		BinaryAsString: binaryAsString,
 		Meta:           fm,
 		Schema:         schema,
+		HasFieldIDs:    schemaHasFieldIDs(schema),
 		DupNodes:       computeDupNodes(schema),
 		EstBytes:       max(int64(footerBytes)*3, 4096),
 	}

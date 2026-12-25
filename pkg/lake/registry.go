@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -172,20 +173,31 @@ func (r *Registry) Delete(name string) error {
 	return nil
 }
 
-// Resolve resolves either a registered table name or a direct s3:// / file://
-// URI into an exec.ExternalSource. Returns (nil, false, nil) when nameOrURI is
-// neither a registered external table nor an external URI so callers fall back
-// to local colstore indexes.
+// Resolve resolves either a registered table name (with optional @snapshot=<id>
+// time-travel suffix) or a direct external URI (s3://, file://, iceberg://,
+// iceberg:rest://) into an exec.ExternalSource. Returns (nil, false, nil) when
+// nameOrURI is neither a registered external table nor an external URI so
+// callers fall back to local colstore indexes.
 func (r *Registry) Resolve(ctx context.Context, principal auth.KeyInfo, nameOrURI string, filter RowFilter) (exec.ExternalSource, bool, error) {
 	if r == nil || nameOrURI == "" {
 		return nil, false, nil
 	}
+	baseName, snapID, hasSnap, snapErr := SplitSnapshotSuffix(nameOrURI)
+
 	r.mu.RLock()
 	spec, registered := r.tables[nameOrURI]
+	if !registered && hasSnap && snapErr == nil {
+		if s, ok := r.tables[baseName]; ok {
+			spec = cloneSpec(s)
+			registered = true
+		}
+	}
 	guard := r.guard
 	var provider TableProvider
 	if registered {
 		provider = r.providers[spec.NormalizedFormat()]
+	} else if IsIcebergURI(nameOrURI) {
+		provider = r.providers[FormatIceberg]
 	} else if IsExternalURI(nameOrURI) {
 		provider = r.providers[FormatParquet]
 	}
@@ -194,11 +206,26 @@ func (r *Registry) Resolve(ctx context.Context, principal auth.KeyInfo, nameOrUR
 	if !registered && !IsExternalURI(nameOrURI) {
 		return nil, false, nil
 	}
-	if !registered {
+	if snapErr != nil {
+		return nil, true, fmt.Errorf("%w: %v", ErrInvalidTable, snapErr)
+	}
+	if registered {
+		spec = cloneSpec(spec)
+		if hasSnap {
+			if spec.Options == nil {
+				spec.Options = make(map[string]string, 1)
+			}
+			spec.Options["snapshot_id"] = strconv.FormatInt(snapID, 10)
+		}
+	} else {
+		format := FormatParquet
+		if IsIcebergURI(nameOrURI) {
+			format = FormatIceberg
+		}
 		spec = ExternalTableSpec{
 			Name:   nameOrURI,
 			URI:    nameOrURI,
-			Format: FormatParquet,
+			Format: format,
 		}
 	}
 	if guard == nil {

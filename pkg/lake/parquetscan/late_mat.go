@@ -5,13 +5,16 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/lynxbase/parquet-go/format"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/lake"
+	"github.com/lynxbase/lynxdb/pkg/lake/catalog"
 	"github.com/lynxbase/lynxdb/pkg/lake/lxidx"
 	"github.com/lynxbase/lynxdb/pkg/lake/parquetpage"
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -39,6 +42,7 @@ type colBindingKind uint8
 const (
 	bindAbsent colBindingKind = iota
 	bindHiveConst
+	bindDefaultVal
 	bindTime
 	bindNode
 	bindMultiNode
@@ -48,16 +52,19 @@ const (
 // colBinding maps one exec.ExternalScanReq.Paths[slot] to its source inside a
 // specific Parquet file.
 type colBinding struct {
-	slot       int
-	path       string
-	kind       colBindingKind
-	hiveVal    string
-	node       *parquetpage.Node   // for bindNode / bindMapSubkey
-	multiNodes []*parquetpage.Node // for bindMultiNode (duplicate dotted paths)
-	timeLeaf   *parquetpage.Leaf   // for bindTime
-	mapSubkey  string              // for bindMapSubkey
-	isFilter   bool
-	needOutput bool
+	slot                int
+	path                string
+	kind                colBindingKind
+	fieldID             int32
+	hiveVal             string
+	defaultVal          *catalog.DefaultValue // for bindDefaultVal (Iceberg v3 initial-default)
+	promoteDecimalScale int32                 // >0 when widening decimal(P<=15,S) to decimal(P'>15,S) text
+	node                *parquetpage.Node     // for bindNode / bindMapSubkey
+	multiNodes          []*parquetpage.Node   // for bindMultiNode (duplicate dotted paths)
+	timeLeaf            *parquetpage.Leaf     // for bindTime
+	mapSubkey           string                // for bindMapSubkey
+	isFilter            bool
+	needOutput          bool
 }
 
 // rgWorkerState holds per-worker reusable buffers across row groups and across
@@ -71,6 +78,10 @@ type rgWorkerState struct {
 	payloadCols  []colBinding
 	rgRowsBuf    []uint32
 	survBuf      []uint32
+	eqSurvIdx    []uint32
+	eqScratch    []byte
+	eqColPtrs    []*vec.Column
+	delBitsBuf   vec.Bitmap
 	stage1Cols   []vec.Column
 	outCols      []vec.Column
 	mapTmpCols   []vec.Column
@@ -154,6 +165,10 @@ func (st *rgWorkerState) Close() {
 	st.spansBuf = st.spansBuf[:0]
 	clear(st.colPtrBuf)
 	st.colPtrBuf = st.colPtrBuf[:0]
+	clear(st.eqColPtrs)
+	st.eqColPtrs = st.eqColPtrs[:0]
+	st.eqSurvIdx = st.eqSurvIdx[:0]
+	st.eqScratch = st.eqScratch[:0]
 	st.budget = nil
 	rgWorkerPool.Put(st)
 }
@@ -275,10 +290,13 @@ func resolvePageSpan(
 	return span, nil
 }
 
-// bindColumns maps req.Paths onto fh's schema, Hive partitions, and _time leaf.
+// bindColumns maps req.Paths onto fh's schema (strictly by FieldID when
+// icebergSchema is non-nil), Hive partitions, Iceberg v3 initial-defaults, and
+// _time leaf.
 func bindColumns(
 	fh *openFileHandle,
 	timeLeaf *parquetpage.Leaf,
+	icebergSchema *catalog.TableSchema,
 	req exec.ExternalScanReq,
 ) ([]colBinding, bool) {
 	bindings := make([]colBinding, len(req.Paths))
@@ -295,6 +313,7 @@ func bindColumns(
 			if timeLeaf != nil {
 				b.kind = bindTime
 				b.timeLeaf = timeLeaf
+				b.fieldID = timeLeaf.FieldID
 			} else {
 				b.kind = bindAbsent
 			}
@@ -302,6 +321,42 @@ func bindColumns(
 
 			continue
 		}
+
+		if icebergSchema != nil {
+			node, _, iceField, absent := resolveLogicalNode(fh.meta.Schema, fh.meta.HasFieldIDs, fh.meta.DupNodes, icebergSchema, p)
+			if iceField != nil {
+				b.fieldID = iceField.ID
+			}
+			if absent || node == nil {
+				if iceField != nil && iceField.InitialDefault != nil && !iceField.InitialDefault.IsNull {
+					b.kind = bindDefaultVal
+					b.defaultVal = iceField.InitialDefault
+				} else {
+					b.kind = bindAbsent
+				}
+				bindings[i] = b
+
+				continue
+			}
+			if node.Shape == parquetpage.ShapeStruct {
+				b.kind = bindAbsent
+				bindings[i] = b
+
+				continue
+			}
+			b.kind = bindNode
+			b.node = node
+			if iceField != nil && strings.HasPrefix(iceField.Type, "decimal(") &&
+				iceField.DecimalScale > 0 && iceField.DecimalPrecision > parquetpage.MaxFloatDigits &&
+				node.Shape == parquetpage.ShapeLeaf && node.Leaf != nil &&
+				node.Leaf.Conv.Op == parquetpage.OpDecimal && node.Leaf.Conv.Precision <= parquetpage.MaxFloatDigits {
+				b.promoteDecimalScale = iceField.DecimalScale
+			}
+			bindings[i] = b
+
+			continue
+		}
+
 		if dups := fh.meta.DupNodes[p]; len(dups) > 1 {
 			b.kind = bindMultiNode
 			b.multiNodes = dups
@@ -347,18 +402,23 @@ func bindColumns(
 }
 
 // scanRowGroup executes Level 2 pruning (ColumnIndex page bounds + pure-dict
-// pre-filter) and Two-Stage Late Materialization over one surviving RowGroup.
+// pre-filter), Iceberg v2/v3 position-delete & Puffin DV exclusion, equality-
+// delete anti-filtering, and Two-Stage Late Materialization over one RowGroup.
 func scanRowGroup(
 	ctx context.Context,
 	workerID int,
 	fh *openFileHandle,
 	rgIdx int,
+	rgBase int64,
 	timeLeaf *parquetpage.Leaf,
 	bindings []colBinding,
 	hasTimeSlot bool,
+	icebergSchema *catalog.TableSchema,
 	tree *predNode,
 	req exec.ExternalScanReq,
 	deletes lake.DeleteBitmap,
+	posDeletes *roaring64.Bitmap,
+	eqDeletes []*catalog.EqualityDeleteFilter,
 	reader *parquetpage.Reader,
 	st *rgWorkerState,
 	emit func(workerID int, batch *exec.ExternalBatch) error,
@@ -373,8 +433,53 @@ func scanRowGroup(
 		return nil
 	}
 
+	// Fast check: advance the Roaring64 iterator directly to rgBase in
+	// O(log containers). If no deleted rows fall in [rgBase, rgBase+numRows),
+	// zero bitmap memory is touched. If all numRows are deleted, skip the row
+	// group before touching any dictionary, page index, Stage 1, or Stage 2 bytes.
+	var delBits vec.Bitmap
+	if posDeletes != nil && !posDeletes.IsEmpty() {
+		lo := uint64(rgBase)
+		hi := uint64(rgBase + int64(numRows))
+		it := posDeletes.Iterator()
+		it.AdvanceIfNeeded(lo)
+		if it.HasNext() && it.PeekNext() < hi {
+			words := vec.BitmapWords(numRows)
+			if cap(st.delBitsBuf) < words {
+				st.delBitsBuf = make(vec.Bitmap, words)
+			} else {
+				st.delBitsBuf = st.delBitsBuf[:words]
+				clear(st.delBitsBuf)
+			}
+			delCount := 0
+			for it.HasNext() {
+				pos := it.Next()
+				if pos >= hi {
+					break
+				}
+				st.delBitsBuf.Set(int(pos - lo))
+				delCount++
+			}
+			if delCount >= numRows {
+				return nil
+			}
+			delBits = st.delBitsBuf
+		}
+	}
+	if deletes != nil {
+		if extBits := deletes.DeletedRows(fh.uri, rgIdx, numRows); extBits != nil {
+			if delBits == nil {
+				delBits = extBits
+			} else {
+				for i := range min(len(delBits), len(extBits)) {
+					delBits[i] |= extBits[i]
+				}
+			}
+		}
+	}
+
 	// Level 2a: ColumnIndex / OffsetIndex page pruning -> surviving row intervals.
-	intervals, pagesSkipped := pruneRowGroupPages(fh, rgIdx, timeLeaf, tree, req.MinTime, req.MaxTime, req.HasMinTime, req.HasMaxTime)
+	intervals, pagesSkipped := pruneRowGroupPages(fh, rgIdx, timeLeaf, icebergSchema, tree, req.MinTime, req.MaxTime, req.HasMinTime, req.HasMaxTime)
 	if metrics != nil && pagesSkipped > 0 {
 		metrics.PagesSkipped.Add(int64(pagesSkipped))
 	}
@@ -387,9 +492,6 @@ func scanRowGroup(
 	}
 
 	// Level 2b: Pure-Dictionary Page Pre-Filter (ClickHouse ParquetV3 pattern).
-	// For every string filter column whose EncodingStats prove 100% dictionary
-	// encoding, coalesce their dictionary pages into 1 prefetch and test the
-	// predicate against the dictionary entries BEFORE fetching any data pages.
 	if st.batchFlt != nil && req.FilterCount > 0 {
 		pruned, err := prefilterPureDictColumns(ctx, fh, uint32(rgIdx), bindings[:req.FilterCount], reader, st)
 		if err != nil {
@@ -404,14 +506,9 @@ func scanRowGroup(
 		}
 	}
 
-	// Optional external delete bitmap (e.g. Iceberg positional deletes).
-	var delBits vec.Bitmap
-	if deletes != nil {
-		delBits = deletes.DeletedRows(fh.uri, rgIdx, numRows)
-	}
-
-	// Fast path: COUNT(*) with no filter columns and no payload columns (0 data bytes read!).
-	if len(bindings) == 0 && req.Filter == nil && !hasTimeSlot {
+	// Fast path: COUNT(*) with no filter columns, no payload columns, and no
+	// active equality deletes (0 data bytes read!).
+	if len(bindings) == 0 && req.Filter == nil && !hasTimeSlot && len(eqDeletes) == 0 {
 		return emitMetadataOnlyRowGroup(ctx, workerID, fh, uint32(rgIdx), intervals, delBits, st, emit)
 	}
 
@@ -425,10 +522,8 @@ func scanRowGroup(
 			st.payloadCols = append(st.payloadCols, b)
 		}
 	}
-	filterCols := st.filterCols
-	payloadCols := st.payloadCols
-	if len(filterCols) > 1 {
-		slices.SortFunc(filterCols, func(a, b colBinding) int {
+	if len(st.filterCols) > 1 {
+		slices.SortFunc(st.filterCols, func(a, b colBinding) int {
 			sa := bindingCompressedSize(rg, a)
 			sb := bindingCompressedSize(rg, b)
 			if sa < sb {
@@ -441,6 +536,69 @@ func scanRowGroup(
 			return 0
 		})
 	}
+
+	// If Iceberg v2 equality deletes apply to this data file, attach any
+	// equality-delete FieldID columns not already in Stage 1 filterCols so
+	// equality-deleted rows are filtered out BEFORE Stage 2 payload fetches.
+	nReqPaths := len(req.Paths)
+	var eqSlotByFID map[int32]int
+	var stage1ExecCols []colBinding
+	if len(eqDeletes) > 0 {
+		eqSlotByFID = make(map[int32]int, 4)
+		for _, b := range st.filterCols {
+			if b.fieldID > 0 {
+				eqSlotByFID[b.fieldID] = b.slot
+			}
+		}
+		extraSlot := nReqPaths
+		for _, eq := range eqDeletes {
+			for _, fid := range eq.FieldIDs {
+				if _, exists := eqSlotByFID[fid]; exists {
+					continue
+				}
+				eqSlotByFID[fid] = extraSlot
+				eb := colBinding{
+					slot:     extraSlot,
+					fieldID:  fid,
+					isFilter: true,
+				}
+				if node, ok := fh.meta.Schema.ByFieldID(fid); ok {
+					eb.kind = bindNode
+					eb.node = node
+				} else if icebergSchema != nil {
+					if sf := icebergSchema.ByID[fid]; sf != nil && sf.InitialDefault != nil && !sf.InitialDefault.IsNull {
+						eb.kind = bindDefaultVal
+						eb.defaultVal = sf.InitialDefault
+					} else {
+						eb.kind = bindAbsent
+					}
+				} else {
+					eb.kind = bindAbsent
+				}
+				st.filterCols = append(st.filterCols, eb)
+				extraSlot++
+			}
+		}
+		if cap(st.stage1Cols) < extraSlot {
+			st.stage1Cols = make([]vec.Column, extraSlot)
+		} else {
+			st.stage1Cols = st.stage1Cols[:extraSlot]
+		}
+		if cap(st.batch.DictUnsorted) < extraSlot {
+			st.batch.DictUnsorted = make([]bool, extraSlot)
+		} else {
+			st.batch.DictUnsorted = st.batch.DictUnsorted[:extraSlot]
+		}
+		if cap(st.batch.ChunkDictID) < extraSlot {
+			st.batch.ChunkDictID = make([]uint64, extraSlot)
+		} else {
+			st.batch.ChunkDictID = st.batch.ChunkDictID[:extraSlot]
+		}
+		stage1ExecCols = st.filterCols
+	} else {
+		stage1ExecCols = st.filterCols
+	}
+	payloadCols := st.payloadCols
 
 	// Process surviving row intervals in batches of up to MaxBatchRows (65,536).
 	rgID := makeRowGroupID(fh.meta.FileID, uint32(rgIdx))
@@ -482,13 +640,14 @@ func scanRowGroup(
 			var survivingLocalIdx []uint32
 			stage1Decoded := false
 
-			// --- STAGE 1: Predicate Columns Only ---
-			if st.batchFlt != nil && len(filterCols) > 0 {
+			// --- STAGE 1: Predicate Columns + Iceberg Equality-Delete Key Columns ---
+			runStage1 := (st.batchFlt != nil && len(stage1ExecCols) > 0) || len(eqDeletes) > 0
+			if runStage1 && len(stage1ExecCols) > 0 {
 				stage1Decoded = true
 				clear(st.batch.DictUnsorted)
 				clear(st.batch.ChunkDictID)
 				stage1Bytes, stage1Pages, err := decodeBindingsForRows(
-					ctx, fh, uint32(rgIdx), filterCols, batchRows, reader, st, st.stage1Cols, false,
+					ctx, fh, uint32(rgIdx), stage1ExecCols, batchRows, reader, st, st.stage1Cols, false,
 				)
 				if err != nil {
 					return err
@@ -498,37 +657,89 @@ func scanRowGroup(
 					metrics.PagesDecoded.Add(int64(stage1Pages))
 				}
 
-				// Populate Times for Stage 1 if _time is in filterCols.
-				var stage1Times []int64
-				for _, b := range filterCols {
-					if b.kind == bindTime {
-						stage1Times = buildTimesFromColumn(st.timesBuf, &st.stage1Cols[b.slot], b.timeLeaf, len(batchRows))
-						st.timesBuf = stage1Times
+				allMatched := true
+				var localIdx []uint32
+				if st.batchFlt != nil && req.FilterCount > 0 {
+					var stage1Times []int64
+					for _, b := range stage1ExecCols {
+						if b.slot < nReqPaths && b.kind == bindTime {
+							stage1Times = buildTimesFromColumn(st.timesBuf, &st.stage1Cols[b.slot], b.timeLeaf, len(batchRows))
+							st.timesBuf = stage1Times
 
-						break
+							break
+						}
+					}
+
+					stage1Batch := exec.ExternalBatch{
+						Rows:         len(batchRows),
+						Times:        stage1Times,
+						Cols:         st.stage1Cols[:nReqPaths],
+						DictUnsorted: st.batch.DictUnsorted[:nReqPaths],
+						ChunkDictID:  st.batch.ChunkDictID[:nReqPaths],
+						RowGroupID:   rgID,
+					}
+					allMatched, localIdx, err = st.batchFlt.Eval(&stage1Batch)
+					if err != nil {
+						return err
+					}
+					if !allMatched && len(localIdx) == 0 {
+						if metrics != nil {
+							metrics.Stage2SkippedBatches.Add(1)
+						}
+
+						continue
 					}
 				}
 
-				stage1Batch := exec.ExternalBatch{
-					Rows:         len(batchRows),
-					Times:        stage1Times,
-					Cols:         st.stage1Cols,
-					DictUnsorted: st.batch.DictUnsorted,
-					ChunkDictID:  st.batch.ChunkDictID,
-					RowGroupID:   rgID,
-				}
-				allMatched, localIdx, err := st.batchFlt.Eval(&stage1Batch)
-				if err != nil {
-					return err
-				}
-				if !allMatched && len(localIdx) == 0 {
-					// Zero surviving rows -> fetch 0 bytes of payload columns!
-					if metrics != nil {
-						metrics.Stage2SkippedBatches.Add(1)
-					}
+				// Apply Iceberg v2 equality-delete ValueSet anti-filters BEFORE Stage 2.
+				if len(eqDeletes) > 0 {
+					st.eqSurvIdx = st.eqSurvIdx[:0]
+					anyEqDeleted := false
+					testRow := func(li uint32) bool {
+						for _, eq := range eqDeletes {
+							st.eqColPtrs = st.eqColPtrs[:0]
+							for _, fid := range eq.FieldIDs {
+								st.eqColPtrs = append(st.eqColPtrs, &st.stage1Cols[eqSlotByFID[fid]])
+							}
+							var matched bool
+							matched, st.eqScratch = eq.MatchesRow(st.eqColPtrs, int(li), st.eqScratch)
+							if matched {
+								return true
+							}
+						}
 
-					continue
+						return false
+					}
+					if allMatched {
+						for li := range uint32(len(batchRows)) {
+							if testRow(li) {
+								anyEqDeleted = true
+							} else {
+								st.eqSurvIdx = append(st.eqSurvIdx, li)
+							}
+						}
+					} else {
+						for _, li := range localIdx {
+							if testRow(li) {
+								anyEqDeleted = true
+							} else {
+								st.eqSurvIdx = append(st.eqSurvIdx, li)
+							}
+						}
+					}
+					if anyEqDeleted {
+						allMatched = false
+						localIdx = st.eqSurvIdx
+						if len(localIdx) == 0 {
+							if metrics != nil {
+								metrics.Stage2SkippedBatches.Add(1)
+							}
+
+							continue
+						}
+					}
 				}
+
 				if !allMatched {
 					st.survBuf = st.survBuf[:0]
 					for _, li := range localIdx {
@@ -540,8 +751,6 @@ func scanRowGroup(
 			}
 
 			// --- STAGE 2: Surviving Payload Pages Only ---
-			// Decode payloadCols ONLY for survivingRows (mapping through OffsetIndex
-			// so untouched payload pages are never fetched or decompressed).
 			if len(payloadCols) > 0 {
 				stage2Bytes, stage2Pages, err := decodeBindingsForRows(
 					ctx, fh, uint32(rgIdx), payloadCols, survivingRows, reader, st, st.outCols, true,
@@ -555,19 +764,21 @@ func scanRowGroup(
 				}
 			}
 
-			// Move or compact Stage 1 filter columns into st.outCols.
+			// Move or compact Stage 1 query filter columns into st.outCols.
 			if stage1Decoded {
-				for _, b := range filterCols {
+				for _, b := range stage1ExecCols {
+					if b.slot >= nReqPaths {
+						continue
+					}
 					if survivingLocalIdx == nil {
 						st.outCols[b.slot] = st.stage1Cols[b.slot]
 					} else {
 						compactColumn(&st.outCols[b.slot], &st.stage1Cols[b.slot], survivingLocalIdx)
 					}
 				}
-			} else if len(filterCols) > 0 {
-				// No BatchFilter (e.g. req.Filter == nil) yet filterCols exist: decode now.
+			} else if len(stage1ExecCols) > 0 {
 				s2b, s2p, err := decodeBindingsForRows(
-					ctx, fh, uint32(rgIdx), filterCols, survivingRows, reader, st, st.outCols, true,
+					ctx, fh, uint32(rgIdx), stage1ExecCols, survivingRows, reader, st, st.outCols, true,
 				)
 				if err != nil {
 					return err
@@ -581,11 +792,21 @@ func scanRowGroup(
 			// Populate Times only when the query references _time.
 			outRows := len(survivingRows)
 			if hasTimeSlot {
+				foundTime := false
 				for _, b := range bindings {
 					if b.kind == bindTime {
 						st.timesBuf = buildTimesFromColumn(st.timesBuf, &st.outCols[b.slot], b.timeLeaf, outRows)
+						foundTime = true
 
 						break
+					}
+				}
+				if !foundTime {
+					if cap(st.timesBuf) < outRows {
+						st.timesBuf = make([]int64, outRows)
+					} else {
+						st.timesBuf = st.timesBuf[:outRows]
+						clear(st.timesBuf)
 					}
 				}
 				st.batch.Times = st.timesBuf[:outRows]
@@ -594,7 +815,9 @@ func scanRowGroup(
 			}
 
 			st.batch.Rows = outRows
-			st.batch.Cols = st.outCols
+			st.batch.Cols = st.outCols[:nReqPaths]
+			st.batch.DictUnsorted = st.batch.DictUnsorted[:nReqPaths]
+			st.batch.ChunkDictID = st.batch.ChunkDictID[:nReqPaths]
 			st.batch.PreFiltered = stage1Decoded || req.Filter == nil
 			st.batch.RowGroupID = rgID
 			st.batch.ClearSelection()
@@ -759,6 +982,10 @@ func decodeBindingsForRows(
 			makeConstStringColumn(&dstCols[b.slot], b.hiveVal, nRows)
 			st.batch.DictUnsorted[b.slot] = false
 			st.batch.ChunkDictID[b.slot] = 0
+		case bindDefaultVal:
+			makeConstDefaultColumn(&dstCols[b.slot], b.defaultVal, nRows)
+			st.batch.DictUnsorted[b.slot] = false
+			st.batch.ChunkDictID[b.slot] = 0
 		case bindTime:
 			sp, err := resolvePageSpan(ctx, fh, rgIdx, b.timeLeaf, &st.scanScr, st.budget)
 			if err != nil {
@@ -866,11 +1093,15 @@ func decodeBindingsForRows(
 	}
 
 	// Clear DictUnsorted for columns that did not actually materialize as vec.Dict,
-	// and normalize decoded MAP columns to match shredded putMap null semantics.
+	// apply decimal precision widening conversions when needed, and normalize
+	// decoded MAP columns to match shredded putMap null semantics.
 	for _, b := range cols {
 		if dstCols[b.slot].Layout != vec.Dict {
 			st.batch.DictUnsorted[b.slot] = false
 			st.batch.ChunkDictID[b.slot] = 0
+		}
+		if b.promoteDecimalScale > 0 && dstCols[b.slot].Kind == vec.KindFloat {
+			promoteFloatDecimalToString(&dstCols[b.slot], int(b.promoteDecimalScale))
 		}
 		if b.kind == bindNode && b.node != nil && b.node.Shape == parquetpage.ShapeMap {
 			normalizeShreddedMapColumn(&dstCols[b.slot])
@@ -943,7 +1174,7 @@ func emitMetadataOnlyRowGroup(
 
 func bindingCompressedSize(rg *format.RowGroup, b colBinding) int64 {
 	switch b.kind {
-	case bindHiveConst, bindAbsent:
+	case bindHiveConst, bindDefaultVal, bindAbsent:
 		return 0
 	case bindTime:
 		if b.timeLeaf != nil && int(b.timeLeaf.ColIdx) < len(rg.Columns) {

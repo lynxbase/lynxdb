@@ -1,0 +1,649 @@
+package catalog
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/lynxbase/parquet-go"
+
+	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/objstore"
+	"github.com/lynxbase/lynxdb/pkg/objstore/cache"
+	"github.com/lynxbase/lynxdb/pkg/vec"
+)
+
+// countingStore wraps an objstore.Store to count Get/GetRange/Head/List calls.
+type countingStore struct {
+	objstore.Store
+	gets      atomic.Int64
+	getRanges atomic.Int64
+	heads     atomic.Int64
+	lists     atomic.Int64
+}
+
+func (c *countingStore) GetRange(ctx context.Context, key string, r objstore.ByteRange, dst []byte, opts objstore.GetOptions) (int, error) {
+	c.getRanges.Add(1)
+
+	return c.Store.GetRange(ctx, key, r, dst, opts)
+}
+
+func (c *countingStore) Get(ctx context.Context, key string, opts objstore.GetOptions) ([]byte, objstore.ObjectMeta, error) {
+	c.gets.Add(1)
+	if og, ok := c.Store.(objstore.ObjectGetter); ok {
+		return og.Get(ctx, key, opts)
+	}
+
+	return objstore.GetObject(ctx, c.Store, key, opts)
+}
+
+func (c *countingStore) Head(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	c.heads.Add(1)
+
+	return c.Store.Head(ctx, key)
+}
+
+func (c *countingStore) List(ctx context.Context, prefix string, fn func(objstore.ObjectMeta) error) error {
+	c.lists.Add(1)
+
+	return c.Store.List(ctx, prefix, fn)
+}
+
+func TestAvroOCFSnappyCodecAndCorruptCRC(t *testing.T) {
+	t.Parallel()
+	schema := `{
+		"type":"record","name":"manifest_file","fields":[
+			{"name":"manifest_path","type":"string"},
+			{"name":"content","type":"int"},
+			{"name":"sequence_number","type":"long"}
+		]
+	}`
+	recs := []map[string]any{
+		{"manifest_path": "s3://b/m1.avro", "content": int32(0), "sequence_number": int64(7)},
+		{"manifest_path": "s3://b/m2.avro", "content": int32(1), "sequence_number": int64(8)},
+	}
+	raw, err := encodeAvroOCF(schema, "snappy", recs)
+	if err != nil {
+		t.Fatalf("encode snappy: %v", err)
+	}
+	_, decoded, err := decodeAvroOCF(raw)
+	if err != nil {
+		t.Fatalf("decode snappy: %v", err)
+	}
+	if len(decoded) != 2 || decoded[0]["manifest_path"] != "s3://b/m1.avro" || decoded[1]["sequence_number"] != int64(8) {
+		t.Fatalf("snappy mismatch: %+v", decoded)
+	}
+
+	// Corrupt last byte of CRC32 (just before trailing 16-byte sync marker).
+	corrupt := bytes.Clone(raw)
+	corrupt[len(corrupt)-17] ^= 0xFF
+	if _, _, err := decodeAvroOCF(corrupt); err == nil || !strings.Contains(err.Error(), "crc32") {
+		t.Fatalf("expected snappy crc32 error, got %v", err)
+	}
+}
+
+func TestIcebergAppendixBMurmur3AndTransforms(t *testing.T) {
+	t.Parallel()
+
+	// Official Apache Iceberg Spec Appendix B hash test vectors.
+	assertHash := func(name, srcType string, v iceVal, want int32) {
+		t.Helper()
+		b, ok := encodeForBucketHash(srcType, v)
+		if !ok {
+			t.Fatalf("%s: encodeForBucketHash failed", name)
+		}
+		if got := Murmur3Hash32(b); got != want {
+			t.Fatalf("%s: Murmur3Hash32 = %d, want %d", name, got, want)
+		}
+	}
+
+	assertHash("int(34)", "int", iceVal{kind: ivInt, i: 34}, 2017239379)
+	assertHash("long(34)", "long", iceVal{kind: ivInt, i: 34}, 2017239379)
+	assertHash("date(2017-11-16)", "date", iceVal{kind: ivInt, i: 17486}, -653330422)
+	assertHash("timestamp(2017-11-16T22:31:08)", "timestamp", iceVal{kind: ivInt, i: 1510871468000000}, -2047944441)
+	assertHash("string(iceberg)", "string", iceVal{kind: ivString, s: "iceberg"}, 1210000089)
+	assertHash("decimal(14.20)", "decimal(4, 2)", iceVal{kind: ivDecimal, dec: big.NewInt(1420), scale: 2}, -500754589)
+
+	// Verify bucket[16] outputs.
+	pfBucket := PartitionField{Kind: TransformBucket, Arg: 16}
+	if tv, ok := ApplyPartitionTransform(pfBucket, "int", iceVal{kind: ivInt, i: 34}); !ok || tv.i != 3 {
+		t.Fatalf("bucket[16](34) = (%v, %v), want 3", tv, ok)
+	}
+	if tv, ok := ApplyPartitionTransform(pfBucket, "string", iceVal{kind: ivString, s: "iceberg"}); !ok || tv.i != 9 {
+		t.Fatalf("bucket[16](iceberg) = (%v, %v), want 9", tv, ok)
+	}
+
+	// Verify truncate[4] on int, negative int, and UTF-8 string.
+	pfTrunc := PartitionField{Kind: TransformTruncate, Arg: 4}
+	if tv, ok := ApplyPartitionTransform(pfTrunc, "int", iceVal{kind: ivInt, i: 11}); !ok || tv.i != 8 {
+		t.Fatalf("truncate[4](11) = %v", tv)
+	}
+	if tv, ok := ApplyPartitionTransform(pfTrunc, "int", iceVal{kind: ivInt, i: -1}); !ok || tv.i != -4 {
+		t.Fatalf("truncate[4](-1) = %v, want -4", tv)
+	}
+	if tv, ok := ApplyPartitionTransform(pfTrunc, "string", iceVal{kind: ivString, s: "iceberg"}); !ok || tv.s != "iceb" {
+		t.Fatalf("truncate[4](iceberg) = %v, want iceb", tv)
+	}
+
+	// Verify year, month, day, hour transforms.
+	ts := time.Date(2026, 3, 15, 14, 30, 0, 0, time.UTC)
+	tsMicros := iceVal{kind: ivInt, i: ts.UnixMicro()}
+	if tv, ok := ApplyPartitionTransform(PartitionField{Kind: TransformYear}, "timestamp", tsMicros); !ok || tv.i != 56 {
+		t.Fatalf("year(2026-03-15) = %v, want 56", tv)
+	}
+	if tv, ok := ApplyPartitionTransform(PartitionField{Kind: TransformMonth}, "timestamp", tsMicros); !ok || tv.i != 56*12+2 {
+		t.Fatalf("month(2026-03-15) = %v, want %d", tv, 56*12+2)
+	}
+	wantDays := ts.Unix() / 86400
+	if tv, ok := ApplyPartitionTransform(PartitionField{Kind: TransformDay}, "timestamp", tsMicros); !ok || tv.i != wantDays {
+		t.Fatalf("day(2026-03-15) = %v, want %d", tv, wantDays)
+	}
+	wantHours := ts.Unix() / 3600
+	if tv, ok := ApplyPartitionTransform(PartitionField{Kind: TransformHour}, "timestamp", tsMicros); !ok || tv.i != wantHours {
+		t.Fatalf("hour(2026-03-15T14:30) = %v, want %d", tv, wantHours)
+	}
+}
+
+func TestTwoTierManifestPruningAndZeroWarmMetadataGETs(t *testing.T) {
+	t.Parallel()
+	rawStore := objstore.NewMemStore()
+	store := &countingStore{Store: rawStore}
+	bucket := "lake"
+
+	// Build a 100-manifest, 100-file Iceberg v2 table partitioned by day(ts),
+	// bucket[16](user_id), truncate[4](region), identity(env).
+	manifestSchema := `{
+		"type":"record","name":"manifest_entry","fields":[
+			{"name":"status","type":"int"},
+			{"name":"sequence_number","type":["null","long"]},
+			{"name":"data_file","type":{"type":"record","name":"r2","fields":[
+				{"name":"content","type":"int"},
+				{"name":"file_path","type":"string"},
+				{"name":"file_format","type":"string"},
+				{"name":"partition","type":{"type":"record","name":"r102","fields":[
+					{"name":"ts_day","type":["null","int"]},
+					{"name":"user_bucket","type":["null","int"]},
+					{"name":"region_trunc","type":["null","string"]},
+					{"name":"env","type":["null","string"]}
+				]}},
+				{"name":"record_count","type":"long"},
+				{"name":"file_size_in_bytes","type":"long"},
+				{"name":"value_counts","type":["null",{"type":"array","items":{"type":"record","name":"k119","fields":[{"name":"key","type":"int"},{"name":"value","type":"long"}]}}]},
+				{"name":"null_value_counts","type":["null",{"type":"array","items":{"type":"record","name":"k120","fields":[{"name":"key","type":"int"},{"name":"value","type":"long"}]}}]},
+				{"name":"lower_bounds","type":["null",{"type":"array","items":{"type":"record","name":"k125","fields":[{"name":"key","type":"int"},{"name":"value","type":"bytes"}]}}]},
+				{"name":"upper_bounds","type":["null",{"type":"array","items":{"type":"record","name":"k128","fields":[{"name":"key","type":"int"},{"name":"value","type":"bytes"}]}}]}
+			]}}
+		]
+	}`
+	manifestListSchema := `{
+		"type":"record","name":"manifest_file","fields":[
+			{"name":"manifest_path","type":"string"},
+			{"name":"manifest_length","type":"long"},
+			{"name":"partition_spec_id","type":"int"},
+			{"name":"content","type":"int"},
+			{"name":"sequence_number","type":"long"},
+			{"name":"partitions","type":["null",{"type":"array","items":{"type":"record","name":"r508","fields":[
+				{"name":"contains_null","type":"boolean"},
+				{"name":"contains_nan","type":["null","boolean"]},
+				{"name":"lower_bound","type":["null","bytes"]},
+				{"name":"upper_bound","type":["null","bytes"]}
+			]}}]}
+		]
+	}`
+
+	baseDay := int32(20000) // 2024-10-04
+	var mlRecs []map[string]any
+	for i := range 100 {
+		dayVal := baseDay + int32(i)
+		bucketVal := int32(i % 16)
+		regionTrunc := fmt.Sprintf("eu%02d", i%10)
+		envVal := "prod"
+		if i%2 == 1 {
+			envVal = "staging"
+		}
+		var dayLE [4]byte
+		binary.LittleEndian.PutUint32(dayLE[:], uint32(dayVal))
+		var bktLE [4]byte
+		binary.LittleEndian.PutUint32(bktLE[:], uint32(bucketVal))
+		var idLoLE, idHiLE [8]byte
+		binary.LittleEndian.PutUint64(idLoLE[:], uint64(i*1000))
+		binary.LittleEndian.PutUint64(idHiLE[:], uint64(i*1000+999))
+
+		mPath := fmt.Sprintf("tbl/metadata/m-%03d.avro", i)
+		mBytes, err := encodeAvroOCF(manifestSchema, "snappy", []map[string]any{
+			{
+				"status":          int32(1),
+				"sequence_number": int64(1),
+				"data_file": map[string]any{
+					"content":            int32(0),
+					"file_path":          fmt.Sprintf("s3://lake/tbl/data/part-%03d.parquet", i),
+					"file_format":        "PARQUET",
+					"partition":          map[string]any{"ts_day": dayVal, "user_bucket": bucketVal, "region_trunc": regionTrunc, "env": envVal},
+					"record_count":       int64(1000),
+					"file_size_in_bytes": int64(4096),
+					"value_counts":       []any{map[string]any{"key": int32(2), "value": int64(1000)}},
+					"null_value_counts":  []any{map[string]any{"key": int32(2), "value": int64(0)}},
+					"lower_bounds":       []any{map[string]any{"key": int32(2), "value": idLoLE[:]}},
+					"upper_bounds":       []any{map[string]any{"key": int32(2), "value": idHiLE[:]}},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("encode manifest %d: %v", i, err)
+		}
+		putMemBytes(t, rawStore, mPath, mBytes)
+
+		mlRecs = append(mlRecs, map[string]any{
+			"manifest_path":     "s3://lake/" + mPath,
+			"manifest_length":   int64(len(mBytes)),
+			"partition_spec_id": int32(0),
+			"content":           int32(0),
+			"sequence_number":   int64(1),
+			"partitions": []any{
+				map[string]any{"contains_null": false, "contains_nan": false, "lower_bound": dayLE[:], "upper_bound": dayLE[:]},
+				map[string]any{"contains_null": false, "contains_nan": false, "lower_bound": bktLE[:], "upper_bound": bktLE[:]},
+				map[string]any{"contains_null": false, "contains_nan": false, "lower_bound": []byte(regionTrunc), "upper_bound": []byte(regionTrunc)},
+				map[string]any{"contains_null": false, "contains_nan": false, "lower_bound": []byte(envVal), "upper_bound": []byte(envVal)},
+			},
+		})
+	}
+	mlBytes, err := encodeAvroOCF(manifestListSchema, "deflate", mlRecs)
+	if err != nil {
+		t.Fatalf("encode manifest list: %v", err)
+	}
+	putMemBytes(t, rawStore, "tbl/metadata/snap-1.avro", mlBytes)
+
+	metaDoc := map[string]any{
+		"format-version":      2,
+		"table-uuid":          "prune-uuid",
+		"location":            "s3://lake/tbl",
+		"current-schema-id":   0,
+		"current-snapshot-id": 1,
+		"default-spec-id":     0,
+		"schemas": []map[string]any{{
+			"schema-id": 0,
+			"type":      "struct",
+			"fields": []map[string]any{
+				{"id": 1, "name": "ts", "required": true, "type": "timestamptz"},
+				{"id": 2, "name": "user_id", "required": true, "type": "long"},
+				{"id": 3, "name": "region", "required": false, "type": "string"},
+				{"id": 4, "name": "env", "required": false, "type": "string"},
+			},
+		}},
+		"partition-specs": []map[string]any{{
+			"spec-id": 0,
+			"fields": []map[string]any{
+				{"source-id": 1, "field-id": 1000, "name": "ts_day", "transform": "day"},
+				{"source-id": 2, "field-id": 1001, "name": "user_bucket", "transform": "bucket[16]"},
+				{"source-id": 3, "field-id": 1002, "name": "region_trunc", "transform": "truncate[4]"},
+				{"source-id": 4, "field-id": 1003, "name": "env", "transform": "identity"},
+			},
+		}},
+		"snapshots": []map[string]any{{
+			"snapshot-id":     1,
+			"sequence-number": 1,
+			"schema-id":       0,
+			"manifest-list":   "s3://lake/tbl/metadata/snap-1.avro",
+		}},
+	}
+	metaRaw, _ := json.Marshal(metaDoc)
+	putMemBytes(t, rawStore, "tbl/metadata/00001-abc.metadata.json", metaRaw)
+
+	// Setup L1 + NVMe + MetadataCache.
+	l1, err := cache.NewL1(cache.L1Config{MaxBytes: 8 << 20})
+	if err != nil {
+		t.Fatalf("NewL1: %v", err)
+	}
+	defer l1.Close()
+	l2, err := cache.OpenNVMe(cache.NVMeConfig{Dir: t.TempDir(), DiskBytes: 128 << 20})
+	if err != nil {
+		t.Fatalf("OpenNVMe: %v", err)
+	}
+	defer l2.Close()
+
+	mc := NewMetadataCache(DefaultIcebergMetaCacheBytes, l1, l2)
+	direct := &DirectS3Catalog{Store: store, Bucket: bucket, Cache: mc}
+
+	// Query targeting day baseDay+42 -> should skip 99/100 manifests (99% >= 95% gate!).
+	targetStart := time.Unix(int64(baseDay+42)*86400, 0).UTC()
+	targetEnd := targetStart.Add(24*time.Hour - time.Nanosecond)
+	loadOpts := LoadOptions{
+		MinTime:    targetStart.UnixNano(),
+		MaxTime:    targetEnd.UnixNano(),
+		HasMinTime: true,
+		HasMaxTime: true,
+		Predicate: []ir.Expr{
+			&ir.Binary{Op: ir.OpEq, L: &ir.FieldRef{Name: "env"}, R: &ir.Literal{V: "prod"}},
+		},
+	}
+
+	// Cold run (version-hint 404 -> ListObjectsV2 -> metadata.json -> snap-1.avro -> 1 surviving manifest!).
+	snap, err := direct.LoadTable(context.Background(), TableIdent{Location: "s3://lake/tbl"}, loadOpts)
+	if err != nil {
+		t.Fatalf("LoadTable cold: %v", err)
+	}
+	tasks, stats, err := PlanScan(context.Background(), snap, store, bucket, "", mc, loadOpts)
+	if err != nil {
+		t.Fatalf("PlanScan cold: %v", err)
+	}
+	if len(tasks) != 1 || tasks[0].DataFilePath != "s3://lake/tbl/data/part-042.parquet" {
+		t.Fatalf("expected only part-042, got %+v", tasks)
+	}
+	if stats.ManifestsTotal != 100 || stats.ManifestsPruned != 99 {
+		t.Fatalf("expected 99/100 manifests pruned (Tier 1), got %+v", stats)
+	}
+
+	// Warm run against the same snapshot (using same MetadataCache -> 0 metadata S3 GETs!).
+	getsBefore := store.gets.Load() + store.getRanges.Load()
+	tasksWarm, statsWarm, err := PlanScan(context.Background(), snap, store, bucket, "", mc, loadOpts)
+	if err != nil {
+		t.Fatalf("PlanScan warm: %v", err)
+	}
+	getsAfter := store.gets.Load() + store.getRanges.Load()
+	if len(tasksWarm) != 1 || getsAfter != getsBefore {
+		t.Fatalf("warm PlanScan incurred %d S3 GETs (want 0), stats=%+v", getsAfter-getsBefore, statsWarm)
+	}
+
+	// Simulate cold RAM LRU (fresh MetadataCache) backed by warm NVMe L2 -> STILL 0 S3 GETs!
+	mcColdRAM := NewMetadataCache(DefaultIcebergMetaCacheBytes, nil, l2)
+	getsBefore = store.gets.Load() + store.getRanges.Load()
+	tasksNVMe, _, err := PlanScan(context.Background(), snap, store, bucket, "", mcColdRAM, loadOpts)
+	if err != nil {
+		t.Fatalf("PlanScan warm NVMe: %v", err)
+	}
+	getsAfter = store.gets.Load() + store.getRanges.Load()
+	if len(tasksNVMe) != 1 || getsAfter != getsBefore {
+		t.Fatalf("warm NVMe PlanScan incurred %d S3 GETs (want 0)", getsAfter-getsBefore)
+	}
+
+	// Verify Tier 1 bucket[16] pruning on equality (different bucket -> all 100 manifests pruned!).
+	optsBucketMiss := loadOpts
+	optsBucketMiss.Predicate = append(append([]ir.Expr(nil), loadOpts.Predicate...), &ir.Binary{
+		Op: ir.OpEq, L: &ir.FieldRef{Name: "user_id"}, R: &ir.Literal{V: int64(999999)},
+	})
+	tasksBktMiss, statsBktMiss, err := PlanScan(context.Background(), snap, store, bucket, "", mc, optsBucketMiss)
+	if err != nil {
+		t.Fatalf("PlanScan bucket miss: %v", err)
+	}
+	if len(tasksBktMiss) != 0 || statsBktMiss.ManifestsPruned != 100 {
+		t.Fatalf("expected Tier 1 bucket[16] prune (100/100 manifests), got tasks=%d stats=%+v", len(tasksBktMiss), statsBktMiss)
+	}
+
+	// Verify Tier 2 column-bound pruning: range predicate `user_id >= 999999`
+	// cannot be pruned by bucket[16] at Tier 1, so part-042 survives Tier 1
+	// and is pruned at Tier 2 via upper_bounds[2]=42999!
+	optsTier2Miss := loadOpts
+	optsTier2Miss.Predicate = append(append([]ir.Expr(nil), loadOpts.Predicate...), &ir.Binary{
+		Op: ir.OpGe, L: &ir.FieldRef{Name: "user_id"}, R: &ir.Literal{V: int64(999999)},
+	})
+	tasksMiss, statsMiss, err := PlanScan(context.Background(), snap, store, bucket, "", mc, optsTier2Miss)
+	if err != nil {
+		t.Fatalf("PlanScan Tier 2 miss: %v", err)
+	}
+	if len(tasksMiss) != 0 || statsMiss.ManifestsPruned != 99 || statsMiss.DataFilesPruned != 1 {
+		t.Fatalf("expected Tier 2 column-bound prune, got tasks=%d stats=%+v", len(tasksMiss), statsMiss)
+	}
+}
+
+func TestPuffinMultiDVPackedRangedGETAndCache(t *testing.T) {
+	t.Parallel()
+	rawStore := objstore.NewMemStore()
+	store := &countingStore{Store: rawStore}
+
+	bm1 := roaring64.New()
+	bm1.AddMany([]uint64{1, 10, 100})
+	bm2 := roaring64.New()
+	bm2.AddMany([]uint64{2, 20, 200, 2000})
+
+	puffinBytes, offs, err := EncodePuffinDeletionVectors([]PuffinDeletionVectorEntry{
+		{ReferencedDataFile: "s3://lake/d1.parquet", SnapshotID: 1, SequenceNumber: 2, Bitmap: bm1},
+		{ReferencedDataFile: "s3://lake/d2.parquet", SnapshotID: 1, SequenceNumber: 2, Bitmap: bm2},
+	})
+	if err != nil {
+		t.Fatalf("EncodePuffinDeletionVectors: %v", err)
+	}
+	putMemBytes(t, rawStore, "dvs/packed.puffin", puffinBytes)
+
+	l1, _ := cache.NewL1(cache.L1Config{MaxBytes: 4 << 20})
+	defer l1.Close()
+	mc := NewMetadataCache(DefaultIcebergMetaCacheBytes, l1, nil)
+
+	dv2 := &DeletionVectorRef{
+		FilePath:           "s3://lake/dvs/packed.puffin",
+		ContentOffset:      offs[1][0],
+		ContentSizeInBytes: offs[1][1],
+		Cardinality:        4,
+		SequenceNumber:     2,
+		ReferencedDataFile: "s3://lake/d2.parquet",
+	}
+	got, err := LoadDeletionVector(context.Background(), store, "lake", "", mc, dv2, nil)
+	if err != nil {
+		t.Fatalf("LoadDeletionVector: %v", err)
+	}
+	if !got.Equals(bm2) {
+		t.Fatalf("DV2 bitmap mismatch: got %v want %v", got.ToArray(), bm2.ToArray())
+	}
+	if store.getRanges.Load() != 1 || store.gets.Load() != 0 {
+		t.Fatalf("expected exactly 1 ranged GET and 0 full GETs, got ranges=%d gets=%d", store.getRanges.Load(), store.gets.Load())
+	}
+
+	// Second load hits cache -> 0 S3 calls.
+	got2, err := LoadDeletionVector(context.Background(), store, "lake", "", mc, dv2, nil)
+	if err != nil || !got2.Equals(bm2) {
+		t.Fatalf("cached LoadDeletionVector failed: err=%v", err)
+	}
+	if store.getRanges.Load() != 1 {
+		t.Fatalf("expected 0 extra S3 ranged GETs on cache hit, got %d", store.getRanges.Load())
+	}
+
+	// Corrupt CRC inside packed Puffin blob -> must reject with ErrInvalidDeletionVector.
+	corrupt := bytes.Clone(puffinBytes)
+	corrupt[offs[0][0]+10] ^= 0x55
+	putMemBytes(t, rawStore, "dvs/corrupt.puffin", corrupt)
+	_, err = LoadDeletionVector(context.Background(), store, "lake", "", nil, &DeletionVectorRef{
+		FilePath:           "s3://lake/dvs/corrupt.puffin",
+		ContentOffset:      offs[0][0],
+		ContentSizeInBytes: offs[0][1],
+		ReferencedDataFile: "s3://lake/d1.parquet",
+	}, nil)
+	if !errors.Is(err, ErrInvalidDeletionVector) {
+		t.Fatalf("expected ErrInvalidDeletionVector, got %v", err)
+	}
+}
+
+func TestEqualityDeleteValueSetCompositeAndNulls(t *testing.T) {
+	t.Parallel()
+	store := objstore.NewMemStore()
+
+	type eqRow struct {
+		ID  int64   `parquet:"id"`
+		Env *string `parquet:"env"`
+	}
+	eqSchema := parquet.NewSchema("eq", parquet.Group{
+		"id":  parquet.FieldID(parquet.Int(64), 1),
+		"env": parquet.Optional(parquet.FieldID(parquet.String(), 2)),
+	})
+	prod := "prod"
+	raw := writeTestParquetBytes(t, []eqRow{
+		{ID: 10, Env: &prod},
+		{ID: 20, Env: nil},
+	}, eqSchema)
+	putMemBytes(t, store, "del/eq1.parquet", raw)
+
+	tasks := []FileScanTask{{
+		DataFilePath:   "s3://lake/data/f1.parquet",
+		SequenceNumber: 1,
+		EqDeleteFiles: []DeleteFileRef{{
+			FilePath:       "s3://lake/del/eq1.parquet",
+			SequenceNumber: 2,
+			Content:        icebergFileContentEqDeletes,
+			EqualityIDs:    []int32{1, 2},
+		}},
+	}}
+
+	byFile, release, err := LoadEqualityDeletes(context.Background(), store, "lake", "", nil, tasks, nil)
+	if err != nil {
+		t.Fatalf("LoadEqualityDeletes: %v", err)
+	}
+	defer release()
+
+	flts := byFile["s3://lake/data/f1.parquet"]
+	if len(flts) != 1 {
+		t.Fatalf("expected 1 equality filter, got %d", len(flts))
+	}
+
+	// Build 3 test rows: (10,"prod") -> match, (20,NULL) -> match, (20,"prod") -> no match.
+	idCol := vec.Column{Kind: vec.KindInt, Layout: vec.Flat, Rows: 3, Ints: []int64{10, 20, 20}}
+	envValid := make(vec.Bitmap, 1)
+	envValid.Set(0)
+	envValid.Set(2)
+	envCol := vec.Column{
+		Kind:    vec.KindString,
+		Layout:  vec.Flat,
+		Rows:    3,
+		Valid:   envValid,
+		Data:    []byte("prodprod"),
+		Offsets: []uint32{0, 4, 4, 8},
+	}
+
+	var scratch []byte
+	var m0, m1, m2 bool
+	m0, scratch = flts[0].MatchesRow([]*vec.Column{&idCol, &envCol}, 0, scratch)
+	m1, scratch = flts[0].MatchesRow([]*vec.Column{&idCol, &envCol}, 1, scratch)
+	m2, _ = flts[0].MatchesRow([]*vec.Column{&idCol, &envCol}, 2, scratch)
+	if !m0 || !m1 || m2 {
+		t.Fatalf("unexpected equality match results: row0=%v row1(NULL)=%v row2=%v (want true, true, false)", m0, m1, m2)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func jsonHTTPResponse(status int, body any) *http.Response {
+	b, _ := json.Marshal(body)
+
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(bytes.NewReader(b)),
+	}
+}
+
+func TestRESTCatalogConfigOAuth2AndVendedCredentials(t *testing.T) {
+	t.Parallel()
+
+	var tokenCalls atomic.Int32
+	var configCalls atomic.Int32
+	var tableCalls atomic.Int32
+
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/oauth/tokens":
+				n := tokenCalls.Add(1)
+				return jsonHTTPResponse(http.StatusOK, map[string]any{
+					"access_token": fmt.Sprintf("tok-%d", n),
+					"token_type":   "bearer",
+					"expires_in":   3600,
+				}), nil
+
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/config":
+				if r.Header.Get("Authorization") != "Bearer tok-1" {
+					return jsonHTTPResponse(http.StatusUnauthorized, map[string]string{"error": "bad token"}), nil
+				}
+				configCalls.Add(1)
+				return jsonHTTPResponse(http.StatusOK, map[string]any{
+					"defaults":  map[string]string{"client.region": "eu-north-1"},
+					"overrides": map[string]string{"prefix": "wh-1"},
+				}), nil
+
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/wh-1/namespaces/otel\x1fprod/tables/logs":
+				n := tableCalls.Add(1)
+				// Force 1 token refresh on first call to exercise 401 retry path!
+				if n == 1 && r.Header.Get("Authorization") == "Bearer tok-1" {
+					return jsonHTTPResponse(http.StatusUnauthorized, map[string]string{"error": "expired"}), nil
+				}
+				if r.Header.Get("Authorization") != "Bearer tok-2" {
+					return jsonHTTPResponse(http.StatusUnauthorized, map[string]string{"error": "expected refreshed token"}), nil
+				}
+				return jsonHTTPResponse(http.StatusOK, map[string]any{
+					"metadata-location": "s3://vended-bkt/wh/otel/logs/metadata/v3.metadata.json",
+					"metadata": map[string]any{
+						"format-version":      3,
+						"table-uuid":          "rest-uuid",
+						"location":            "s3://vended-bkt/wh/otel/logs",
+						"current-schema-id":   0,
+						"current-snapshot-id": 4829104,
+						"schemas": []map[string]any{{
+							"schema-id": 0,
+							"type":      "struct",
+							"fields": []map[string]any{
+								{"id": 1, "name": "service", "required": true, "type": "string"},
+							},
+						}},
+						"snapshots": []map[string]any{{
+							"snapshot-id":     4829104,
+							"sequence-number": 5,
+							"schema-id":       0,
+							"manifest-list":   "s3://vended-bkt/wh/otel/logs/metadata/snap-4829104.avro",
+						}},
+					},
+					"config": map[string]string{
+						"s3.endpoint": "https://s3.eu-north-1.amazonaws.com",
+					},
+					"storage-credentials": []map[string]any{{
+						"prefix": "s3://vended-bkt/wh/otel/logs",
+						"config": map[string]string{
+							"s3.access-key-id":     "ASIAVENDED",
+							"s3.secret-access-key": "SECRETVENDED",
+							"s3.session-token":     "TOKENVENDED",
+						},
+					}},
+				}), nil
+			default:
+				return jsonHTTPResponse(http.StatusNotFound, map[string]string{"path": r.URL.Path}), nil
+			}
+		}),
+	}
+
+	rc, err := NewRESTCatalog(RESTCatalogConfig{
+		BaseURL:            "https://catalog.internal:8181",
+		Warehouse:          "s3://vended-bkt/wh",
+		OAuth2ClientID:     "lynx",
+		OAuth2ClientSecret: "secret",
+		HTTPClient:         client,
+	})
+	if err != nil {
+		t.Fatalf("NewRESTCatalog: %v", err)
+	}
+
+	snap, err := rc.LoadTable(context.Background(), TableIdent{
+		Namespace: []string{"otel", "prod"},
+		Name:      "logs",
+	}, LoadOptions{SnapshotID: 4829104})
+	if err != nil {
+		t.Fatalf("LoadTable: %v", err)
+	}
+	if snap.SnapshotID != 4829104 || snap.FormatVersion != 3 || snap.Location != "s3://vended-bkt/wh/otel/logs" {
+		t.Fatalf("unexpected snapshot: %+v", snap)
+	}
+	if snap.VendedCredentials == nil || snap.VendedCredentials.AccessKeyID != "ASIAVENDED" ||
+		snap.VendedCredentials.SessionToken != "TOKENVENDED" || snap.VendedCredentials.Region != "eu-north-1" {
+		t.Fatalf("unexpected vended credentials: %+v", snap.VendedCredentials)
+	}
+	if tokenCalls.Load() != 2 || configCalls.Load() != 1 || tableCalls.Load() != 2 {
+		t.Fatalf("unexpected call counts: token=%d config=%d table=%d", tokenCalls.Load(), configCalls.Load(), tableCalls.Load())
+	}
+}

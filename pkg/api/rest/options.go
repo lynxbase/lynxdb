@@ -99,6 +99,15 @@ func WithLakeCatalog(cat lake.Catalog) ServerOption {
 	}
 }
 
+// WithIcebergHTTPClient injects a custom HTTP client for Iceberg REST Catalog
+// requests (e.g. mTLS, custom CA, or in-process test transports).
+func WithIcebergHTTPClient(client *http.Client) ServerOption {
+	return func(s *Server) error {
+		s.icebergHTTPClient = client
+		return nil
+	}
+}
+
 // WithAuthenticator replaces the default KeyStoreAuthenticator across REST,
 // Elasticsearch compatibility, Splunk HEC, and OTLP HTTP/gRPC transports.
 // Exported as an open-core extension seam for OIDC/SAML/custom identity providers (#175).
