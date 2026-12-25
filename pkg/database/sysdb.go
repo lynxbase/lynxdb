@@ -14,6 +14,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/config"
@@ -816,6 +817,46 @@ func (db *DB) recordQueryFinish(
 	if !db.shouldLogQuery(opts, c) {
 		return
 	}
+	var rowsRet int64
+	var st exec.Stats
+	var hasStats bool
+	if res != nil {
+		rowsRet = int64(res.Len())
+		st, hasStats = res.Stats()
+	}
+	db.appendQueryFinishRow(ctx, c, opts, queryID, elapsed, queueWait, budget, ioStats, rowsRet, st, hasStats, execErr)
+}
+
+func (db *DB) recordQueryStreamFinish(
+	ctx context.Context,
+	c *query.Compiled,
+	opts QueryOptions,
+	queryID string,
+	elapsed, queueWait time.Duration,
+	budget *mem.Budget,
+	ioStats *objstore.IOStats,
+	meta columnar.StreamMeta,
+	execErr error,
+) {
+	if !db.shouldLogQuery(opts, c) {
+		return
+	}
+	db.appendQueryFinishRow(ctx, c, opts, queryID, elapsed, queueWait, budget, ioStats, meta.Rows, meta.Stats, meta.HasStats, execErr)
+}
+
+func (db *DB) appendQueryFinishRow(
+	ctx context.Context,
+	c *query.Compiled,
+	opts QueryOptions,
+	queryID string,
+	elapsed, queueWait time.Duration,
+	budget *mem.Budget,
+	ioStats *objstore.IOStats,
+	rowsRet int64,
+	st exec.Stats,
+	hasStats bool,
+	execErr error,
+) {
 	durMs := elapsed.Milliseconds()
 	if minMs := db.logQueriesMinMs.Load(); minMs > 0 && durMs < minMs {
 		return
@@ -845,15 +886,12 @@ func (db *DB) recordQueryFinish(
 		}
 	}
 
-	var rowsRead, bytesRead, rowsRet, blocksScanned, blocksPruned int64
-	if res != nil {
-		rowsRet = int64(res.Len())
-		if st, ok := res.Stats(); ok {
-			rowsRead = st.RowsMatched
-			bytesRead = st.HeldBytes
-			blocksScanned = st.Blocks
-			blocksPruned = st.SkippedByKey + st.SkippedByToken + st.SkippedByTime + st.SkippedAsEmpty + st.SkippedByStats
-		}
+	var rowsRead, bytesRead, blocksScanned, blocksPruned int64
+	if hasStats {
+		rowsRead = st.RowsMatched
+		bytesRead = st.HeldBytes
+		blocksScanned = st.Blocks
+		blocksPruned = st.SkippedByKey + st.SkippedByToken + st.SkippedByTime + st.SkippedAsEmpty + st.SkippedByStats
 	}
 	var s3Gets, s3Bytes int64
 	if ioStats == nil {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/panicerr"
@@ -24,30 +25,84 @@ func (db *DB) QueryStream(
 			return columnar.StreamMeta{}, err
 		}
 	}
-	release, err := db.acquire(ctx, opts)
+	release, queueWait, err := db.acquireWithWait(ctx, opts)
 	if err != nil {
 		return columnar.StreamMeta{}, err
 	}
 	defer release()
 
 	start := time.Now()
+	queryID := opts.QueryID
+	if queryID == "" {
+		queryID = newJobID()
+	}
 	limit := db.executionLimit(opts.Timeout)
 	execCtx, cancel, budget := db.queryContext(ctx, opts, start, limit)
 	defer budget.Close()
 	defer cancel()
+
+	keyID := opts.KeyID
+	if keyID == "" {
+		if p := auth.PrincipalFromContext(execCtx); p != nil {
+			keyID = p.ID
+		}
+	}
+	dialect := "ppl"
+	var querySrc string
+	if c != nil {
+		dialect = c.Dialect.String()
+		querySrc = c.Source
+	}
+	proc := &directQueryProc{
+		id:        queryID,
+		dialect:   dialect,
+		keyID:     keyID,
+		query:     querySrc,
+		started:   start,
+		queueWait: queueWait,
+		budget:    budget,
+		ioStats:   opts.IOStats,
+	}
+	db.directProcs.add(proc)
+	defer db.directProcs.remove(queryID)
+
+	db.recordQueryStart(execCtx, c, opts, queryID, queueWait)
+
 	defer func() {
 		if v := recover(); v != nil {
 			cancel()
-			err = db.QueryPanic("", v)
+			err = db.QueryPanic(queryID, v)
+			db.recordQueryStreamFinish(execCtx, c, opts, queryID, time.Since(start), queueWait, budget, opts.IOStats, meta, err)
 		}
 	}()
+
+	if c != nil && c.SystemFlushLogs {
+		if p := auth.PrincipalFromContext(execCtx); p != nil && !p.IsRoot && !p.Allows(auth.ScopeAdmin) {
+			err = ErrSystemFlushForbidden
+		} else {
+			err = db.FlushSystemLogs(execCtx)
+		}
+		elapsed := time.Since(start)
+		err = limit.queryError(execCtx, budget, err, elapsed, "")
+		cancel()
+		if err != nil {
+			return meta, err
+		}
+		if opts.OnStreamComplete != nil {
+			if err = opts.OnStreamComplete(meta); err != nil {
+				return meta, err
+			}
+		}
+
+		return meta, nil
+	}
 
 	if opts.Now.IsZero() {
 		opts.Now = start
 	}
 	plan := c.Plan
 	if !opts.From.IsZero() || !opts.To.IsZero() {
-		plan = &ir.Plan{Root: narrow(plan.Root, opts.From, opts.To, opts.Now)}
+		plan = &ir.Plan{Root: db.narrowNode(plan.Root, opts.From, opts.To, opts.Now)}
 	}
 
 	maxWorkers := db.core.QueryWorkersCap()
@@ -68,7 +123,7 @@ func (db *DB) QueryStream(
 	}, consume)
 	if err != nil {
 		if _, ok := errors.AsType[*panicerr.Error](err); ok {
-			err = db.reportPanics("", err)
+			err = db.reportPanics(queryID, err)
 		}
 	}
 
@@ -77,6 +132,7 @@ func (db *DB) QueryStream(
 		db.fastScheduler.ObserveDuration(elapsed)
 	}
 	err = limit.queryError(execCtx, budget, err, elapsed, "")
+	db.recordQueryStreamFinish(execCtx, c, opts, queryID, elapsed, queueWait, budget, opts.IOStats, meta, err)
 	cancel()
 	if err != nil {
 		return meta, err

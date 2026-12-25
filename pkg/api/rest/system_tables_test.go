@@ -1119,3 +1119,131 @@ func TestSystemTables_LiveProcessesKeyScoping(t *testing.T) {
 	close(release)
 	<-doneB
 }
+
+func TestSystemTables_IncrementalQueryStream(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	ks, err := auth.OpenKeyStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ks.Close()
+
+	adminKey, err := ks.CreateKeyWithOpts(auth.CreateKeyOpts{Name: "admin", Scope: auth.ScopeAdmin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ingestKey, err := ks.CreateKeyWithOpts(auth.CreateKeyOpts{Name: "ingest", Scope: auth.ScopeIngest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyA, err := ks.CreateKeyWithOpts(auth.CreateKeyOpts{Name: "key-a", Scope: auth.ScopeQuery})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyB, err := ks.CreateKeyWithOpts(auth.CreateKeyOpts{Name: "key-b", Scope: auth.ScopeQuery})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer(Config{
+		Addr:     "127.0.0.1:0",
+		DataDir:  dir,
+		KeyStore: ks,
+		Logger:   testLogger(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := serveTestServer(t, srv)
+	defer stop()
+	base := "http://" + srv.Addr()
+
+	// Seed one user index and queries from keyA and keyB.
+	ingReq, _ := http.NewRequest(http.MethodPost, base+"/api/v1/ingest?index=stream-logs", strings.NewReader(`{"msg":"hello"}`+"\n"))
+	ingReq.Header.Set("Authorization", "Bearer "+ingestKey.Token)
+	ingResp, err := http.DefaultClient.Do(ingReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ingResp.Body.Close()
+	if ingResp.StatusCode != http.StatusOK {
+		t.Fatalf("ingest: %d", ingResp.StatusCode)
+	}
+
+	_, _ = execRESTQuery(t, base, "/api/v1/sql", keyA.Token, "SELECT count(*) FROM `stream-logs` /* STREAM_KEY_A */")
+	_, _ = execRESTQuery(t, base, "/api/v1/sql", keyB.Token, "SELECT count(*) FROM `stream-logs` /* STREAM_KEY_B */")
+
+	postStream := func(token string, body map[string]any) (int, []map[string]any) {
+		t.Helper()
+		payload, _ := json.Marshal(body)
+		req, _ := http.NewRequest(http.MethodPost, base+"/api/v1/query/stream", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			return resp.StatusCode, nil
+		}
+		var rows []map[string]any
+		for line := range strings.SplitSeq(strings.TrimSpace(string(raw)), "\n") {
+			if line == "" {
+				continue
+			}
+			var obj map[string]any
+			if err := json.Unmarshal([]byte(line), &obj); err != nil {
+				t.Fatalf("decode stream NDJSON line %q: %v", line, err)
+			}
+			if _, isMeta := obj["__meta"]; isMeta {
+				continue
+			}
+			rows = append(rows, obj)
+		}
+		return resp.StatusCode, rows
+	}
+
+	// Non-admin SYSTEM FLUSH LOGS over /api/v1/query/stream is rejected with 403.
+	if code, _ := postStream(keyA.Token, map[string]any{"query": "SYSTEM FLUSH LOGS", "lang": "sql"}); code != http.StatusForbidden {
+		t.Fatalf("non-admin stream SYSTEM FLUSH LOGS = %d, want 403", code)
+	}
+	// Admin SYSTEM FLUSH LOGS over /api/v1/query/stream succeeds.
+	if code, _ := postStream(adminKey.Token, map[string]any{"query": "SYSTEM FLUSH LOGS", "lang": "sql"}); code != http.StatusOK {
+		t.Fatalf("admin stream SYSTEM FLUSH LOGS = %d, want 200", code)
+	}
+
+	// Timeless PPL system.tables scan with explicit from="-1h" succeeds and emits closed-schema rows.
+	code, tblRows := postStream(keyA.Token, map[string]any{"query": "source=system.tables", "from": "-1h"})
+	if code != http.StatusOK || len(tblRows) != 1 || tblRows[0]["name"] != "stream-logs" {
+		t.Fatalf("stream source=system.tables: code=%d rows=%+v", code, tblRows)
+	}
+
+	// Non-admin PPL stream over system.query_log enforces row-level key_id isolation and explicit JSON nulls.
+	code, logRows := postStream(keyA.Token, map[string]any{"query": "source=system.query_log | where event_type = 'finish'"})
+	if code != http.StatusOK || len(logRows) == 0 {
+		t.Fatalf("keyA stream system.query_log: code=%d rows=%+v", code, logRows)
+	}
+	foundA := false
+	for _, r := range logRows {
+		if r["key_id"] != keyA.ID {
+			t.Fatalf("keyA stream saw foreign key_id row: %+v", r)
+		}
+		if strings.Contains(r["query"].(string), "STREAM_KEY_B") {
+			t.Fatalf("keyA stream leaked keyB query: %+v", r)
+		}
+		if strings.Contains(r["query"].(string), "STREAM_KEY_A") {
+			foundA = true
+		}
+		if _, hasNullKey := r["error_code"]; !hasNullKey {
+			t.Fatalf("expected closed-schema nullable error_code key in streamed PPL row, got %+v", r)
+		}
+	}
+	if !foundA {
+		t.Fatalf("expected STREAM_KEY_A row in keyA streamed query_log, got %+v", logRows)
+	}
+}
