@@ -275,6 +275,9 @@ func (r *ringBuffer) accountDeltaLocked(totalNow int64) bool {
 }
 
 func (r *ringBuffer) beginLocked() (*RowWriter, bool) {
+	if len(r.pages) == 0 {
+		return nil, false
+	}
 	page, ok := r.activePageLocked()
 	if !ok {
 		return nil, false
@@ -799,6 +802,11 @@ func (s *LogSink) Flush(ctx context.Context) error {
 	if s == nil || s.mode.Load() != sinkModePersisted {
 		return nil
 	}
+
+	return s.flushPersisted(ctx)
+}
+
+func (s *LogSink) flushPersisted(ctx context.Context) error {
 	s.mu.Lock()
 	if s.active != nil && s.active.Rows > 0 {
 		s.ready = append(s.ready, sinkChunk{seq: s.activeSeq, batch: s.active})
@@ -1012,7 +1020,8 @@ func (s *LogSink) Close(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}
-	switch s.mode.Load() {
+	prevMode := s.mode.Swap(sinkModeDisabled)
+	switch prevMode {
 	case sinkModeRing:
 		if s.ring != nil {
 			s.ring.Close()
@@ -1020,7 +1029,7 @@ func (s *LogSink) Close(ctx context.Context) error {
 
 		return nil
 	case sinkModePersisted:
-		_ = s.Flush(ctx)
+		_ = s.flushPersisted(ctx)
 		s.mu.Lock()
 		if !s.closed {
 			s.closed = true

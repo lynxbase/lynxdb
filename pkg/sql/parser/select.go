@@ -135,6 +135,26 @@ func (p *parser) parseShow() *ast.ShowTablesStmt {
 	}
 }
 
+func (p *parser) parseSystem() *ast.SystemFlushLogsStmt {
+	p.enter()
+	defer p.leave()
+	start := p.next().StartPos() // SYSTEM
+	t1 := p.peek()
+	if t1.Kind != lexer.Ident || t1.Quoted || !strings.EqualFold(p.tokRaw(t1), "FLUSH") {
+		p.fail(t1, "", "FLUSH")
+	}
+	p.next()
+	t2 := p.peek()
+	if t2.Kind != lexer.Ident || t2.Quoted || !strings.EqualFold(p.tokRaw(t2), "LOGS") {
+		p.fail(t2, "", "LOGS")
+	}
+	p.next()
+	return &ast.SystemFlushLogsStmt{
+		Start: start,
+		End:   p.prevEnd(),
+	}
+}
+
 func (p *parser) parseQuery() *ast.QueryStmt {
 	p.enter()
 	start := p.peek().StartPos()

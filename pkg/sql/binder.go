@@ -317,6 +317,24 @@ func (b *exprBinder) resolveIdent(n *ast.IdentRef) (ir.Expr, error) {
 	}
 
 	// Stage 2: Active FROM alias match (s_0 in scope.aliases).
+	if len(parts) >= 3 && strings.EqualFold(s0, "system") {
+		s1 := strings.ToLower(parts[1].Name)
+		if rel, ok := b.scope.lookupAlias(s1); ok {
+			subRest := canonicalField(joinIdentParts(parts[2:]))
+			t, found := rel.schema.Resolve(subRest)
+			if !found {
+				return nil, semanticErr(n, "column %s not found in %s", ir.QuoteName(subRest), ir.QuoteName("system."+s1))
+			}
+			if len(b.scope.rels) == 1 && rel.qualifier == "" {
+				return &ir.FieldRef{Name: subRest, T: t}, nil
+			}
+			qual := rel.qualifier
+			if qual == "" {
+				qual = s1
+			}
+			return &ir.FieldRef{Name: qual + "." + subRest, T: t}, nil
+		}
+	}
 	if rel, ok := b.scope.lookupAlias(s0); ok {
 		t, found := rel.schema.Resolve(rest)
 		if !found {

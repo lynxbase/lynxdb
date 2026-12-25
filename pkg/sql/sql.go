@@ -22,9 +22,10 @@ type Options struct {
 
 // Result is a compiled SQL query.
 type Result struct {
-	Plan        *ir.Plan
-	Explain     bool
-	ExplainMode string
+	Plan            *ir.Plan
+	Explain         bool
+	ExplainMode     string
+	SystemFlushLogs bool
 	// Sources lists the source names the query reads, in first-use order.
 	Sources []string
 }
@@ -86,6 +87,15 @@ func CompileStatement(stmt ast.Statement, opts Options) (*Result, error) {
 		root, err = c.lowerQuery(s)
 	case *ast.DescribeStmt:
 		root, err = c.lowerDescribe(s)
+	case *ast.SystemFlushLogsStmt:
+		return &Result{
+			Plan: &ir.Plan{
+				Root: &ir.Values{
+					Out: ir.ClosedSchema(ir.Column{Name: "status", Type: ir.String}),
+				},
+			},
+			SystemFlushLogs: true,
+		}, nil
 	case *ast.ShowTablesStmt:
 		return nil, unsupportedFeature(s, "SHOW TABLES is not supported in query IR")
 	default:

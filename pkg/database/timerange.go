@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec/irplan"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/ir"
@@ -369,6 +370,18 @@ func (db *DB) checkExprSubqueries(e ir.Expr, rc *timeRangeCheck) error {
 }
 
 func (db *DB) checkScanTimeRange(scan *ir.Scan, cond ir.Expr, rc *timeRangeCheck, subsearch bool) error {
+	if len(scan.Sources) > 0 {
+		allSys := true
+		for _, s := range scan.Sources {
+			if !auth.IsSystemIndex(s.Name) {
+				allSys = false
+				break
+			}
+		}
+		if allSys {
+			return nil
+		}
+	}
 	limit := rc.serverLimit
 	var limitIndex string
 	if !rc.explicitLimit && rc.snap != nil {

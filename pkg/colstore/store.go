@@ -1728,9 +1728,10 @@ func (s *Store) flushBuffers(age time.Duration, full bool) (*flushRecord, error)
 		return nil, nil
 	}
 	var err error
+	var flushedHandles []*Handle
 	started := time.Now()
 	if len(taken) > 0 {
-		err = s.writeFlush(rec)
+		flushedHandles, err = s.writeFlush(rec)
 	}
 	if err != nil {
 		s.takeMu.Lock()
@@ -1767,15 +1768,19 @@ func (s *Store) flushBuffers(age time.Duration, full bool) (*flushRecord, error)
 	s.endFlush(rec, covers, err, size, again)
 	if len(taken) > 0 {
 		// A callback failure must never requeue already committed rows.
-		if err == nil && s.opts.WriteObserver != nil {
-			s.opts.WriteObserver.ObserveFlush(time.Since(started))
+		if s.opts.WriteObserver != nil {
+			elapsed := time.Since(started)
+			if err == nil {
+				s.opts.WriteObserver.ObserveFlush(elapsed)
+			}
+			s.emitPartHandles("flush", flushedHandles, nil, elapsed, reserved, err)
 		}
 		s.countRuns()
 	}
 	return rec, err
 }
 
-func (s *Store) writeFlush(rec *flushRecord) (err error) {
+func (s *Store) writeFlush(rec *flushRecord) (added []*Handle, err error) {
 	s.flushWrites.Add(1)
 	if s.opts.IngestActivity != nil {
 		s.opts.IngestActivity.BeginFlush()
@@ -1789,7 +1794,7 @@ func (s *Store) writeFlush(rec *flushRecord) (err error) {
 	defer recoverWrite(&err)
 	files, err := s.writeRuns(rec.batches, rec.sorted, nil, false)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// Record arrival before the table shows the runs, so a merge
 	// cannot mistake a partition still receiving rows for a quiet one.
@@ -3035,16 +3040,20 @@ func (s *Store) mergeRuns(runs []sortedRun, intermediate, lone bool) (err error)
 	}
 	files := rm.files
 	rm.files = nil
-	_, err = s.dir.Commit(files, inputs)
-	if err == nil && s.opts.WriteObserver != nil {
-		var read, written int64
-		for _, h := range inputs {
-			read += int64(h.Size())
+	added, err := s.dir.Commit(files, inputs)
+	if s.opts.WriteObserver != nil {
+		elapsed := time.Since(started)
+		if err == nil {
+			var read, written int64
+			for _, h := range inputs {
+				read += int64(h.Size())
+			}
+			for _, f := range files {
+				written += f.size
+			}
+			s.opts.WriteObserver.ObserveMerge(elapsed, read, written)
 		}
-		for _, f := range files {
-			written += f.size
-		}
-		s.opts.WriteObserver.ObserveMerge(time.Since(started), read, written)
+		s.emitPartHandles("merge", added, inputs, elapsed, 0, err)
 	}
 	s.countRuns()
 

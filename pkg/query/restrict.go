@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/engine/pipeline"
@@ -104,12 +105,31 @@ func (p Policy) visible(n ir.Node) ir.Node {
 	return n
 }
 
+func isSystemSourcesOnly(sources []ir.Source) bool {
+	if len(sources) == 0 {
+		return false
+	}
+	for _, s := range sources {
+		if !strings.HasPrefix(s.Name, "system.") {
+			return false
+		}
+	}
+
+	return true
+}
+
 func (p Policy) restrict(root ir.Node) ir.Node {
 	return ir.Transform(root, func(n ir.Node) ir.Node {
 		switch x := n.(type) {
 		case *ir.Scan:
+			if isSystemSourcesOnly(x.Sources) {
+				return x
+			}
 			return p.visible(x)
 		case *ir.SourceSchema:
+			if strings.HasPrefix(x.Source.Name, "system.") {
+				return x
+			}
 			return &ir.SourceSchema{Source: x.Source, Input: p.visible(&ir.Scan{Sources: []ir.Source{x.Source}, Out: ppl.EventSchema()})}
 		}
 		return rewriteSubplans(n, p.restrict)

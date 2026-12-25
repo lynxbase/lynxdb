@@ -163,6 +163,7 @@ type DB struct {
 	closed      bool
 	unavailable map[string]error // immutable after Open
 	extResolver func(ctx context.Context, name string, scan *ir.Scan, now time.Time) (exec.ExternalSource, bool, error)
+	sysTables   SystemTablesProvider
 }
 
 // SetExternalResolver installs an optional resolver for external URIs and
@@ -170,6 +171,13 @@ type DB struct {
 func (db *DB) SetExternalResolver(fn func(ctx context.Context, name string, scan *ir.Scan, now time.Time) (exec.ExternalSource, bool, error)) {
 	db.mu.Lock()
 	db.extResolver = fn
+	db.mu.Unlock()
+}
+
+// SetSystemTables installs the system.* catalog and provider bridge on db.
+func (db *DB) SetSystemTables(p SystemTablesProvider) {
+	db.mu.Lock()
+	db.sysTables = p
 	db.mu.Unlock()
 }
 
@@ -423,7 +431,7 @@ func (db *DB) DamagedPartCount() int {
 }
 
 func validIndex(name string) bool {
-	if name == "" || len(name) > 255 || name[0] == '.' {
+	if name == "" || len(name) > 255 || name[0] == '.' || strings.HasPrefix(name, "system.") {
 		return false
 	}
 	for i := 0; i < len(name); i++ {
@@ -1645,9 +1653,23 @@ type queryTables struct {
 	names              func() []string
 	maxColumns         func(string) int
 	external           func(ctx context.Context, name string, scan *ir.Scan, now time.Time) (exec.ExternalSource, bool, error)
+	sysTables          SystemTablesProvider
+}
+
+func (t queryTables) Schema(name string) (ir.Schema, bool) {
+	if t.sysTables == nil {
+		return ir.Schema{}, false
+	}
+
+	return t.sysTables.Schema(name)
 }
 
 func (t queryTables) External(ctx context.Context, name string, scan *ir.Scan, now time.Time) (exec.ExternalSource, bool, error) {
+	if t.sysTables != nil && strings.HasPrefix(name, "system.") {
+		if src, ok, err := t.sysTables.ExternalSource(ctx, name, scan); err != nil || ok {
+			return src, ok, err
+		}
+	}
 	if t.external == nil {
 		return nil, false, nil
 	}
@@ -1731,18 +1753,23 @@ func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource str
 func (db *DB) querySourcesAllowed(ctx context.Context, plan *ir.Plan, defaultSource string, allowIndex func(string) bool) (out queryTables, err error) {
 	db.mu.RLock()
 	extResolver := db.extResolver
+	sysTables := db.sysTables
 	db.mu.RUnlock()
 	tables := queryTables{
 		parts:      make(map[string]*colstore.Snapshot),
 		coldDir:    db.cfg.ColdLocalDir,
 		maxColumns: db.MaxColumns,
 		external:   extResolver,
+		sysTables:  sysTables,
 		names: sync.OnceValue(func() []string {
 			// Include unavailable indexes so scans either fail (when only
 			// unavailable indexes match) or emit an explicit incomplete warning.
 			names := db.Names()
 			for name := range db.unavailable {
 				names = append(names, name)
+			}
+			if sysTables != nil {
+				names = append(names, sysTables.TableNames()...)
 			}
 			if allowIndex == nil {
 				return names
@@ -1785,6 +1812,25 @@ func (db *DB) querySourcesAllowed(ctx context.Context, plan *ir.Plan, defaultSou
 					available++
 				}
 				continue
+			}
+			if sysTables != nil && strings.HasPrefix(name, "system.") {
+				var sysSnap *colstore.Snapshot
+				var hasSysSnap bool
+				sysSnap, hasSysSnap, pinErr = sysTables.Snapshot(ctx, name)
+				if pinErr != nil {
+					return
+				}
+				if hasSysSnap {
+					tables.parts[name] = sysSnap
+					if sysSnap != nil {
+						available++
+					}
+					continue
+				}
+				if _, hasSysSchema := sysTables.Schema(name); hasSysSchema {
+					available++
+					continue
+				}
 			}
 			var snap *colstore.Snapshot
 			var missing []manifest.PartEntry

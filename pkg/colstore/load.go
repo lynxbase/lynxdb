@@ -708,21 +708,29 @@ func (s *Store) commitLoad(files []*PartFile, entry *manifest.LoadLedgerEntry) e
 	if len(files) == 0 && !hasLedger {
 		return nil
 	}
+	started := time.Now()
+	var added []*Handle
+	var err error
 	if hasLedger {
 		e := *entry
 		if e.CommittedUnixNS == 0 {
 			e.CommittedUnixNS = timeNow().UnixNano()
 		}
-		if _, err := s.dir.CommitWithLedger(files, nil, e); err != nil {
+		added, err = s.dir.CommitWithLedger(files, nil, e)
+		if err != nil {
+			s.emitPartHandles("load", nil, nil, time.Since(started), 0, err)
 			return err
 		}
 	} else {
-		if _, err := s.dir.Commit(files, nil); err != nil {
+		added, err = s.dir.Commit(files, nil)
+		if err != nil {
+			s.emitPartHandles("load", nil, nil, time.Since(started), 0, err)
 			return err
 		}
 	}
 	if len(files) > 0 {
 		s.noteArrival(files)
+		s.emitPartHandles("load", added, nil, time.Since(started), 0, nil)
 		s.countRuns()
 		s.kick()
 	}

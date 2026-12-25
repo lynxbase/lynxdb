@@ -158,7 +158,7 @@ func memoryBlock(b *shred.Batch, key, noWords []string) (*Handle, error) {
 
 // publishFlush exchanges the buffers for their disk parts under the same
 // lock as pinBuffers. File and manifest I/O precede the exchange.
-func (s *Store) publishFlush(rec *flushRecord, files []*PartFile) error {
+func (s *Store) publishFlush(rec *flushRecord, files []*PartFile) ([]*Handle, error) {
 	var walFn walWatermarkFunc
 	if rec.maxWALSeq > 0 || len(rec.walSeqs) > 0 {
 		walFn = func() (uint64, []uint64) {
@@ -167,7 +167,7 @@ func (s *Store) publishFlush(rec *flushRecord, files []*PartFile) error {
 			return s.computeFlushWALWatermarkLocked(rec)
 		}
 	}
-	_, err := s.dir.commitWithWAL(files, nil, walFn, func(add, remove []*Handle) error {
+	return s.dir.commitWithWAL(files, nil, walFn, func(add, remove []*Handle) error {
 		s.takeMu.Lock()
 		defer s.takeMu.Unlock()
 		if err := s.Table().Apply(add, remove); err != nil {
@@ -179,7 +179,6 @@ func (s *Store) publishFlush(rec *flushRecord, files []*PartFile) error {
 		s.forgetFlush(rec)
 		return nil
 	})
-	return err
 }
 
 func (s *Store) computeFlushWALWatermarkLocked(rec *flushRecord) (uint64, []uint64) {

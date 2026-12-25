@@ -198,7 +198,10 @@ func (s *Store) removePartition(ctx context.Context, start time.Time, dest *stri
 		return PartitionStats{}, ErrPartitionNotFound
 	}
 	if dest == nil {
-		return s.dropParts(id, first.Parts())
+		started := time.Now()
+		dropped, err := s.dropParts(id, first.Parts())
+		s.emitPartitionEvent("retention_drop", dropped, time.Since(started), err)
+		return dropped, err
 	}
 	return s.detachParts(ctx, id, *dest, first)
 }
@@ -513,6 +516,7 @@ func (s *Store) MovePartition(ctx context.Context, start time.Time, target manif
 	for _, h := range updated.Parts() {
 		st.add(h)
 	}
+	s.emitPartitionEvent("tier_move", st, 0, nil)
 	return st, nil
 }
 
@@ -565,6 +569,7 @@ func (s *Store) offloadPartitionToS3(
 	for _, h := range updated.Parts() {
 		st.add(h)
 	}
+	s.emitPartitionEvent("tier_move", st, 0, nil)
 	return st, nil
 }
 
