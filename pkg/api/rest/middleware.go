@@ -178,11 +178,14 @@ func AuthMiddleware(a auth.Authenticator, audit auth.AuditSink, next http.Handle
 }
 
 // keyAuthExempt reports whether a path is served without an API key: the
-// probes and the Splunk HEC routes, whose handlers check the key in the
-// Authorization: Splunk header. Metrics accept an optional key for index labels.
+// probes, ClickHouse HTTP routes (whose handler enforces auth with ClickHouse
+// headers and error format), and the Splunk HEC routes, whose handlers check
+// the key in the Authorization: Splunk header. Metrics accept an optional key
+// for index labels.
 func keyAuthExempt(path string) bool {
 	switch path {
 	case "/health", "/ready",
+		"/ch", "/ch/", "/ch/ping",
 		"/services/collector", "/services/collector/event", "/services/collector/event/1.0", "/services/collector/raw",
 		"/services/collector/ack", "/services/collector/health":
 		return true

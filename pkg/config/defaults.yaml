@@ -148,6 +148,7 @@
 #   shutdown_timeout: 30s            # Graceful shutdown timeout
 #   read_header_timeout: 10s         # Max time allowed to read request headers
 #   rate_limit: 0                    # Requests per second per IP (0 = unlimited)
+#   ch_listen: ""                    # Optional dedicated ClickHouse HTTP listen address (empty = /ch on main listener only)
 
 # Native syslog receiver configuration.
 # syslog:

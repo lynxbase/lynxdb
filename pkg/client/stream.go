@@ -16,6 +16,7 @@ const ndjsonScanBufSize = 1 << 20 // 1MB
 type streamQueryRequest struct {
 	Restrict *Restriction `json:"restrict,omitempty"`
 	Q        string       `json:"q,omitempty"`
+	Lang     string       `json:"lang,omitempty"`
 	From     string       `json:"from,omitempty"`
 	Timeout  string       `json:"timeout,omitempty"`
 	To       string       `json:"to,omitempty"`
@@ -27,6 +28,7 @@ func (c *Client) QueryStream(ctx context.Context, req QueryRequest, fn func(json
 	body, err := marshalReader(c, streamQueryRequest{
 		Restrict: req.Restrict,
 		Q:        req.Q,
+		Lang:     req.Lang,
 		From:     req.From,
 		To:       req.To,
 		Timeout:  req.Timeout,

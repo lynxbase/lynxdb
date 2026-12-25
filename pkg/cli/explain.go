@@ -13,42 +13,54 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/lynxbase/lynxdb/pkg/client"
+	"github.com/lynxbase/lynxdb/pkg/query"
 	"github.com/lynxbase/lynxdb/pkg/stats"
 )
 
 func newExplainCmd() *cobra.Command {
-	var analyze bool
+	var (
+		analyze bool
+		sqlMode bool
+		lang    string
+	)
 
 	cmd := &cobra.Command{
-		Use:   "explain [PPL query]",
+		Use:   "explain [query]",
 		Short: "Show the query plan without running the query",
 		Long: `Compiles the query on the server and prints its logical IR plan, the
 optimized plan, the optimizer rules that fired and the storage hints the scan uses.`,
 		Example: `  lynxdb explain 'source=main | where level = "error" | stats count() by host'
+  lynxdb explain --sql 'SELECT host, count(*) FROM main WHERE level = ''error'' GROUP BY host'
   lynxdb explain 'source=main | where status >= 500 | top 10 uri' --format json
   lynxdb explain --analyze 'source=main | where level = "error" | stats count()'`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runExplain(strings.Join(args, " "), analyze)
+			dialect, langStr, err := resolveQueryDialect(sqlMode, lang, query.DialectPPL)
+			if err != nil {
+				return err
+			}
+			return runExplain(strings.Join(args, " "), analyze, dialect, langStr)
 		},
 	}
 
 	cmd.Flags().BoolVar(&analyze, "analyze", false, "Run the query and add its execution profile")
+	cmd.Flags().BoolVar(&sqlMode, "sql", false, "Compile the query as SQL (shorthand for --lang sql)")
+	cmd.Flags().StringVar(&lang, "lang", "", "Query language dialect: ppl, sql, or auto (default: ppl)")
 
 	return cmd
 }
 
-func runExplain(query string, analyze bool) error {
+func runExplain(q string, analyze bool, dialect query.Dialect, langStr string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultQueryTimeout)
 	defer cancel()
 	c := newAPIClient(client.WithTimeout(0))
 	start := time.Now()
 
-	result, err := c.Explain(ctx, query)
+	result, err := c.ExplainWithLang(ctx, q, langStr)
 	if err != nil {
 		var apiErr *client.APIError
 		if errors.As(err, &apiErr) && client.IsInvalidQuery(apiErr) {
-			renderQueryError(query, -1, 0, apiErr.Message, apiErr.Suggestion)
+			renderQueryError(q, -1, 0, apiErr.Message, apiErr.Suggestion)
 		}
 
 		return err
@@ -56,7 +68,12 @@ func runExplain(query string, analyze bool) error {
 
 	var st *stats.QueryStats
 	if analyze && result.IsValid {
-		qResult, err := c.Query(ctx, client.QueryRequest{Q: query})
+		var qResult *client.QueryResult
+		if dialect == query.DialectSQL {
+			qResult, err = c.QuerySQL(ctx, client.QueryRequest{Q: q})
+		} else {
+			qResult, err = c.Query(ctx, client.QueryRequest{Q: q, Lang: langStr})
+		}
 		if err == nil && qResult.Job != nil {
 			id := qResult.Job.JobID
 			qResult, err = c.PollJob(ctx, id, nil)
@@ -65,7 +82,7 @@ func runExplain(query string, analyze bool) error {
 			}
 		}
 		if err != nil {
-			return &queryError{inner: err, query: query}
+			return &queryError{inner: err, query: q}
 		}
 		rows := queryResultToRows(qResult)
 		st = buildQueryStatsFromMeta(qResult.Meta, int64(len(rows)), time.Since(start))
@@ -88,7 +105,7 @@ func runExplain(query string, analyze bool) error {
 			if e.Position != nil {
 				col = e.Position.Column - 1
 			}
-			renderQueryError(query, col, 1, e.Message, e.Suggestion)
+			renderQueryError(q, col, 1, e.Message, e.Suggestion)
 		}
 
 		return fmt.Errorf("invalid query")

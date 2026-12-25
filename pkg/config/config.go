@@ -400,6 +400,7 @@ type HTTPConfig struct {
 	ShutdownTimeout   time.Duration `yaml:"shutdown_timeout"          json:"shutdown_timeout"`
 	ReadHeaderTimeout time.Duration `yaml:"read_header_timeout"       json:"read_header_timeout"`
 	RateLimit         float64       `yaml:"rate_limit"                json:"rate_limit"` // requests per second; 0 = unlimited
+	CHListen          string        `yaml:"ch_listen"                 json:"ch_listen"`  // optional dedicated ClickHouse HTTP listen address
 }
 
 // DefaultConfig returns a Config populated with all compiled defaults.

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lynxbase/lynxdb/pkg/buildinfo"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/sql/ast"
 )
@@ -174,6 +175,12 @@ func (b *exprBinder) lowerScalarCall(n *ast.CallExpr) (ir.Expr, error) {
 
 	lname := strings.ToLower(n.Name)
 	switch lname {
+	case "version":
+		if _, err := b.bindArgs(n, n.Args, 0, 0); err != nil {
+			return nil, err
+		}
+		return ir.StringLit(buildinfo.Version), nil
+
 	case "nullif":
 		args, err := b.bindArgs(n, n.Args, 2, 2)
 		if err != nil {

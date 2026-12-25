@@ -23,6 +23,9 @@ const (
 	// LYNXDB_DATA_DIR is the root data directory for persistent storage.
 	// YAML key: data_dir. Default: ~/.local/share/lynxdb.
 	LYNXDB_DATA_DIR = "LYNXDB_DATA_DIR"
+	// LYNXDB_HTTP_CH_LISTEN is the optional dedicated ClickHouse HTTP listen address.
+	// YAML key: http.ch_listen. Default: "".
+	LYNXDB_HTTP_CH_LISTEN = "LYNXDB_HTTP_CH_LISTEN"
 	// LYNXDB_HTTP_IDLE_TIMEOUT is the HTTP keep-alive idle timeout.
 	// YAML key: http.idle_timeout. Default: 120s.
 	LYNXDB_HTTP_IDLE_TIMEOUT = "LYNXDB_HTTP_IDLE_TIMEOUT"

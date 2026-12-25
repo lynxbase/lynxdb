@@ -37,10 +37,11 @@ type Restriction struct {
 	Hide   []string `json:"hide,omitempty"`
 }
 
-// QueryRequest is the request body for POST /api/v1/query.
+// QueryRequest is the request body for POST /api/v1/query and POST /api/v1/sql.
 type QueryRequest struct {
 	Restrict   *Restriction `json:"restrict,omitempty"`
 	Q          string       `json:"q"`
+	Lang       string       `json:"lang,omitempty"`
 	From       string       `json:"from,omitempty"`
 	To         string       `json:"to,omitempty"`
 	Limit      int          `json:"limit,omitempty"`
@@ -140,11 +141,18 @@ type JobSummary struct {
 	QueueWaitMS int64  `json:"queue_wait_ms,omitempty"`
 }
 
-// ExplainResult is the response from Explain().
+// ExplainResult is the response from Explain() and ExplainSQL().
 type ExplainResult struct {
-	IsValid bool           `json:"is_valid"`
-	Parsed  *ExplainParsed `json:"parsed,omitempty"`
-	Errors  []ExplainError `json:"errors"`
+	IsValid   bool              `json:"is_valid"`
+	Parsed    *ExplainParsed    `json:"parsed,omitempty"`
+	Execution *ExplainExecution `json:"execution,omitempty"`
+	Errors    []ExplainError    `json:"errors"`
+}
+
+// ExplainExecution reports execution timing and row count when analyze=true.
+type ExplainExecution struct {
+	TookMS float64 `json:"took_ms"`
+	Rows   int     `json:"rows"`
 }
 
 // ExplainParsed describes a compiled query: its IR plans and scan hints.

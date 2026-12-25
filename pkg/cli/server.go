@@ -45,6 +45,7 @@ var (
 	flagIngestESVersion                string
 	flagOTLPHTTPListen                 string
 	flagOTLPGRPCListen                 string
+	flagCHHTTPAddr                     string
 	flagOTLPGRPCMaxRecvBytes           string
 	flagOTLPMaxSpanBytes               string
 	flagIngestMaxCompressedBodyBytes   string
@@ -102,6 +103,7 @@ func newServerCmd(app *App) *cobra.Command {
 	serverCmd.Flags().StringVar(&flagIngestESVersion, "ingest-es-version", "", "ES version advertised in handshake")
 	serverCmd.Flags().StringVar(&flagOTLPHTTPListen, "otlp-http-listen", "", "OTLP HTTP listen address (empty disables)")
 	serverCmd.Flags().StringVar(&flagOTLPGRPCListen, "otlp-grpc-listen", "", "OTLP gRPC listen address (empty disables)")
+	serverCmd.Flags().StringVar(&flagCHHTTPAddr, "ch-http-addr", "", "Dedicated ClickHouse HTTP listen address (empty = /ch on main listener only)")
 	serverCmd.Flags().StringVar(&flagOTLPGRPCMaxRecvBytes, "otlp-grpc-max-recv-bytes", "", "OTLP gRPC max receive message size")
 	serverCmd.Flags().StringVar(&flagOTLPMaxSpanBytes, "otlp-max-span-bytes", "", "OTLP max byte size of a single trace span")
 	serverCmd.Flags().StringVar(&flagIngestMaxCompressedBodyBytes, "ingest-max-compressed-body-bytes", "", "Max compressed shipper body size")

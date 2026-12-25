@@ -1226,6 +1226,13 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return fmt.Sprintf("%.2f", c.HTTP.RateLimit) }},
+	{LYNXDB_HTTP_CH_LISTEN, "http.ch_listen",
+		func(c *Config, v string) error {
+			c.HTTP.CHListen = v
+
+			return nil
+		},
+		func(c *Config) string { return c.HTTP.CHListen }},
 
 	// Syslog
 	{LYNXDB_SYSLOG_UDP, "syslog.udp",
