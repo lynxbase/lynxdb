@@ -1763,14 +1763,17 @@ func (db *DB) querySourcesAllowed(ctx context.Context, plan *ir.Plan, defaultSou
 		external:   extResolver,
 		sysTables:  sysTables,
 		names: sync.OnceValue(func() []string {
-			// Include unavailable indexes so scans either fail (when only
-			// unavailable indexes match) or emit an explicit incomplete warning.
-			names := db.Names()
-			for name := range db.unavailable {
-				names = append(names, name)
+			p := auth.PrincipalFromContext(ctx)
+			var names []string
+			if p == nil || p.Allows(auth.ScopeQuery) {
+				// Include unavailable indexes so scans either fail (when only
+				// unavailable indexes match) or emit an explicit incomplete warning.
+				names = db.Names()
+				for name := range db.unavailable {
+					names = append(names, name)
+				}
 			}
 			if sysTables != nil {
-				p := auth.PrincipalFromContext(ctx)
 				for _, sysName := range sysTables.TableNames() {
 					minScope, ok := sysTables.MinScope(sysName)
 					if !ok || minScope == "" {

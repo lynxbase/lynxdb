@@ -81,7 +81,7 @@ func (r queryStreamRequest) unsupportedFields() []string {
 // one object per line, followed by a terminal __meta line.
 func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 	defer s.recoverQuery(w)
-	if !s.requireScope(w, r, auth.ScopeQuery) {
+	if !s.requireScope(w, r, auth.ScopeQuery, auth.ScopeAdmin) {
 		return
 	}
 

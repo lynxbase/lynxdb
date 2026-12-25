@@ -17,7 +17,7 @@ import (
 // analyze=true it also runs the query and reports its time and rows.
 func (s *Server) handleQueryExplain(w http.ResponseWriter, r *http.Request) {
 	defer s.recoverQuery(w)
-	if !s.requireScope(w, r, auth.ScopeQuery) {
+	if !s.requireScope(w, r, auth.ScopeQuery, auth.ScopeAdmin) {
 		return
 	}
 	params := r.URL.Query()

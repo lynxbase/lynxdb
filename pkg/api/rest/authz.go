@@ -196,9 +196,15 @@ func checkNodeReadAccess(p *auth.Principal, n ir.Node, defaultSource string, mgr
 		for i := range x.Sources {
 			src := x.Sources[i]
 			if src.Pattern || src.Name == "*" {
+				if !auth.IsSystemIndex(src.Name) && !p.Allows(auth.ScopeQuery) {
+					return src.Name, false
+				}
 				continue
 			}
 			if isExternalURISource(src.Name) {
+				if !p.Allows(auth.ScopeQuery) {
+					return src.Name, false
+				}
 				continue
 			}
 			if !principalCanReadConcrete(p, src.Name, mgr) {
@@ -207,10 +213,16 @@ func checkNodeReadAccess(p *auth.Principal, n ir.Node, defaultSource string, mgr
 		}
 		return "", true
 	case *ir.SourceSchema:
-		if !x.Source.Pattern && x.Source.Name != "*" && !isExternalURISource(x.Source.Name) {
-			if !principalCanReadConcrete(p, x.Source.Name, mgr) {
+		if x.Source.Pattern || x.Source.Name == "*" {
+			if !auth.IsSystemIndex(x.Source.Name) && !p.Allows(auth.ScopeQuery) {
 				return x.Source.Name, false
 			}
+		} else if isExternalURISource(x.Source.Name) {
+			if !p.Allows(auth.ScopeQuery) {
+				return x.Source.Name, false
+			}
+		} else if !principalCanReadConcrete(p, x.Source.Name, mgr) {
+			return x.Source.Name, false
 		}
 		if x.Input != nil {
 			return checkNodeReadAccess(p, x.Input, defaultSource, mgr)
@@ -420,7 +432,7 @@ func principalCanReadConcrete(p *auth.Principal, name string, mgr *sysdb.Manager
 		}
 		return p.CanReadSystemTable(name, minScope)
 	}
-	return p.CanReadIndex(name)
+	return p.Allows(auth.ScopeQuery) && p.CanReadIndex(name)
 }
 
 func isExternalURISource(name string) bool {

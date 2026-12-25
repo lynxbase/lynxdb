@@ -109,13 +109,18 @@ func (p *Principal) CanWriteIndex(name string) bool {
 }
 
 // CanReadSystemTable reports whether p may read the named system.* table
-// requiring at least minScope. Scope checks always run first; if explicit
-// read_indexes are configured, the table name must also match them.
+// requiring at least minScope. Scope checks always run first (admin satisfies
+// both query and admin system table scopes); if explicit read_indexes are
+// configured, the table name must also match them.
 func (p *Principal) CanReadSystemTable(table string, minScope Scope) bool {
 	if p == nil || !IsSystemIndex(table) {
 		return false
 	}
-	if !p.Allows(minScope) {
+	if minScope == ScopeQuery {
+		if !p.Allows(ScopeQuery) && !p.Allows(ScopeAdmin) {
+			return false
+		}
+	} else if !p.Allows(minScope) {
 		return false
 	}
 	if len(p.Indexes.Read) == 0 {

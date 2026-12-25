@@ -122,7 +122,7 @@ func parseSQLQueryParams(params url.Values, req *QueryRequest) error {
 
 // handleSQL executes POST /api/v1/sql (JSON body or text/plain / application/sql).
 func (s *Server) handleSQL(w http.ResponseWriter, r *http.Request) {
-	if !s.requireScope(w, r, auth.ScopeQuery) {
+	if !s.requireScope(w, r, auth.ScopeQuery, auth.ScopeAdmin) {
 		return
 	}
 	var req QueryRequest
@@ -151,7 +151,7 @@ func (s *Server) handleSQL(w http.ResponseWriter, r *http.Request) {
 
 // handleSQLGet executes GET /api/v1/sql?q=...
 func (s *Server) handleSQLGet(w http.ResponseWriter, r *http.Request) {
-	if !s.requireScope(w, r, auth.ScopeQuery) {
+	if !s.requireScope(w, r, auth.ScopeQuery, auth.ScopeAdmin) {
 		return
 	}
 	var req QueryRequest
@@ -349,7 +349,7 @@ func (r sqlExplainRequest) effectiveTo() string {
 // handleSQLExplain handles POST /api/v1/sql/explain and GET /api/v1/sql/explain.
 func (s *Server) handleSQLExplain(w http.ResponseWriter, r *http.Request) {
 	defer s.recoverQuery(w)
-	if !s.requireScope(w, r, auth.ScopeQuery) {
+	if !s.requireScope(w, r, auth.ScopeQuery, auth.ScopeAdmin) {
 		return
 	}
 

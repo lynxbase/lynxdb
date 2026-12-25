@@ -75,7 +75,7 @@ func (a *serverSessionAuthenticator) Authenticate(ctx context.Context, token str
 		})
 		return nil, transport.ErrInvalidToken
 	}
-	if !p.Allows(auth.ScopeQuery) {
+	if !p.Allows(auth.ScopeQuery) && !p.Allows(auth.ScopeAdmin) {
 		a.s.emitAudit(auth.WithPrincipal(ctx, p), nil, auth.AuditEvent{
 			Action:     "auth.forbid",
 			Resource:   "transport",
@@ -222,7 +222,7 @@ func (e *serverQueryExecutor) ExecuteInto(
 	consume func(*columnar.Result, *query.Compiled, time.Duration) error,
 ) error {
 	principal := sessionPrincipal(sess)
-	if e.s.authEnabled() && principal != nil && !principal.Allows(auth.ScopeQuery) {
+	if e.s.authEnabled() && principal != nil && !principal.Allows(auth.ScopeQuery) && !principal.Allows(auth.ScopeAdmin) {
 		return fmt.Errorf("%w: this operation requires scope: %s", transport.ErrForbidden, auth.ScopeQuery)
 	}
 	c, opts, err := e.Compile(sess, req)

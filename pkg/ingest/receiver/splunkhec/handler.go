@@ -12,6 +12,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/event"
 )
 
@@ -89,6 +90,10 @@ func (h *Handler) HandleRaw(w http.ResponseWriter, r *http.Request) {
 	sourceType := r.URL.Query().Get("sourcetype")
 	host := r.URL.Query().Get("host")
 	index := r.URL.Query().Get("index")
+	if auth.IsSystemIndex(index) {
+		respondAuthError(w, ErrForbiddenIndex)
+		return
+	}
 	_, err = h.scan(r, func(line string) (*event.Event, bool) {
 		return RawEvent(line, source, sourceType, host, index), true
 	})
@@ -257,6 +262,9 @@ func (o *objectScanner) readEvent() (*event.Event, error) {
 			var hec Event
 			if len(line) > 0 && line[len(line)-1] == '}' && json.Unmarshal(line, &hec) == nil {
 				o.s += end + 1
+				if auth.IsSystemIndex(hec.Index) {
+					return nil, ErrForbiddenIndex
+				}
 				return hec.ToEvent(), nil
 			}
 		}
@@ -268,6 +276,9 @@ func (o *objectScanner) readEvent() (*event.Event, error) {
 	var hec Event
 	if json.Unmarshal(obj, &hec) != nil {
 		return nil, nil
+	}
+	if auth.IsSystemIndex(hec.Index) {
+		return nil, ErrForbiddenIndex
 	}
 	return hec.ToEvent(), nil
 }
