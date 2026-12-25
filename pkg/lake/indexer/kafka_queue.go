@@ -589,13 +589,31 @@ func (q *KafkaWorkQueue) handleMalformedRecord(ctx context.Context, rec kafkapro
 }
 
 func (q *KafkaWorkQueue) makeQueuedTask(tr *kafkaTrackedRecord, idx int, task Task, attempt int) QueuedTask {
+	var slotOnce sync.Once
+	slotReleased := false
+	var slotMu sync.Mutex
+	releaseSlot := func() {
+		slotOnce.Do(func() {
+			slotMu.Lock()
+			slotReleased = true
+			slotMu.Unlock()
+			q.inFlight.Add(-1)
+			notifyNonBlocking(q.backpressureCh)
+		})
+	}
+
 	return QueuedTask{
-		Task:      task,
-		Attempt:   attempt,
-		Partition: tr.rec.Partition,
-		Offset:    tr.rec.Offset,
+		Task:        task,
+		Attempt:     attempt,
+		Partition:   tr.rec.Partition,
+		Offset:      tr.rec.Offset,
+		ReleaseSlot: releaseSlot,
 		Settle: func(sctx context.Context, disp AckDisposition, cause error) error {
-			return q.settleRecordTask(sctx, tr, idx, task, attempt, disp, cause)
+			slotMu.Lock()
+			wasReleased := slotReleased
+			slotMu.Unlock()
+
+			return q.settleRecordTask(sctx, tr, idx, task, attempt, disp, cause, releaseSlot, wasReleased)
 		},
 	}
 }
@@ -608,12 +626,17 @@ func (q *KafkaWorkQueue) settleRecordTask(
 	attempt int,
 	disp AckDisposition,
 	cause error,
+	releaseSlot func(),
+	wasSlotReleased bool,
 ) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
 	if disp == AckRetry {
+		if wasSlotReleased {
+			q.inFlight.Add(1)
+		}
 		// Re-queue task in memory with Attempt+1 while holding tr uncompleted
 		// so no later offset on this partition commits past it.
 		nextAttempt := attempt + 1
@@ -684,8 +707,7 @@ func (q *KafkaWorkQueue) settleRecordTask(
 	q.mu.Unlock()
 
 	if !alreadySettled {
-		q.inFlight.Add(-1)
-		notifyNonBlocking(q.backpressureCh)
+		releaseSlot()
 		notifyNonBlocking(q.commitWakeCh)
 	}
 

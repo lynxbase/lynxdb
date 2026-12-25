@@ -46,11 +46,12 @@ type PartitionOffset struct {
 // QueuedTask wraps a Task dispensed by an event-driven queue with delivery
 // attempt metadata, partition/offset coordinates, and settlement callback.
 type QueuedTask struct {
-	Task      Task
-	Attempt   int
-	Partition int32
-	Offset    int64
-	Settle    func(ctx context.Context, disp AckDisposition, cause error) error
+	Task        Task
+	Attempt     int
+	Partition   int32
+	Offset      int64
+	ReleaseSlot func()
+	Settle      func(ctx context.Context, disp AckDisposition, cause error) error
 }
 
 // EventWorkQueue extends WorkQueue with backpressure pause/resume, health
@@ -715,12 +716,22 @@ func (q *SQSWorkQueue) pollOnceLocked(ctx context.Context) error {
 		for i := range tasks {
 			q.inFlight.Add(1)
 			idx := i
+			var slotOnce sync.Once
+			releaseSlot := func() {
+				slotOnce.Do(func() {
+					q.inFlight.Add(-1)
+					q.signalWake()
+				})
+			}
 			qt := QueuedTask{
-				Task:      tasks[idx],
-				Attempt:   max(msg.ReceiveCount, 1),
-				Partition: -1,
-				Offset:    -1,
+				Task:        tasks[idx],
+				Attempt:     max(msg.ReceiveCount, 1),
+				Partition:   -1,
+				Offset:      -1,
+				ReleaseSlot: releaseSlot,
 				Settle: func(sctx context.Context, disp AckDisposition, cause error) error {
+					releaseSlot()
+
 					return env.settleOne(sctx, idx, disp, cause)
 				},
 			}
@@ -810,9 +821,6 @@ func (e *sqsEnvelope) settleOne(ctx context.Context, idx int, disp AckDispositio
 	done := e.remaining == 0
 	hadFailure := e.hadRetry || e.hadDLQ
 	e.mu.Unlock()
-
-	e.q.inFlight.Add(-1)
-	e.q.signalWake()
 
 	if !done {
 		return nil

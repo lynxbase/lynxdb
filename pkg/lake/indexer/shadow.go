@@ -913,6 +913,32 @@ func (r *ShadowPrefixRegistry) PendingCount() int {
 	return n
 }
 
+// Epoch returns the latest known LXSM v1 manifest epoch cached in r (0 if none).
+func (r *ShadowPrefixRegistry) Epoch() uint64 {
+	r.mu.RLock()
+	var ep uint64
+	if r.snap != nil {
+		ep = r.snap.epoch
+	}
+	r.mu.RUnlock()
+
+	return ep
+}
+
+// Refresh forces a manifest check if no snapshot has been loaded yet and returns
+// the current manifest epoch.
+func (r *ShadowPrefixRegistry) Refresh(ctx context.Context) (uint64, error) {
+	snap, err := r.ensureSnapshot(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if snap == nil {
+		return 0, nil
+	}
+
+	return snap.epoch, nil
+}
+
 // Flush compacts all buffered Publish entries into a new immutable Zstd
 // Sidecar Manifest and atomically advances _lxidx_manifest/CURRENT via CAS PUT.
 func (r *ShadowPrefixRegistry) Flush(ctx context.Context) error {
