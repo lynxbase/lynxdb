@@ -23,11 +23,24 @@ type memObject struct {
 	lastModified time.Time
 }
 
+type memMultipart struct {
+	key         string
+	contentType string
+	parts       map[int]memPart
+}
+
+type memPart struct {
+	data []byte
+	etag string
+}
+
 // MemStore is a deterministic, concurrency-safe in-memory Store implementation
 // for unit and integration tests across storage and manifest layers.
 type MemStore struct {
-	mu           sync.RWMutex // guards objects, seq, and closed
+	mu           sync.RWMutex // guards objects, uploads, aborted, seq, and closed
 	objects      map[string]memObject
+	uploads      map[string]*memMultipart
+	aborted      []string
 	seq          uint64
 	closed       bool
 	nowFn        func() time.Time
@@ -39,6 +52,7 @@ type MemStore struct {
 func NewMemStore() *MemStore {
 	return &MemStore{
 		objects: make(map[string]memObject),
+		uploads: make(map[string]*memMultipart),
 		nowFn:   time.Now,
 	}
 }
@@ -461,4 +475,166 @@ func (m *MemStore) CopyObject(ctx context.Context, _, srcFullKey, dstKey string,
 		ETag:         src.etag,
 		LastModified: now,
 	}, nil
+}
+
+// CreateMultipartUpload starts an in-memory multipart upload for key.
+func (m *MemStore) CreateMultipartUpload(ctx context.Context, key string, opts PutOptions) (MultipartUpload, error) {
+	if err := ctx.Err(); err != nil {
+		return MultipartUpload{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return MultipartUpload{}, ErrClosed
+	}
+	m.seq++
+	uploadID := fmt.Sprintf("mpu-%d", m.seq)
+	if m.uploads == nil {
+		m.uploads = make(map[string]*memMultipart)
+	}
+	m.uploads[uploadID] = &memMultipart{
+		key:         key,
+		contentType: opts.ContentType,
+		parts:       make(map[int]memPart),
+	}
+	return MultipartUpload{
+		Key:      key,
+		UploadID: uploadID,
+	}, nil
+}
+
+// UploadPart stores one part of an active in-memory multipart upload.
+func (m *MemStore) UploadPart(ctx context.Context, upload MultipartUpload, partNumber int, data []byte) (CompletedPart, error) {
+	if err := ctx.Err(); err != nil {
+		return CompletedPart{}, err
+	}
+	if partNumber <= 0 {
+		return CompletedPart{}, fmt.Errorf("memstore upload part %s: invalid part number %d", upload.Key, partNumber)
+	}
+	copied := bytes.Clone(data)
+	sum := crc32.Checksum(copied, castagnoliTable)
+	etag := fmt.Sprintf("%08x-%d", sum, partNumber)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return CompletedPart{}, ErrClosed
+	}
+	u, ok := m.uploads[upload.UploadID]
+	if !ok || u.key != upload.Key {
+		return CompletedPart{}, fmt.Errorf("memstore upload part %s (%s): %w", upload.Key, upload.UploadID, ErrNotFound)
+	}
+	u.parts[partNumber] = memPart{data: copied, etag: etag}
+	return CompletedPart{
+		PartNumber: partNumber,
+		ETag:       etag,
+	}, nil
+}
+
+// CompleteMultipartUpload assembles the uploaded parts in PartNumber order and
+// publishes the resulting object atomically.
+func (m *MemStore) CompleteMultipartUpload(ctx context.Context, upload MultipartUpload, parts []CompletedPart, opts PutOptions) (ObjectMeta, error) {
+	if err := ctx.Err(); err != nil {
+		return ObjectMeta{}, err
+	}
+	if opts.IfNoneMatch && opts.IfMatchETag != "" {
+		return ObjectMeta{}, fmt.Errorf("memstore complete multipart %s: cannot combine IfNoneMatch and IfMatchETag", upload.Key)
+	}
+	sorted := slices.Clone(parts)
+	slices.SortFunc(sorted, func(a, b CompletedPart) int {
+		return a.PartNumber - b.PartNumber
+	})
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return ObjectMeta{}, ErrClosed
+	}
+	u, ok := m.uploads[upload.UploadID]
+	if !ok || u.key != upload.Key {
+		return ObjectMeta{}, fmt.Errorf("memstore complete multipart %s (%s): %w", upload.Key, upload.UploadID, ErrNotFound)
+	}
+	existing, exists := m.objects[upload.Key]
+	if opts.IfNoneMatch && exists {
+		return ObjectMeta{}, fmt.Errorf("memstore complete multipart %s: already exists: %w", upload.Key, ErrPreconditionFailed)
+	}
+	if opts.IfMatchETag != "" {
+		if !exists || NormalizeETag(opts.IfMatchETag) != existing.etag {
+			return ObjectMeta{}, fmt.Errorf("memstore complete multipart %s: etag mismatch: %w", upload.Key, ErrPreconditionFailed)
+		}
+	}
+
+	var total int
+	for _, cp := range sorted {
+		p, exists := u.parts[cp.PartNumber]
+		if !exists {
+			return ObjectMeta{}, fmt.Errorf("memstore complete multipart %s: missing part %d: %w", upload.Key, cp.PartNumber, ErrNotFound)
+		}
+		if cp.ETag != "" && NormalizeETag(cp.ETag) != p.etag {
+			return ObjectMeta{}, fmt.Errorf("memstore complete multipart %s: part %d etag mismatch", upload.Key, cp.PartNumber)
+		}
+		total += len(p.data)
+	}
+	assembled := make([]byte, 0, total)
+	for _, cp := range sorted {
+		assembled = append(assembled, u.parts[cp.PartNumber].data...)
+	}
+	delete(m.uploads, upload.UploadID)
+
+	m.seq++
+	sum := crc32.Checksum(assembled, castagnoliTable)
+	etag := fmt.Sprintf("%08x-%d-%d", sum, len(sorted), m.seq)
+	now := m.nowFn().UTC()
+	ct := u.contentType
+	if opts.ContentType != "" {
+		ct = opts.ContentType
+	}
+	m.objects[upload.Key] = memObject{
+		data:         assembled,
+		etag:         etag,
+		contentType:  ct,
+		lastModified: now,
+	}
+	return ObjectMeta{
+		Key:          upload.Key,
+		Size:         int64(len(assembled)),
+		ETag:         etag,
+		LastModified: now,
+	}, nil
+}
+
+// AbortMultipartUpload discards an in-memory multipart upload and records its ID.
+func (m *MemStore) AbortMultipartUpload(ctx context.Context, upload MultipartUpload) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return ErrClosed
+	}
+	if _, ok := m.uploads[upload.UploadID]; ok {
+		delete(m.uploads, upload.UploadID)
+		m.aborted = append(m.aborted, upload.UploadID)
+	}
+	return nil
+}
+
+// ActiveMultipartUploads returns the UploadIDs of all uncommitted multipart uploads.
+func (m *MemStore) ActiveMultipartUploads() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]string, 0, len(m.uploads))
+	for id := range m.uploads {
+		out = append(out, id)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// AbortedMultipartUploads returns the UploadIDs aborted via AbortMultipartUpload.
+func (m *MemStore) AbortedMultipartUploads() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return slices.Clone(m.aborted)
 }

@@ -521,6 +521,57 @@ func (s *CircuitBreakerStore) CopyObject(ctx context.Context, srcBucket, srcFull
 	return meta, s.wrapErr(err)
 }
 
+func (s *CircuitBreakerStore) CreateMultipartUpload(ctx context.Context, key string, opts PutOptions) (MultipartUpload, error) {
+	mp, ok := LookupMultipartUploader(s.inner)
+	if !ok {
+		return MultipartUpload{}, fmt.Errorf("objstore: multipart upload unsupported")
+	}
+	probe, err := s.breaker.Allow()
+	if err != nil {
+		return MultipartUpload{}, err
+	}
+	up, err := mp.CreateMultipartUpload(ctx, key, opts)
+	s.breaker.Record(probe, err)
+	return up, s.wrapErr(err)
+}
+
+func (s *CircuitBreakerStore) UploadPart(ctx context.Context, upload MultipartUpload, partNumber int, data []byte) (CompletedPart, error) {
+	mp, ok := LookupMultipartUploader(s.inner)
+	if !ok {
+		return CompletedPart{}, fmt.Errorf("objstore: multipart upload unsupported")
+	}
+	probe, err := s.breaker.Allow()
+	if err != nil {
+		return CompletedPart{}, err
+	}
+	part, err := mp.UploadPart(ctx, upload, partNumber, data)
+	s.breaker.Record(probe, err)
+	return part, s.wrapErr(err)
+}
+
+func (s *CircuitBreakerStore) CompleteMultipartUpload(ctx context.Context, upload MultipartUpload, parts []CompletedPart, opts PutOptions) (ObjectMeta, error) {
+	mp, ok := LookupMultipartUploader(s.inner)
+	if !ok {
+		return ObjectMeta{}, fmt.Errorf("objstore: multipart upload unsupported")
+	}
+	probe, err := s.breaker.Allow()
+	if err != nil {
+		return ObjectMeta{}, err
+	}
+	meta, err := mp.CompleteMultipartUpload(ctx, upload, parts, opts)
+	s.breaker.Record(probe, err)
+	return meta, s.wrapErr(err)
+}
+
+func (s *CircuitBreakerStore) AbortMultipartUpload(ctx context.Context, upload MultipartUpload) error {
+	mp, ok := LookupMultipartUploader(s.inner)
+	if !ok {
+		return fmt.Errorf("objstore: multipart upload unsupported")
+	}
+	// Bypass circuit breaker on abort so cleanup runs even if the breaker just tripped.
+	return mp.AbortMultipartUpload(ctx, upload)
+}
+
 func (s *CircuitBreakerStore) Close() error {
 	return s.inner.Close()
 }

@@ -15,12 +15,16 @@ import (
 type Op string
 
 const (
-	OpGet      Op = "get"
-	OpGetRange Op = "get_range"
-	OpPut      Op = "put"
-	OpHead     Op = "head"
-	OpList     Op = "list"
-	OpDelete   Op = "delete"
+	OpGet               Op = "get"
+	OpGetRange          Op = "get_range"
+	OpPut               Op = "put"
+	OpHead              Op = "head"
+	OpList              Op = "list"
+	OpDelete            Op = "delete"
+	OpCreateMultipart   Op = "create_multipart"
+	OpUploadPart        Op = "upload_part"
+	OpCompleteMultipart Op = "complete_multipart"
+	OpAbortMultipart    Op = "abort_multipart"
 )
 
 // FaultAction describes deterministic fault injection for one Store call.
@@ -50,6 +54,10 @@ type FaultStore struct {
 	heads        atomic.Int64
 	lists        atomic.Int64
 	deletes      atomic.Int64
+	mpCreates    atomic.Int64
+	mpUploads    atomic.Int64
+	mpCompletes  atomic.Int64
+	mpAborts     atomic.Int64
 	metrics      MetricsRecorder
 	alignedPool  mem.AlignedPool
 	coalescePool mem.Pool[CoalesceScratch]
@@ -502,4 +510,72 @@ func (f *FaultStore) DeleteBatch(ctx context.Context, keys []string) error {
 // Close closes the wrapped Store.
 func (f *FaultStore) Close() error {
 	return f.inner.Close()
+}
+
+// CreateMultipartUpload delegates multipart creation through the fault hook.
+func (f *FaultStore) CreateMultipartUpload(ctx context.Context, key string, opts PutOptions) (MultipartUpload, error) {
+	mp, ok := LookupMultipartUploader(f.inner)
+	if !ok {
+		return MultipartUpload{}, errors.New("objstore: multipart upload unsupported")
+	}
+	seq := f.mpCreates.Add(1) - 1
+	if _, err := f.eval(ctx, OpCreateMultipart, key, seq); err != nil {
+		return MultipartUpload{}, err
+	}
+	return mp.CreateMultipartUpload(ctx, key, opts)
+}
+
+// UploadPart delegates multipart part upload through the fault hook.
+func (f *FaultStore) UploadPart(ctx context.Context, upload MultipartUpload, partNumber int, data []byte) (CompletedPart, error) {
+	mp, ok := LookupMultipartUploader(f.inner)
+	if !ok {
+		return CompletedPart{}, errors.New("objstore: multipart upload unsupported")
+	}
+	seq := f.mpUploads.Add(1) - 1
+	act, err := f.eval(ctx, OpUploadPart, upload.Key, seq)
+	if err != nil {
+		return CompletedPart{}, err
+	}
+	part, err := mp.UploadPart(ctx, upload, partNumber, data)
+	if err != nil {
+		return CompletedPart{}, err
+	}
+	if act.AfterErr != nil {
+		return CompletedPart{}, act.AfterErr
+	}
+	return part, nil
+}
+
+// CompleteMultipartUpload delegates multipart completion through the fault hook.
+func (f *FaultStore) CompleteMultipartUpload(ctx context.Context, upload MultipartUpload, parts []CompletedPart, opts PutOptions) (ObjectMeta, error) {
+	mp, ok := LookupMultipartUploader(f.inner)
+	if !ok {
+		return ObjectMeta{}, errors.New("objstore: multipart upload unsupported")
+	}
+	seq := f.mpCompletes.Add(1) - 1
+	act, err := f.eval(ctx, OpCompleteMultipart, upload.Key, seq)
+	if err != nil {
+		return ObjectMeta{}, err
+	}
+	meta, err := mp.CompleteMultipartUpload(ctx, upload, parts, opts)
+	if err != nil {
+		return ObjectMeta{}, err
+	}
+	if act.AfterErr != nil {
+		return ObjectMeta{}, act.AfterErr
+	}
+	return meta, nil
+}
+
+// AbortMultipartUpload delegates multipart abort through the fault hook.
+func (f *FaultStore) AbortMultipartUpload(ctx context.Context, upload MultipartUpload) error {
+	mp, ok := LookupMultipartUploader(f.inner)
+	if !ok {
+		return errors.New("objstore: multipart upload unsupported")
+	}
+	seq := f.mpAborts.Add(1) - 1
+	if _, err := f.eval(ctx, OpAbortMultipart, upload.Key, seq); err != nil {
+		return err
+	}
+	return mp.AbortMultipartUpload(ctx, upload)
 }
