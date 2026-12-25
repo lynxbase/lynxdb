@@ -263,20 +263,22 @@ paths:
       tags: [Query]
       summary: Run a PPL query and stream rows as NDJSON
       description: |
-        Runs the query to the end, then writes one JSON object per row and a last line
-        `{"__meta": {"total", "took_ms"}}`. A query that fails, at compile time or while running,
-        answers with the normal error envelope and status. Needs `query` scope.
+        Streams one JSON object per row as NDJSON as columnar blocks are produced, ending with
+        `{"__meta": {"total", "took_ms"}}` (plus optional `stats`, `io`, and `warnings`).
+        Scans without `sort` or `stats` stream in scan order with bounded memory; blocking
+        plans emit once their blocking stage completes. Needs `query` scope.
 
-        The execution timer ends before the first write. Timeouts return JSON with `422 QUERY_TIMEOUT`.
-        A slow reader holds the slot and result memory until the stream ends.
-        After the first write, a recovered panic ends the stream with
+        Errors before the first write return the normal JSON error envelope and HTTP status
+        (including `422 QUERY_TIMEOUT`). After the first write, non-panic mid-stream errors
+        terminate the stream with `{"__meta":{"error":{"code":"...","message":"..."},"total":N,"took_ms":M}}`,
+        and a recovered panic ends the stream with
         `{"__error":{"code":"QUERY_INTERNAL_ERROR","message":"query qry_1f2e3d4c5b6a7988 failed with an internal error"}}`
         in place of `__meta`. Discard the partial result.
 
         Accepts `q`/`query`, `from`/`earliest`, `to`/`latest`, `timeout` and `restrict`.
         `limit`, `offset`, `wait`, and `format` are rejected with `400 VALIDATION_ERROR`.
         No row cap applies; use `head` in the query.
-        Closing the connection while the query runs cancels it.
+        Closing the connection while the query runs cancels scan workers immediately.
       requestBody:
         required: true
         content:

@@ -11,7 +11,10 @@ import (
 	"net/url"
 )
 
-const ndjsonScanBufSize = 1 << 20 // 1MB
+const (
+	ndjsonInitBufSize = 64 << 10 // 64 KiB initial scanner buffer
+	ndjsonScanBufSize = 16 << 20 // 16 MiB max single NDJSON line
+)
 
 type streamQueryRequest struct {
 	Restrict *Restriction `json:"restrict,omitempty"`
@@ -81,7 +84,7 @@ func (c *Client) Histogram(ctx context.Context, from, to string, buckets int, in
 // except the final __meta line. Returns the parsed StreamMeta.
 func readNDJSON(r io.Reader, fn func(json.RawMessage) error) (*StreamMeta, error) {
 	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, ndjsonScanBufSize), ndjsonScanBufSize)
+	scanner.Buffer(make([]byte, 0, ndjsonInitBufSize), ndjsonScanBufSize)
 
 	var meta *StreamMeta
 
@@ -98,6 +101,9 @@ func readNDJSON(r io.Reader, fn func(json.RawMessage) error) (*StreamMeta, error
 			}
 			if json.Unmarshal(line, &wrapper) == nil {
 				meta = &wrapper.Meta
+				if meta.Error != nil {
+					return meta, fmt.Errorf("lynxdb: stream error: %s: %s", meta.Error.Code, meta.Error.Message)
+				}
 			}
 
 			continue

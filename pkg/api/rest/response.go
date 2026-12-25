@@ -215,22 +215,34 @@ func WithIOStats(snap objstore.IOStatsSnapshot) MetaOpt {
 // WithStats adds what a query read to the meta.
 func WithStats(st exec.Stats) MetaOpt {
 	return func(m *metaFields) {
-		m.Stats = &queryStats{
-			Blocks: st.Blocks, SkippedByKey: st.SkippedByKey, SkippedByToken: st.SkippedByToken,
-			SkippedByTime: st.SkippedByTime, SkippedAsEmpty: st.SkippedAsEmpty, SkippedByStats: st.SkippedByStats,
-			CountedByIndex: st.CountedByIndex, CountedByEntries: st.CountedByEntries, ReusedBlocks: st.ReusedBlocks, CountedByTime: st.CountedByTime, CountedByTimePartial: st.CountedByTimePartial,
-			TimeMissedFilter: st.TimeMissedFilter, TimeMissedRecord: st.TimeMissedRecord,
-			TimeMissedKeys: st.TimeMissedKeys, TimeMissedNulls: st.TimeMissedNulls,
-			ColumnsSearched: st.ColumnsSearched, ColumnsSkippedByToken: st.ColumnsSkippedByToken,
-			WordsByList: st.WordsByList, WordsByFilter: st.WordsByFilter, WordsByText: st.WordsByText,
-			CountedByDirectory: st.CountedByDirectory, TextPagesRead: st.TextPagesRead, TextPagesSkipped: st.TextPagesSkipped,
-			ColumnsFilteredByCode: st.ColumnsFilteredByCode, ColumnsRuledOutByDictionary: st.ColumnsRuledOutByDictionary,
-			AggregatedByCode: st.AggregatedByCode,
-			BlocksMatched:    st.BlocksMatched, RowsMatched: st.RowsMatched, HeldBytes: st.HeldBytes,
-			SpilledBytes: st.SpilledBytes,
-			Ordered:      st.Ordered, HashedFor: st.HashedFor,
-		}
+		qs := queryStatsFromExec(st, nil)
+		m.Stats = &qs
 	}
+}
+
+func queryStatsFromExec(st exec.Stats, ioSnap *objstore.IOStatsSnapshot) queryStats {
+	qs := queryStats{
+		Blocks: st.Blocks, SkippedByKey: st.SkippedByKey, SkippedByToken: st.SkippedByToken,
+		SkippedByTime: st.SkippedByTime, SkippedAsEmpty: st.SkippedAsEmpty, SkippedByStats: st.SkippedByStats,
+		CountedByIndex: st.CountedByIndex, CountedByEntries: st.CountedByEntries, ReusedBlocks: st.ReusedBlocks, CountedByTime: st.CountedByTime, CountedByTimePartial: st.CountedByTimePartial,
+		TimeMissedFilter: st.TimeMissedFilter, TimeMissedRecord: st.TimeMissedRecord,
+		TimeMissedKeys: st.TimeMissedKeys, TimeMissedNulls: st.TimeMissedNulls,
+		ColumnsSearched: st.ColumnsSearched, ColumnsSkippedByToken: st.ColumnsSkippedByToken,
+		WordsByList: st.WordsByList, WordsByFilter: st.WordsByFilter, WordsByText: st.WordsByText,
+		CountedByDirectory: st.CountedByDirectory, TextPagesRead: st.TextPagesRead, TextPagesSkipped: st.TextPagesSkipped,
+		ColumnsFilteredByCode: st.ColumnsFilteredByCode, ColumnsRuledOutByDictionary: st.ColumnsRuledOutByDictionary,
+		AggregatedByCode: st.AggregatedByCode,
+		BlocksMatched:    st.BlocksMatched, RowsMatched: st.RowsMatched, HeldBytes: st.HeldBytes,
+		SpilledBytes: st.SpilledBytes,
+		Ordered:      st.Ordered, HashedFor: st.HashedFor,
+	}
+	if ioSnap != nil && !ioSnap.Empty() {
+		qs.S3PartsRead = ioSnap.S3PartsRead
+		qs.S3BytesRead = ioSnap.S3BytesFetched
+		qs.S3GetRequests = ioSnap.S3GetsTotal
+		qs.S3WaitMS = ioSnap.S3WaitMS
+	}
+	return qs
 }
 
 func durationMS(d time.Duration) float64 {
