@@ -752,6 +752,8 @@ func (t *taggedStore) Delete(ctx context.Context, key string) error {
 
 func (t *taggedStore) Close() error { return nil }
 
+func (t *taggedStore) Inner() objstore.Store { return t.inner }
+
 func (s *LakeSource) openParquetPartSource(file catalog.LakeFile, defTier, defKind string) part.PartSource {
 	key := s.resolveSourceKey(file.URI)
 	ts := s.wrapStore(s.SourceStore, defTier, defKind)
@@ -780,6 +782,13 @@ func (s *LakeSource) openParquetPartSource(file catalog.LakeFile, defTier, defKi
 
 func (s *LakeSource) openSidecarPartSource(ref indexer.SidecarRef, defTier, defKind string) part.PartSource {
 	key := s.resolveIndexKey(ref.SidecarURI)
+	if lps, ok := objstore.UnwrapStore(s.indexStore()).(objstore.LocalPathStore); ok {
+		if localPath, err := lps.LocalPath(key); err == nil {
+			if ds, oerr := part.OpenLocalBlobSidecar(localPath, key); oerr == nil {
+				return ds
+			}
+		}
+	}
 	ts := s.wrapStore(s.indexStore(), defTier, defKind)
 	// SidecarRef.SourceETag is the Parquet source object's ETag, not the
 	// .lxidx sidecar object's ETag; the sidecar key itself is content-addressed
