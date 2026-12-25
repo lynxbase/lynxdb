@@ -341,8 +341,11 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 			reject(actionName, index, meta.ID, http.StatusBadRequest, "invalid_index_name_exception", err.Error())
 			continue
 		}
-		if s.authEnabled() && !s.canWriteIndexCtx(r.Context(), index) {
+		if !s.canWriteIndexCtx(r.Context(), index) {
 			reason := fmt.Sprintf("this key may not write to index %s", index)
+			if auth.IsSystemIndex(index) {
+				reason = fmt.Sprintf("cannot write to reserved system table %s", index)
+			}
 			if firstForbiddenReason == "" {
 				firstForbiddenReason = reason
 			}
@@ -406,8 +409,10 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		results, _, err := s.db.AppendMultiWithDurability(r.Context(), inputs, dur)
+		elapsed := time.Since(start)
 		for i, done := range results {
 			s.promMetrics.recordProtocol("bulk", done.IngestTotals(len(inputs[i].Lines)))
+			s.recordIngestOutcome(r.Context(), "native", inputs[i].Index, done.Rows, int64(len(inputs[i].Lines)), done.Rejected+done.Expired, elapsed, err)
 		}
 		if err != nil {
 			s.promMetrics.RecordIngestError()
@@ -443,8 +448,10 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 		appended := 0
 		for i, index := range order {
 			d := byIndex[index]
+			idxStart := time.Now()
 			done, err := s.db.AppendLinesContext(r.Context(), index, d.docs)
 			s.promMetrics.recordProtocol("bulk", done.IngestTotals(len(d.docs)))
+			s.recordIngestOutcome(r.Context(), "native", index, done.Rows, int64(len(d.docs)), done.Rejected+done.Expired, time.Since(idxStart), err)
 			if err == nil {
 				appended += len(d.items)
 				s.promMetrics.RecordIngest(len(d.items), len(d.docs))
@@ -610,15 +617,18 @@ func (s *Server) handleESIndexDoc(w http.ResponseWriter, r *http.Request) {
 		respondESError(w, http.StatusBadRequest, "invalid_index_name_exception", err.Error())
 		return
 	}
-	if s.authEnabled() && !s.canWriteIndexCtx(r.Context(), indexName) {
+	if !s.canWriteIndexCtx(r.Context(), indexName) {
+		reason := fmt.Sprintf("this key may not write to index %s", indexName)
+		if auth.IsSystemIndex(indexName) {
+			reason = fmt.Sprintf("cannot write to reserved system table %s", indexName)
+		}
 		s.emitAudit(r.Context(), r, auth.AuditEvent{
 			Action:     "ingest.reject",
 			Resource:   indexName,
 			StatusCode: http.StatusForbidden,
 			ErrorCode:  string(ErrCodeForbidden),
 		})
-		respondESError(w, http.StatusForbidden, "security_exception",
-			fmt.Sprintf("this key may not write to index %s", indexName))
+		respondESError(w, http.StatusForbidden, "security_exception", reason)
 		return
 	}
 	if err := s.admitIngestQuota(r.Context(), r, indexName, max(r.ContentLength, 0)); err != nil {
@@ -652,6 +662,7 @@ func (s *Server) handleESIndexDoc(w http.ResponseWriter, r *http.Request) {
 	}
 	line.WriteByte('\n')
 
+	ingestStart := time.Now()
 	var done colstore.Appended
 	if dur == wal.DurabilityMemory {
 		done, err = s.db.AppendLinesContext(r.Context(), indexName, line.Bytes())
@@ -659,6 +670,7 @@ func (s *Server) handleESIndexDoc(w http.ResponseWriter, r *http.Request) {
 		done, _, err = s.db.AppendWithDurability(r.Context(), indexName, line.Bytes(), colstore.Intake{Text: true}, dur)
 	}
 	s.promMetrics.recordProtocol("bulk", done.IngestTotals(line.Len()))
+	s.recordIngestOutcome(r.Context(), "native", indexName, done.Rows, int64(line.Len()), done.Rejected+done.Expired, time.Since(ingestStart), err)
 	if err != nil {
 		s.promMetrics.RecordIngestError()
 		if errors.Is(err, colstore.ErrIngestBufferFull) || errors.Is(err, columnar.ErrMaxIndexes) {

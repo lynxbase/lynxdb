@@ -159,7 +159,9 @@ func runPlan(ctx context.Context, plan *ir.Plan, tables Tables, opts Options, in
 		ran:    ran,
 	}
 	defer r.release()
-	if fused, ok, err := tryFusedSemiJoinDC(r, plan.Root); err != nil {
+	planRoot, hasSystem := bindSystemTables(r, plan.Root)
+	planSchema := planRoot.Schema()
+	if fused, ok, err := tryFusedSemiJoinDC(r, planRoot); err != nil {
 		return nil, budget.Check(err)
 	} else if ok {
 		if unavailWarnings, unavailInc := r.unavailableWarnings(); unavailInc {
@@ -168,7 +170,7 @@ func runPlan(ctx context.Context, plan *ir.Plan, tables Tables, opts Options, in
 		}
 		return fused, nil
 	}
-	root, warnings, err := resolved(r, plan.Root)
+	root, warnings, err := resolved(r, planRoot)
 	if err != nil {
 		return nil, budget.Check(err)
 	}
@@ -210,18 +212,23 @@ func runPlan(ctx context.Context, plan *ir.Plan, tables Tables, opts Options, in
 			}
 		}
 	}
-	out := &Result{Warnings: warnings, incomplete: coldIncomplete}
+	out := &Result{Warnings: warnings, incomplete: coldIncomplete, schema: planSchema}
 	applySkippedS3 := func() {
 		if tracker := colstore.SkippedS3TrackerFrom(r.ctx); tracker != nil && tracker.HasSkipped() {
 			out.Warnings = append(out.Warnings, tracker.Warnings()...)
 			out.incomplete = true
 		}
 	}
-	if schema := plan.Root.Schema(); !schema.Open {
-		out.Columns = schema.Names()
+	if !planSchema.Open {
+		out.Columns = planSchema.Names()
 	}
 	if scan, ok := root.(*ir.Scan); ok && len(scan.Sources) == 1 && r.ran[scan.Sources[0].Name] != nil && r.ran[scan.Sources[0].Name].table != nil {
-		out.table, out.schema, out.Columnar = r.ran[scan.Sources[0].Name].table, plan.Root.Schema(), true
+		out.table, out.schema, out.Columnar = r.ran[scan.Sources[0].Name].table, planSchema, true
+		if hasSystem && !planSchema.Open && out.table != nil {
+			for i := range out.table.Columns {
+				out.table.Columns[i].Field = false
+			}
+		}
 		applySkippedS3()
 
 		return out, nil
@@ -245,6 +252,15 @@ func runPlan(ctx context.Context, plan *ir.Plan, tables Tables, opts Options, in
 	defer rows.ReleaseAll()
 	if out.rows, err = pipeline.CollectAllInto(ctx, iter, &rows); err != nil {
 		return nil, budget.Check(err)
+	}
+	if hasSystem && !planSchema.Open && len(out.Columns) > 0 {
+		for _, row := range out.rows {
+			for _, col := range out.Columns {
+				if _, ok := row[col]; !ok {
+					row[col] = event.NullValue()
+				}
+			}
+		}
 	}
 	out.rowBytes = rows.Held()
 	if st, ok := r.combinedStats(root); ok {
@@ -967,6 +983,9 @@ const describedBlocks = 16
 func (r *run) describe(src ir.Source) ([]map[string]event.Value, error) {
 	if err := r.ctx.Err(); err != nil {
 		return nil, err
+	}
+	if schema, ok := schemaOfTable(r.tables, src.Name); ok && !schema.Open {
+		return describeClosedSchema(src.Name, schema), nil
 	}
 	snap, ok := r.tables.Snapshot(src.Name)
 	if !ok {

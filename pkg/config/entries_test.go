@@ -223,15 +223,83 @@ func TestEntriesContainsAllFields(t *testing.T) {
 	}
 
 	// Every leaf config key from KnownKeyNames() should be present in Entries(),
-	// except map-type keys (profiles) which have dynamic children.
+	// except map-type keys (profiles, system_tables.tables) which have dynamic children.
 	for _, key := range KnownKeyNames() {
-		// Skip profiles — they are dynamic, not enumerated in Entries().
-		if key == "profiles" {
+		// Skip map-typed sections — they are dynamic, not enumerated when empty.
+		if key == "profiles" || key == "system_tables.tables" {
 			continue
 		}
 		if !entryKeys[key] {
 			t.Errorf("missing entry for config key %q", key)
 		}
+	}
+}
+
+func TestSystemTablesConfigAndEntriesForRuntime(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "lynxdb.yaml")
+	yamlBody := `
+listen: "127.0.0.1:3199"
+data_dir: "` + filepath.ToSlash(tmpDir) + `"
+auth:
+  enabled: true
+  root_key: "lynx_rk_0123456789ab_0123456789abcdef0123456789abcdef"
+system_tables:
+  enabled: true
+  default_log_mode: "persisted"
+  flush_interval: "3s"
+  flush_batch_rows: 2048
+  max_buffer_rows: 16384
+  tables:
+    query_log:
+      mode: "persisted"
+      retention: "14d"
+      max_bytes: "2gb"
+      log_queries_min_ms: 25
+    metric_log:
+      mode: "ring"
+      collect_interval: "10s"
+      ring_capacity: 1000
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, _, warnings, err := LoadWithOverrides(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected unknown-key warnings: %v", warnings)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	if cfg.SystemTables.Tables["query_log"].MaxBytes != 2*GB || cfg.SystemTables.Tables["query_log"].LogQueriesMinMs != 25 {
+		t.Fatalf("query_log table config = %+v", cfg.SystemTables.Tables["query_log"])
+	}
+
+	entries := EntriesForRuntime(cfg, cfgPath, []CLIOverride{{Key: "log_level", Value: "debug", Flag: "--log-level"}})
+	byKey := make(map[string]Entry, len(entries))
+	for _, e := range entries {
+		if e.Value == "lynx_rk_0123456789ab_0123456789abcdef0123456789abcdef" {
+			t.Fatalf("secret leaked in entry %+v", e)
+		}
+		byKey[e.Key] = e
+	}
+	rk := byKey["auth.root_key"]
+	if !rk.Secret || rk.Value != RedactedSecret || !rk.Changed || rk.NormalizedSource() != "file" {
+		t.Fatalf("auth.root_key entry = %+v (norm=%s)", rk, rk.NormalizedSource())
+	}
+	ll := byKey["log_level"]
+	if ll.NormalizedSource() != "flag" || !ll.Changed || ll.DefaultValue != "info" {
+		t.Fatalf("log_level entry = %+v (norm=%s)", ll, ll.NormalizedSource())
+	}
+	fi := byKey["system_tables.flush_interval"]
+	if fi.Value != "3s" || fi.DefaultValue != "5s" || !fi.Changed || fi.NormalizedSource() != "file" || fi.Description == "" {
+		t.Fatalf("system_tables.flush_interval entry = %+v", fi)
+	}
+	if qm, ok := byKey["system_tables.tables.query_log.max_bytes"]; !ok || qm.Value != "2gb" {
+		t.Fatalf("query_log.max_bytes entry = %+v, ok=%v", qm, ok)
 	}
 }
 

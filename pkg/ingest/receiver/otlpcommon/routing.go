@@ -340,6 +340,10 @@ func ValidIndex(name string) bool {
 	return true
 }
 
+func isReservedSystemIndex(name string) bool {
+	return len(name) >= 7 && strings.EqualFold(name[:7], "system.")
+}
+
 func validHeaderName(name string) bool {
 	if name == "" || len(name) > 128 {
 		return false
@@ -378,7 +382,7 @@ func NewRouter(cfg RoutingConfig, opts ...RouterOption) (*Router, error) {
 	if defaultLogs == "" {
 		defaultLogs = DefaultLogsIndex
 	}
-	if !checkIndex(defaultLogs) {
+	if !checkIndex(defaultLogs) || isReservedSystemIndex(defaultLogs) {
 		return nil, fmt.Errorf("default_logs_index %q: %w", defaultLogs, ErrInvalidIndex)
 	}
 
@@ -386,7 +390,7 @@ func NewRouter(cfg RoutingConfig, opts ...RouterOption) (*Router, error) {
 	if defaultTraces == "" {
 		defaultTraces = DefaultTracesIndex
 	}
-	if !checkIndex(defaultTraces) {
+	if !checkIndex(defaultTraces) || isReservedSystemIndex(defaultTraces) {
 		return nil, fmt.Errorf("default_traces_index %q: %w", defaultTraces, ErrInvalidIndex)
 	}
 
@@ -434,7 +438,7 @@ func NewRouter(cfg RoutingConfig, opts ...RouterOption) (*Router, error) {
 		if strings.Contains(checkPart, "*") {
 			return nil, fmt.Errorf("rules[%d].attr_value %q: only a single trailing '*' prefix wildcard is supported", i, rule.AttrValue)
 		}
-		if !checkIndex(rule.Index) {
+		if !checkIndex(rule.Index) || isReservedSystemIndex(rule.Index) {
 			return nil, fmt.Errorf("rules[%d].index %q: %w", i, rule.Index, ErrInvalidIndex)
 		}
 		switch rule.Signal {

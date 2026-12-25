@@ -32,14 +32,15 @@ type Config struct {
 	Retention Duration `yaml:"retention" json:"retention"`
 	LogLevel  string   `yaml:"log_level" json:"log_level"`
 
-	Storage  StorageConfig      `yaml:"storage"  json:"storage"`
-	Query    QueryConfig        `yaml:"query"    json:"query"`
-	Ingest   IngestConfig       `yaml:"ingest"   json:"ingest"`
-	HTTP     HTTPConfig         `yaml:"http"     json:"http"`
-	Syslog   SyslogConfig       `yaml:"syslog"   json:"syslog"`
-	TLS      TLSConfig          `yaml:"tls"      json:"tls"`
-	Auth     AuthConfig         `yaml:"auth"     json:"auth"`
-	Profiles map[string]Profile `yaml:"profiles" json:"profiles"`
+	Storage      StorageConfig      `yaml:"storage"  json:"storage"`
+	Query        QueryConfig        `yaml:"query"    json:"query"`
+	Ingest       IngestConfig       `yaml:"ingest"   json:"ingest"`
+	HTTP         HTTPConfig         `yaml:"http"     json:"http"`
+	Syslog       SyslogConfig       `yaml:"syslog"        json:"syslog"`
+	TLS          TLSConfig          `yaml:"tls"           json:"tls"`
+	Auth         AuthConfig         `yaml:"auth"          json:"auth"`
+	SystemTables SystemTablesConfig `yaml:"system_tables" json:"system_tables"`
+	Profiles     map[string]Profile `yaml:"profiles"      json:"profiles"`
 }
 
 // TLSConfig holds TLS/HTTPS parameters for the server.
@@ -528,7 +529,36 @@ func DefaultConfig() *Config {
 			BatchSize:       1000,
 			BatchTimeout:    Duration(200 * time.Millisecond),
 		},
+
+		SystemTables: SystemTablesConfig{
+			Enabled:        true,
+			DefaultLogMode: "persisted",
+			FlushInterval:  Duration(5 * time.Second),
+			FlushBatchRows: 4096,
+			MaxBufferRows:  65536,
+		},
 	}
+}
+
+// SystemTablesConfig holds settings for the system.* catalog and operational log tables.
+type SystemTablesConfig struct {
+	Enabled        bool                            `yaml:"enabled"          json:"enabled"`
+	DefaultLogMode string                          `yaml:"default_log_mode" json:"default_log_mode"`
+	FlushInterval  Duration                        `yaml:"flush_interval"   json:"flush_interval"`
+	FlushBatchRows int                             `yaml:"flush_batch_rows" json:"flush_batch_rows"`
+	MaxBufferRows  int                             `yaml:"max_buffer_rows"  json:"max_buffer_rows"`
+	Tables         map[string]SystemTableLogConfig `yaml:"tables,omitempty" json:"tables,omitempty"`
+}
+
+// SystemTableLogConfig holds per-table overrides for persisted or ring-backed system log tables.
+type SystemTableLogConfig struct {
+	Mode            string   `yaml:"mode,omitempty"               json:"mode,omitempty"`
+	Partition       Duration `yaml:"partition,omitempty"          json:"partition,omitempty"`
+	Retention       Duration `yaml:"retention,omitempty"          json:"retention,omitempty"`
+	MaxBytes        ByteSize `yaml:"max_bytes,omitempty"          json:"max_bytes,omitempty"`
+	RingCapacity    int      `yaml:"ring_capacity,omitempty"      json:"ring_capacity,omitempty"`
+	LogQueriesMinMs int64    `yaml:"log_queries_min_ms,omitempty" json:"log_queries_min_ms,omitempty"`
+	CollectInterval Duration `yaml:"collect_interval,omitempty"   json:"collect_interval,omitempty"`
 }
 
 func defaultDataDir() string {

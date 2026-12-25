@@ -8,6 +8,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/lake"
 	"github.com/lynxbase/lynxdb/pkg/load"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
+	"github.com/lynxbase/lynxdb/pkg/sysdb"
 )
 
 // ServerOption customizes a Server during PrepareServerWithOptions or
@@ -153,6 +154,27 @@ func WithListener(l transport.Listener) ServerOption {
 	return func(s *Server) error {
 		if l != nil {
 			s.listeners = append(s.listeners, l)
+		}
+		return nil
+	}
+}
+
+// WithSystemTables registers additional declarative system.* TableSpecs prior
+// to sysdb.Manager.Bootstrap (#486). Open-core extension seam for downstream
+// audit, RBAC, and distributed cluster system tables.
+func WithSystemTables(fn func(reg *sysdb.Registry)) ServerOption {
+	return func(s *Server) error {
+		if fn == nil {
+			return nil
+		}
+		prev := s.dbCfg.RegisterSystemTables
+		if prev == nil {
+			s.dbCfg.RegisterSystemTables = fn
+		} else {
+			s.dbCfg.RegisterSystemTables = func(reg *sysdb.Registry) {
+				prev(reg)
+				fn(reg)
+			}
 		}
 		return nil
 	}

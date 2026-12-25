@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
@@ -163,6 +164,7 @@ type DB struct {
 	closed      bool
 	unavailable map[string]error // immutable after Open
 	extResolver func(ctx context.Context, name string, scan *ir.Scan, now time.Time) (exec.ExternalSource, bool, error)
+	sysTables   SystemTablesProvider
 }
 
 // SetExternalResolver installs an optional resolver for external URIs and
@@ -170,6 +172,13 @@ type DB struct {
 func (db *DB) SetExternalResolver(fn func(ctx context.Context, name string, scan *ir.Scan, now time.Time) (exec.ExternalSource, bool, error)) {
 	db.mu.Lock()
 	db.extResolver = fn
+	db.mu.Unlock()
+}
+
+// SetSystemTables installs the system.* catalog and provider bridge on db.
+func (db *DB) SetSystemTables(p SystemTablesProvider) {
+	db.mu.Lock()
+	db.sysTables = p
 	db.mu.Unlock()
 }
 
@@ -423,7 +432,7 @@ func (db *DB) DamagedPartCount() int {
 }
 
 func validIndex(name string) bool {
-	if name == "" || len(name) > 255 || name[0] == '.' {
+	if name == "" || len(name) > 255 || name[0] == '.' || strings.HasPrefix(name, "system.") {
 		return false
 	}
 	for i := 0; i < len(name); i++ {
@@ -1645,9 +1654,23 @@ type queryTables struct {
 	names              func() []string
 	maxColumns         func(string) int
 	external           func(ctx context.Context, name string, scan *ir.Scan, now time.Time) (exec.ExternalSource, bool, error)
+	sysTables          SystemTablesProvider
+}
+
+func (t queryTables) Schema(name string) (ir.Schema, bool) {
+	if t.sysTables == nil {
+		return ir.Schema{}, false
+	}
+
+	return t.sysTables.Schema(name)
 }
 
 func (t queryTables) External(ctx context.Context, name string, scan *ir.Scan, now time.Time) (exec.ExternalSource, bool, error) {
+	if t.sysTables != nil && strings.HasPrefix(name, "system.") {
+		if src, ok, err := t.sysTables.ExternalSource(ctx, name, scan); err != nil || ok {
+			return src, ok, err
+		}
+	}
 	if t.external == nil {
 		return nil, false, nil
 	}
@@ -1731,25 +1754,43 @@ func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource str
 func (db *DB) querySourcesAllowed(ctx context.Context, plan *ir.Plan, defaultSource string, allowIndex func(string) bool) (out queryTables, err error) {
 	db.mu.RLock()
 	extResolver := db.extResolver
+	sysTables := db.sysTables
 	db.mu.RUnlock()
 	tables := queryTables{
 		parts:      make(map[string]*colstore.Snapshot),
 		coldDir:    db.cfg.ColdLocalDir,
 		maxColumns: db.MaxColumns,
 		external:   extResolver,
+		sysTables:  sysTables,
 		names: sync.OnceValue(func() []string {
-			// Include unavailable indexes so scans either fail (when only
-			// unavailable indexes match) or emit an explicit incomplete warning.
-			names := db.Names()
-			for name := range db.unavailable {
-				names = append(names, name)
+			p := auth.PrincipalFromContext(ctx)
+			var names []string
+			if p == nil || p.Allows(auth.ScopeQuery) {
+				// Include unavailable indexes so scans either fail (when only
+				// unavailable indexes match) or emit an explicit incomplete warning.
+				names = db.Names()
+				for name := range db.unavailable {
+					names = append(names, name)
+				}
+			}
+			if sysTables != nil {
+				for _, sysName := range sysTables.TableNames() {
+					minScope, ok := sysTables.MinScope(sysName)
+					if !ok || minScope == "" {
+						minScope = auth.ScopeAdmin
+					}
+					if p != nil && !p.CanReadSystemTable(sysName, minScope) {
+						continue
+					}
+					names = append(names, sysName)
+				}
 			}
 			if allowIndex == nil {
 				return names
 			}
 			filtered := names[:0]
 			for _, name := range names {
-				if allowIndex(name) {
+				if auth.IsSystemIndex(name) || allowIndex(name) {
 					filtered = append(filtered, name)
 				}
 			}
@@ -1785,6 +1826,25 @@ func (db *DB) querySourcesAllowed(ctx context.Context, plan *ir.Plan, defaultSou
 					available++
 				}
 				continue
+			}
+			if sysTables != nil && strings.HasPrefix(name, "system.") {
+				var sysSnap *colstore.Snapshot
+				var hasSysSnap bool
+				sysSnap, hasSysSnap, pinErr = sysTables.Snapshot(ctx, name)
+				if pinErr != nil {
+					return
+				}
+				if hasSysSnap {
+					tables.parts[name] = sysSnap
+					if sysSnap != nil {
+						available++
+					}
+					continue
+				}
+				if _, hasSysSchema := sysTables.Schema(name); hasSysSchema {
+					available++
+					continue
+				}
 			}
 			var snap *colstore.Snapshot
 			var missing []manifest.PartEntry
@@ -2010,6 +2070,49 @@ func (db *DB) Usage(index string, sections func(path string) bool) (u IndexUsage
 	}
 
 	return u, true, nil
+}
+
+// PartsDiag returns diagnostic metadata for active and retired parts of index
+// without opening cold S3 objects. ok is false when there is no such index.
+func (db *DB) PartsDiag(index string, wantActive, wantInactive, wantFilters, wantCreatedAt bool) ([]colstore.PartDiag, bool) {
+	db.mu.RLock()
+	store := db.stores[index]
+	db.mu.RUnlock()
+	if store == nil {
+		return nil, false
+	}
+
+	return store.PartsDiag(wantActive, wantInactive, wantFilters, wantCreatedAt), true
+}
+
+// OpenPartsUsage accumulates footer and directory column usage across currently
+// open in-memory/local parts of index without issuing S3 GETs on unopened cold
+// remote handles.
+func (db *DB) OpenPartsUsage(index string) (u part.Usage, settings Settings, ok bool, err error) {
+	db.mu.RLock()
+	store := db.stores[index]
+	st := db.settings[index].clone()
+	db.mu.RUnlock()
+	if store == nil {
+		return u, Settings{}, false, nil
+	}
+	snap := store.Table().Snapshot()
+	defer snap.Release()
+	for _, h := range snap.Parts() {
+		if h.Entry.Location != manifest.LocationS3 {
+			if _, oerr := h.EnsureOpen(context.Background()); oerr != nil {
+				return u, st, true, fmt.Errorf("columnar: index %s: %w", index, oerr)
+			}
+		}
+		if !h.IsOpen() {
+			continue
+		}
+		if aerr := h.AddUsage(&u, nil); aerr != nil {
+			return u, st, true, fmt.Errorf("columnar: index %s: %w", index, aerr)
+		}
+	}
+
+	return u, st, true, nil
 }
 
 // Compaction describes what Compact did to an index.

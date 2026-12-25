@@ -104,7 +104,7 @@ type BytePool struct {
 	loaned          atomic.Int64
 	evictedForQuery atomic.Int64
 	activeSpill     atomic.Int32
-	_               [4]byte
+	rejections      atomic.Uint32
 	name            string
 }
 
@@ -295,6 +295,14 @@ func (p *BytePool) Used() int64 {
 	return p.used.Load()
 }
 
+// Rejections returns the total number of failed reservation attempts on p.
+func (p *BytePool) Rejections() int64 {
+	if p == nil {
+		return 0
+	}
+	return int64(p.rejections.Load())
+}
+
 // Peak returns the highest Used() byte count observed in p.
 func (p *BytePool) Peak() int64 {
 	if p == nil {
@@ -455,14 +463,18 @@ func (p *BytePool) TryReserveUsed(bytes int64) (int64, bool) {
 
 //go:noinline
 func (p *BytePool) tryReserveSlow(bytes int64) bool {
+	var ok bool
 	if p.borrower.Load() != nil {
-		return p.tryReserveDonor(bytes)
+		ok = p.tryReserveDonor(bytes)
+	} else if donor := p.donor.Load(); donor == nil {
+		ok = p.tryReservePlain(bytes)
+	} else {
+		ok = p.tryReserveElastic(bytes, donor)
 	}
-	donor := p.donor.Load()
-	if donor == nil {
-		return p.tryReservePlain(bytes)
+	if !ok {
+		p.rejections.Add(1)
 	}
-	return p.tryReserveElastic(bytes, donor)
+	return ok
 }
 
 func (p *BytePool) tryReservePlain(bytes int64) bool {
@@ -810,6 +822,30 @@ func (r *RootPool) Used() int64 {
 		return 0
 	}
 	return r.Ingest.Used() + r.Merge.Used() + r.Cache.Used() + r.Query.Used()
+}
+
+// SoftLimit returns the sum of soft limits across all child pools.
+func (r *RootPool) SoftLimit() int64 {
+	if r == nil {
+		return 0
+	}
+	return r.Ingest.SoftLimit() + r.Merge.SoftLimit() + r.Cache.SoftLimit() + r.Query.SoftLimit()
+}
+
+// Peak returns the sum of peak reserved bytes observed across all child pools.
+func (r *RootPool) Peak() int64 {
+	if r == nil {
+		return 0
+	}
+	return r.Ingest.Peak() + r.Merge.Peak() + r.Cache.Peak() + r.Query.Peak()
+}
+
+// Rejections returns the total reservation rejections across all child pools.
+func (r *RootPool) Rejections() int64 {
+	if r == nil {
+		return 0
+	}
+	return r.Ingest.Rejections() + r.Merge.Rejections() + r.Cache.Rejections() + r.Query.Rejections()
 }
 
 // ConfigureIngestLimit applies ingest.max_buffer_bytes to r.Ingest. When

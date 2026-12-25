@@ -47,11 +47,13 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/objstore/cache"
 	"github.com/lynxbase/lynxdb/pkg/objstore/s3"
 	"github.com/lynxbase/lynxdb/pkg/query"
+	"github.com/lynxbase/lynxdb/pkg/sysdb"
 )
 
 // Server is the main LynxDB API server.
 type Server struct {
 	db                     *database.DB
+	activeDB               atomic.Pointer[database.DB]
 	dbCfg                  database.Config
 	storageCfg             config.StorageConfig
 	objStore               objstore.Store
@@ -73,6 +75,8 @@ type Server struct {
 	quotaEnforcer          auth.QuotaEnforcer
 	auditSink              auth.AuditSink
 	runtimeCfg             *config.Config
+	configPath             string
+	cliOverrides           []config.CLIOverride
 	cfgMu                  sync.RWMutex
 	httpServer             *http.Server
 	observeHTTP            func(http.Handler) http.Handler
@@ -120,20 +124,23 @@ type Server struct {
 // Config configures the API server.
 type Config struct {
 	Addr          string
-	DataDir       string         // Root directory of the indexes. Empty keeps them in a temporary directory.
-	Retention     time.Duration  // How long events are kept; zero keeps them all.
-	RuntimeConfig *config.Config // Optional full runtime snapshot used by reload/get-config paths.
+	DataDir       string               // Root directory of the indexes. Empty keeps them in a temporary directory.
+	Retention     time.Duration        // How long events are kept; zero keeps them all.
+	RuntimeConfig *config.Config       // Optional full runtime snapshot used by reload/get-config paths.
+	ConfigPath    string               // Optional resolved config file path for system.settings source tracking.
+	CLIOverrides  []config.CLIOverride // Optional active CLI flag overrides for system.settings source tracking.
 
-	KeyStore  *auth.KeyStore
-	TLSConfig *tls.Config // If non-nil, server listens with TLS.
-	RootPool  *mem.RootPool
-	Logger    *slog.Logger
-	LevelVar  *slog.LevelVar // Optional. When set, ReloadConfig adjusts the log level through it.
-	Storage   config.StorageConfig
-	Query     config.QueryConfig
-	Ingest    config.IngestConfig
-	HTTP      config.HTTPConfig
-	Syslog    config.SyslogConfig
+	KeyStore     *auth.KeyStore
+	TLSConfig    *tls.Config // If non-nil, server listens with TLS.
+	RootPool     *mem.RootPool
+	Logger       *slog.Logger
+	LevelVar     *slog.LevelVar // Optional. When set, ReloadConfig adjusts the log level through it.
+	Storage      config.StorageConfig
+	Query        config.QueryConfig
+	Ingest       config.IngestConfig
+	HTTP         config.HTTPConfig
+	Syslog       config.SyslogConfig
+	SystemTables config.SystemTablesConfig
 
 	// ObjectStore, WALObjStore, L1Cache, NVMeCache, and StorageIOBudget optionally
 	// supply pre-configured remote storage, cache, and I/O budget instances.
@@ -250,6 +257,23 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 			runtimeCfg.HTTP.CHListen = cfg.HTTP.CHListen
 		}
 		runtimeCfg.Syslog = cfg.Syslog
+		if cfg.SystemTables.DefaultLogMode != "" || cfg.SystemTables.FlushInterval > 0 ||
+			cfg.SystemTables.FlushBatchRows > 0 || cfg.SystemTables.MaxBufferRows > 0 ||
+			cfg.SystemTables.Tables != nil {
+			runtimeCfg.SystemTables = cfg.SystemTables
+			if runtimeCfg.SystemTables.DefaultLogMode == "" {
+				runtimeCfg.SystemTables.DefaultLogMode = config.DefaultConfig().SystemTables.DefaultLogMode
+			}
+			if runtimeCfg.SystemTables.FlushInterval == 0 {
+				runtimeCfg.SystemTables.FlushInterval = config.DefaultConfig().SystemTables.FlushInterval
+			}
+			if runtimeCfg.SystemTables.FlushBatchRows == 0 {
+				runtimeCfg.SystemTables.FlushBatchRows = config.DefaultConfig().SystemTables.FlushBatchRows
+			}
+			if runtimeCfg.SystemTables.MaxBufferRows == 0 {
+				runtimeCfg.SystemTables.MaxBufferRows = config.DefaultConfig().SystemTables.MaxBufferRows
+			}
+		}
 		runtimeCfg.Auth.Enabled = cfg.KeyStore != nil
 	}
 	if runtimeCfg.Auth.Enabled && cfg.KeyStore == nil {
@@ -345,6 +369,8 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 			WALS3Bucket:             runtimeCfg.Ingest.WAL.S3Bucket,
 			WALS3Endpoint:           runtimeCfg.Ingest.WAL.S3Endpoint,
 			WALS3Prefix:             runtimeCfg.Ingest.WAL.S3Prefix,
+			SystemTables:            runtimeCfg.SystemTables,
+			ShutdownTimeout:         defaultShutdownTimeout(cfg.HTTP.ShutdownTimeout),
 			Logger:                  cfg.Logger,
 		},
 		storageCfg:      cfg.Storage,
@@ -358,6 +384,8 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 		keyStore:        cfg.KeyStore,
 		authenticator:   defaultAuth,
 		runtimeCfg:      runtimeCfg,
+		configPath:      cfg.ConfigPath,
+		cliOverrides:    cfg.CLIOverrides,
 		ready:           make(chan struct{}),
 		stopping:        make(chan struct{}),
 		queryCfg:        cfg.Query,
@@ -370,6 +398,8 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 		logger:          cfg.Logger,
 	}
 
+	s.logger = slog.New(&serverErrorSlogHandler{inner: cfg.Logger.Handler(), srv: s})
+
 	for _, opt := range opts {
 		if opt == nil {
 			continue
@@ -381,18 +411,18 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 
 	if s.authEnabled() {
 		s.splunkAuth.Authenticate = s.authenticateSplunkToken
-		s.splunkAuth.AuthorizeIndex = func(ctx context.Context, index string) bool {
-			if !s.canWriteIndexCtx(ctx, index) {
-				s.emitAudit(ctx, nil, auth.AuditEvent{
-					Action:     "ingest.reject",
-					Resource:   index,
-					StatusCode: http.StatusForbidden,
-					ErrorCode:  string(ErrCodeForbidden),
-				})
-				return false
-			}
-			return true
+	}
+	s.splunkAuth.AuthorizeIndex = func(ctx context.Context, index string) bool {
+		if !s.canWriteIndexCtx(ctx, index) {
+			s.emitAudit(ctx, nil, auth.AuditEvent{
+				Action:     "ingest.reject",
+				Resource:   index,
+				StatusCode: http.StatusForbidden,
+				ErrorCode:  string(ErrCodeForbidden),
+			})
+			return false
 		}
+		return true
 	}
 
 	promMetrics := NewPrometheusMetrics()
@@ -426,7 +456,7 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 			MaxQueryLength:    runtimeCfg.Query.MaxQueryLength,
 			IdleTimeout:       defaultIdleTimeout(runtimeCfg.HTTP.IdleTimeout),
 			ReadHeaderTimeout: defaultReadHeaderTimeout(runtimeCfg.HTTP.ReadHeaderTimeout),
-			Logger:            cfg.Logger,
+			Logger:            s.logger,
 		})
 		s.chListener = chLn
 		s.listeners = append(s.listeners, chLn)
@@ -446,7 +476,7 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 			dbSink{s: s},
 			ingestPipelineForConfig(cfg.Ingest),
 			tlsCfg,
-			cfg.Logger,
+			s.logger,
 			metrics,
 		)
 		if err != nil {
@@ -473,26 +503,24 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 			if s.authEnabled() {
 				next = s.otlpHTTPAuth(next)
 			}
-			return httpMetrics.observe(nil, RecoveryMiddleware(cfg.Logger, next))
+			return httpMetrics.observe(nil, RecoveryMiddleware(s.logger, next))
 		}
-		if s.authEnabled() {
-			otlpCfg.AuthorizeIndex = func(ctx context.Context, index string) bool {
-				if !s.canWriteIndexCtx(ctx, index) {
-					s.emitAudit(ctx, nil, auth.AuditEvent{
-						Action:     "ingest.reject",
-						Resource:   index,
-						StatusCode: http.StatusForbidden,
-						ErrorCode:  string(ErrCodeForbidden),
-					})
-					return false
-				}
-				return true
+		otlpCfg.AuthorizeIndex = func(ctx context.Context, index string) bool {
+			if !s.canWriteIndexCtx(ctx, index) {
+				s.emitAudit(ctx, nil, auth.AuditEvent{
+					Action:     "ingest.reject",
+					Resource:   index,
+					StatusCode: http.StatusForbidden,
+					ErrorCode:  string(ErrCodeForbidden),
+				})
+				return false
 			}
+			return true
 		}
 		otlpReceiver, err := otlphttp.New(
 			otlpCfg,
 			s.submitOTLPBatch,
-			cfg.Logger,
+			s.logger,
 			promMetrics,
 		)
 		if err != nil {
@@ -518,18 +546,18 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 		}
 		if s.authEnabled() {
 			otlpCfg.UnaryInterceptor = s.otlpGRPCAuth
-			otlpCfg.AuthorizeIndex = func(ctx context.Context, index string) bool {
-				if !s.canWriteIndexCtx(ctx, index) {
-					s.emitAudit(ctx, nil, auth.AuditEvent{
-						Action:     "ingest.reject",
-						Resource:   index,
-						StatusCode: http.StatusForbidden,
-						ErrorCode:  string(ErrCodeForbidden),
-					})
-					return false
-				}
-				return true
+		}
+		otlpCfg.AuthorizeIndex = func(ctx context.Context, index string) bool {
+			if !s.canWriteIndexCtx(ctx, index) {
+				s.emitAudit(ctx, nil, auth.AuditEvent{
+					Action:     "ingest.reject",
+					Resource:   index,
+					StatusCode: http.StatusForbidden,
+					ErrorCode:  string(ErrCodeForbidden),
+				})
+				return false
 			}
+			return true
 		}
 		otlpReceiver, err := otlpgrpc.New(
 			otlpCfg,
@@ -549,7 +577,7 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 				}
 				return res, err
 			},
-			cfg.Logger,
+			s.logger,
 			promMetrics,
 		)
 		if err != nil {
@@ -617,7 +645,7 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 		Executor:           s.QueryExecutor(),
 		Authenticator:      s.SessionAuthenticator(),
 		MaxQueryLength:     runtimeCfg.Query.MaxQueryLength,
-		Logger:             cfg.Logger,
+		Logger:             s.logger,
 		SessionFromRequest: s.chSessionFromRequest,
 	})
 	mux.Handle("GET /ch/ping", chHandler)
@@ -684,6 +712,7 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 
 	mux.HandleFunc("GET /api/v1/config", s.handleGetConfig)
 	mux.HandleFunc("PATCH /api/v1/config", s.handlePatchConfig)
+	mux.HandleFunc("POST /api/v1/system/flush-logs", s.handleFlushSystemLogs)
 
 	mux.HandleFunc("GET /api/v1/histogram", s.handleHistogram)
 
@@ -751,9 +780,9 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 		handler = RateLimitMiddleware(s.rateLimiter, handler)
 	}
 	handler = AuthMiddleware(s.authenticator, s.auditSink, handler)
-	handler = LoggingMiddleware(cfg.Logger, handler)
+	handler = LoggingMiddleware(s.logger, handler)
 	handler = RequestIDMiddleware(handler)
-	handler = RecoveryMiddleware(cfg.Logger, handler)
+	handler = RecoveryMiddleware(s.logger, handler)
 
 	s.httpServer = &http.Server{
 		Addr:              cfg.Addr,
@@ -1028,12 +1057,33 @@ func (s *Server) openDatabase() error {
 		return fmt.Errorf("open database: %w", err)
 	}
 	s.db = db
+	s.activeDB.Store(db)
 	s.loadManager = load.NewManager(load.ManagerOptions{
 		Config:      s.ingestCfg.Load,
 		Target:      db,
 		PolicyGuard: s.loadPolicyGuard,
 		S3Factory:   s.loadS3Factory,
 		Logger:      s.logger,
+		OnJobComplete: func(snap *load.JobSnapshot) {
+			if snap == nil {
+				return
+			}
+			var dur time.Duration
+			if snap.CompletedAt != nil && !snap.StartedAt.IsZero() {
+				dur = snap.CompletedAt.Sub(snap.StartedAt)
+			}
+			db.RecordIngestLog(sysdb.IngestLogRow{
+				Time:         time.Now().UTC(),
+				Protocol:     "parquet_load",
+				Table:        snap.Index,
+				KeyID:        snap.KeyID,
+				Rows:         snap.RowsLoaded,
+				Bytes:        snap.BytesRead,
+				RejectedRows: snap.RowsFailed + snap.RowsExpired,
+				DurationMs:   max(int64(0), dur.Milliseconds()),
+				Error:        snap.Error,
+			})
+		},
 	})
 	if s.lakeCatalog == nil {
 		guard := s.loadPolicyGuard
@@ -1084,6 +1134,7 @@ func (s *Server) openDatabase() error {
 	s.promMetrics.CountRemovedBySize(db.RemovedBySize)
 	s.promMetrics.registerStorage(db)
 	s.promMetrics.registerResultCache(db)
+	s.promMetrics.registerSystemTables(db)
 	if s.objStore != nil || s.l1Cache != nil || s.nvmeCache != nil {
 		s.promMetrics.registerObjStore(s.objStore, s.l1Cache, s.nvmeCache)
 	}
@@ -1092,6 +1143,7 @@ func (s *Server) openDatabase() error {
 	s.promMetrics.registry.MustRegister(healthCollector{db: db, desc: prometheus.NewDesc(
 		"lynxdb_health_reason", "Whether a server health problem is active.", []string{"reason"}, nil,
 	)})
+	s.attachSystemHooks(db)
 
 	return nil
 }
@@ -1266,6 +1318,7 @@ func (s *Server) syncForRead() {
 }
 
 func (s *Server) closeDB() {
+	s.activeDB.Store(nil)
 	if s.loadManager != nil {
 		if err := s.loadManager.Close(); err != nil {
 			s.logger.Error("load manager close error", "error", err)
@@ -1295,7 +1348,7 @@ func (s *Server) recordRefused(protocol, index string, count int) {
 func (s *Server) recordOTLPRefused(n int) { s.recordRefused("otlp", database.DefaultSource, n) }
 
 func (s *Server) submitOTLPBatch(ctx context.Context, index string, b *shred.Batch) (otlpcommon.SubmitBatchResult, error) {
-	if s.authEnabled() && !s.canWriteIndexCtx(ctx, index) {
+	if !s.canWriteIndexCtx(ctx, index) {
 		s.emitAudit(ctx, nil, auth.AuditEvent{
 			Action:     "ingest.reject",
 			Resource:   index,
@@ -1307,9 +1360,12 @@ func (s *Server) submitOTLPBatch(ctx context.Context, index string, b *shred.Bat
 	if err := s.admitIngestQuota(ctx, nil, index, int64(b.Bytes)); err != nil {
 		return otlpcommon.SubmitBatchResult{}, fmt.Errorf("%w: %v", colstore.ErrIngestBufferFull, err)
 	}
+	protocol := "otlp_logs"
 	if otlpcommon.SignalFromContext(ctx) == otlpcommon.SignalTraces {
+		protocol = "otlp_traces"
 		ctx = columnar.WithAutoCreatePreset(ctx, columnar.PresetTraces)
 	}
+	ingestStart := time.Now()
 	dur, ok := wal.DurabilityFromContext(ctx)
 	if !ok {
 		dur = s.db.DefaultDurability()
@@ -1323,6 +1379,7 @@ func (s *Server) submitOTLPBatch(ctx context.Context, index string, b *shred.Bat
 	}
 	totals := done.IngestTotals(b.Bytes)
 	s.promMetrics.recordProtocol("otlp", totals)
+	s.recordIngestOutcome(ctx, protocol, index, done.Rows, int64(b.Bytes), done.Expired+done.Rejected, time.Since(ingestStart), err)
 	if err != nil {
 		s.promMetrics.RecordIngestError()
 		if errors.Is(err, database.ErrLowSpace) {
@@ -1356,6 +1413,7 @@ func (s *Server) submitEvents(ctx context.Context, protocol string, events []*ev
 }
 
 func (s *Server) submitEventsWithDurability(ctx context.Context, protocol string, events []*event.Event, dur wal.Durability) error {
+	ingestStart := time.Now()
 	var totals colstore.IngestTotals
 	var err error
 	if dur == wal.DurabilityMemory {
@@ -1364,6 +1422,7 @@ func (s *Server) submitEventsWithDurability(ctx context.Context, protocol string
 		totals, err = s.db.AppendEventsWithDurability(ctx, events, dur)
 	}
 	s.promMetrics.recordProtocol(protocol, totals)
+	s.recordEventsIngestOutcome(ctx, protocol, events, totals, time.Since(ingestStart), err)
 	if err != nil {
 		s.promMetrics.RecordIngestError()
 		if errors.Is(err, database.ErrLowSpace) {
@@ -1437,21 +1496,19 @@ func (s *Server) splunkHECHandlerFor(dur wal.Durability) *splunkhec.Handler {
 		RespondIngestError: func(w http.ResponseWriter, err error) { respondIngestError(w, err) },
 		RecordRefused:      func(n int) { s.recordRefused("hec", database.DefaultSource, n) },
 	}, func(ctx context.Context, events []*event.Event) error {
-		if s.authEnabled() {
-			for _, ev := range events {
-				idx := ev.Index
-				if idx == "" {
-					idx = database.DefaultSource
-				}
-				if !s.canWriteIndexCtx(ctx, idx) {
-					s.emitAudit(ctx, nil, auth.AuditEvent{
-						Action:     "ingest.reject",
-						Resource:   idx,
-						StatusCode: http.StatusForbidden,
-						ErrorCode:  string(ErrCodeForbidden),
-					})
-					return splunkhec.ErrForbiddenIndex
-				}
+		for _, ev := range events {
+			idx := ev.Index
+			if idx == "" {
+				idx = database.DefaultSource
+			}
+			if !s.canWriteIndexCtx(ctx, idx) {
+				s.emitAudit(ctx, nil, auth.AuditEvent{
+					Action:     "ingest.reject",
+					Resource:   idx,
+					StatusCode: http.StatusForbidden,
+					ErrorCode:  string(ErrCodeForbidden),
+				})
+				return splunkhec.ErrForbiddenIndex
 			}
 		}
 		if s.quotaEnforcer != nil && len(events) > 0 {

@@ -239,6 +239,14 @@ type DescribeStmt struct {
 func (d *DescribeStmt) Span() (lexer.Pos, lexer.Pos) { return d.Start, d.End }
 func (*DescribeStmt) isStatement()                   {}
 
+// SystemFlushLogsStmt represents SYSTEM FLUSH LOGS.
+type SystemFlushLogsStmt struct {
+	Start, End lexer.Pos
+}
+
+func (s *SystemFlushLogsStmt) Span() (lexer.Pos, lexer.Pos) { return s.Start, s.End }
+func (*SystemFlushLogsStmt) isStatement()                   {}
+
 // TableName is a named table reference (including dotted or glob names such as
 // logs, otel_logs, or app-*).
 type TableName struct {

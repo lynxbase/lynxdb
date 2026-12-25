@@ -63,13 +63,24 @@ func Stream(
 	}
 	defer r.release()
 
-	if fused, ok, err := tryFusedSemiJoinDC(r, plan.Root); err != nil {
+	planRoot, hasSystem := bindSystemTables(r, plan.Root)
+	planSchema := planRoot.Schema()
+	clearSystemFields := func(batch *exec.Result) {
+		if hasSystem && !planSchema.Open && batch != nil {
+			for i := range batch.Columns {
+				batch.Columns[i].Field = false
+			}
+		}
+	}
+
+	if fused, ok, err := tryFusedSemiJoinDC(r, planRoot); err != nil {
 		return StreamMeta{}, budget.Check(err)
 	} else if ok {
 		warnings := fused.Warnings
 		if unavailWarnings, unavailInc := r.unavailableWarnings(); unavailInc {
 			warnings = append(warnings, unavailWarnings...)
 		}
+		clearSystemFields(fused.table)
 		rows, err := emitTableChunks(ctx, fused.table, fused.schema, consume)
 		meta := StreamMeta{Rows: rows, Warnings: warnings}
 		if st, ok := fused.Stats(); ok {
@@ -79,7 +90,7 @@ func Stream(
 		return meta, budget.Check(err)
 	}
 
-	root, warnings, err := resolved(r, plan.Root)
+	root, warnings, err := resolved(r, planRoot)
 	if err != nil {
 		return StreamMeta{}, budget.Check(err)
 	}
@@ -124,7 +135,7 @@ func Stream(
 		}
 	}
 
-	schema := plan.Root.Schema()
+	schema := planSchema
 
 	if scan, ok := root.(*ir.Scan); ok && len(scan.Sources) == 1 {
 		if p := r.ran[scan.Sources[0].Name]; p != nil {
@@ -148,6 +159,7 @@ func Stream(
 					if batch == nil || batch.Rows == 0 {
 						return nil
 					}
+					clearSystemFields(batch)
 					totalRows += int64(batch.Rows)
 					return consume(batch, schema)
 				}
@@ -167,6 +179,7 @@ func Stream(
 			}
 			// Mode 2: blocking columnar plan (sort, stats, dedup, etc.).
 			if p.table != nil {
+				clearSystemFields(p.table)
 				rows, err := emitTableChunks(ctx, p.table, schema, consume)
 				appendSkippedS3()
 				return StreamMeta{

@@ -419,6 +419,21 @@ const (
 	// LYNXDB_SYSLOG_USE_PEER_AS_SOURCE is the set source to udp://peer or tcp://peer.
 	// YAML key: syslog.use_peer_as_source. Default: true.
 	LYNXDB_SYSLOG_USE_PEER_AS_SOURCE = "LYNXDB_SYSLOG_USE_PEER_AS_SOURCE"
+	// LYNXDB_SYSTEM_TABLES_DEFAULT_LOG_MODE is the default backing mode for operational system log tables (persisted, ring, disabled).
+	// YAML key: system_tables.default_log_mode. Default: persisted.
+	LYNXDB_SYSTEM_TABLES_DEFAULT_LOG_MODE = "LYNXDB_SYSTEM_TABLES_DEFAULT_LOG_MODE"
+	// LYNXDB_SYSTEM_TABLES_ENABLED enables the system.* tables subsystem.
+	// YAML key: system_tables.enabled. Default: true.
+	LYNXDB_SYSTEM_TABLES_ENABLED = "LYNXDB_SYSTEM_TABLES_ENABLED"
+	// LYNXDB_SYSTEM_TABLES_FLUSH_BATCH_ROWS is the batch row threshold triggering an asynchronous system log flush.
+	// YAML key: system_tables.flush_batch_rows. Default: 4096.
+	LYNXDB_SYSTEM_TABLES_FLUSH_BATCH_ROWS = "LYNXDB_SYSTEM_TABLES_FLUSH_BATCH_ROWS"
+	// LYNXDB_SYSTEM_TABLES_FLUSH_INTERVAL is the background flush interval for persisted system log buffers.
+	// YAML key: system_tables.flush_interval. Default: 5s.
+	LYNXDB_SYSTEM_TABLES_FLUSH_INTERVAL = "LYNXDB_SYSTEM_TABLES_FLUSH_INTERVAL"
+	// LYNXDB_SYSTEM_TABLES_MAX_BUFFER_ROWS is the bounded non-blocking in-memory buffer capacity per persisted system log table.
+	// YAML key: system_tables.max_buffer_rows. Default: 65536.
+	LYNXDB_SYSTEM_TABLES_MAX_BUFFER_ROWS = "LYNXDB_SYSTEM_TABLES_MAX_BUFFER_ROWS"
 	// LYNXDB_TLS_CERT_FILE is the path to PEM certificate file.
 	// YAML key: tls.cert_file. Default: "".
 	LYNXDB_TLS_CERT_FILE = "LYNXDB_TLS_CERT_FILE"

@@ -849,7 +849,7 @@ func TestObjStoreMetrics_ConcurrentPerQueryIOStatsIsolation(t *testing.T) {
 		}
 
 		qctx := objstore.WithIOStats(context.Background(), cq.opts.IOStats)
-		if strings.Contains(cq.src, "host-0") {
+		if strings.Contains(cq.c.Source, "host-0") {
 			// Query A: cold S3 read of [256 KiB, 512 KiB) (1 x 256 KiB ClassColumnar block)
 			// plus a coalesced 16 KiB hole fetch.
 			v, perr := tr.PinSectionClass(qctx, 256<<10, 256<<10, objstore.ClassColumnar)

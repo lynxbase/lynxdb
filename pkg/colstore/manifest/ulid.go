@@ -71,6 +71,43 @@ func IsValidULID(s string) bool {
 	return true
 }
 
+// ULIDTimestampMs extracts the 48-bit UTC millisecond timestamp encoded in the
+// leading 10 Crockford Base32 characters of a valid 26-character ULID.
+func ULIDTimestampMs(s string) (int64, bool) {
+	if !IsValidULID(s) {
+		return 0, false
+	}
+	var ms uint64
+	for i := 0; i < 10; i++ {
+		v, ok := decodeCrockfordChar(s[i])
+		if !ok {
+			return 0, false
+		}
+		ms = (ms << 5) | uint64(v)
+	}
+
+	return int64(ms), true
+}
+
+func decodeCrockfordChar(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'A' && c <= 'H':
+		return 10 + (c - 'A'), true
+	case c == 'J' || c == 'K':
+		return 18 + (c - 'J'), true
+	case c == 'M' || c == 'N':
+		return 20 + (c - 'M'), true
+	case c >= 'P' && c <= 'T':
+		return 22 + (c - 'P'), true
+	case c >= 'V' && c <= 'Z':
+		return 27 + (c - 'V'), true
+	default:
+		return 0, false
+	}
+}
+
 func isCrockfordChar(c byte) bool {
 	switch {
 	case c >= '0' && c <= '9':

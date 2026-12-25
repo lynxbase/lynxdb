@@ -452,7 +452,11 @@ func (c *compiler) lowerTableRef(ref ast.TableRef, outer *fromScope) (ir.Node, *
 		}
 		alias := t.Alias
 		if alias == "" {
-			alias = name
+			if len(t.Parts) == 2 && strings.EqualFold(t.Parts[0].Name, "system") {
+				alias = t.Parts[1].Name
+			} else {
+				alias = name
+			}
 		}
 		sc := newFromScope(outer)
 		sc.addRel(&relBinding{alias: alias, schema: node.Schema(), open: true})

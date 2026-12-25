@@ -11,7 +11,8 @@ const SystemNamespacePrefix = "system."
 
 // IsSystemIndex reports whether name belongs to the reserved system.* namespace.
 func IsSystemIndex(name string) bool {
-	return strings.HasPrefix(name, SystemNamespacePrefix)
+	return len(name) >= len(SystemNamespacePrefix) &&
+		strings.EqualFold(name[:len(SystemNamespacePrefix)], SystemNamespacePrefix)
 }
 
 // IndexAccess controls which indexes a key may read and/or write.

@@ -27,7 +27,6 @@ import (
 
 // compiledQuery is a query ready to run with the time range of its request.
 type compiledQuery struct {
-	src  string
 	c    *query.Compiled
 	opts database.QueryOptions
 }
@@ -35,16 +34,16 @@ type compiledQuery struct {
 // compileQuery compiles src as PPL and parses the from and to of its request;
 // it writes the error response and reports false when either fails.
 func compileQuery(w http.ResponseWriter, r *http.Request, src string, req QueryRequest) (*compiledQuery, bool) {
-	return compileQueryWithDialect(w, r, src, req, query.DialectPPL)
+	return ((*Server)(nil)).compileQueryWithDialect(w, r, src, req, query.DialectPPL)
 }
 
 // compileQueryWithDialect compiles src with dialect and parses the from and to
 // of its request; it writes the error response and reports false when either fails.
-func compileQueryWithDialect(w http.ResponseWriter, r *http.Request, src string, req QueryRequest, dialect query.Dialect) (*compiledQuery, bool) {
-	return compileQueryWithOptions(w, r, src, req, query.Options{Dialect: dialect})
+func (s *Server) compileQueryWithDialect(w http.ResponseWriter, r *http.Request, src string, req QueryRequest, dialect query.Dialect) (*compiledQuery, bool) {
+	return s.compileQueryWithOptions(w, r, src, req, query.Options{Dialect: dialect})
 }
 
-func compileQueryWithOptions(w http.ResponseWriter, r *http.Request, src string, req QueryRequest, compileOpts query.Options) (*compiledQuery, bool) {
+func (s *Server) compileQueryWithOptions(w http.ResponseWriter, r *http.Request, src string, req QueryRequest, compileOpts query.Options) (*compiledQuery, bool) {
 	p := requestPolicy(r)
 	if req.Restrict != nil {
 		var err error
@@ -64,37 +63,41 @@ func compileQueryWithOptions(w http.ResponseWriter, r *http.Request, src string,
 		}
 		return nil, false
 	}
+	if c.SystemFlushLogs && s != nil && !s.requireScope(w, r, auth.ScopeAdmin) {
+		return nil, false
+	}
 	principal := auth.PrincipalFromContext(r.Context())
 	if principal != nil {
-		if denied, ok := checkPlanReadAccess(principal, c.Logical.Root, database.DefaultSource); !ok {
+		if denied, ok := s.checkPlanReadAccess(principal, c.Logical.Root, database.DefaultSource); !ok {
 			respondError(w, ErrCodeForbidden, http.StatusForbidden,
 				"this key may not read the index "+denied)
 			return nil, false
 		}
 	}
-	opts, err := queryTimeRange(req.effectiveFrom(), req.effectiveTo())
-	if err != nil {
+	cq := &compiledQuery{c: c}
+	if err := queryTimeRangeInto(&cq.opts, req.effectiveFrom(), req.effectiveTo()); err != nil {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
 		return nil, false
 	}
 
-	opts.Timeout = time.Duration(req.Timeout)
-	opts.NoCache = req.NoCache
+	cq.opts.Timeout = time.Duration(req.Timeout)
+	cq.opts.NoCache = req.NoCache
 	if req.Wait != nil && *req.Wait <= 0 {
-		opts.Class = database.ClassBackground
+		cq.opts.Class = database.ClassBackground
 	}
 	if DetectResultType(c.Plan) == ResultTypeAggregate {
-		opts.Weight = 2
+		cq.opts.Weight = 2
 	} else {
-		opts.Weight = 1
+		cq.opts.Weight = 1
 	}
 	if principal != nil {
-		opts.KeyID = principal.ID
+		cq.opts.Principal = principal
+		cq.opts.KeyID = principal.ID
 		if principal.HasReadRestriction() {
-			opts.AllowIndex = principal.CanReadIndexFunc()
+			cq.opts.AllowIndex = principal.CanReadIndexFunc()
 		}
 	}
-	return &compiledQuery{src: src, c: c, opts: opts}, true
+	return cq, true
 }
 
 func applyTenantQuota(opts *database.QueryOptions, q auth.TenantQuota) {
@@ -108,13 +111,25 @@ func applyTenantQuota(opts *database.QueryOptions, q auth.TenantQuota) {
 
 // queryTimeRange parses the from and to of a request into query options.
 func queryTimeRange(from, to string) (database.QueryOptions, error) {
+	var opts database.QueryOptions
+	err := queryTimeRangeInto(&opts, from, to)
+	return opts, err
+}
+
+func queryTimeRangeInto(dst *database.QueryOptions, from, to string) error {
 	now := time.Now()
+	dst.Now = now
+	if from == "" && to == "" {
+		return nil
+	}
 	tr, err := timerange.ParseOptionalRange(from, to, now)
 	if err != nil || tr == nil {
-		return database.QueryOptions{Now: now}, err
+		return err
 	}
+	dst.From = tr.Earliest
+	dst.To = tr.Latest
 
-	return database.QueryOptions{From: tr.Earliest, To: tr.Latest, Now: now}, nil
+	return nil
 }
 
 // submit starts a query as a job, holds releaseQuota until completion, records
@@ -129,7 +144,7 @@ func (s *Server) submit(cq *compiledQuery, principal *auth.Principal, releaseQuo
 	if s.beforeSubmit != nil {
 		s.beforeSubmit(cq)
 	}
-	job, err := s.db.Submit(cq.c, cq.src, cq.opts)
+	job, err := s.db.Submit(cq.c, cq.c.Source, cq.opts)
 	if err != nil {
 		if releaseQuota != nil {
 			releaseQuota()
@@ -302,7 +317,7 @@ func queryErrorCode(err error) (ErrorCode, int) {
 	case errors.Is(err, columnar.ErrNoIndex), errors.Is(err, lake.ErrTableNotFound),
 		errors.Is(err, lakecatalog.ErrTableNotFound), errors.Is(err, lakecatalog.ErrSnapshotNotFound):
 		return ErrCodeNotFound, http.StatusNotFound
-	case errors.Is(err, load.ErrForbidden):
+	case errors.Is(err, load.ErrForbidden), errors.Is(err, database.ErrSystemFlushForbidden):
 		return ErrCodeForbidden, http.StatusForbidden
 	case errors.Is(err, load.ErrNoMatch), errors.Is(err, load.ErrInvalidSpec),
 		errors.Is(err, lake.ErrInvalidTable), errors.Is(err, lake.ErrUnsupportedFormat):

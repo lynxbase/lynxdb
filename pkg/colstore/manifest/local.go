@@ -672,6 +672,22 @@ func (s *LocalStore) rewriteLocked() error {
 	return syncLocalDir(s.dir, s.syncFile)
 }
 
+// PendingGC returns a snapshot of retired manifest entries awaiting GC.
+func (s *LocalStore) PendingGC() []RetiredEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.pendingGC) == 0 {
+		return nil
+	}
+	keys := slices.Sorted(maps.Keys(s.pendingGC))
+	out := make([]RetiredEntry, len(keys))
+	for i, k := range keys {
+		out[i] = s.pendingGC[k]
+	}
+
+	return out
+}
+
 func syncLocalDir(path string, syncFn func(*os.File) error) error {
 	if runtime.GOOS == "windows" {
 		return nil

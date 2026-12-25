@@ -35,6 +35,7 @@ type Job struct {
 	PolicyID [32]byte
 	KeyID    string
 	ID       string
+	Dialect  string
 	Query    string
 	Started  time.Time
 	limit    executionLimit
@@ -350,11 +351,20 @@ func (db *DB) startAdmittedJob(
 	release func(),
 ) *Job {
 	ctx, cancel, budget := db.queryContext(context.Background(), opts, admitted, limit)
+	dialect := "ppl"
+	if c != nil {
+		dialect = c.Dialect.String()
+	}
+	id := opts.QueryID
+	if id == "" {
+		id = newJobID()
+	}
 	j := &Job{
 		Plan:      c.Plan,
 		PolicyID:  c.PolicyID,
 		KeyID:     opts.KeyID,
-		ID:        newJobID(),
+		ID:        id,
+		Dialect:   dialect,
 		Query:     src,
 		Started:   submitted,
 		admitted:  admitted,
@@ -373,15 +383,21 @@ func (db *DB) startAdmittedJob(
 	go func() {
 		defer budget.Close()
 		defer cancel()
+		db.recordQueryStart(ctx, c, opts, j.ID, queueWait)
 		defer func() {
 			if v := recover(); v != nil {
-				j.finish(ctx, release, nil, 0, db.QueryPanic(j.ID, v))
+				pErr := db.QueryPanic(j.ID, v)
+				db.recordQueryFinish(ctx, c, opts, j.ID, time.Since(admitted), queueWait, budget, opts.IOStats, nil, pErr)
+				j.finish(ctx, release, nil, 0, pErr)
 			}
 		}()
 		res, resBytes, err := db.query(ctx, c, opts, budget, j.ID)
+		elapsed := time.Since(admitted)
 		if db.fastScheduler != nil && err == nil {
-			db.fastScheduler.ObserveDuration(time.Since(admitted))
+			db.fastScheduler.ObserveDuration(elapsed)
 		}
+		finalErr := limit.queryError(ctx, budget, err, elapsed, j.ID)
+		db.recordQueryFinish(ctx, c, opts, j.ID, elapsed, queueWait, budget, opts.IOStats, res, finalErr)
 		j.finish(ctx, release, res, resBytes, err)
 	}()
 	return j
@@ -396,11 +412,20 @@ func (db *DB) startQueuedJob(
 	acquire func(context.Context) (func(), time.Duration, error),
 ) *Job {
 	waitCtx, waitCancel := context.WithCancel(context.Background())
+	dialect := "ppl"
+	if c != nil {
+		dialect = c.Dialect.String()
+	}
+	id := opts.QueryID
+	if id == "" {
+		id = newJobID()
+	}
 	j := &Job{
 		Plan:     c.Plan,
 		PolicyID: c.PolicyID,
 		KeyID:    opts.KeyID,
-		ID:       newJobID(),
+		ID:       id,
+		Dialect:  dialect,
 		Query:    src,
 		Started:  submitted,
 		cancel:   waitCancel,
@@ -443,15 +468,21 @@ func (db *DB) startQueuedJob(
 		}
 		defer budget.Close()
 		defer execCancel()
+		db.recordQueryStart(ctx, c, opts, j.ID, wait)
 		defer func() {
 			if v := recover(); v != nil {
-				j.finish(ctx, release, nil, 0, db.QueryPanic(j.ID, v))
+				pErr := db.QueryPanic(j.ID, v)
+				db.recordQueryFinish(ctx, c, opts, j.ID, time.Since(admitted), wait, budget, opts.IOStats, nil, pErr)
+				j.finish(ctx, release, nil, 0, pErr)
 			}
 		}()
 		res, resBytes, err := db.query(ctx, c, opts, budget, j.ID)
+		elapsed := time.Since(admitted)
 		if db.fastScheduler != nil && err == nil {
-			db.fastScheduler.ObserveDuration(time.Since(admitted))
+			db.fastScheduler.ObserveDuration(elapsed)
 		}
+		finalErr := limit.queryError(ctx, budget, err, elapsed, j.ID)
+		db.recordQueryFinish(ctx, c, opts, j.ID, elapsed, wait, budget, opts.IOStats, res, finalErr)
 		j.finish(ctx, release, res, resBytes, err)
 	}()
 	return j

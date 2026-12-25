@@ -230,6 +230,21 @@ func (r *run) absentFrom(scan *ir.Scan, read []string) []string {
 	if scan.TableFunc != nil || len(read) == 0 || (len(scan.Sources) == 1 && strings.HasPrefix(scan.Sources[0].Name, pushedSource)) {
 		return nil
 	}
+	if !scan.Out.Open {
+		// Closed-schema tables (such as system.*) legitimately have missing
+		// columns on older LXPT parts after SchemaVersion upgrades; those read
+		// as NULL without emitting absent-field warnings.
+		filtered := make([]string, 0, len(read))
+		for _, f := range read {
+			if _, declared := scan.Out.Lookup(f); !declared {
+				filtered = append(filtered, f)
+			}
+		}
+		if len(filtered) == 0 {
+			return nil
+		}
+		read = filtered
+	}
 	names, _ := r.sources(scan)
 	held := make([]bool, len(read))
 	fromRest := make([]bool, len(read))

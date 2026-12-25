@@ -569,6 +569,15 @@ func (c *NVMeCache) now() time.Time {
 	return c.nowFn()
 }
 
+// Dir returns the filesystem directory backing this NVMe cache, or "" if nil.
+func (c *NVMeCache) Dir() string {
+	if c == nil {
+		return ""
+	}
+
+	return c.dir
+}
+
 // SetPwriteHook installs or clears (when fn is nil) a fault-injection hook run
 // before every segment pwrite (used by ENOSPC fault tests).
 func (c *NVMeCache) SetPwriteHook(fn func(segID uint16, off int64, length int) error) {

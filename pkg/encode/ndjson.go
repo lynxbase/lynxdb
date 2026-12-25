@@ -137,7 +137,11 @@ func (e *StreamEncoder) WriteBatch(ctx context.Context, table *exec.Result, sche
 	}
 
 	n := table.Rows
-	names, specs := resolveTableColumns(table, e.fixed, 0, n, e.names[:0], e.specs[:0])
+	fixed := e.fixed
+	if len(fixed) == 0 && !schema.Open {
+		fixed = schema.Names()
+	}
+	names, specs := resolveTableColumns(table, fixed, 0, n, e.names[:0], e.specs[:0])
 	e.names, e.specs = names, specs
 
 	hasSparseField := false

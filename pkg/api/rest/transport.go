@@ -75,7 +75,7 @@ func (a *serverSessionAuthenticator) Authenticate(ctx context.Context, token str
 		})
 		return nil, transport.ErrInvalidToken
 	}
-	if !p.Allows(auth.ScopeQuery) {
+	if !p.Allows(auth.ScopeQuery) && !p.Allows(auth.ScopeAdmin) {
 		a.s.emitAudit(auth.WithPrincipal(ctx, p), nil, auth.AuditEvent{
 			Action:     "auth.forbid",
 			Resource:   "transport",
@@ -154,8 +154,11 @@ func (e *serverQueryExecutor) Compile(sess *transport.Session, req transport.Que
 	}
 
 	principal := sessionPrincipal(sess)
+	if c.SystemFlushLogs && e.s.authEnabled() && (principal == nil || !principal.Allows(auth.ScopeAdmin)) {
+		return nil, database.QueryOptions{}, fmt.Errorf("%w: SYSTEM FLUSH LOGS requires scope: %s", transport.ErrForbidden, auth.ScopeAdmin)
+	}
 	if principal != nil {
-		if denied, ok := checkPlanReadAccess(principal, c.Logical.Root, database.DefaultSource); !ok {
+		if denied, ok := e.s.checkPlanReadAccess(principal, c.Logical.Root, database.DefaultSource); !ok {
 			return nil, database.QueryOptions{}, fmt.Errorf("%w: this key may not read the index %s", transport.ErrForbidden, denied)
 		}
 	}
@@ -178,6 +181,7 @@ func (e *serverQueryExecutor) Compile(sess *transport.Session, req transport.Que
 			opts.MaxMemory = req.MaxMemory
 		}
 	}
+	opts.QueryID = req.QueryID
 	opts.NoCache = req.NoCache
 	opts.PageBound = req.PageBound
 	if DetectResultType(c.Plan) == ResultTypeAggregate {
@@ -186,6 +190,7 @@ func (e *serverQueryExecutor) Compile(sess *transport.Session, req transport.Que
 		opts.Weight = 1
 	}
 	if principal != nil {
+		opts.Principal = principal
 		opts.KeyID = principal.ID
 		if principal.HasReadRestriction() {
 			opts.AllowIndex = principal.CanReadIndexFunc()
@@ -217,7 +222,7 @@ func (e *serverQueryExecutor) ExecuteInto(
 	consume func(*columnar.Result, *query.Compiled, time.Duration) error,
 ) error {
 	principal := sessionPrincipal(sess)
-	if e.s.authEnabled() && principal != nil && !principal.Allows(auth.ScopeQuery) {
+	if e.s.authEnabled() && principal != nil && !principal.Allows(auth.ScopeQuery) && !principal.Allows(auth.ScopeAdmin) {
 		return fmt.Errorf("%w: this operation requires scope: %s", transport.ErrForbidden, auth.ScopeQuery)
 	}
 	c, opts, err := e.Compile(sess, req)

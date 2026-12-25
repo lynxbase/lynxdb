@@ -10,6 +10,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/lake"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
+	"github.com/lynxbase/lynxdb/pkg/sysdb"
 )
 
 func (s *Server) authEnabled() bool {
@@ -20,14 +21,36 @@ func (s *Server) requestPrincipal(r *http.Request) *auth.Principal {
 	return auth.PrincipalFromContext(r.Context())
 }
 
-// systemTableMinScope returns the minimum scope required to read a system.* table (#486).
+// systemTableMinScope returns the minimum scope required to read a builtin system.* table (#486).
 func systemTableMinScope(table string) auth.Scope {
 	switch table {
-	case "system.tables", "system.columns", "system.parts", "system.processes", "system.query_log":
+	case "system.tables", "system.columns", "system.parts", "system.processes",
+		"system.functions", "system.build_info", "system.system_tables", "system.query_log":
 		return auth.ScopeQuery
 	default:
 		return auth.ScopeAdmin
 	}
+}
+
+func (s *Server) sysManager() *sysdb.Manager {
+	if s == nil {
+		return nil
+	}
+	db := s.activeDB.Load()
+	if db == nil {
+		return nil
+	}
+	return db.SystemTables()
+}
+
+func (s *Server) resolveSystemTableMinScope(table string) auth.Scope {
+	if mgr := s.sysManager(); mgr != nil {
+		if sc, ok := mgr.MinScope(table); ok && sc != "" {
+			return sc
+		}
+		return auth.ScopeAdmin
+	}
+	return systemTableMinScope(table)
 }
 
 // canReadIndex reports whether the request's principal may read index.
@@ -41,7 +64,7 @@ func (s *Server) canReadIndex(r *http.Request, index string) bool {
 		return false
 	}
 	if auth.IsSystemIndex(index) {
-		return p.CanReadSystemTable(index, systemTableMinScope(index))
+		return p.CanReadSystemTable(index, s.resolveSystemTableMinScope(index))
 	}
 	return p.CanReadIndex(index)
 }
@@ -64,8 +87,21 @@ func (s *Server) requireIndexRead(w http.ResponseWriter, r *http.Request, index 
 }
 
 // requireIndexWrite checks whether the caller may write to or mutate index
-// and writes 403 FORBIDDEN with an audit record if denied.
+// and writes 403 FORBIDDEN with an audit record if denied. Writes and DDL on
+// the reserved system.* namespace are always rejected, whether auth is enabled
+// or disabled.
 func (s *Server) requireIndexWrite(w http.ResponseWriter, r *http.Request, index string) bool {
+	if auth.IsSystemIndex(index) {
+		s.emitAudit(r.Context(), r, auth.AuditEvent{
+			Action:     "ingest.reject",
+			Resource:   index,
+			StatusCode: http.StatusForbidden,
+			ErrorCode:  string(ErrCodeForbidden),
+		})
+		respondError(w, ErrCodeForbidden, http.StatusForbidden,
+			fmt.Sprintf("cannot write to or mutate reserved system table %s", index))
+		return false
+	}
 	if !s.authEnabled() {
 		return true
 	}
@@ -84,10 +120,13 @@ func (s *Server) requireIndexWrite(w http.ResponseWriter, r *http.Request, index
 	return false
 }
 
-// canWriteIndex reports whether the request context may write to index without
-// writing an HTTP response (used by protocol-specific handlers such as ES, HEC,
-// and OTLP).
+// canWriteIndexCtx reports whether the request context may write to index
+// without writing an HTTP response (used by protocol-specific handlers such as
+// ES, HEC, and OTLP). Reserved system.* tables are never writable.
 func (s *Server) canWriteIndexCtx(ctx context.Context, index string) bool {
+	if auth.IsSystemIndex(index) {
+		return false
+	}
 	if !s.authEnabled() {
 		return true
 	}
@@ -128,15 +167,18 @@ func (s *Server) canCancelJob(r *http.Request, ownerKeyID string) bool {
 // checkPlanReadAccess walks the IR plan rooted at root (including joins,
 // unions, CTEs, and expression subqueries) with zero heap allocations and
 // verifies that p may read every concrete source index. Wildcard sources are
-// permitted here and intersected with p.CanReadIndex at execution time.
-func checkPlanReadAccess(p *auth.Principal, root ir.Node, defaultSource string) (deniedIndex string, ok bool) {
+// permitted here and intersected with p's read permissions at execution time.
+func (s *Server) checkPlanReadAccess(p *auth.Principal, root ir.Node, defaultSource string) (deniedIndex string, ok bool) {
 	if p == nil || root == nil {
 		return "", true
 	}
-	return checkNodeReadAccess(p, root, defaultSource)
+	if p.Allows(auth.ScopeQuery) && p.Allows(auth.ScopeAdmin) && !p.HasReadRestriction() {
+		return "", true
+	}
+	return checkNodeReadAccess(p, root, defaultSource, s.sysManager())
 }
 
-func checkNodeReadAccess(p *auth.Principal, n ir.Node, defaultSource string) (string, bool) {
+func checkNodeReadAccess(p *auth.Principal, n ir.Node, defaultSource string, mgr *sysdb.Manager) (string, bool) {
 	if n == nil {
 		return "", true
 	}
@@ -146,7 +188,7 @@ func checkNodeReadAccess(p *auth.Principal, n ir.Node, defaultSource string) (st
 			return "", true
 		}
 		if len(x.Sources) == 0 {
-			if !principalCanReadConcrete(p, defaultSource) {
+			if !principalCanReadConcrete(p, defaultSource, mgr) {
 				return defaultSource, false
 			}
 			return "", true
@@ -154,154 +196,166 @@ func checkNodeReadAccess(p *auth.Principal, n ir.Node, defaultSource string) (st
 		for i := range x.Sources {
 			src := x.Sources[i]
 			if src.Pattern || src.Name == "*" {
+				if !auth.IsSystemIndex(src.Name) && !p.Allows(auth.ScopeQuery) {
+					return src.Name, false
+				}
 				continue
 			}
 			if isExternalURISource(src.Name) {
+				if !p.Allows(auth.ScopeQuery) {
+					return src.Name, false
+				}
 				continue
 			}
-			if !principalCanReadConcrete(p, src.Name) {
+			if !principalCanReadConcrete(p, src.Name, mgr) {
 				return src.Name, false
 			}
 		}
 		return "", true
 	case *ir.SourceSchema:
-		if !x.Source.Pattern && x.Source.Name != "*" && !isExternalURISource(x.Source.Name) {
-			if !principalCanReadConcrete(p, x.Source.Name) {
+		if x.Source.Pattern || x.Source.Name == "*" {
+			if !auth.IsSystemIndex(x.Source.Name) && !p.Allows(auth.ScopeQuery) {
 				return x.Source.Name, false
 			}
+		} else if isExternalURISource(x.Source.Name) {
+			if !p.Allows(auth.ScopeQuery) {
+				return x.Source.Name, false
+			}
+		} else if !principalCanReadConcrete(p, x.Source.Name, mgr) {
+			return x.Source.Name, false
 		}
 		if x.Input != nil {
-			return checkNodeReadAccess(p, x.Input, defaultSource)
+			return checkNodeReadAccess(p, x.Input, defaultSource, mgr)
 		}
 		return "", true
 	case *ir.Filter:
-		if denied, ok := checkExprReadAccess(p, x.Cond, defaultSource); !ok {
+		if denied, ok := checkExprReadAccess(p, x.Cond, defaultSource, mgr); !ok {
 			return denied, false
 		}
-		return checkNodeReadAccess(p, x.Input, defaultSource)
+		return checkNodeReadAccess(p, x.Input, defaultSource, mgr)
 	case *ir.Compute:
 		for i := range x.Assigns {
-			if denied, ok := checkExprReadAccess(p, x.Assigns[i].Expr, defaultSource); !ok {
+			if denied, ok := checkExprReadAccess(p, x.Assigns[i].Expr, defaultSource, mgr); !ok {
 				return denied, false
 			}
 		}
-		return checkNodeReadAccess(p, x.Input, defaultSource)
+		return checkNodeReadAccess(p, x.Input, defaultSource, mgr)
 	case *ir.Aggregate:
 		for i := range x.Groups {
-			if denied, ok := checkExprReadAccess(p, x.Groups[i].Expr, defaultSource); !ok {
+			if denied, ok := checkExprReadAccess(p, x.Groups[i].Expr, defaultSource, mgr); !ok {
 				return denied, false
 			}
 		}
 		for i := range x.Aggs {
-			if denied, ok := checkExprReadAccess(p, x.Aggs[i].Agg, defaultSource); !ok {
+			if denied, ok := checkExprReadAccess(p, x.Aggs[i].Agg, defaultSource, mgr); !ok {
 				return denied, false
 			}
 		}
-		return checkNodeReadAccess(p, x.Input, defaultSource)
+		return checkNodeReadAccess(p, x.Input, defaultSource, mgr)
 	case *ir.Window:
 		for i := range x.PartitionBy {
-			if denied, ok := checkExprReadAccess(p, x.PartitionBy[i].Expr, defaultSource); !ok {
+			if denied, ok := checkExprReadAccess(p, x.PartitionBy[i].Expr, defaultSource, mgr); !ok {
 				return denied, false
 			}
 		}
 		for i := range x.OrderBy {
-			if denied, ok := checkExprReadAccess(p, x.OrderBy[i].Expr, defaultSource); !ok {
+			if denied, ok := checkExprReadAccess(p, x.OrderBy[i].Expr, defaultSource, mgr); !ok {
 				return denied, false
 			}
 		}
 		for i := range x.Funcs {
-			if denied, ok := checkExprReadAccess(p, x.Funcs[i].Agg, defaultSource); !ok {
+			if denied, ok := checkExprReadAccess(p, x.Funcs[i].Agg, defaultSource, mgr); !ok {
 				return denied, false
 			}
 		}
-		return checkNodeReadAccess(p, x.Input, defaultSource)
+		return checkNodeReadAccess(p, x.Input, defaultSource, mgr)
 	case *ir.Sort:
 		for i := range x.Keys {
-			if denied, ok := checkExprReadAccess(p, x.Keys[i].Expr, defaultSource); !ok {
+			if denied, ok := checkExprReadAccess(p, x.Keys[i].Expr, defaultSource, mgr); !ok {
 				return denied, false
 			}
 		}
-		return checkNodeReadAccess(p, x.Input, defaultSource)
+		return checkNodeReadAccess(p, x.Input, defaultSource, mgr)
 	case *ir.TopN:
 		for i := range x.Keys {
-			if denied, ok := checkExprReadAccess(p, x.Keys[i].Expr, defaultSource); !ok {
+			if denied, ok := checkExprReadAccess(p, x.Keys[i].Expr, defaultSource, mgr); !ok {
 				return denied, false
 			}
 		}
-		return checkNodeReadAccess(p, x.Input, defaultSource)
+		return checkNodeReadAccess(p, x.Input, defaultSource, mgr)
 	case *ir.Dedup:
 		for _, k := range x.Keys {
-			if denied, ok := checkExprReadAccess(p, k, defaultSource); !ok {
+			if denied, ok := checkExprReadAccess(p, k, defaultSource, mgr); !ok {
 				return denied, false
 			}
 		}
-		return checkNodeReadAccess(p, x.Input, defaultSource)
+		return checkNodeReadAccess(p, x.Input, defaultSource, mgr)
 	case *ir.Join:
 		for _, k := range x.LeftKeys {
-			if denied, ok := checkExprReadAccess(p, k, defaultSource); !ok {
+			if denied, ok := checkExprReadAccess(p, k, defaultSource, mgr); !ok {
 				return denied, false
 			}
 		}
 		for _, k := range x.RightKeys {
-			if denied, ok := checkExprReadAccess(p, k, defaultSource); !ok {
+			if denied, ok := checkExprReadAccess(p, k, defaultSource, mgr); !ok {
 				return denied, false
 			}
 		}
-		if denied, ok := checkExprReadAccess(p, x.Cond, defaultSource); !ok {
+		if denied, ok := checkExprReadAccess(p, x.Cond, defaultSource, mgr); !ok {
 			return denied, false
 		}
-		if denied, ok := checkNodeReadAccess(p, x.Left, defaultSource); !ok {
+		if denied, ok := checkNodeReadAccess(p, x.Left, defaultSource, mgr); !ok {
 			return denied, false
 		}
-		return checkNodeReadAccess(p, x.Right, defaultSource)
+		return checkNodeReadAccess(p, x.Right, defaultSource, mgr)
 	case *ir.Union:
 		for _, src := range x.Sources {
-			if denied, ok := checkNodeReadAccess(p, src, defaultSource); !ok {
+			if denied, ok := checkNodeReadAccess(p, src, defaultSource, mgr); !ok {
 				return denied, false
 			}
 		}
 		return "", true
 	case *ir.ZipColumns:
-		if denied, ok := checkNodeReadAccess(p, x.Left, defaultSource); !ok {
+		if denied, ok := checkNodeReadAccess(p, x.Left, defaultSource, mgr); !ok {
 			return denied, false
 		}
-		return checkNodeReadAccess(p, x.Right, defaultSource)
+		return checkNodeReadAccess(p, x.Right, defaultSource, mgr)
 	case *ir.With:
 		for i := range x.CTEs {
-			if denied, ok := checkNodeReadAccess(p, x.CTEs[i].Plan, defaultSource); !ok {
+			if denied, ok := checkNodeReadAccess(p, x.CTEs[i].Plan, defaultSource, mgr); !ok {
 				return denied, false
 			}
 		}
-		return checkNodeReadAccess(p, x.Body, defaultSource)
+		return checkNodeReadAccess(p, x.Body, defaultSource, mgr)
 	case *ir.Extract:
-		if denied, ok := checkExprReadAccess(p, x.Source, defaultSource); !ok {
+		if denied, ok := checkExprReadAccess(p, x.Source, defaultSource, mgr); !ok {
 			return denied, false
 		}
-		return checkNodeReadAccess(p, x.Input, defaultSource)
+		return checkNodeReadAccess(p, x.Input, defaultSource, mgr)
 	case *ir.Patterns:
-		if denied, ok := checkExprReadAccess(p, x.Source, defaultSource); !ok {
+		if denied, ok := checkExprReadAccess(p, x.Source, defaultSource, mgr); !ok {
 			return denied, false
 		}
 		for _, g := range x.GroupBy {
-			if denied, ok := checkExprReadAccess(p, g, defaultSource); !ok {
+			if denied, ok := checkExprReadAccess(p, g, defaultSource, mgr); !ok {
 				return denied, false
 			}
 		}
-		return checkNodeReadAccess(p, x.Input, defaultSource)
+		return checkNodeReadAccess(p, x.Input, defaultSource, mgr)
 	case *ir.FillNull:
 		for i := range x.Fields {
-			if denied, ok := checkExprReadAccess(p, x.Fields[i].Expr, defaultSource); !ok {
+			if denied, ok := checkExprReadAccess(p, x.Fields[i].Expr, defaultSource, mgr); !ok {
 				return denied, false
 			}
 		}
-		if denied, ok := checkExprReadAccess(p, x.Default, defaultSource); !ok {
+		if denied, ok := checkExprReadAccess(p, x.Default, defaultSource, mgr); !ok {
 			return denied, false
 		}
-		return checkNodeReadAccess(p, x.Input, defaultSource)
+		return checkNodeReadAccess(p, x.Input, defaultSource, mgr)
 	case *ir.Values:
 		for _, row := range x.Rows {
 			for _, cell := range row {
-				if denied, ok := checkExprReadAccess(p, cell, defaultSource); !ok {
+				if denied, ok := checkExprReadAccess(p, cell, defaultSource, mgr); !ok {
 					return denied, false
 				}
 			}
@@ -311,44 +365,44 @@ func checkNodeReadAccess(p *auth.Principal, n ir.Node, defaultSource string) (st
 
 	var inBuf [2]ir.Node
 	for _, in := range ir.AppendInputs(inBuf[:0], n) {
-		if denied, ok := checkNodeReadAccess(p, in, defaultSource); !ok {
+		if denied, ok := checkNodeReadAccess(p, in, defaultSource, mgr); !ok {
 			return denied, false
 		}
 	}
 	return "", true
 }
 
-func checkExprReadAccess(p *auth.Principal, e ir.Expr, defaultSource string) (string, bool) {
+func checkExprReadAccess(p *auth.Principal, e ir.Expr, defaultSource string, mgr *sysdb.Manager) (string, bool) {
 	switch x := e.(type) {
 	case nil, *ir.Literal, *ir.FieldRef, *ir.RelativeTime, *ir.Search, *ir.LambdaParam:
 		return "", true
 	case *ir.Binary:
-		if denied, ok := checkExprReadAccess(p, x.L, defaultSource); !ok {
+		if denied, ok := checkExprReadAccess(p, x.L, defaultSource, mgr); !ok {
 			return denied, false
 		}
-		return checkExprReadAccess(p, x.R, defaultSource)
+		return checkExprReadAccess(p, x.R, defaultSource, mgr)
 	case *ir.Unary:
-		return checkExprReadAccess(p, x.X, defaultSource)
+		return checkExprReadAccess(p, x.X, defaultSource, mgr)
 	case *ir.Call:
 		for _, a := range x.Args {
-			if denied, ok := checkExprReadAccess(p, a, defaultSource); !ok {
+			if denied, ok := checkExprReadAccess(p, a, defaultSource, mgr); !ok {
 				return denied, false
 			}
 		}
 		return "", true
 	case *ir.AggCall:
 		for _, a := range x.Args {
-			if denied, ok := checkExprReadAccess(p, a, defaultSource); !ok {
+			if denied, ok := checkExprReadAccess(p, a, defaultSource, mgr); !ok {
 				return denied, false
 			}
 		}
-		return checkExprReadAccess(p, x.Filter, defaultSource)
+		return checkExprReadAccess(p, x.Filter, defaultSource, mgr)
 	case *ir.Subquery:
-		if denied, ok := checkNodeReadAccess(p, x.Plan, defaultSource); !ok {
+		if denied, ok := checkNodeReadAccess(p, x.Plan, defaultSource, mgr); !ok {
 			return denied, false
 		}
 		for _, a := range x.Args {
-			if denied, ok := checkExprReadAccess(p, a, defaultSource); !ok {
+			if denied, ok := checkExprReadAccess(p, a, defaultSource, mgr); !ok {
 				return denied, false
 			}
 		}
@@ -356,21 +410,29 @@ func checkExprReadAccess(p *auth.Principal, e ir.Expr, defaultSource string) (st
 	}
 	var buf [4]ir.Expr
 	for _, c := range ir.AppendExprChildren(buf[:0], e) {
-		if denied, ok := checkExprReadAccess(p, c, defaultSource); !ok {
+		if denied, ok := checkExprReadAccess(p, c, defaultSource, mgr); !ok {
 			return denied, false
 		}
 	}
 	return "", true
 }
 
-func principalCanReadConcrete(p *auth.Principal, name string) bool {
+func principalCanReadConcrete(p *auth.Principal, name string, mgr *sysdb.Manager) bool {
 	if base, _, hasSnap, err := lake.SplitSnapshotSuffix(name); hasSnap && err == nil && base != "" {
 		name = base
 	}
 	if auth.IsSystemIndex(name) {
-		return p.CanReadSystemTable(name, systemTableMinScope(name))
+		minScope := systemTableMinScope(name)
+		if mgr != nil {
+			if sc, ok := mgr.MinScope(name); ok && sc != "" {
+				minScope = sc
+			} else {
+				minScope = auth.ScopeAdmin
+			}
+		}
+		return p.CanReadSystemTable(name, minScope)
 	}
-	return p.CanReadIndex(name)
+	return p.Allows(auth.ScopeQuery) && p.CanReadIndex(name)
 }
 
 func isExternalURISource(name string) bool {

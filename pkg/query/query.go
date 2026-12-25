@@ -31,6 +31,15 @@ const (
 	DialectAuto
 )
 
+// String returns the canonical lowercase dialect label ("ppl" or "sql").
+func (d Dialect) String() string {
+	if d == DialectSQL {
+		return "sql"
+	}
+
+	return "ppl"
+}
+
 // CompileError is implemented by both *ppl.Error and *sql.Error so REST,
 // ClickHouse HTTP, and CLI report positions and suggestions uniformly.
 type CompileError interface {
@@ -58,8 +67,10 @@ type Compiled struct {
 	// Applied lists the optimizer rules that fired.
 	Applied []opt.Applied
 	// Explain and ExplainMode carry an explain prefix of the query.
-	Explain     bool
-	ExplainMode string
+	Explain         bool
+	Dialect         Dialect
+	SystemFlushLogs bool
+	ExplainMode     string
 	// Sources lists the source names the query reads.
 	Sources []string
 }
@@ -113,10 +124,11 @@ func compile(src string, opts Options) (*Compiled, error) {
 		resolvedDialect = detectDialect(src)
 	}
 	var (
-		logical     *ir.Plan
-		explain     bool
-		explainMode string
-		sources     []string
+		logical         *ir.Plan
+		explain         bool
+		explainMode     string
+		systemFlushLogs bool
+		sources         []string
 	)
 	if resolvedDialect == DialectSQL {
 		res, err := sql.CompileWith(src, sql.Options{DefaultSource: opts.DefaultSource})
@@ -124,7 +136,7 @@ func compile(src string, opts Options) (*Compiled, error) {
 			return nil, err
 		}
 		logical = res.Plan
-		explain, explainMode, sources = res.Explain, res.ExplainMode, res.Sources
+		explain, explainMode, systemFlushLogs, sources = res.Explain, res.ExplainMode, res.SystemFlushLogs, res.Sources
 	} else {
 		res, err := ppl.CompileWith(src, parser.Options{DefaultSource: opts.DefaultSource})
 		if err != nil {
@@ -140,7 +152,8 @@ func compile(src string, opts Options) (*Compiled, error) {
 		return nil, fmt.Errorf("optimizer produced an invalid plan: %w", err)
 	}
 	return &Compiled{Source: src, Logical: logical, Plan: plan, Applied: applied,
-		Explain: explain, ExplainMode: explainMode, Sources: sources}, nil
+		Explain: explain, ExplainMode: explainMode, Dialect: resolvedDialect,
+		SystemFlushLogs: systemFlushLogs, Sources: sources}, nil
 }
 
 // detectDialect inspects leading keywords after skipping whitespace and SQL
@@ -149,8 +162,14 @@ func compile(src string, opts Options) (*Compiled, error) {
 func detectDialect(src string) Dialect {
 	kw, rest := nextWord(src)
 	switch {
-	case strings.EqualFold(kw, "SELECT"), strings.EqualFold(kw, "WITH"), strings.EqualFold(kw, "DESCRIBE"):
+	case strings.EqualFold(kw, "SELECT"), strings.EqualFold(kw, "WITH"),
+		strings.EqualFold(kw, "DESCRIBE"), strings.EqualFold(kw, "DESC"):
 		return DialectSQL
+	case strings.EqualFold(kw, "SYSTEM"):
+		next, _ := nextWord(rest)
+		if strings.EqualFold(next, "FLUSH") {
+			return DialectSQL
+		}
 	case strings.EqualFold(kw, "SHOW"):
 		next, _ := nextWord(rest)
 		if strings.EqualFold(next, "TABLES") {

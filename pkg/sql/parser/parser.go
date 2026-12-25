@@ -616,11 +616,14 @@ func (p *parser) parseTopStatement() ast.Statement {
 	case lexer.KWShow:
 		return p.parseShow()
 	default:
+		if t.Kind == lexer.Ident && !t.Quoted && strings.EqualFold(p.tokRaw(t), "SYSTEM") {
+			return p.parseSystem()
+		}
 		hint := ""
 		if t.Kind == lexer.Ident && !t.Quoted {
 			hint = formatHint(p.tokRaw(t), statementKeywords)
 		}
-		p.failHint(t, "", hint, "SELECT", "WITH", "EXPLAIN", "DESCRIBE", "SHOW")
+		p.failHint(t, "", hint, "SELECT", "WITH", "EXPLAIN", "DESCRIBE", "SHOW", "SYSTEM")
 		return nil
 	}
 }

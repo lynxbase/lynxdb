@@ -42,8 +42,9 @@ type ManagerOptions struct {
 	PolicyGuard           PolicyGuard
 	S3Factory             S3ClientFactory
 	Logger                *slog.Logger
-	GiantParquetThreshold int64 // 0 defaults to 4 GiB; overridable in tests
-	AllowLoopbackHTTP     bool  // test-only override for httptest loopback servers
+	OnJobComplete         func(snap *JobSnapshot) // optional lifecycle hook for system.ingest_log
+	GiantParquetThreshold int64                   // 0 defaults to 4 GiB; overridable in tests
+	AllowLoopbackHTTP     bool                    // test-only override for httptest loopback servers
 }
 
 // Manager orchestrates async server-side load jobs, tracks live progress and
@@ -55,6 +56,7 @@ type Manager struct {
 	s3Factory      S3ClientFactory
 	log            *slog.Logger
 	footerHints    *parquet.FooterHintTracker
+	onJobComplete  func(snap *JobSnapshot)
 	giantThreshold int64
 	allowLoopback  bool
 
@@ -101,6 +103,7 @@ func NewManager(opts ManagerOptions) *Manager {
 		s3Factory:      s3Factory,
 		log:            logger,
 		footerHints:    parquet.NewFooterHintTracker(),
+		onJobComplete:  opts.OnJobComplete,
 		giantThreshold: giant,
 		allowLoopback:  opts.AllowLoopbackHTTP,
 		sem:            make(chan struct{}, cfg.MaxConcurrentJobs),
@@ -144,6 +147,9 @@ func (m *Manager) Submit(ctx context.Context, principal auth.KeyInfo, spec Sourc
 	}
 	if spec.Index == "" {
 		spec.Index = "main"
+	}
+	if auth.IsSystemIndex(spec.Index) {
+		return nil, fmt.Errorf("%w: cannot load into reserved system.* table %s", ErrForbidden, spec.Index)
 	}
 
 	m.mu.RLock()
@@ -445,6 +451,9 @@ func (m *Manager) runJob(ctx context.Context, job *loadJob) {
 	}
 
 	job.finish(ctx.Err() != nil)
+	if m.onJobComplete != nil {
+		m.onJobComplete(job.snapshot())
+	}
 }
 
 func (m *Manager) runParquetFile(ctx context.Context, job *loadJob, jf *jobFile) {

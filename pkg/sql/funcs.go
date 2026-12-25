@@ -982,3 +982,107 @@ func (b *exprBinder) checkedAgg(n spannable, name string, args []ir.Expr) (*ir.A
 func (b *exprBinder) checkedWindow(n spannable, name string, args []ir.Expr) (*ir.AggCall, error) {
 	return b.checkedAgg(n, name, args)
 }
+
+// FuncCatalogEntry describes a function supported by the SQL frontend for
+// catalog introspection (system.functions).
+type FuncCatalogEntry struct {
+	Name        string
+	IR          string
+	Category    string // "scalar", "aggregate", "window", "table"
+	Description string
+}
+
+// Functions returns all functions registered in the SQL frontend, including
+// scalar aliases/lowerings, aggregates, window functions, and table functions.
+func Functions() []FuncCatalogEntry {
+	out := make([]FuncCatalogEntry, 0, len(directScalarFuncs)+len(aggregateFuncs)+len(windowOnlyFuncs)+24)
+	for name, irName := range directScalarFuncs {
+		desc := ""
+		if f, ok := ir.LookupFunc(irName); ok {
+			desc = f.Doc
+		}
+		out = append(out, FuncCatalogEntry{
+			Name:        name,
+			IR:          irName,
+			Category:    "scalar",
+			Description: desc,
+		})
+	}
+	loweredScalars := []struct {
+		name, irName, desc string
+	}{
+		{"version", "", "Return the LynxDB server version string."},
+		{"nullif", "", "Return null when the first and second arguments are equal, otherwise the first argument."},
+		{"if", "", "Return the second argument when the condition is true, otherwise the third argument."},
+		{"ilike", "like", "Case-insensitive SQL LIKE pattern match."},
+		{"like", "like", "Case-sensitive SQL LIKE pattern match."},
+		{"date_trunc", "time_bucket", "Truncate a timestamp to the specified calendar or time unit."},
+		{"time_bucket", "time_bucket", "Bucket a timestamp into fixed-width intervals."},
+		{"date_part", "extract", "Extract a calendar or time field from a timestamp."},
+		{"extract", "extract", "Extract a calendar or time field from a timestamp."},
+		{"strpos", "locate", "Return the 1-based position of a substring within a string."},
+		{"instr", "locate", "Return the 1-based position of a substring within a string."},
+		{"replace", "regexp_replace", "Replace all occurrences of a literal substring."},
+		{"json_extract_string", "json_extract", "Extract a JSON path value as a string."},
+		{"json_value", "json_extract", "Extract a scalar JSON path value as a string."},
+		{"date_add", "timestampadd", "Add an interval to a date or timestamp."},
+		{"date_sub", "timestampadd", "Subtract an interval from a date or timestamp."},
+		{"not_null", "is_null", "Report whether an expression is non-null."},
+		{"isnotnull", "is_null", "Report whether an expression is non-null."},
+	}
+	for _, ls := range loweredScalars {
+		desc := ls.desc
+		if desc == "" && ls.irName != "" {
+			if f, ok := ir.LookupFunc(ls.irName); ok {
+				desc = f.Doc
+			}
+		}
+		out = append(out, FuncCatalogEntry{
+			Name:        ls.name,
+			IR:          ls.irName,
+			Category:    "scalar",
+			Description: desc,
+		})
+	}
+	for name, irName := range aggregateFuncs {
+		desc := ""
+		if f, ok := ir.LookupFunc(irName); ok {
+			desc = f.Doc
+		}
+		out = append(out, FuncCatalogEntry{
+			Name:        name,
+			IR:          irName,
+			Category:    "aggregate",
+			Description: desc,
+		})
+	}
+	for name, irName := range windowOnlyFuncs {
+		desc := ""
+		if f, ok := ir.LookupFunc(irName); ok {
+			desc = f.Doc
+		}
+		out = append(out, FuncCatalogEntry{
+			Name:        name,
+			IR:          irName,
+			Category:    "window",
+			Description: desc,
+		})
+	}
+	tableFuncs := []struct {
+		name, desc string
+	}{
+		{"s3", "Scan Parquet or NDJSON objects from an S3 URI."},
+		{"parquet", "Scan local or remote Apache Parquet files."},
+		{"iceberg", "Scan an Apache Iceberg v2/v3 table from S3 or a REST catalog."},
+		{"ndjson", "Scan newline-delimited JSON files."},
+	}
+	for _, tf := range tableFuncs {
+		out = append(out, FuncCatalogEntry{
+			Name:        tf.name,
+			Category:    "table",
+			Description: tf.desc,
+		})
+	}
+
+	return out
+}

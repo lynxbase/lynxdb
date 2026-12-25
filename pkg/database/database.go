@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
@@ -21,6 +22,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/tier"
 	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
 	"github.com/lynxbase/lynxdb/pkg/colstore/wal"
+	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/lake"
@@ -30,6 +32,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/query"
 	"github.com/lynxbase/lynxdb/pkg/spill"
+	"github.com/lynxbase/lynxdb/pkg/sysdb"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -226,7 +229,15 @@ type Config struct {
 	// CustomWAL optionally overrides the WAL implementation (open-core extension seam
 	// for enterprise KMS-encrypted or Raft-replicated WAL wrappers).
 	CustomWAL wal.WAL
-	Logger    *slog.Logger
+	// SystemTables configures the system.* catalog and operational log tables (#486).
+	SystemTables config.SystemTablesConfig
+	// RegisterSystemTables optionally registers additional declarative TableSpecs
+	// into the database's system.* catalog prior to Bootstrap.
+	RegisterSystemTables func(reg *sysdb.Registry)
+	// ShutdownTimeout bounds how long Close waits to flush persisted system.*
+	// log buffers (0 defaults to 30s).
+	ShutdownTimeout time.Duration
+	Logger          *slog.Logger
 }
 
 // ErrTooManyQueries reports a query refused because MaxConcurrent queries
@@ -276,11 +287,16 @@ type DB struct {
 	expired atomic.Int64
 	told    int64
 
-	stop        chan struct{}
-	wg          sync.WaitGroup
-	once        sync.Once
-	lakeMu      sync.RWMutex
-	lakeCatalog lake.Catalog
+	stop            chan struct{}
+	wg              sync.WaitGroup
+	once            sync.Once
+	lakeMu          sync.RWMutex
+	lakeCatalog     lake.Catalog
+	startedAt       time.Time
+	sysMgr          atomic.Pointer[sysdb.Manager]
+	sysSources      atomic.Pointer[sysdb.DataSources]
+	directProcs     directProcTracker
+	logQueriesMinMs atomic.Int64
 }
 
 // Open opens the database in cfg.Dir and starts its retention.
@@ -297,7 +313,9 @@ func Open(cfg Config) (*DB, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	db := &DB{cfg: cfg, log: cfg.Logger, walTracker: newWALTracker(), stop: make(chan struct{}), freeSpaceFn: freeSpace}
+	db := &DB{cfg: cfg, walTracker: newWALTracker(), stop: make(chan struct{}), freeSpaceFn: freeSpace, startedAt: time.Now().UTC()}
+	db.log = slog.New(&sysErrorSlogHandler{inner: cfg.Logger.Handler(), db: db})
+	writeObs := &combinedWriteObserver{base: cfg.WriteObserver, db: db}
 	var cachePool *mem.BytePool
 	var ingestBudget *colstore.IngestBudget
 	var mergeBudget *colstore.MergeBudget
@@ -362,12 +380,12 @@ func Open(cfg Config) (*DB, error) {
 		IsPendingWALSeq:       db.walTracker.IsPending,
 		OnWALSeqBuffered:      db.walTracker.Complete,
 		DefaultPresetForIndex: cfg.DefaultPresetForIndex,
-		Logger:                cfg.Logger,
+		Logger:                db.log,
 		OnDamagedIndex: func(name string, err error) {
-			cfg.Logger.Error("index unavailable at startup", "index", name, "error", err)
+			db.log.Error("index unavailable at startup", "index", name, "error", err)
 		},
 		Store: colstore.StoreOptions{
-			WriteObserver:          cfg.WriteObserver,
+			WriteObserver:          writeObs,
 			OnDiskFull:             db.noteFull,
 			OnPartRetire:           db.resultCache.InvalidatePart,
 			IngestBudget:           ingestBudget,
@@ -384,7 +402,7 @@ func Open(cfg Config) (*DB, error) {
 			MaxColumns:             cfg.MaxColumns,
 			FoldIndexedAttributes:  cfg.FoldIndexedAttributes,
 			LedgerRetention:        cfg.LedgerRetention,
-			Logger:                 cfg.Logger,
+			Logger:                 db.log,
 			// Merges rewrite flushed runs soon, at the level of merged parts.
 			FlushLevel: part.LevelFastest,
 			Part:       part.Options{Dictionary: cfg.PartDictionary, NoWordIndex: cfg.NoWordIndex, NoNgramFilter: cfg.NoNgramFilter},
@@ -502,6 +520,19 @@ func Open(cfg Config) (*DB, error) {
 		db.fastScheduler = fq
 	}
 	db.core.SetQueryBusyProbe(func() bool { return db.ActiveQueries() > 0 })
+	if err := db.initSysDB(); err != nil {
+		if db.tierManager != nil {
+			db.tierManager.Close()
+		}
+		if db.scheduler != nil {
+			db.scheduler.Close()
+		}
+		if db.spillStore != nil {
+			_ = db.spillStore.Close()
+		}
+
+		return nil, errors.Join(err, db.closeWAL(false), core.Close())
+	}
 	db.wg.Add(2)
 	go db.watchSpace()
 	go db.maintain()
@@ -821,8 +852,15 @@ func (db *DB) Compact(index string) (columnar.Compaction, bool, error) {
 type QueryOptions struct {
 	// KeyID identifies the API key submitting a job.
 	KeyID string
+	// Principal carries the authenticated caller identity for row-level and
+	// policy-scoped system.* queries across sync, async job, and /ch transports.
+	Principal *auth.Principal
+	// QueryID optionally overrides the auto-generated query identifier.
+	QueryID string
 	// Class separates interactive queries from background jobs in the admission queue.
 	Class QueryClass
+	// NoCache bypasses result reuse for this query execution.
+	NoCache bool
 	// Weight is an optional relative cost hint for AdmissionScheduler (0 defaults to 1).
 	Weight int
 	// EstBytes is an optional planner memory hint for AdmissionScheduler.
@@ -848,8 +886,6 @@ type QueryOptions struct {
 	// callers or configured exceptions), 0 uses the database default and
 	// per-index overrides.
 	MaxTimeRange time.Duration
-	// NoCache bypasses result reuse for this query execution.
-	NoCache bool
 	// IOStats optionally accumulates per-query object-store and tiered-cache
 	// I/O counters (#409). Nil in local-disk mode for zero overhead.
 	IOStats *objstore.IOStats
@@ -939,28 +975,62 @@ func (db *DB) QueryInto(ctx context.Context, c *query.Compiled, opts QueryOption
 			return err
 		}
 	}
-	release, err := db.acquire(ctx, opts)
+	release, queueWait, err := db.acquireWithWait(ctx, opts)
 	if err != nil {
 		return err
 	}
 	defer release()
 	start := time.Now()
+	queryID := opts.QueryID
+	if queryID == "" {
+		queryID = newJobID()
+	}
 	limit := db.executionLimit(opts.Timeout)
 	ctx, cancel, budget := db.queryContext(ctx, opts, start, limit)
 	defer budget.Close()
+
+	keyID := opts.KeyID
+	if keyID == "" {
+		if p := auth.PrincipalFromContext(ctx); p != nil {
+			keyID = p.ID
+		}
+	}
+	dialect := "ppl"
+	var querySrc string
+	if c != nil {
+		dialect = c.Dialect.String()
+		querySrc = c.Source
+	}
+	proc := &directQueryProc{
+		id:        queryID,
+		dialect:   dialect,
+		keyID:     keyID,
+		query:     querySrc,
+		started:   start,
+		queueWait: queueWait,
+		budget:    budget,
+		ioStats:   opts.IOStats,
+	}
+	db.directProcs.add(proc)
+	defer db.directProcs.remove(queryID)
+
+	db.recordQueryStart(ctx, c, opts, queryID, queueWait)
+
 	defer func() {
 		if v := recover(); v != nil {
 			cancel()
-			err = db.QueryPanic("", v)
+			err = db.QueryPanic(queryID, v)
+			db.recordQueryFinish(ctx, c, opts, queryID, time.Since(start), queueWait, budget, opts.IOStats, nil, err)
 		}
 	}()
-	res, held, err := db.query(ctx, c, opts, budget, "")
+	res, held, err := db.query(ctx, c, opts, budget, queryID)
 	defer budget.Release(held)
 	elapsed := time.Since(start)
 	if db.fastScheduler != nil && err == nil {
 		db.fastScheduler.ObserveDuration(elapsed)
 	}
 	err = limit.queryError(ctx, budget, err, elapsed, "")
+	db.recordQueryFinish(ctx, c, opts, queryID, elapsed, queueWait, budget, opts.IOStats, res, err)
 	cancel()
 	if err != nil {
 		return err
@@ -986,6 +1056,9 @@ func (db *DB) queryContext(parent context.Context, opts QueryOptions, start time
 			budget = mem.NewBudgetWithPool(memLimit, qp, cancel)
 			ctx = mem.WithBudget(ctx, budget)
 		}
+	}
+	if opts.Principal != nil && auth.PrincipalFromContext(ctx) == nil {
+		ctx = auth.WithPrincipal(ctx, opts.Principal)
 	}
 	if opts.IOStats != nil && objstore.IOStatsFrom(ctx) == nil {
 		ctx = objstore.WithIOStats(ctx, opts.IOStats)
@@ -1080,10 +1153,15 @@ func (db *DB) observeAdmission(wait time.Duration, err error) {
 
 // acquire takes a query slot from the admission scheduler and returns its release.
 func (db *DB) acquire(ctx context.Context, opts QueryOptions) (func(), error) {
+	rel, _, err := db.acquireWithWait(ctx, opts)
+	return rel, err
+}
+
+func (db *DB) acquireWithWait(ctx context.Context, opts QueryOptions) (func(), time.Duration, error) {
 	if fq := db.fastScheduler; fq != nil && opts.KeyID == "" && db.cfg.AdmissionObserver == nil {
 		if ctx == nil || ctx.Err() == nil {
 			if rel, ok := fq.tryAcquireFast(); ok {
-				return rel, nil
+				return rel, 0, nil
 			}
 		}
 	}
@@ -1091,7 +1169,7 @@ func (db *DB) acquire(ctx context.Context, opts QueryOptions) (func(), error) {
 }
 
 //go:noinline
-func (db *DB) acquireSlow(ctx context.Context, opts QueryOptions) (func(), error) {
+func (db *DB) acquireSlow(ctx context.Context, opts QueryOptions) (func(), time.Duration, error) {
 	req := db.admissionRequest(opts)
 	var (
 		release func()
@@ -1107,18 +1185,28 @@ func (db *DB) acquireSlow(ctx context.Context, opts QueryOptions) (func(), error
 		db.observeAdmission(wait, err)
 	}
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return release, nil
+	return release, wait, nil
 }
 
 func (db *DB) query(ctx context.Context, c *query.Compiled, opts QueryOptions, budget *mem.Budget, id string) (*columnar.Result, int64, error) {
+	if c != nil && c.SystemFlushLogs {
+		if p := auth.PrincipalFromContext(ctx); p != nil && !p.IsRoot && !p.Allows(auth.ScopeAdmin) {
+			return nil, 0, ErrSystemFlushForbidden
+		}
+		if err := db.FlushSystemLogs(ctx); err != nil {
+			return nil, 0, err
+		}
+
+		return columnar.NewTableResult(&exec.Result{}, c.Plan.Root.Schema(), c.Plan.Root.Schema().Names()), 0, nil
+	}
 	if opts.Now.IsZero() {
 		opts.Now = time.Now()
 	}
 	plan := c.Plan
 	if !opts.From.IsZero() || !opts.To.IsZero() {
-		plan = &ir.Plan{Root: narrow(plan.Root, opts.From, opts.To, opts.Now)}
+		plan = &ir.Plan{Root: db.narrowNode(plan.Root, opts.From, opts.To, opts.Now)}
 	}
 
 	maxWorkers := db.core.QueryWorkersCap()
@@ -1149,6 +1237,51 @@ func (db *DB) query(ctx context.Context, c *query.Compiled, opts QueryOptions, b
 		}
 	}
 	return res, held, nil
+}
+
+func (db *DB) narrowNode(n ir.Node, from, to, now time.Time) ir.Node {
+	switch x := n.(type) {
+	case *ir.Filter:
+		c := *x
+		c.Cond = db.narrowSubqueriesNode(x.Cond, from, to, now)
+		n = &c
+	case *ir.Compute:
+		c := *x
+		c.Assigns = append([]ir.Assign(nil), x.Assigns...)
+		for i := range c.Assigns {
+			c.Assigns[i].Expr = db.narrowSubqueriesNode(c.Assigns[i].Expr, from, to, now)
+		}
+		n = &c
+	}
+	if s, ok := n.(*ir.Scan); ok {
+		if db.isTimelessSystemScan(s) {
+			return s
+		}
+		return narrow(s, from, to, now)
+	}
+	ins := n.Inputs()
+	if len(ins) == 0 {
+		return n
+	}
+	outs := make([]ir.Node, len(ins))
+	for i, in := range ins {
+		outs[i] = db.narrowNode(in, from, to, now)
+	}
+
+	return n.WithInputs(outs)
+}
+
+func (db *DB) narrowSubqueriesNode(e ir.Expr, from, to, now time.Time) ir.Expr {
+	return ir.RewriteExpr(e, func(x ir.Expr) ir.Expr {
+		sq, ok := x.(*ir.Subquery)
+		if !ok {
+			return x
+		}
+		c := *sq
+		c.Plan = db.narrowNode(sq.Plan, from, to, now)
+
+		return &c
+	})
 }
 
 // narrow returns the plan under n with every scan restricted to [from, to),
@@ -1246,6 +1379,26 @@ func (db *DB) expire(now time.Time) {
 			args = append(args, "cutoff", p.Cutoff.UTC().Format(time.RFC3339))
 		}
 		db.log.Warn("retention removed partition", args...)
+		if !auth.IsSystemIndex(p.Index) {
+			if sink := db.sysLogSink("part_log"); sink != nil && sink.Enabled() {
+				partStr := "default"
+				if !p.Start.IsZero() {
+					partStr = p.Start.UTC().Format(time.RFC3339)
+				}
+				row := sysdb.PartLogRow{
+					Time:        now.UTC(),
+					EventType:   "retention_drop",
+					Table:       p.Index,
+					Partition:   partStr,
+					Rows:        int64(p.Events),
+					BytesOnDisk: p.Bytes,
+				}
+				sysdb.AppendPartLog(sink, &row)
+			}
+		}
+	}
+	if mgr := db.sysMgr.Load(); mgr != nil {
+		_ = mgr.ApplyRetention(now.UTC())
 	}
 	db.jobs.expire(now.Add(-db.cfg.JobTTL))
 	db.storageJobs.expire(now.Add(-db.cfg.JobTTL))
@@ -1268,6 +1421,15 @@ func (db *DB) Close() error {
 		}
 		err = db.core.Close()
 		err = errors.Join(err, db.closeWAL(err == nil))
+		if mgr := db.sysMgr.Load(); mgr != nil {
+			timeout := db.cfg.ShutdownTimeout
+			if timeout <= 0 {
+				timeout = 30 * time.Second
+			}
+			flushCtx, cancel := context.WithTimeout(context.Background(), timeout)
+			err = errors.Join(err, mgr.Close(flushCtx))
+			cancel()
+		}
 		if db.resultCache != nil {
 			db.resultCache.Clear()
 		}

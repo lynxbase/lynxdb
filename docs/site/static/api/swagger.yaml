@@ -953,7 +953,7 @@ paths:
       description: |
         Merges the body into the running configuration, validates it and applies it like a `SIGHUP` reload.
         Top-level keys: `listen`, `data_dir`, `retention`, `log_level`, `storage`, `query`, `ingest`, `http`, `syslog`,
-        `tls`, `auth`; unknown keys, nested ones included, answer `400`. A patch that changes a setting read only at
+        `tls`, `auth`, `system_tables`; unknown keys, nested ones included, answer `400`. A patch that changes a setting read only at
         startup answers `400` naming it and changes nothing. Needs a root key.
         Set `query.timeout` to a duration string for subsequent queries (default `5m`, `0s` disables the limit).
       requestBody:
@@ -974,6 +974,24 @@ paths:
                 $ref: '#/components/schemas/ConfigPatchResponse'
         '400':
           $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/v1/system/flush-logs:
+    post:
+      operationId: flushSystemLogs
+      tags: [Server]
+      summary: Flush buffered system log tables
+      description: |
+        Synchronously flushes all buffered rows for persisted `system.*` log tables (`system.query_log`,
+        `system.part_log`, `system.ingest_log`, `system.metric_log`, `system.error_log`) to disk. Needs `admin` scope.
+      responses:
+        '200':
+          description: System log buffers flushed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DataObject'
         '403':
           $ref: '#/components/responses/Forbidden'
 

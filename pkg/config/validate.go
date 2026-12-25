@@ -78,8 +78,61 @@ func (c *Config) Validate() error {
 	if err := c.Auth.validate(c.DataDir); err != nil {
 		return err
 	}
+	if err := c.SystemTables.validate(); err != nil {
+		return err
+	}
 
 	return c.TLS.validate()
+}
+
+func (s *SystemTablesConfig) validate() error {
+	switch strings.ToLower(strings.TrimSpace(s.DefaultLogMode)) {
+	case "", "persisted", "ring", "disabled":
+	default:
+		return validationErr("system_tables", "default_log_mode", s.DefaultLogMode, "must be persisted, ring, or disabled")
+	}
+	if s.FlushInterval.Duration() < 0 {
+		return validationErr("system_tables", "flush_interval", s.FlushInterval.String(), "must not be negative")
+	}
+	if s.FlushBatchRows < 0 {
+		return validationErr("system_tables", "flush_batch_rows", fmt.Sprintf("%d", s.FlushBatchRows), "must not be negative")
+	}
+	if s.MaxBufferRows < 0 {
+		return validationErr("system_tables", "max_buffer_rows", fmt.Sprintf("%d", s.MaxBufferRows), "must not be negative")
+	}
+	if s.FlushBatchRows > 0 && s.MaxBufferRows > 0 && s.FlushBatchRows > s.MaxBufferRows {
+		return validationErr("system_tables", "flush_batch_rows", fmt.Sprintf("%d", s.FlushBatchRows), "must not exceed max_buffer_rows")
+	}
+	for name, tbl := range s.Tables {
+		if strings.TrimSpace(name) == "" {
+			return validationErr("system_tables", "tables", name, "table name must not be empty")
+		}
+		switch strings.ToLower(strings.TrimSpace(tbl.Mode)) {
+		case "", "persisted", "ring", "disabled":
+		default:
+			return validationErr("system_tables.tables."+name, "mode", tbl.Mode, "must be persisted, ring, or disabled")
+		}
+		if tbl.Partition.Duration() < 0 {
+			return validationErr("system_tables.tables."+name, "partition", tbl.Partition.String(), "must not be negative")
+		}
+		if tbl.Retention.Duration() < 0 {
+			return validationErr("system_tables.tables."+name, "retention", tbl.Retention.String(), "must not be negative")
+		}
+		if tbl.MaxBytes < 0 {
+			return validationErr("system_tables.tables."+name, "max_bytes", tbl.MaxBytes.String(), "must not be negative")
+		}
+		if tbl.RingCapacity < 0 {
+			return validationErr("system_tables.tables."+name, "ring_capacity", fmt.Sprintf("%d", tbl.RingCapacity), "must not be negative")
+		}
+		if tbl.LogQueriesMinMs < 0 {
+			return validationErr("system_tables.tables."+name, "log_queries_min_ms", fmt.Sprintf("%d", tbl.LogQueriesMinMs), "must not be negative")
+		}
+		if tbl.CollectInterval.Duration() < 0 {
+			return validationErr("system_tables.tables."+name, "collect_interval", tbl.CollectInterval.String(), "must not be negative")
+		}
+	}
+
+	return nil
 }
 
 func (a *AuthConfig) validate(dataDir string) error {
@@ -537,6 +590,9 @@ func (s *SyslogConfig) validate() error {
 	}
 	if s.TCPMaxConns < 0 {
 		return validationErr("syslog", "tcp_max_connections", fmt.Sprintf("%d", s.TCPMaxConns), "must not be negative")
+	}
+	if auth.IsSystemIndex(strings.TrimSpace(s.Index)) {
+		return validationErr("syslog", "index", s.Index, "must not target reserved system.* namespace")
 	}
 	if s.BatchSize < 0 {
 		return validationErr("syslog", "batch_size", fmt.Sprintf("%d", s.BatchSize), "must not be negative")

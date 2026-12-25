@@ -152,7 +152,7 @@ func runServer(app *App, cmd *cobra.Command, args []string) error {
 		fmt.Fprintf(os.Stderr, "Warning: %s\n", w)
 	}
 
-	_, cliOverrides, err := applyCLIOverrides(cmd, cfg)
+	cliOverrideEntries, cliOverrides, err := applyCLIOverrides(cmd, cfg)
 	if err != nil {
 		return err
 	}
@@ -330,6 +330,8 @@ func runServer(app *App, cmd *cobra.Command, args []string) error {
 		DataDir:         cfg.DataDir,
 		Retention:       time.Duration(cfg.Retention),
 		RuntimeConfig:   cfg,
+		ConfigPath:      cfgPath,
+		CLIOverrides:    cliOverrideEntries,
 		KeyStore:        keyStore,
 		TLSConfig:       tlsCfg,
 		RootPool:        rootPool,
@@ -341,6 +343,7 @@ func runServer(app *App, cmd *cobra.Command, args []string) error {
 		Ingest:          cfg.Ingest,
 		HTTP:            cfg.HTTP,
 		Syslog:          cfg.Syslog,
+		SystemTables:    cfg.SystemTables,
 	}, restOpts...)
 	if err != nil {
 		return fmt.Errorf("server init: %w", err)

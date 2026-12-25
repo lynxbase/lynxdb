@@ -866,6 +866,22 @@ func (s *S3Store) buildCheckpointLocked() DeltaRecord {
 	}
 }
 
+// PendingGC returns a snapshot of retired S3 manifest entries awaiting GC.
+func (s *S3Store) PendingGC() []RetiredEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.pendingGC) == 0 {
+		return nil
+	}
+	keys := slices.Sorted(maps.Keys(s.pendingGC))
+	out := make([]RetiredEntry, len(keys))
+	for i, k := range keys {
+		out[i] = s.pendingGC[k]
+	}
+
+	return out
+}
+
 // Poll fetches all committed DeltaRecords strictly after sinceSeq until
 // ErrNotFound, verifying chain continuity and monotonic WriterEpoch.
 func (s *S3Store) Poll(ctx context.Context, sinceSeq uint64) ([]DeltaRecord, uint64, error) {

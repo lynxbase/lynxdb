@@ -645,10 +645,13 @@ func (s *Store) mergeColdOverlap(job coldCompactJob) (err error) {
 		if beforeMergeCommit != nil {
 			beforeMergeCommit(PartMeta{Run: job.baseRun, Tier: job.baseTier, Partition: job.partition})
 		}
-		if _, err := s.dir.CommitPromoteParts(job.deltaInputs, job.baseRun, job.baseTier); err != nil {
+		promoted, err := s.dir.CommitPromoteParts(job.deltaInputs, job.baseRun, job.baseTier)
+		if err != nil {
 			return err
 		}
-		s.recordColdCompaction(partsSkipped, 0, time.Since(started), 0, 0)
+		elapsed := time.Since(started)
+		s.recordColdCompaction(partsSkipped, 0, elapsed, 0, 0)
+		s.emitPartHandles("cold_recompact", promoted, job.deltaInputs, elapsed, 0, nil)
 		s.clearColdQuietSince(job.partition)
 		s.countRuns()
 		return nil
@@ -741,7 +744,9 @@ func (s *Store) mergeColdOverlap(job coldCompactJob) (err error) {
 	}
 	files := rm.files
 	rm.files = nil
-	if _, err = s.dir.Commit(files, inputs); err != nil {
+	added, err := s.dir.Commit(files, inputs)
+	if err != nil {
+		s.emitPartHandles("cold_recompact", nil, inputs, time.Since(started), 0, err)
 		return err
 	}
 
@@ -752,7 +757,9 @@ func (s *Store) mergeColdOverlap(job coldCompactJob) (err error) {
 	for _, f := range files {
 		writtenBytes += f.size
 	}
-	s.recordColdCompaction(partsSkipped, coldBytesRead, time.Since(started), readBytes, writtenBytes)
+	elapsed := time.Since(started)
+	s.recordColdCompaction(partsSkipped, coldBytesRead, elapsed, readBytes, writtenBytes)
+	s.emitPartHandles("cold_recompact", added, inputs, elapsed, 0, nil)
 	s.clearColdQuietSince(job.partition)
 	s.countRuns()
 

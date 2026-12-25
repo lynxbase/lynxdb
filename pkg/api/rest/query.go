@@ -63,7 +63,7 @@ func validateQueryFormat(format string) error {
 
 // handleQueryGet is the GET variant for simple queries (query params: q, from, to, limit, format, timeout).
 func (s *Server) handleQueryGet(w http.ResponseWriter, r *http.Request) {
-	if !s.requireScope(w, r, auth.ScopeQuery) {
+	if !s.requireScope(w, r, auth.ScopeQuery, auth.ScopeAdmin) {
 		return
 	}
 
@@ -130,7 +130,7 @@ func (s *Server) handleQueryGet(w http.ResponseWriter, r *http.Request) {
 
 // handleQuery is the three-mode query handler (sync/hybrid/async).
 func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
-	if !s.requireScope(w, r, auth.ScopeQuery) {
+	if !s.requireScope(w, r, auth.ScopeQuery, auth.ScopeAdmin) {
 		return
 	}
 	var req QueryRequest
@@ -167,7 +167,7 @@ func (s *Server) executeQueryWithDialect(w http.ResponseWriter, r *http.Request,
 	if !s.checkQueryLength(w, src) {
 		return
 	}
-	cq, ok := compileQueryWithDialect(w, r, src, req, dialect)
+	cq, ok := s.compileQueryWithDialect(w, r, src, req, dialect)
 	if !ok {
 		return
 	}
