@@ -27,6 +27,8 @@ type indexSettingsRequest struct {
 	TimeFields            []string         `json:"time_fields"`
 	Partition             *string          `json:"partition"`
 	PartDictionary        *bool            `json:"part_dictionary"`
+	ZstdDict              *bool            `json:"zstd_dict"`
+	ZstdDictSize          config.ByteSize  `json:"zstd_dict_size"`
 	WordIndex             *bool            `json:"word_index"`
 	NgramFilter           *bool            `json:"ngram_filter"`
 	MaxColumns            *int             `json:"max_columns"`
@@ -104,7 +106,7 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	want := columnar.Settings{Retention: retention, MaxTimeRange: maxTimeRange, SortKey: req.SortKey, TimeFields: req.TimeFields, PartDictionary: req.PartDictionary,
+	want := columnar.Settings{Retention: retention, MaxTimeRange: maxTimeRange, SortKey: req.SortKey, TimeFields: req.TimeFields, PartDictionary: req.PartDictionary, ZstdDict: req.ZstdDict, ZstdDictSize: int(req.ZstdDictSize),
 		WordIndex: req.WordIndex, NgramFilter: req.NgramFilter, MaxColumns: req.MaxColumns, FoldIndexedAttributes: req.FoldIndexedAttributes}
 	if req.RetentionSize != nil {
 		size := req.RetentionSize.Int64()

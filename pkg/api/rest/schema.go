@@ -32,6 +32,8 @@ func indexEntry(ix columnar.IndexStats) map[string]interface{} {
 		"time_fields":             ix.Settings.TimeFields,
 		"partition":               config.Duration(ix.Settings.Partition).String(),
 		"part_dictionary":         ix.Settings.PartDictionary,
+		"zstd_dict":               ix.Settings.ZstdDictEnabled(),
+		"zstd_dict_size":          ix.Settings.EffectiveZstdDictSize(),
 		"word_index":              ix.Settings.WordIndex,
 		"ngram_filter":            ix.Settings.NgramFilter,
 		"max_columns":             ix.Settings.EffectiveMaxColumns(),

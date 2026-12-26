@@ -43,7 +43,7 @@ func TestIndexPresetTraces_CreatePersistConflictOverride(t *testing.T) {
 	if !reflect.DeepEqual(data["sort_key"], []any{"trace_id"}) {
 		t.Errorf("sort_key = %v, want [trace_id]", data["sort_key"])
 	}
-	for _, flag := range []string{"part_dictionary", "word_index", "ngram_filter", "fold_indexed_attributes"} {
+	for _, flag := range []string{"part_dictionary", "zstd_dict", "word_index", "ngram_filter", "fold_indexed_attributes"} {
 		if data[flag] != true {
 			t.Errorf("%s = %v, want true", flag, data[flag])
 		}
@@ -55,7 +55,7 @@ func TestIndexPresetTraces_CreatePersistConflictOverride(t *testing.T) {
 	}
 
 	// 3. Conflicting PUT returns 409 CONFLICT.
-	for _, conflictBody := range []string{`{"partition":"1h"}`, `{"sort_key":[]}`, `{"part_dictionary":false}`, `{"fold_indexed_attributes":false}`} {
+	for _, conflictBody := range []string{`{"partition":"1h"}`, `{"sort_key":[]}`, `{"part_dictionary":false}`, `{"zstd_dict":false}`, `{"zstd_dict_size":32768}`, `{"fold_indexed_attributes":false}`} {
 		code, reply := call(t, http.MethodPut, base+"traces", conflictBody)
 		if code != http.StatusConflict {
 			t.Fatalf("conflict PUT %s: code = %d, want 409 (%v)", conflictBody, code, reply)
@@ -67,13 +67,17 @@ func TestIndexPresetTraces_CreatePersistConflictOverride(t *testing.T) {
 		t.Fatalf("invalid preset: code = %d, want 400 (%v)", code, reply)
 	}
 
+	if code, _ := call(t, http.MethodPut, base+"baddict", `{"zstd_dict_size":114689}`); code != http.StatusBadRequest {
+		t.Fatalf("invalid dictionary size: %d", code)
+	}
+
 	// 5. Explicit user fields override preset defaults.
-	code, reply = call(t, http.MethodPut, base+"traces_1h", `{"preset":"traces","partition":"1h"}`)
+	code, reply = call(t, http.MethodPut, base+"traces_1h", `{"preset":"traces","partition":"1h","zstd_dict":false,"zstd_dict_size":32768}`)
 	if code != http.StatusCreated {
 		t.Fatalf("override PUT: %d %v", code, reply)
 	}
 	d1h := reply["data"].(map[string]any)
-	if d1h["partition"] != "1h0m0s" || !reflect.DeepEqual(d1h["sort_key"], []any{"trace_id"}) {
+	if d1h["zstd_dict"] != false || d1h["zstd_dict_size"] != float64(32768) || d1h["partition"] != "1h0m0s" || !reflect.DeepEqual(d1h["sort_key"], []any{"trace_id"}) {
 		t.Fatalf("override settings = %v", d1h)
 	}
 	stop()
@@ -86,7 +90,7 @@ func TestIndexPresetTraces_CreatePersistConflictOverride(t *testing.T) {
 		t.Fatalf("GET after restart: %d %v", code, reply)
 	}
 	after := reply["data"].(map[string]any)
-	if after["partition"] != "6h0m0s" || !reflect.DeepEqual(after["sort_key"], []any{"trace_id"}) || after["fold_indexed_attributes"] != true {
+	if after["zstd_dict"] != true || after["zstd_dict_size"] != float64(65536) || after["partition"] != "6h0m0s" || !reflect.DeepEqual(after["sort_key"], []any{"trace_id"}) || after["fold_indexed_attributes"] != true {
 		t.Fatalf("persisted settings after restart = %v", after)
 	}
 }
