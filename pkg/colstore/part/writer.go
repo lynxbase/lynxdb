@@ -477,12 +477,12 @@ const maxWriterBytes = 64 << 20
 
 func resetWriterBuffers(b *writerBuffers, limit int) bool {
 	// Directory entries, the indexed columns and the last timed column
-	// alias the values of the last batch; the columns keep their rows of
-	// entries for the next one.
+	// alias the values of the last batch. Drop dictionary row slices too:
+	// they can retain old allocations after ix.entryRows grows.
 	clear(b.ents[:cap(b.ents)])
 	cols := b.ix.cols[:cap(b.ix.cols)]
 	for i := range cols {
-		cols[i].col = nil
+		cols[i].col, cols[i].entryRows = nil, nil
 	}
 	b.timedBuf.values = nil
 
