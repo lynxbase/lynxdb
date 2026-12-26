@@ -2,6 +2,28 @@
 
 Every release of LynxDB, newest first. A version reads year.month.patch.build.
 
+## 26.12.6.17 (2026-12-26)
+
+### New Feature
+
+- Add log analytics, grok, trends, and clickhouse/duckdb sql (#520) ([8f013a4](https://github.com/lynxbase/lynxdb/commit/8f013a4bb4032ce606f1887722d14afab9f33584))
+- List index columns that repeat the event time (#524) ([92d1f6b](https://github.com/lynxbase/lynxdb/commit/92d1f6b55948c9382354b91ba34e3613635c0e5e))
+- Rank full-text matches with snapshot BM25 and block-max pruning (#526) ([34b6609](https://github.com/lynxbase/lynxdb/commit/34b6609ef00f1c16df4946546aad9932851bd2c1))
+- Add sql lambda expressions and higher-order array functions (#529) ([42ccba3](https://github.com/lynxbase/lynxdb/commit/42ccba316da50de0c9aefe9550d83405c5db7082))
+- Stream columnar query formats with HTTP compression (#530) ([a9e8304](https://github.com/lynxbase/lynxdb/commit/a9e8304826086432a23e793a306ddf771374c412))
+
+### Performance Improvement
+
+- Speed up dense ingest and clustered dictionary encoding (#522) ([a07ca59](https://github.com/lynxbase/lynxdb/commit/a07ca5914c81fa1f33f21cbf3da42e3f75afc491))
+- Train and reuse zstd dictionaries for compacted blob frames (#525) ([98c98d0](https://github.com/lynxbase/lynxdb/commit/98c98d0cf984c29e183a4ada541480be8e1b7880))
+- Pool ingest string pages and bound column reservations (#527) ([354c8a0](https://github.com/lynxbase/lynxdb/commit/354c8a095ca73483d630b83aaeb33855d87f8e4b))
+
+### Bug Fix
+
+- Preserve row alignment in streaming parquet exports (#517) ([6782091](https://github.com/lynxbase/lynxdb/commit/6782091599d807c50aa0b4d91b2fe488f1ace559))
+- Release stale dictionary row buffers (#521) ([2e7286b](https://github.com/lynxbase/lynxdb/commit/2e7286b73aaac83b4a8a33a12c2e28d9ece6ac74))
+- Honor connection profile tokens and reject unknown profiles (#523) ([8e2070b](https://github.com/lynxbase/lynxdb/commit/8e2070b5934e526694b6ff519bee5e05a512b24a))
+
 ## 26.12.5.80 (2026-12-25)
 
 ### New Feature
