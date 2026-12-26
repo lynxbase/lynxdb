@@ -165,6 +165,50 @@ func TestZstdDictDifferential100K(t *testing.T) {
 	checkSpanValues(t, plain, p)
 }
 
+func TestZstdDictSchemaDrift(t *testing.T) {
+	opts := Options{Ordered: true, NoTokenFilter: true, BlobTier: true, ZstdDict: true, Level: LevelCompact, ZstdDictSize: zdictMinSize}
+	batch := spanBatch(512, 30<<10, 4<<10)
+	// Vary the first byte to exercise the general trainer.
+	col := batch.Lookup("prompt", vec.KindString)
+	for i := range batch.Rows {
+		col.Bytes(i)[0] = byte(i)
+	}
+	src := spanPart(t, batch, opts)
+	defer src.Close()
+	trained := compactSpans(t, src, opts)
+	defer trained.Close()
+	if trained.zdicts == nil || len(trained.zdicts.entries) != 1 || trained.zdicts.entries[0].Len != zdictMinSize {
+		t.Fatal("expected a trained dictionary at the configured size")
+	}
+	checkSpanValues(t, src, trained)
+
+	// A different prompt shared by the next run invalidates the old ratio.
+	for i := range batch.Rows {
+		val := col.Bytes(i)
+		for j := range val[:30<<10] {
+			val[j] ^= 0x20
+		}
+	}
+	changed := spanPart(t, batch, opts)
+	defer changed.Close()
+	var out bytes.Buffer
+	w := NewWriter(&out, opts)
+	if err := Merge(w, []*Part{trained, changed}, 1024); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Open(out.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if p.zdicts == nil || len(p.zdicts.entries) > 0 && p.zdicts.entries[0].ID == trained.zdicts.entries[0].ID {
+		t.Fatal("reused a stale dictionary")
+	}
+}
+
 func TestZstdDictNegativeCache(t *testing.T) {
 	opts := Options{Ordered: true, NoTokenFilter: true, BlobTier: true, ZstdDict: true, Level: LevelCompact}
 	src := spanPart(t, spanBatch(256, 0, 20<<10), opts)
@@ -216,12 +260,16 @@ func TestZstdDictConcurrentLazyRead(t *testing.T) {
 	}
 	e := local.zdicts.entries[0]
 	remote := newCountingBlobSource("test", local.blocks, e.Off, local.zdicts.size())
-	p, err := OpenSource(context.Background(), remote, local.TailHint())
+	budget := mem.NewBudget(128<<20, nil)
+	p, err := OpenSource(mem.WithBudget(context.Background(), budget), remote, local.TailHint())
 	if err != nil {
 		t.Fatal(err)
 	}
-	budget := mem.NewBudget(128<<20, nil)
-	p.memBudget = budget
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := p.zstdDec(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled load: %v", err)
+	}
 	if remote.coldGets.Load() != 0 {
 		t.Fatal("eager pin")
 	}
@@ -259,7 +307,11 @@ func TestZstdDictConcurrentLazyRead(t *testing.T) {
 	if budget.Used() != 0 {
 		t.Fatal("decoder budget not released")
 	}
+	if _, err := local.zstdDec(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	local.blocks[e.Off+17] ^= 1
+	local.Recheck()
 	if _, err := local.zstdDec(context.Background()); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("dictionary corruption: %v", err)
 	}
@@ -279,4 +331,67 @@ func FuzzZstdDictSection(f *testing.F) {
 			t.Fatal(err)
 		}
 	})
+}
+
+func TestZstdDictSidecarAndCorruption(t *testing.T) {
+	opts := Options{Ordered: true, NoTokenFilter: true, BlobTier: true, ZstdDict: true, Level: LevelCompact}
+	src := spanPart(t, spanBatch(256, 30<<10, 4<<10), opts)
+	defer src.Close()
+	var sink MemoryBlobSidecarSink
+	opts.BlobSidecar, opts.BlobSidecarBytes = &sink, 1
+	p := compactSpans(t, src, opts)
+	defer p.Close()
+	side, ok := p.BlobSidecar()
+	if !ok || p.zdicts == nil || len(p.zdicts.entries) != 1 {
+		t.Fatal("missing sidecar dictionary")
+	}
+	p.SetBlobSource(sink.Source())
+	opts.PassthroughSidecar = &side
+	q := compactSpans(t, p, opts)
+	defer q.Close()
+	if ref, ok := q.BlobSidecar(); !ok || ref != side {
+		t.Fatal("lost sidecar reference")
+	}
+	q.SetBlobSource(sink.Source())
+	checkSpanValues(t, src, q)
+
+	raw := bytes.Clone(q.blocks)
+	e := q.zdicts.entries[0]
+	raw[e.Off+uint64(e.Len)] ^= 1
+	damaged, err := Open(raw)
+	if err != nil {
+		t.Fatalf("eager read: %v", err)
+	}
+	defer damaged.Close()
+	if _, err := damaged.zstdDec(context.Background()); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("CRC damage: %v", err)
+	}
+	raw[e.Off+uint64(e.Len)] ^= 1
+	tr, err := decodeTrailerV1(raw[len(raw)-trailerSize:], uint64(len(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	footer := raw[tr.footerOff : tr.footerOff+tr.footerLen]
+	sections, err := parseSectionTable(footer, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range sections {
+		if d.id != secZstdDicts {
+			continue
+		}
+		// In this fixture, count and path ID are each one byte. Corrupt the
+		// descriptor itself and recompute both enclosing checksums.
+		for _, at := range []int{0, 5, 6, 14, 18} {
+			b := &footer[int(d.off)+at]
+			*b ^= 0x80
+			rewriteV1Trailer(raw, nil)
+			if _, err := Open(raw); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("footer byte %d: %v", at, err)
+			}
+			*b ^= 0x80
+		}
+		return
+	}
+	t.Fatal("missing SEC_ZSTD_DICTS")
 }

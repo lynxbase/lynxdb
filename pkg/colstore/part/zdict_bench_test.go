@@ -117,3 +117,38 @@ func BenchmarkZstdDict(b *testing.B) {
 		}
 	})
 }
+
+func BenchmarkZstdDictCachedReject(b *testing.B) {
+	batch := spanBatch(512, 0, 20<<10)
+	opts := Options{Ordered: true, NoTokenFilter: true, BlobTier: true, ZstdDict: true, Level: LevelCompact}
+	src := spanPart(b, batch, opts)
+	defer src.Close()
+	cached := compactSpans(b, src, opts)
+	defer cached.Close()
+	b.SetBytes(int64(batch.Bytes))
+	for b.Loop() {
+		q := compactSpans(b, cached, opts)
+		q.Close()
+	}
+	_, cold, _ := cached.ColdBlobRange()
+	b.ReportMetric(float64(cold), "cold-B")
+	b.ReportMetric(float64(cached.totalSize), "part-B")
+}
+
+func BenchmarkZstdDictTrain(b *testing.B) {
+	batch := spanBatch(zdictPicks, 30<<10, 4<<10)
+	c := batch.Lookup("prompt", vec.KindString)
+	s := zdictSample{pool: make([]byte, 0, batch.Bytes+zdictPicks*8)}
+	rng := rand.New(rand.NewPCG(42, 1))
+	var buf []byte
+	for i := range batch.Rows {
+		buf = encodeBlobFrame(buf, c, i, i+1)
+		s.add(buf, rng)
+	}
+	s.selectTraining()
+	for b.Loop() {
+		if len(s.trainZstdDict(zdictTargetSize)) == 0 {
+			b.Fatal("training failed")
+		}
+	}
+}

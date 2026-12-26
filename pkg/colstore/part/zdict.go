@@ -34,16 +34,16 @@ type zdictState struct {
 	entries []ZstdDictEntry
 	tried   map[uint32]uint64
 	load    atomic.Pointer[zdictLoader]
+	recheck atomic.Bool
 }
 
 type zdictLoader struct {
-	get   func() (*zdictDecoder, error)
-	ready *zdictDecoder
+	get func() (*zdictDecoder, error)
 }
 
 type zdictDecoder struct {
 	dec      *zstd.Decoder
-	dicts    [][]byte
+	region   []byte
 	view     SectionView
 	reserved int64
 }
@@ -52,7 +52,7 @@ func (w *Writer) writeZstdDicts() []byte {
 	if w.zdicts == nil {
 		return nil
 	}
-	plans := w.zdicts.plans
+	plans := w.zdicts.used
 	var tried []byte
 	n := 0
 	for id, path := range w.paths {
@@ -95,7 +95,14 @@ func (p *Part) readZstdDicts(payload []byte, required bool) error {
 		if r.bad || path >= uint64(len(p.paths)) {
 			return ErrCorrupt
 		}
-		e := ZstdDictEntry{ID: binary.LittleEndian.Uint32(id), PathID: uint32(path), Kind: vec.Kind(fields[0]), Off: binary.LittleEndian.Uint64(fields[1:]), Len: binary.LittleEndian.Uint32(fields[9:]), CRC32C: binary.LittleEndian.Uint32(fields[13:])}
+		e := ZstdDictEntry{
+			ID:     binary.LittleEndian.Uint32(id),
+			PathID: uint32(path),
+			Kind:   vec.Kind(fields[0]),
+			Off:    binary.LittleEndian.Uint64(fields[1:]),
+			Len:    binary.LittleEndian.Uint32(fields[9:]),
+			CRC32C: binary.LittleEndian.Uint32(fields[13:]),
+		}
 		if e.ID == 0 || e.Kind != vec.KindString && e.Kind != vec.KindVariant || e.Len < zdictMinSize || e.Len > zdictMaxSize ||
 			e.Off < headerSize || e.Off > uint64(p.dirsOff) || uint64(e.Len)+4 > uint64(p.dirsOff)-e.Off ||
 			i > 0 && e.Off != end || e.Off < p.blob.tier.ColdOff+p.blob.tier.ColdLen {
@@ -138,10 +145,15 @@ func (s *zdictState) size() uint64 {
 	return last.Off + uint64(last.Len) + 4 - s.entries[0].Off
 }
 
+func (s *zdictState) dictionary(data []byte, e ZstdDictEntry) []byte {
+	off := e.Off - s.entries[0].Off
+	return data[off : off+uint64(e.Len)]
+}
+
 func (s *zdictState) valid(data []byte) bool {
 	for _, e := range s.entries {
 		off := e.Off - s.entries[0].Off
-		b := data[off : off+uint64(e.Len)]
+		b := s.dictionary(data, e)
 		if binary.LittleEndian.Uint32(data[off+uint64(e.Len):]) != e.CRC32C ||
 			binary.LittleEndian.Uint32(b[4:]) != e.ID || crc32.Checksum(b, castagnoli) != e.CRC32C {
 			return false
@@ -184,11 +196,12 @@ func (p *Part) loadZstdDicts(ctx context.Context) (*zdictDecoder, error) {
 		}
 		d.view, data = v, v.Data
 	}
-	for _, e := range s.entries {
-		start := e.Off - off
-		d.dicts = append(d.dicts, data[start:start+uint64(e.Len)])
+	d.region = data
+	dicts := make([][]byte, len(s.entries))
+	for i, e := range s.entries {
+		dicts[i] = s.dictionary(data, e)
 	}
-	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(0), zstd.WithDecodeAllCapLimit(true), zstd.WithDecoderDicts(d.dicts...))
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(0), zstd.WithDecodeAllCapLimit(true), zstd.WithDecoderDicts(dicts...))
 	if err != nil {
 		return nil, ErrCorrupt
 	}
@@ -203,11 +216,7 @@ func (p *Part) zstdDec(ctx context.Context) (*zdictDecoder, error) {
 	l := slot.Load()
 	for l == nil {
 		candidate := new(zdictLoader)
-		candidate.get = sync.OnceValues(func() (*zdictDecoder, error) {
-			d, err := p.loadZstdDicts(ctx)
-			candidate.ready = d
-			return d, err
-		})
+		candidate.get = sync.OnceValues(func() (*zdictDecoder, error) { return p.loadZstdDicts(ctx) })
 		if slot.CompareAndSwap(nil, candidate) {
 			l = candidate
 			break
@@ -217,13 +226,23 @@ func (p *Part) zstdDec(ctx context.Context) (*zdictDecoder, error) {
 	d, err := l.get()
 	if err != nil {
 		slot.CompareAndSwap(l, nil)
+		return nil, err
 	}
-	return d, err
+	if p.zdicts.recheck.Load() {
+		if !p.zdicts.valid(d.region) {
+			return nil, ErrCorrupt
+		}
+		p.zdicts.recheck.Store(false)
+	}
+	return d, nil
 }
 
 func (p *Part) closeZstdDicts() {
-	if l := p.zdicts.load.Swap(nil); l != nil && l.ready != nil {
-		d := l.ready
+	if l := p.zdicts.load.Swap(nil); l != nil {
+		d, err := l.get()
+		if err != nil {
+			return
+		}
 		d.dec.Close()
 		d.view.Release()
 		p.memBudget.Release(d.reserved)

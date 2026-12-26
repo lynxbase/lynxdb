@@ -1793,6 +1793,26 @@ func (w *Writer) tokenize(kind vec.Kind, val []byte) {
 	w.ix.id++
 }
 
+func (w *Writer) encodePromotedBlob(ent *dirEntry, c *shred.Column) {
+	w.noSum(ent.pathID)
+	ent.enc = encFlat
+	w.ix.id, w.ix.idKind = 0, 1
+	if c.Kind == vec.KindString {
+		var acc strBoundsAcc
+		for i := 0; i < c.Count; i++ {
+			val := c.Bytes(i)
+			acc.add(val)
+			w.tokenize(c.Kind, val)
+		}
+		acc.apply(ent)
+	} else {
+		for i := 0; i < c.Count; i++ {
+			w.tokenize(c.Kind, c.Bytes(i))
+		}
+	}
+	w.encodeBlobColumn(ent, c)
+}
+
 func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 	w.valuesPaged, w.entriesPaged = false, false
 	w.wordRows.reset()
@@ -1843,28 +1863,15 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 					w.asDict(ent, c)
 				} else {
 					w.hasPackedExceptions = prevExc
-					ent.enc, w.block = encFlat, w.block[:start+copy(w.block[start:], w.block[dict:])]
 					if w.promotesToBlob(c) {
-						w.noSum(ent.pathID)
-						ent.enc = encFlat
-						w.ix.id, w.ix.idKind = 0, 1
-						if c.Kind == vec.KindString {
-							var acc strBoundsAcc
-							for i := 0; i < c.Count; i++ {
-								val := c.Bytes(i)
-								acc.add(val)
-								w.tokenize(c.Kind, val)
-							}
-							acc.apply(ent)
-						} else {
-							for i := 0; i < c.Count; i++ {
-								w.tokenize(c.Kind, c.Bytes(i))
-							}
-						}
-						w.encodeBlobColumn(ent, c)
+						// Discard both trial encodings before writing the HOT header.
+						w.block = w.block[:start]
+						w.valuesPaged, w.entriesPaged = false, false
+						w.encodePromotedBlob(ent, c)
 
 						return
 					}
+					ent.enc, w.block = encFlat, w.block[:start+copy(w.block[start:], w.block[dict:])]
 					w.sumEach(ent.pathID, c)
 				}
 				w.setDictStringBounds(ent, c)
@@ -1885,23 +1892,7 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 		}
 	}
 	if w.promotesToBlob(c) {
-		w.noSum(ent.pathID)
-		ent.enc = encFlat
-		w.ix.id, w.ix.idKind = 0, 1
-		if c.Kind == vec.KindString {
-			var acc strBoundsAcc
-			for i := 0; i < c.Count; i++ {
-				val := c.Bytes(i)
-				acc.add(val)
-				w.tokenize(c.Kind, val)
-			}
-			acc.apply(ent)
-		} else {
-			for i := 0; i < c.Count; i++ {
-				w.tokenize(c.Kind, c.Bytes(i))
-			}
-		}
-		w.encodeBlobColumn(ent, c)
+		w.encodePromotedBlob(ent, c)
 
 		return
 	}
@@ -2737,7 +2728,7 @@ func (w *Writer) Close() error {
 
 	if len(zsection) > 0 {
 		var flags uint16
-		if len(w.zdicts.plans) > 0 {
+		if len(w.zdicts.used) > 0 {
 			flags = secRequired
 		}
 		fb.addRaw(secZstdDicts, flags, zsection)
@@ -2857,7 +2848,7 @@ func (w *Writer) Close() error {
 	}
 	if w.hasBlobTier {
 		incompatFlags |= IncompatBlobTier
-		if w.zdicts != nil && len(w.zdicts.plans) > 0 {
+		if w.zdicts != nil && len(w.zdicts.used) > 0 {
 			incompatFlags |= IncompatZstdDicts
 		}
 	}

@@ -552,7 +552,7 @@ func (st *blobStager) ensureSpillFile() error {
 	st.spillFile = f
 	st.spillPath = f.Name()
 	st.spillW = bufio.NewWriterSize(f, blobSpillBufBytes)
-	if len(st.memBuf) > 0 {
+	if cap(st.memBuf) > 0 {
 		if _, err := st.spillW.Write(st.memBuf); err != nil {
 			return err
 		}
@@ -561,6 +561,23 @@ func (st *blobStager) ensureSpillFile() error {
 	}
 
 	return nil
+}
+
+// A long column of small frames otherwise copies the entire cold region
+// at each slice growth. Use the first frame's ratio as a capacity hint,
+// capped at the spill limit. A failed reservation leaves staging incremental.
+func (st *blobStager) hint(raw uint64, firstRaw, firstStored int) {
+	if st.total != 0 || cap(st.memBuf) > 0 || raw < 1<<20 || firstRaw == 0 {
+		return
+	}
+	n := raw * uint64(firstStored) / uint64(firstRaw)
+	n = min(n+n/32, uint64(st.spillLimit))
+	if n <= uint64(firstStored) {
+		return
+	}
+	if st.memRes.budget == nil || st.memRes.take(int64(n)) {
+		st.memBuf = make([]byte, 0, n)
+	}
 }
 
 func (st *blobStager) appendBytes(p []byte) error {
@@ -579,7 +596,7 @@ func (st *blobStager) appendBytes(p []byte) error {
 		return nil
 	}
 	nextLen := int64(len(st.memBuf)) + int64(len(p))
-	if nextLen > st.spillLimit || (st.memRes.budget != nil && !st.memRes.take(int64(len(p)))) {
+	if nextLen > st.spillLimit || (st.memRes.budget != nil && nextLen > st.memRes.bytes && !st.memRes.take(nextLen-st.memRes.bytes)) {
 		if err := st.ensureSpillFile(); err != nil {
 			return err
 		}
@@ -682,13 +699,13 @@ func (st *blobStager) copyTo(dst func([]byte)) error {
 // promotesToBlob reports whether flat string/variant column c qualifies for
 // physical hot/cold separation under w.opts.
 func (w *Writer) promotesToBlob(c *shred.Column) bool {
-	if w.dry || c.Count <= 0 || !w.opts.BlobTier && w.zdicts.find(c.Path, c.Kind) == nil {
+	if w.dry || c.Count <= 0 || !w.opts.BlobTier && w.zdicts == nil {
 		return false
 	}
 	if c.Kind != vec.KindString && c.Kind != vec.KindVariant {
 		return false
 	}
-	return w.blobCandidate(c.Path, c.DataEnd(), c.Count)
+	return w.zdicts.find(c.Path, c.Kind) != nil || w.opts.BlobTier && w.blobCandidate(c.Path, c.DataEnd(), c.Count)
 }
 
 func (w *Writer) blobCandidate(path string, totalBytes uint64, count int) bool {
@@ -729,17 +746,28 @@ func blobCodecID(codec Codec) uint8 {
 
 // blobFrameEnd is shared by the writer and the held-out compression test.
 func blobFrameEnd(c *shred.Column, from int) int {
-	n := len(c.Bytes(from))
-	if n >= blobSingleRowThreshold {
-		return from + 1
+	if c.Ends64 == nil {
+		return frameEnd(c.Ends[:c.Count], from)
 	}
+	return frameEnd(c.Ends64[:c.Count], from)
+}
+
+func frameEnd[T uint32 | uint64](ends []T, from int) int {
+	var start T
+	if from > 0 {
+		start = ends[from-1]
+	}
+	end := ends[from]
 	to := from + 1
-	for to < c.Count && n < blobFrameTargetRaw {
-		size := len(c.Bytes(to))
-		if size >= blobSingleRowThreshold || n+size > blobFrameTargetRaw {
+	if end-start >= blobSingleRowThreshold {
+		return to
+	}
+	for to < len(ends) && end-start < blobFrameTargetRaw {
+		next := ends[to]
+		if next-end >= blobSingleRowThreshold || next-start > blobFrameTargetRaw {
 			break
 		}
-		n += size
+		end = next
 		to++
 	}
 	return to
@@ -807,7 +835,10 @@ func (w *Writer) encodeBlobColumn(ent *dirEntry, c *shred.Column) {
 	var slot uint16
 	plan := w.zdicts.find(c.Path, c.Kind)
 	if plan != nil {
-		codecID, slot = blobCodecZstdDict, plan.slot
+		codecID = blobCodecZstdDict
+		if !w.parallelCol {
+			slot = w.zdicts.use(plan)
+		}
 	}
 	tbl := &w.blobTable
 	tbl.FrameFirstVal = tbl.FrameFirstVal[:0]
@@ -830,6 +861,9 @@ func (w *Writer) encodeBlobColumn(ent *dirEntry, c *shred.Column) {
 			stored = plan.compress(w.blobRawBuf, &w.e.zbuf)
 		} else {
 			stored = compressBlobFrame(&w.values, codecID, w.blobRawBuf, &w.e.zbuf)
+		}
+		if from == 0 && !w.parallelCol {
+			w.blobStage.hint(c.DataEnd(), len(w.blobRawBuf), len(stored))
 		}
 		crc := crc32.Checksum(stored, castagnoli)
 		tbl.FrameFirstVal = append(tbl.FrameFirstVal, uint32(from))
@@ -898,7 +932,7 @@ func (w *Writer) copyBlobColumn(src *Part, ref *ColumnRef, chunk []byte) ([]byte
 		if plan == nil || plan.id != e.ID || plan.crc != e.CRC32C {
 			return nil, ErrCorrupt
 		}
-		hdr.ZdictID = plan.slot
+		hdr.ZdictID = w.zdicts.use(plan)
 	}
 	isExt := src.blobIsExternal(hdr)
 	if isExt && w.opts.PassthroughSidecar != nil && src.blob.tier.Sidecar != nil &&

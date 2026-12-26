@@ -3567,6 +3567,9 @@ func (p *Part) ForgetReadAhead() {
 // change, and what a device returns for them later is checked by calling
 // this from time to time.
 func (p *Part) Recheck() {
+	if p.zdicts != nil {
+		p.zdicts.recheck.Store(true)
+	}
 	if p.recent != nil {
 		if small := p.recent.part.Load(); small != nil {
 			small.Recheck()

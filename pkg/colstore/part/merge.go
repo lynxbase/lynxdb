@@ -146,6 +146,7 @@ func MergeBoundsLimit(w *Writer, srcs []*Part, blockRows int, lo, hi Bound, limi
 	complete := false
 	defer func() {
 		if !complete {
+			w.blobStage.close()
 			w.dropPlans()
 		}
 	}()

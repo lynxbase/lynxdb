@@ -502,6 +502,9 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 				hdrOff += int(ent.presence)
 			}
 			binary.LittleEndian.PutUint64(w.block[hdrOff:hdrOff+8], relOff)
+			if plan := w.zdicts.find(c.Path, c.Kind); plan != nil {
+				binary.LittleEndian.PutUint16(w.block[hdrOff+20:], w.zdicts.use(plan))
+			}
 			ent.crc = crc32.Checksum(w.block[chunkStart:], castagnoli)
 		} else {
 			w.block = append(w.block, wk.block[res.chunkFrom:res.chunkTo]...)

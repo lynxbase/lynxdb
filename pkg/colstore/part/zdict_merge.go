@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"hash/crc32"
+	"math/rand/v2"
 	"slices"
 
 	"github.com/cespare/xxhash/v2"
@@ -41,6 +42,7 @@ type zdictPlan struct {
 }
 type zdictPlans struct {
 	plans []*zdictPlan
+	used  []*zdictPlan
 	tried map[string]uint64
 	mem   mergeReservation
 	size  int
@@ -55,6 +57,16 @@ func (z *zdictPlans) find(path string, kind vec.Kind) *zdictPlan {
 		}
 	}
 	return nil
+}
+
+// Assign slots in output order after parallel encoders join. A range may
+// shrink after planning or encode only constants for a candidate path.
+func (z *zdictPlans) use(p *zdictPlan) uint16 {
+	if p.slot == 0 {
+		z.used = append(z.used, p)
+		p.slot = uint16(len(z.used))
+	}
+	return p.slot
 }
 
 // Copying is safe only when every referenced dictionary survives the merge.
@@ -119,6 +131,13 @@ type zdictCandidate struct {
 	maxFlat                   uint64
 }
 
+// Do not train on values outside a bounded merge, even when they share
+// an input block with rows that will be written.
+func (m *merger) zdictBlock(p *Part, i int) bool {
+	_, minTime, _ := p.BlockStats(i)
+	return RowAtLeast(p.firstKeys[i], minTime, m.lo) && !blockMayReach(p, i, m.hi)
+}
+
 func (m *merger) planZstdDicts() error {
 	w := m.w
 	// MergeBoundsLimit writes tier 1 and above. Enabling blob output here
@@ -133,6 +152,9 @@ func (m *merger) planZstdDicts() error {
 		}
 		p := c.part
 		for i := c.firstBlock; i < c.endBlock; i++ {
+			if !m.zdictBlock(p, i) {
+				continue
+			}
 			if err := p.OpenBlock(i, &b); err != nil {
 				return err
 			}
@@ -154,10 +176,6 @@ func (m *merger) planZstdDicts() error {
 					}
 					hdr, raw = h, t.rawBytes()
 				} else {
-					// Avoid reading ordinary small columns just to inspect their lengths.
-					if ref.length < uint32(ref.Count) && !slices.Contains(w.opts.BlobPaths, path) {
-						continue
-					}
 					raw = uint64(b.dataSize(ref))
 					if !w.blobCandidate(path, raw, ref.Count) {
 						continue
@@ -188,8 +206,13 @@ func (m *merger) planZstdDicts() error {
 						return err
 					}
 					if cand.reuse == nil || p.totalSize > cand.largest {
+						if cand.reuse != nil {
+							prior := cand.reuse.zdicts.entries[cand.slot-1]
+							if e.ID != prior.ID || e.CRC32C != prior.CRC32C {
+								cand.existing, cand.stored = 0, 0
+							}
+						}
 						cand.reuse, cand.largest, cand.slot = p, p.totalSize, hdr.ZdictID
-						cand.existing, cand.stored = 0, 0
 					}
 					chosen := cand.reuse.zdicts.entries[cand.slot-1]
 					if e.ID == chosen.ID && e.CRC32C == chosen.CRC32C {
@@ -219,6 +242,16 @@ func (m *merger) planZstdDicts() error {
 		}
 		if err := c.plan(m, z); err != nil {
 			return err
+		}
+	}
+	// Reuse may now allow compact-level block copies that were not possible
+	// when the merge initialized its cursors.
+	if w.zdicts != nil && len(w.zdicts.plans) > 0 {
+		for _, cur := range m.cursors {
+			if !cur.done && m.canCopy(cur.part) {
+				m.mayCopy = true
+				break
+			}
 		}
 	}
 	return nil
@@ -251,9 +284,10 @@ func (c *zdictCandidate) plan(m *merger, z *zdictPlans) error {
 		if err != nil {
 			return err
 		}
-		old = d.dicts[c.slot-1]
-		if len(old) > target {
-			old = nil
+		// The source mapping may close before the writer emits its footer.
+		s := c.reuse.zdicts
+		if data := s.dictionary(d.region, s.entries[c.slot-1]); len(data) <= target {
+			old = bytes.Clone(data)
 		}
 	}
 	var plan *zdictPlan
@@ -265,11 +299,13 @@ func (c *zdictCandidate) plan(m *merger, z *zdictPlans) error {
 			return nil
 		}
 		defer z.mem.release(scratch)
-		var sample zdictSample
+		pool := getBuf(zdictSamplePool)
+		defer putBuf(pool)
+		sample := zdictSample{pool: pool.b[:0:zdictSamplePool]}
 		if err := sample.collect(m, c); err != nil {
 			return err
 		}
-		if len(sample.held) < zdictHoldout {
+		if sample.n < zdictHoldout {
 			return nil
 		}
 		if len(old) > 0 {
@@ -279,11 +315,19 @@ func (c *zdictCandidate) plan(m *merger, z *zdictPlans) error {
 			}
 		}
 		if plan == nil {
-			if !z.mem.take(zdictBuilderBytes) {
+			if sample.n <= zdictHoldout {
+				return nil
+			}
+			sample.selectTraining()
+			builderBytes := int64(zdictBuilderBytes)
+			if len(sample.common) >= DefaultBlobMinAvgBytes {
+				builderBytes = 4 << 20
+			}
+			if !z.mem.take(builderBytes) {
 				return nil
 			}
 			data := sample.trainZstdDict(target)
-			z.mem.release(zdictBuilderBytes)
+			z.mem.release(builderBytes)
 			sample.train = nil
 			plan = newZdictPlan(data)
 			if plan == nil || !sample.accepts(plan, c, false) {
@@ -300,7 +344,8 @@ func (c *zdictCandidate) plan(m *merger, z *zdictPlans) error {
 			return nil
 		}
 	}
-	plan.key, plan.slot = c.key, uint16(len(z.plans)+1)
+	plan.key = c.key
+
 	z.plans = append(z.plans, plan)
 	z.size += len(plan.data) + 4
 	keep = true
@@ -311,7 +356,11 @@ func newZdictPlan(data []byte) *zdictPlan {
 	if len(data) < zdictMinSize {
 		return nil
 	}
-	enc, err := zstd.NewWriter(nil, zstd.WithEncoderDict(data), zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithAllLitEntropyCompression(true), zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(128<<10), zstd.WithEncoderCRC(false))
+	// Resetting the better encoder's multi-MiB match tables for every small
+	// frame dominates compaction. Test the exact faster codec we will write.
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderDict(data),
+		zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithAllLitEntropyCompression(true),
+		zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(128<<10), zstd.WithEncoderCRC(false))
 	if err != nil {
 		return nil
 	}
@@ -328,10 +377,10 @@ func (s *zdictSample) trainZstdDict(target int) []byte {
 	}
 	var data []byte
 	var err error
-	if len(s.common) >= 4<<10 {
+	if len(s.common) >= DefaultBlobMinAvgBytes {
 		// A byte-identical prefix already gives the optimal single match. Train
 		// the entropy tables directly, avoiding the builder's per-byte maps.
-		data, err = zstd.BuildDict(zstd.BuildDictOptions{History: s.common[:min(len(s.common), target-1024)], Contents: samples, Offsets: [3]int{1, 4, 8}, Level: zstd.SpeedBetterCompression})
+		data, err = zstd.BuildDict(zstd.BuildDictOptions{History: s.common[:min(len(s.common), target-1024)], Contents: samples, Offsets: [3]int{1, 4, 8}, Level: zstd.SpeedFastest})
 	} else {
 		data, err = dict.BuildZstdDict(samples, dict.Options{MaxDictSize: target - 1024, HashBytes: 6, ZstdLevel: zstd.SpeedBetterCompression})
 	}
@@ -358,74 +407,84 @@ func (s *zdictSample) trainZstdDict(target int) []byte {
 	return data
 }
 
+const zdictPicks = zdictTrainFrames + zdictHoldout
+
 type zdictSample struct {
-	train, held [][]byte
-	common      []byte
-	seen        map[uint64]bool
-	bytes       int
+	pool   []byte
+	frames [zdictPicks][]byte
+	n      int
+	common []byte
+	train  [][]byte
 }
 
-func (s *zdictSample) add(frame []byte, ordinal int) {
-	if len(frame) > zdictSamplePool-s.bytes {
-		return
-	}
-	if ordinal%5 != 0 {
-		s.held = append(s.held, bytes.Clone(frame))
-		s.bytes += len(frame)
-		return
-	}
-	r := reader{buf: frame}
-	n := r.uvarint()
-	if n == 0 || n > uint64(len(frame)) {
-		return
-	}
-	length := r.uvarint()
-	for i := uint64(1); i < n; i++ {
-		r.uvarint()
-	}
-	val := r.bytes(length)
-	if r.bad || len(val) < 8 {
-		return
-	}
-	if len(s.train) == 0 {
-		s.common = bytes.Clone(val[:min(len(val), 2*zdictSampleLen)])
-		s.bytes += len(s.common)
-	} else {
-		s.common = s.common[:min(len(s.common), len(val))]
-		for i, v := range s.common {
-			if val[i] != v {
-				s.common = s.common[:i]
-				break
-			}
+// Draw one frame per stratum across the range, without rereading a frame
+// that spans two strata. Reservoir sampling gives every distinct frame an
+// equal chance of being held out even when fewer than zdictPicks fit.
+func (s *zdictSample) add(frame []byte, rng *rand.Rand) {
+	at := len(s.pool)
+	s.pool = append(s.pool, frame...)
+	f := s.pool[at:len(s.pool):len(s.pool)]
+	i := s.n
+	if i >= zdictHoldout {
+		if j := rng.IntN(i + 1); j < zdictHoldout {
+			s.frames[j], f = f, s.frames[j]
 		}
 	}
-	// Stagger the windows across long prompt/schema prefixes. Sampling the
-	// same first 16 KiB every time collapses identical prompts to one value.
-	start := max(0, min(len(val)-zdictSampleLen, (ordinal/5)*1024))
-	val = val[start:min(start+zdictSampleLen, len(val))]
-	h := xxhash.Sum64(val)
-	if s.seen[h] {
-		return
-	}
-	if s.seen == nil {
-		s.seen = make(map[uint64]bool)
-	}
-	s.seen[h] = true
-	s.train = append(s.train, bytes.Clone(val))
-	s.bytes += len(val)
+	s.frames[i] = f
+	s.n++
 }
 
-// Draw evenly spaced rows across the merge. Consume each containing frame
-// at most once so no training bytes can come from a held-out frame.
+// Keep views into the reserved frame pool. The trainer indexes at most
+// 16 KiB per distinct value, including for single-row oversized frames.
+func (s *zdictSample) selectTraining() {
+	s.train = make([][]byte, 0, zdictTrainFrames)
+	var seen [zdictTrainFrames]uint64
+	for i, frame := range s.frames[zdictHoldout:s.n] {
+		r := reader{buf: frame}
+		n := r.uvarint()
+		if n == 0 || n > uint64(len(frame)) {
+			continue
+		}
+		length := r.uvarint()
+		for j := uint64(1); j < n; j++ {
+			r.uvarint()
+		}
+		val := r.bytes(length)
+		if r.bad || len(val) < 8 {
+			continue
+		}
+		if len(s.train) == 0 {
+			s.common = val[:min(len(val), 2*zdictSampleLen)]
+		} else {
+			s.common = s.common[:min(len(s.common), len(val))]
+			for k, v := range s.common {
+				if val[k] != v {
+					s.common = s.common[:k]
+					break
+				}
+			}
+		}
+		// Stagger the windows to cover schemas beyond an identical prompt.
+		start := max(0, min(len(val)-zdictSampleLen, i*1024))
+		val = val[start:min(start+zdictSampleLen, len(val))]
+		h := xxhash.Sum64(val)
+		if slices.Contains(seen[:len(s.train)], h) {
+			continue
+		}
+		seen[len(s.train)] = h
+		s.train = append(s.train, val)
+	}
+}
+
 func (s *zdictSample) collect(m *merger, c *zdictCandidate) error {
-	const picks = zdictTrainFrames + zdictHoldout
 	var b Block
 	defer b.Release()
 	var col vec.Column
 	var buf []byte
 	var base uint64
+	rng := rand.New(rand.NewPCG(c.rows, c.raw))
 	next := 0
-	row := func() uint64 { return (2*uint64(next) + 1) * c.rows / (2 * picks) }
+	row := func() uint64 { return (2*uint64(next) + 1) * c.rows / (2 * zdictPicks) }
 	for _, cur := range m.cursors {
 		if cur.done {
 			continue
@@ -435,7 +494,10 @@ func (s *zdictSample) collect(m *merger, c *zdictCandidate) error {
 		if !ok {
 			continue
 		}
-		for i := cur.firstBlock; i < cur.endBlock && next < picks; i++ {
+		for i := cur.firstBlock; i < cur.endBlock && next < zdictPicks; i++ {
+			if !m.zdictBlock(p, i) {
+				continue
+			}
 			if err := p.OpenBlock(i, &b); err != nil {
 				return err
 			}
@@ -443,75 +505,56 @@ func (s *zdictSample) collect(m *merger, c *zdictCandidate) error {
 			if !ok || ref.enc != encFlat || ref.Count == 0 {
 				continue
 			}
-			if !ref.Blob() {
-				if ref.length < uint32(ref.Count) && !slices.Contains(m.w.opts.BlobPaths, c.key.path) {
-					continue
-				}
-				if !m.w.blobCandidate(c.key.path, uint64(b.dataSize(ref)), ref.Count) {
-					continue
-				}
+			if !ref.Blob() && !m.w.blobCandidate(c.key.path, uint64(b.dataSize(ref)), ref.Count) {
+				continue
 			}
 			end := base + uint64(ref.Count)
-			if row() < end {
-				if ref.Blob() {
-					h, t, err := b.blobTableFor(ref)
-					if err != nil {
+			if row() >= end {
+				base = end
+				continue
+			}
+			if ref.Blob() {
+				h, t, err := b.blobTableFor(ref)
+				if err != nil {
+					return err
+				}
+				for next < zdictPicks && row() < end {
+					f := t.FindFrame(uint32(row() - base))
+					if f < 0 {
+						return ErrCorrupt
+					}
+					if int(t.FrameRawLen[f]) > cap(s.pool)-len(s.pool) {
+						return nil
+					}
+					if err := s.sampleBlob(&b, ref, h, t, f, rng); err != nil {
 						return err
 					}
-					ext, off, err := p.validateBlobRange(h)
-					if err != nil {
-						return err
+					last := base + uint64(t.FrameFirstVal[f]) + uint64(t.FrameValues(f, ref.Count))
+					for next < zdictPicks && row() < last {
+						next++
 					}
-					e, err := p.blobDict(ref, h)
-					if err != nil {
-						return err
-					}
-					sound := p.blobSoundFor(ref.slot, h.FrameCount)
-					for next < picks && row() < end {
-						f := t.FindFrame(uint32(row() - base))
-						if f < 0 {
-							return ErrCorrupt
-						}
-						if t.FrameRawLen[f] > zdictSamplePool-uint32(s.bytes) {
+				}
+			} else {
+				if err := b.DecodeValues(ref, &col); err != nil {
+					return err
+				}
+				flat := shred.Column{Count: ref.Count, Data: col.Data, Ends: col.Offsets[1:]}
+				for from := 0; from < ref.Count && next < zdictPicks; {
+					to := blobFrameEnd(&flat, from)
+					if row() < base+uint64(to) {
+						if flat.End(to-1)-uint64(col.Offsets[from]) > uint64(cap(s.pool)-len(s.pool)) {
 							return nil
 						}
-						view, sec, err := b.pinColdFrame(ext, off, h.BlobOff+t.FrameOffs[f], t.FrameCompLen[f], t.FrameCRC[f], f, sound)
-						if err != nil {
-							return err
+						buf = encodeBlobFrame(buf, &flat, from, to)
+						if len(buf) > cap(s.pool)-len(s.pool) {
+							return nil
 						}
-						raw, lease, err := p.decompressBlobFrame(b.context(), e, h.Codec, sec, t.FrameRawLen[f])
-						if err == nil {
-							s.add(raw, next)
-						}
-						lease.release()
-						view.Release()
-						if err != nil {
-							return err
-						}
-						last := base + uint64(t.FrameFirstVal[f]) + uint64(t.FrameValues(f, ref.Count))
-						for next < picks && row() < last {
+						s.add(buf, rng)
+						for next < zdictPicks && row() < base+uint64(to) {
 							next++
 						}
 					}
-				} else {
-					if err := b.DecodeValues(ref, &col); err != nil {
-						return err
-					}
-					flat := shred.Column{Count: ref.Count, Data: col.Data, Ends: col.Offsets[1:]}
-					for from := 0; from < ref.Count && next < picks; {
-						to := blobFrameEnd(&flat, from)
-						if row() < base+uint64(to) {
-							if flat.End(to-1)-uint64(col.Offsets[from]) > zdictSamplePool-uint64(s.bytes) {
-								return nil
-							}
-							buf = encodeBlobFrame(buf, &flat, from, to)
-							s.add(buf, next)
-							for next < picks && row() < base+uint64(to) {
-								next++
-							}
-						}
-						from = to
-					}
+					from = to
 				}
 			}
 			base = end
@@ -520,11 +563,36 @@ func (s *zdictSample) collect(m *merger, c *zdictCandidate) error {
 	return nil
 }
 
+func (s *zdictSample) sampleBlob(b *Block, ref *ColumnRef, h BlobChunkHeader, t *BlobFrameTable, f int, rng *rand.Rand) error {
+	p := b.part
+	ext, off, err := p.validateBlobRange(h)
+	if err != nil {
+		return err
+	}
+	e, err := p.blobDict(ref, h)
+	if err != nil {
+		return err
+	}
+	sound := p.blobSoundFor(ref.slot, h.FrameCount)
+	view, sec, err := b.pinColdFrame(ext, off, h.BlobOff+t.FrameOffs[f], t.FrameCompLen[f], t.FrameCRC[f], f, sound)
+	if err != nil {
+		return err
+	}
+	defer view.Release()
+	raw, lease, err := p.decompressBlobFrame(b.context(), e, h.Codec, sec, t.FrameRawLen[f])
+	if err != nil {
+		return err
+	}
+	s.add(raw, rng)
+	lease.release()
+	return nil
+}
+
 func (s *zdictSample) accepts(plan *zdictPlan, c *zdictCandidate, reuse bool) bool {
 	codecs()
 	var buf []byte
 	var raw, plain, compressed uint64
-	for _, f := range s.held {
+	for _, f := range s.frames[:zdictHoldout] {
 		raw += uint64(len(f))
 		buf = encoders[LevelCompact].EncodeAll(f, buf[:0])
 		plain += uint64(min(len(buf), len(f)))
