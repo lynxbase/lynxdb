@@ -54,7 +54,7 @@ Persistent flags on the root command (`root.go`):
 
 Server address, first match wins: `--server`, the URL of the selected profile, `LYNXDB_SERVER`, `http://localhost:3100`.
 
-API key: `--token`, then `LYNXDB_TOKEN`, then the credentials file written by `lynxdb login` (`<user config dir>/lynxdb/credentials.yaml`, keyed by server URL).
+API key: `--token`, then the selected profile's token (only for that profile's URL), then `LYNXDB_TOKEN`, then the credentials file written by `lynxdb login` (`<user config dir>/lynxdb/credentials.yaml`, keyed by server URL). An unknown profile is a usage error instead of falling back to another server.
 
 `.lynxdbrc` (nearest one in the current directory or a parent) sets client defaults that apply when the flag is absent:
 
