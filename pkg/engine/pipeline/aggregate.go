@@ -24,6 +24,7 @@ type AggFunc struct {
 	Alias string
 	Agg   exec.RowAgg
 	Arg   *Expr
+	By    *Expr
 	Cond  *Expr
 	Kind  ir.Kind
 }
@@ -37,6 +38,7 @@ type aggregator struct {
 	kinds      []ir.Kind
 	acc        *exec.Accumulator
 	args       []exec.Value
+	bys        []exec.Value
 	vals       []exec.Value
 	fields     fields
 	key        []byte
@@ -100,12 +102,25 @@ func newAggregator(aggs []AggFunc, keys []string, kinds []ir.Kind) (*aggregator,
 	}
 	ta := mem.NewArena()
 
+	hasBy := false
+	for _, a := range aggs {
+		if a.By != nil {
+			hasBy = true
+			break
+		}
+	}
+	var bys []exec.Value
+	if hasBy {
+		bys = make([]exec.Value, len(aggs))
+	}
+
 	return &aggregator{
 		aggs:       aggs,
 		keys:       keys,
 		kinds:      kinds,
 		acc:        acc,
 		args:       make([]exec.Value, len(aggs)),
+		bys:        bys,
 		tableArena: ta,
 		table:      vec.NewByteTable(ta),
 	}, nil
@@ -137,8 +152,18 @@ func (a *aggregator) read(row map[string]event.Value) int64 {
 		switch {
 		case f.Agg.Rows, f.Cond != nil && !f.Cond.True(row):
 			a.args[i] = exec.Value{}
+			if a.bys != nil {
+				a.bys[i] = exec.Value{}
+			}
 		default:
 			a.args[i] = f.Arg.Exec(row)
+			if a.bys != nil {
+				if f.By != nil {
+					a.bys[i] = f.By.Exec(row)
+				} else {
+					a.bys[i] = exec.Value{}
+				}
+			}
 		}
 	}
 	if t, ok := row[ir.TimeColumn]; ok && t.Type() == event.FieldTypeTimestamp {
@@ -151,7 +176,7 @@ func (a *aggregator) read(row map[string]event.Value) int64 {
 // add adds row to group g.
 func (a *aggregator) add(g int, row map[string]event.Value) {
 	at := a.read(row)
-	a.acc.Add(g, a.args, at)
+	a.acc.AddWithBy(g, a.args, a.bys, at)
 }
 
 // set gives row the values of the aggregates of group g.
@@ -581,6 +606,7 @@ type StreamStatsIterator struct {
 // arguments, with bytes of their own, and the time of the row.
 type windowRow struct {
 	args []exec.Value
+	bys  []exec.Value
 	at   int64
 }
 
@@ -632,11 +658,11 @@ func (s *StreamStatsIterator) Next(ctx context.Context) (*Batch, error) {
 		at := s.agg.read(row)
 		if s.window <= 0 {
 			if s.current {
-				s.agg.acc.Add(g, s.agg.args, at)
+				s.agg.acc.AddWithBy(g, s.agg.args, s.agg.bys, at)
 			}
 			s.agg.set(g, row)
 			if !s.current {
-				s.agg.acc.Add(g, s.agg.args, at)
+				s.agg.acc.AddWithBy(g, s.agg.args, s.agg.bys, at)
 			}
 			rows[i] = row
 
@@ -654,7 +680,7 @@ func (s *StreamStatsIterator) Next(ctx context.Context) (*Batch, error) {
 					return nil, err
 				}
 			}
-			s.agg.acc.Add(g, r.args, r.at)
+			s.agg.acc.AddWithBy(g, r.args, r.bys, r.at)
 		}
 		s.agg.set(g, row)
 		if !s.current {
@@ -678,6 +704,9 @@ func (s *StreamStatsIterator) keep(recent []windowRow, at int64) []windowRow {
 	} else {
 		_ = s.agg.acct.Add(32 + int64(len(s.agg.args))*int64(unsafe.Sizeof(exec.Value{})))
 		r.args = make([]exec.Value, len(s.agg.args))
+		if len(s.agg.bys) > 0 {
+			r.bys = make([]exec.Value, len(s.agg.bys))
+		}
 	}
 	for i, v := range s.agg.args {
 		if v.Bytes != nil {
@@ -686,6 +715,14 @@ func (s *StreamStatsIterator) keep(recent []windowRow, at int64) []windowRow {
 			_ = s.agg.acct.Add(int64(cap(v.Bytes) - prev))
 		}
 		r.args[i] = v
+	}
+	for i, v := range s.agg.bys {
+		if v.Bytes != nil {
+			prev := cap(r.bys[i].Bytes)
+			v.Bytes = append(r.bys[i].Bytes[:0], v.Bytes...)
+			_ = s.agg.acct.Add(int64(cap(v.Bytes) - prev))
+		}
+		r.bys[i] = v
 	}
 	r.at = at
 

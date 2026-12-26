@@ -157,6 +157,19 @@ func registerString() {
 	errs(scalar(c, "regexp_replace_first", 3, []Param{p("s", String), pc("pattern", String), pc("replacement", String)}, Returns(String), "s with the first match of the RE2 pattern replaced; in the replacement $1 or \\1 inserts a group, \\$ a dollar sign and \\\\ a backslash."), errPlanTime)
 	errs(scalar(c, "regexp_extract", 2, []Param{p("s", String), pc("pattern", String), pc("group", Int)}, Returns(String), "The text of capture group (default 0, the whole match) of the first match of pattern in s, or NULL."), errPlanTime)
 	scalar(c, "contains", 2, []Param{p("s", String), p("sub", String)}, Returns(Bool), "TRUE when s contains sub (case-sensitive substring).")
+	scalar(c, "starts_with", 2, []Param{p("s", String), p("prefix", String)}, Returns(Bool), "TRUE when s starts with prefix.")
+	scalar(c, "ends_with", 2, []Param{p("s", String), p("suffix", String)}, Returns(Bool), "TRUE when s ends with suffix.")
+	scalar(c, "split_part", 3, []Param{p("s", String), p("sep", String), p("index", Int)}, Returns(String), "1-based field of s split by sep (negative counts from the end), or empty string if out of range.")
+	scalar(c, "lpad", 2, []Param{p("s", String), p("length", Int), p("pad", String)}, Returns(String), "s left-padded with pad (default space) to length characters, or truncated to length.")
+	scalar(c, "rpad", 2, []Param{p("s", String), p("length", Int), p("pad", String)}, Returns(String), "s right-padded with pad (default space) to length characters, or truncated to length.")
+	scalar(c, "repeat", 2, []Param{p("s", String), p("count", Int)}, Returns(String), "s repeated count times.")
+	errs(scalar(c, "regexp_extract_all", 2, []Param{p("s", String), pc("pattern", String), pc("group", Int)}, Returns(strArray), "Array of capture group (default 0) text for every non-overlapping match of pattern in s."), errPlanTime)
+	errs(scalar(c, "regexp_extract_groups", 2, []Param{p("s", String), pc("pattern", String)}, Returns(Object), "Object mapping each named capture group of pattern to its matched text in s, or NULL on no match."), errPlanTime)
+	scalar(c, "url_protocol", 1, s, Returns(String), "Scheme/protocol of URL s (e.g. 'https'), or empty string when absent.")
+	scalar(c, "url_host", 1, s, Returns(String), "Hostname of URL s without port, or empty string when absent.")
+	scalar(c, "url_path", 1, s, Returns(String), "Path component of URL s (e.g. '/api/v1/logs'), or empty string when absent.")
+	scalar(c, "url_query", 1, s, Returns(String), "Raw query string of URL s without leading '?', or empty string when absent.")
+	scalar(c, "url_param", 2, []Param{p("s", String), p("name", String)}, Returns(String), "First value of query parameter name in URL s, or NULL when absent.")
 }
 
 func registerCondition() {
@@ -189,6 +202,7 @@ func registerConversion() {
 	errs(scalar(c, "mktime", 2, []Param{p("s", Any), p("format", String)}, Returns(Float), "s parsed with strftime % specifiers, as epoch seconds."), errNullOnInvalid)
 	scalar("string", "wildcard_replace", 3, []Param{p("s", Any), pc("pattern", String), pc("replacement", String)}, Returns(Any),
 		"Without '*' in pattern, every occurrence of pattern in s replaced; with '*', s replaced when it matches the whole pattern, each '*' of the replacement taking the text the corresponding '*' matched. \\* and \\\\ escape.")
+	scalar(c, "format_bytes", 1, []Param{p("bytes", numericParam)}, Returns(String), "Byte count formatted as a human-readable size (B, KiB, MiB, GiB, TiB, PiB).")
 }
 
 func registerCrypto() {
@@ -250,7 +264,13 @@ func registerDatetime() {
 }
 
 func registerIP() {
-	scalar("ip", "cidrmatch", 2, []Param{p("ip", String), p("cidr", String)}, Returns(Bool), "TRUE when the IPv4 or IPv6 address ip is inside the CIDR block cidr; NULL when either does not parse.")
+	const c = "ip"
+	scalar(c, "cidrmatch", 2, []Param{p("ip", String), p("cidr", String)}, Returns(Bool), "TRUE when the IPv4 or IPv6 address ip is inside the CIDR block cidr; NULL when either does not parse.")
+	scalar(c, "is_ipv4", 1, []Param{p("s", String)}, Returns(Bool), "TRUE when s is a valid IPv4 address.")
+	scalar(c, "is_ipv6", 1, []Param{p("s", String)}, Returns(Bool), "TRUE when s is a valid IPv6 address.")
+	scalar(c, "is_private_ip", 1, []Param{p("ip", String)}, Returns(Bool), "TRUE when ip is a private, loopback, or link-local IP address; NULL when ip does not parse.")
+	errs(scalar(c, "ipv4_to_int", 1, []Param{p("ip", String)}, Returns(Int), "32-bit unsigned integer form of IPv4 address ip, or NULL when invalid."), errNullOnInvalid)
+	errs(scalar(c, "int_to_ipv4", 1, []Param{p("n", Int)}, Returns(String), "Dotted-quad IPv4 string for unsigned 32-bit integer n, or NULL when out of range."), errNullOnInvalid)
 }
 
 func registerJSON() {
@@ -285,6 +305,10 @@ func registerCollection() {
 	errs(scalar(c, "mvfind", 2, []Param{p("a", Any), pc("regex", String)}, Returns(Int), "0-based index of the first element matching regex, or NULL."), errPlanTime)
 	scalar(c, "mvindex", 2, []Param{p("a", Any), p("start", Int), p("end", Int)}, Returns(Any), "The element at 0-based start, or with end the inclusive sub-array; negative indexes count from the end.")
 	scalar(c, "mvzip", 2, []Param{p("a", Any), p("b", Any), p("sep", String)}, Returns(strArray), "Pairwise string concatenation of a and b joined by sep (default comma), as long as the shorter.")
+	scalar(c, "array_contains", 2, []Param{p("a", Any), p("elem", Any)}, Returns(Bool), "TRUE when array a contains elem.")
+	scalar(c, "array_position", 2, []Param{p("a", Any), p("elem", Any)}, Returns(Int), "1-based index of the first occurrence of elem in array a, or 0 when absent.")
+	scalar(c, "array_sort", 1, []Param{p("a", Any)}, SameAs(0), "Array a sorted in ascending order.")
+	scalar(c, "array_slice", 2, []Param{p("a", Any), p("start", Int), p("length", Int)}, SameAs(0), "Sub-array of a starting at 1-based start (negative counts from the end) of at most length elements.")
 }
 
 func registerSystem() {
@@ -307,6 +331,8 @@ func registerAggregates() {
 	aggregate("percentile", 2, []Param{p("x", Any), pc("percent", Float)}, Returns(Float), MergeApprox, "Estimate of the percent-th percentile (0-100) of the numeric values, from a sketch.")
 	aggregate("earliest", 1, []Param{p("x", Any), p("time", Timestamp)}, SameAs(0), MergeExact, "The value of the row with the smallest time (the time column by default).")
 	aggregate("latest", 1, []Param{p("x", Any), p("time", Timestamp)}, SameAs(0), MergeExact, "The value of the row with the largest time (the time column by default).")
+	aggregate("arg_min", 2, []Param{p("x", Any), p("by", Any)}, SameAs(0), MergeExact, "The value of x from the row where by is smallest.")
+	aggregate("arg_max", 2, []Param{p("x", Any), p("by", Any)}, SameAs(0), MergeExact, "The value of x from the row where by is largest.")
 	ordered(aggregate("first", 1, x, SameAs(0), MergeNone, "The first non-NULL value in input order."))
 	ordered(aggregate("last", 1, x, SameAs(0), MergeNone, "The last non-NULL value in input order."))
 	ordered(aggregate("take", 1, []Param{p("x", Any), pc("size", Int)}, ArrayOfArg(0), MergeNone, "Array of the first size (default 10) non-NULL values in input order."))
@@ -330,7 +356,15 @@ func registerWindow() {
 	windowFn("row_number", nil, Returns(Int), "1-based sequential row number within the window partition.")
 	windowFn("rank", nil, Returns(Int), "1-based rank of the current row within the partition, with gaps for ties.")
 	windowFn("dense_rank", nil, Returns(Int), "1-based rank of the current row within the partition, without gaps for ties.")
+	windowFn("percent_rank", nil, Returns(Float), "Relative rank (0.0 to 1.0) of the current row within the partition: (rank - 1) / (partition_rows - 1).")
+	windowFn("cume_dist", nil, Returns(Float), "Cumulative distribution of the current row within the partition: peers_up_to_current / partition_rows.")
 	windowFn("ntile", []Param{p("n", Int)}, Returns(Int), "1-based bucket number dividing the ordered partition into n roughly equal tiles.")
+	RegisterFunc(&Func{
+		Name: "nth_value", Kind: WindowFunc, Category: "window",
+		Params: []Param{p("x", Any), p("n", Int)}, MinArgs: 2,
+		Result: SameAs(0), Nulls: NullAware, OrderSensitive: true,
+		Doc: "Value of x at the 1-based n-th row of the window frame, or NULL when out of range.",
+	})
 	RegisterFunc(&Func{
 		Name: "lag", Kind: WindowFunc, Category: "window",
 		Params: []Param{p("x", Any), p("offset", Int), p("default", Any)}, MinArgs: 1,
@@ -361,4 +395,5 @@ func registerInternal() {
 	const c = "bucketing"
 	errs(scalar(c, "time_bucket", 3, []Param{p("t", Timestamp), pc("n", Int), pc("unit", String)}, Returns(Timestamp), "Start of the n-unit bucket containing t; units ms, s, m, h, d, w align to the epoch, mon, q, y to calendar boundaries (UTC)."), errPlanTime)
 	scalar(c, "num_bucket", 2, []Param{p("x", numericParam), pc("width", numericParam)}, numOrAny, "Lower bound of the width-sized bucket containing x: floor(x / width) * width.")
+	scalar(c, "width_bucket", 4, []Param{p("x", numericParam), p("min", numericParam), p("max", numericParam), p("count", Int)}, Returns(Int), "1-based equi-width histogram bucket for x in [min, max) across count buckets (0 if x < min, count+1 if x >= max).")
 }

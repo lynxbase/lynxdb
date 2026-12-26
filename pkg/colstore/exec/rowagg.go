@@ -46,10 +46,11 @@ type Accumulator struct {
 }
 
 // accSlot is the state of one aggregate of one group that holds values:
-// the value of a pick and the time of its row, the values of a list, the
-// hashes of the distinct values.
+// the value of a pick and the time (or ordering key) of its row, the values
+// of a list, the hashes of the distinct values.
 type accSlot struct {
 	value    Value
+	by       Value
 	at       int64
 	seq      int64
 	held     bool
@@ -79,7 +80,7 @@ func NewAccumulator(aggs []RowAgg) (*Accumulator, error) {
 		ap.args = append(ap.args, aggArg{kinds: allKinds})
 		out.arg = len(ap.args) - 1
 		switch g.Func {
-		case First, Last, Earliest, Latest, List, Take, Values, CountDistinct:
+		case First, Last, Earliest, Latest, ArgMin, ArgMax, List, Take, Values, CountDistinct:
 		default:
 			if err := ap.allocate(&out, Agg{Func: g.Func, P: g.P}, allKinds); err != nil {
 				return nil, err
@@ -160,6 +161,15 @@ func (a *Accumulator) AppendState(dst []byte, g int) []byte {
 			dst = binary.LittleEndian.AppendUint64(dst, uint64(s.at))
 			dst = binary.LittleEndian.AppendUint64(dst, uint64(s.seq))
 			dst = appendExecValue(dst, s.value)
+		case ArgMin, ArgMax:
+			if !s.held {
+				dst = append(dst, 0)
+				continue
+			}
+			dst = append(dst, 1)
+			dst = binary.LittleEndian.AppendUint64(dst, uint64(s.seq))
+			dst = appendExecValue(dst, s.value)
+			dst = appendExecValue(dst, s.by)
 		case List, Take, Values:
 			dst = binary.AppendUvarint(dst, uint64(len(s.values)))
 			for _, v := range s.values {
@@ -257,6 +267,42 @@ func (a *Accumulator) MergeEncodedState(g int, src []byte) error {
 			}
 			if take {
 				ds.value, ds.at, ds.seq, ds.held = ownValue(ds.value, v), sat, sseq, true
+			}
+		case ArgMin, ArgMax:
+			if at >= len(src) {
+				return fmt.Errorf("exec: truncated arg_min/arg_max slot")
+			}
+			held := src[at] != 0
+			at++
+			if !held {
+				continue
+			}
+			if at+8 > len(src) {
+				return fmt.Errorf("exec: truncated arg_min/arg_max metadata")
+			}
+			sseq := int64(binary.LittleEndian.Uint64(src[at:]))
+			at += 8
+			v, next, err := decodeExecValue(src, at)
+			if err != nil {
+				return err
+			}
+			at = next
+			by, next, err := decodeExecValue(src, at)
+			if err != nil {
+				return err
+			}
+			at = next
+			take := !ds.held
+			if !take {
+				c := compareValues(by, ds.by)
+				if fn == ArgMin {
+					take = c < 0 || (c == 0 && sseq < ds.seq)
+				} else {
+					take = c > 0 || (c == 0 && sseq > ds.seq)
+				}
+			}
+			if take {
+				ds.value, ds.by, ds.seq, ds.held = ownValue(ds.value, v), ownValue(ds.by, by), sseq, true
 			}
 		case List, Take:
 			cnt, sz := binary.Uvarint(src[at:])
@@ -414,6 +460,12 @@ func (a *Accumulator) group(g int) []int64 {
 // Add adds a row of group g whose time is at: args holds the value of each
 // aggregate's argument, the zero Value where the row has none.
 func (a *Accumulator) Add(g int, args []Value, at int64) {
+	a.AddWithBy(g, args, nil, at)
+}
+
+// AddWithBy is Add with an optional parallel slice of ordering values for
+// ArgMin and ArgMax aggregates.
+func (a *Accumulator) AddWithBy(g int, args, bys []Value, at int64) {
 	w := a.group(g)
 	ap := &a.plan
 	w[ap.rows]++
@@ -433,6 +485,23 @@ func (a *Accumulator) Add(g int, args []Value, at int64) {
 			// latest the last.
 			if !s.held || fn == Last || (fn == Earliest && at < s.at) || (fn == Latest && at >= s.at) {
 				s.value, s.at, s.seq, s.held = ownValue(s.value, v), at, seq, true
+			}
+		case ArgMin, ArgMax:
+			if i >= len(bys) || bys[i].IsNull() {
+				continue
+			}
+			by := bys[i]
+			take := !s.held
+			if !take {
+				c := compareValues(by, s.by)
+				if fn == ArgMin {
+					take = c < 0
+				} else {
+					take = c >= 0
+				}
+			}
+			if take {
+				s.value, s.by, s.seq, s.held = ownValue(s.value, v), ownValue(s.by, by), seq, true
 			}
 		case List, Take:
 			most := MaxListed
@@ -680,6 +749,28 @@ func (a *Accumulator) MergeContext(ctx context.Context, dst, src int) (bool, err
 			if ss.held && (!ds.held || ss.at > ds.at || (ss.at == ds.at && ss.seq > ds.seq)) {
 				ds.value, ds.at, ds.seq, ds.held = ownValue(ds.value, ss.value), ss.at, ss.seq, true
 			}
+		case ArgMin:
+			if ss.held {
+				take := !ds.held
+				if !take {
+					c := compareValues(ss.by, ds.by)
+					take = c < 0 || (c == 0 && ss.seq < ds.seq)
+				}
+				if take {
+					ds.value, ds.by, ds.seq, ds.held = ownValue(ds.value, ss.value), ownValue(ds.by, ss.by), ss.seq, true
+				}
+			}
+		case ArgMax:
+			if ss.held {
+				take := !ds.held
+				if !take {
+					c := compareValues(ss.by, ds.by)
+					take = c > 0 || (c == 0 && ss.seq > ds.seq)
+				}
+				if take {
+					ds.value, ds.by, ds.seq, ds.held = ownValue(ds.value, ss.value), ownValue(ds.by, ss.by), ss.seq, true
+				}
+			}
 		case CountDistinct:
 			if len(ss.distinct) == 0 {
 				continue
@@ -773,7 +864,7 @@ func (a *Accumulator) ResultWithFloats(g int, dst []Value, floats []bool) []Valu
 		o := &ap.outs[i]
 		s := &slots[i]
 		switch a.aggs[i].Func {
-		case First, Last, Earliest, Latest:
+		case First, Last, Earliest, Latest, ArgMin, ArgMax:
 			if !s.held {
 				dst = append(dst, Value{Kind: vec.KindNull})
 

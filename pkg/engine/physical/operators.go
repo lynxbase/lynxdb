@@ -50,6 +50,13 @@ func (b *builder) aggFuncs(aggs []ir.NamedAgg) ([]pipeline.AggFunc, error) {
 				}
 				args = args[:1]
 			}
+		case "arg_min", "arg_max":
+			by, err := b.compile(args[1])
+			if err != nil {
+				return nil, err
+			}
+			f.By = by
+			args = args[:1]
 		}
 		if len(args) == 0 {
 			f.Agg.Rows = true
@@ -238,20 +245,30 @@ func (b *builder) chartSeries(x *ir.ChartSeries) (pipeline.Iterator, error) {
 }
 
 func isSQLWindow(x *ir.Window) (sqlWin, hasTrend bool) {
+	allTrend := len(x.Funcs) > 0
 	for _, f := range x.Funcs {
 		if f.Agg.Func.Kind == ir.WindowFunc {
 			switch f.Agg.Func.Name {
 			case "moving_avg", "weighted_moving_avg":
 				hasTrend = true
 			default:
+				allTrend = false
 				sqlWin = true
 			}
+		} else {
+			allTrend = false
 		}
 	}
-	if !hasTrend && (len(x.OrderBy) > 0 || x.Frame.Kind == ir.FrameBounds) {
+	// PPL trendline uses FrameRunning with no PARTITION BY or ORDER BY; SQL
+	// windows using moving_avg/weighted_moving_avg with OVER(...) execute
+	// through the SQL window evaluator.
+	if hasTrend && allTrend && x.Frame.Kind == ir.FrameRunning && len(x.PartitionBy) == 0 && len(x.OrderBy) == 0 {
+		return false, true
+	}
+	if hasTrend || len(x.OrderBy) > 0 || x.Frame.Kind == ir.FrameBounds {
 		sqlWin = true
 	}
-	return sqlWin, hasTrend
+	return sqlWin, false
 }
 
 func (b *builder) window(x *ir.Window) (pipeline.Iterator, error) {
@@ -337,11 +354,16 @@ const (
 	winKindRowNumber
 	winKindRank
 	winKindDenseRank
+	winKindPercentRank
+	winKindCumeDist
 	winKindNtile
 	winKindLag
 	winKindLead
 	winKindFirstValue
 	winKindLastValue
+	winKindNthValue
+	winKindMovingAvg
+	winKindWeightedMovingAvg
 )
 
 type sqlWinFunc struct {
@@ -394,6 +416,10 @@ func (b *builder) compileSQLWindowStage(x *ir.Window) (*sqlWinStage, error) {
 			wf.kind = winKindRank
 		case "dense_rank":
 			wf.kind = winKindDenseRank
+		case "percent_rank":
+			wf.kind = winKindPercentRank
+		case "cume_dist":
+			wf.kind = winKindCumeDist
 		case "ntile":
 			wf.kind = winKindNtile
 			e, err := b.compile(call.Args[0])
@@ -435,6 +461,32 @@ func (b *builder) compileSQLWindowStage(x *ir.Window) (*sqlWinStage, error) {
 			wf.argExpr = e
 		case "last_value":
 			wf.kind = winKindLastValue
+			e, err := b.compile(call.Args[0])
+			if err != nil {
+				return nil, err
+			}
+			wf.argExpr = e
+		case "nth_value":
+			wf.kind = winKindNthValue
+			e, err := b.compile(call.Args[0])
+			if err != nil {
+				return nil, err
+			}
+			oe, err := b.compile(call.Args[1])
+			if err != nil {
+				return nil, err
+			}
+			wf.argExpr = e
+			wf.offsetExpr = oe
+		case "moving_avg":
+			wf.kind = winKindMovingAvg
+			e, err := b.compile(call.Args[0])
+			if err != nil {
+				return nil, err
+			}
+			wf.argExpr = e
+		case "weighted_moving_avg":
+			wf.kind = winKindWeightedMovingAvg
 			e, err := b.compile(call.Args[0])
 			if err != nil {
 				return nil, err
@@ -834,6 +886,20 @@ func evalPartitionWindow(
 				}
 				out[i] = event.IntValue(dr)
 			}
+		case winKindPercentRank:
+			ps := peerStart[:len(out)]
+			for i := range out {
+				if P <= 1 {
+					out[i] = event.FloatValue(0)
+				} else {
+					out[i] = event.FloatValue(float64(ps[i]) / float64(P-1))
+				}
+			}
+		case winKindCumeDist:
+			pe := peerEnd[:len(out)]
+			for i := range out {
+				out[i] = event.FloatValue(float64(pe[i]+1) / float64(P))
+			}
 		case winKindNtile:
 			for i := 0; i < P; i++ {
 				v, ok := wf.argExpr.Value(rows[part[i]])
@@ -922,12 +988,88 @@ func evalPartitionWindow(
 					out[i] = v
 				}
 			}
+		case winKindNthValue:
+			for i := 0; i < P; i++ {
+				lo, hi := frameRange(i)
+				if lo > hi {
+					out[i] = event.NullValue()
+					continue
+				}
+				nv, ok := wf.offsetExpr.Value(rows[part[i]])
+				if !ok || nv.IsNull() {
+					out[i] = event.NullValue()
+					continue
+				}
+				n, ok := intArg(nv)
+				if !ok || n <= 0 {
+					out[i] = event.NullValue()
+					continue
+				}
+				idx := lo + int(n) - 1
+				if idx > hi {
+					out[i] = event.NullValue()
+					continue
+				}
+				v, ok := wf.argExpr.Value(rows[part[idx]])
+				if !ok {
+					out[i] = event.NullValue()
+				} else {
+					out[i] = v
+				}
+			}
+		case winKindMovingAvg, winKindWeightedMovingAvg:
+			weighted := wf.kind == winKindWeightedMovingAvg
+			vals := make([]float64, P)
+			valid := make([]bool, P)
+			for i := 0; i < P; i++ {
+				v, ok := wf.argExpr.Value(rows[part[i]])
+				if ok && !v.IsNull() {
+					if f, isNum := numeric(v); isNum && !math.IsNaN(f) {
+						vals[i] = f
+						valid[i] = true
+					}
+				}
+			}
+			for i := 0; i < P; i++ {
+				lo, hi := frameRange(i)
+				if lo > hi {
+					out[i] = event.NullValue()
+					continue
+				}
+				var sum, wsum float64
+				var w float64
+				for k := lo; k <= hi; k++ {
+					if !valid[k] {
+						continue
+					}
+					if weighted {
+						w++
+						sum += w * vals[k]
+						wsum += w
+					} else {
+						sum += vals[k]
+						wsum++
+					}
+				}
+				if wsum == 0 {
+					out[i] = event.NullValue()
+				} else {
+					out[i] = event.FloatValue(sum / wsum)
+				}
+			}
 		}
 	}
 
 	// Evaluate aggregate window functions.
 	if len(aggFuncs) > 0 {
 		nAgg := len(aggFuncs)
+		hasBy := false
+		for _, af := range aggFuncs {
+			if af.By != nil {
+				hasBy = true
+				break
+			}
+		}
 		// Pre-read aggregate inputs once per row in the partition.
 		argBufBytes := int64(P) * int64(nAgg) * int64(unsafe.Sizeof(exec.Value{}))
 		if err := acct.ReserveNow(argBufBytes); err != nil {
@@ -939,6 +1081,10 @@ func evalPartitionWindow(
 			*partArgsBuf = make([]exec.Value, needArgs)
 		}
 		partArgs := (*partArgsBuf)[:needArgs]
+		var partBys []exec.Value
+		if hasBy {
+			partBys = make([]exec.Value, needArgs)
+		}
 		if cap(*partTimesBuf) < P {
 			*partTimesBuf = make([]int64, P)
 		}
@@ -970,7 +1116,28 @@ func evalPartitionWindow(
 						}
 					}
 					partArgs[base+ai] = v
+					if hasBy && af.By != nil {
+						bv := af.By.Exec(row)
+						if (bv.Kind == vec.KindString || bv.Kind == vec.KindVariant) && len(bv.Bytes) > 0 {
+							cp := make([]byte, len(bv.Bytes))
+							copy(cp, bv.Bytes)
+							bv.Bytes = cp
+							if err := acct.Add(int64(len(cp))); err != nil {
+								return err
+							}
+						}
+						partBys[base+ai] = bv
+					}
 				}
+			}
+		}
+
+		addRow := func(pos int) {
+			base := pos * nAgg
+			if hasBy {
+				acc.AddWithBy(0, partArgs[base:base+nAgg], partBys[base:base+nAgg], partTimes[pos])
+			} else {
+				acc.Add(0, partArgs[base:base+nAgg], partTimes[pos])
 			}
 		}
 
@@ -991,7 +1158,7 @@ func evalPartitionWindow(
 		case isWholePartition:
 			acc.Reset(0)
 			for i := 0; i < P; i++ {
-				acc.Add(0, partArgs[i*nAgg:(i+1)*nAgg], partTimes[i])
+				addRow(i)
 			}
 			*aggVals = acc.Result(0, (*aggVals)[:0])
 			for fi, wf := range funcs {
@@ -1011,7 +1178,7 @@ func evalPartitionWindow(
 						return err
 					}
 				}
-				acc.Add(0, partArgs[i*nAgg:(i+1)*nAgg], partTimes[i])
+				addRow(i)
 				writeAggs(i)
 			}
 
@@ -1023,7 +1190,7 @@ func evalPartitionWindow(
 				}
 				end := peerEnd[i]
 				for k := i; k <= end; k++ {
-					acc.Add(0, partArgs[k*nAgg:(k+1)*nAgg], partTimes[k])
+					addRow(k)
 				}
 				*aggVals = acc.Result(0, (*aggVals)[:0])
 				for fi, wf := range funcs {
@@ -1047,7 +1214,7 @@ func evalPartitionWindow(
 				lo, hi := frameRange(i)
 				acc.Reset(0)
 				for k := lo; k <= hi; k++ {
-					acc.Add(0, partArgs[k*nAgg:(k+1)*nAgg], partTimes[k])
+					addRow(k)
 				}
 				writeAggs(i)
 			}
