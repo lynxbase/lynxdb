@@ -1634,10 +1634,9 @@ func (w *Writer) noteTried(path string, values uint64) {
 	w.tried[path] = max(w.tried[path], values)
 }
 
-// ownColumns returns the columns of b whose values the block holds itself:
+// ownColumns returns the columns whose values the block holds itself:
 // all but the shared ones.
-func (w *Writer) ownColumns(b *shred.Batch) []*shred.Column {
-	cols := b.Columns()
+func (w *Writer) ownColumns(cols []*shred.Column) []*shred.Column {
 	if w.planned == 0 {
 		return cols
 	}

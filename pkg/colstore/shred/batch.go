@@ -34,6 +34,9 @@ const (
 
 // Options configures how documents become rows.
 type Options struct {
+	// TargetBytes enables paged payloads for ingest and bounds column
+	// reservations. Zero keeps Data contiguous for standalone builders.
+	TargetBytes int
 	// TimeField is the path whose value becomes the row timestamp: a
 	// number of seconds, milliseconds, microseconds or nanoseconds since
 	// the epoch, told apart by its size, or a date and a time of day as
@@ -50,7 +53,7 @@ type Options struct {
 }
 
 func (o Options) same(other Options) bool {
-	return o.TimeField == other.TimeField && o.MaxColumns == other.MaxColumns &&
+	return o.TargetBytes == other.TargetBytes && o.TimeField == other.TimeField && o.MaxColumns == other.MaxColumns &&
 		o.FoldIndexedAttributes == other.FoldIndexedAttributes &&
 		slices.Equal(o.TimeFields, other.TimeFields)
 }
@@ -73,6 +76,7 @@ type Batch struct {
 	Times []int64 // unix nanoseconds per row
 	Bytes int     // input bytes consumed
 
+	slabs slabArena
 	opts  Options
 	cols  []*Column
 	paths map[string]*Field
@@ -150,6 +154,8 @@ func NewBatch(opts Options) *Batch {
 }
 
 func (b *Batch) init() {
+	clear(b.cols)
+	clear(b.timeCols)
 	b.cols = b.cols[:0]
 	b.paths = make(map[string]*Field, 64)
 	b.root = &node{}
@@ -173,7 +179,7 @@ func (b *Batch) Sizes(dst []ColumnSize) []ColumnSize {
 	dst = append(dst, ColumnSize{Values: b.Rows})
 	for _, c := range b.cols {
 		if c.Count > 0 {
-			dst = append(dst, ColumnSize{c.Path, c.Kind, c.Count, len(c.Data), c.Sparse})
+			dst = append(dst, ColumnSize{c.Path, c.Kind, c.Count, c.base + len(c.Data), c.Sparse})
 		}
 	}
 
@@ -188,38 +194,106 @@ func (b *Batch) Reserve(sizes []ColumnSize) {
 	if len(sizes) == 0 || b.Rows != 0 {
 		return
 	}
-	b.Times = fit(b.Times, sizes[0].Values)
 	for _, s := range sizes[1:] {
 		if b.paths[s.Path] == nil && len(b.paths) >= b.opts.MaxColumns {
 			continue
 		}
 		c := b.Col(s.Path, s.Kind)
 		c.fitted = true
-		switch s.Kind {
-		case vec.KindBool:
-			c.Bools = fit(c.Bools, s.Values)
-		case vec.KindInt:
-			c.Ints = fit(c.Ints, s.Values)
-		case vec.KindFloat:
-			c.Floats = fit(c.Floats, s.Values)
-		case vec.KindString, vec.KindVariant:
-			c.Ends64 = nil
-			c.Ends = fit(c.Ends, s.Values)
-			c.Data = fit(c.Data, s.Bytes)
-		}
-		if s.Sparse {
-			c.RowIDs = fit(c.RowIDs, s.Values)
+		if b.opts.TargetBytes > 0 {
+			c.predict(s.Values, s.Bytes, s.Sparse)
 		} else {
-			c.RowIDs = fit(c.RowIDs, 0)
+			c.reserve(s.Values, s.Sparse)
+			if s.Kind == vec.KindString || s.Kind == vec.KindVariant {
+				c.Data = fit(c.Data, s.Bytes)
+			}
 		}
 	}
 	for _, c := range b.cols {
 		if !c.fitted {
-			c.Bools, c.Ints, c.Floats = fit(c.Bools, 0), fit(c.Ints, 0), fit(c.Floats, 0)
-			c.Ends, c.Ends64, c.Data, c.RowIDs = fit(c.Ends, 0), nil, fit(c.Data, 0), fit(c.RowIDs, 0)
+			if b.opts.TargetBytes > 0 {
+				c.Bools, c.Ints, c.Floats, c.Ends, c.RowIDs = nil, nil, nil, nil, nil
+			} else {
+				c.reserve(0, false)
+				c.Data = fit(c.Data, 0)
+			}
+			c.hint = estimate{}
 		}
 		c.fitted = false
 	}
+	b.Times = fit(b.Times, b.boundHints(sizes[0].Values))
+}
+
+func (c *Column) reserve(n int, sparse bool) {
+	switch c.Kind {
+	case vec.KindBool:
+		c.Bools = fit(c.Bools, n)
+	case vec.KindInt:
+		c.Ints = fit(c.Ints, n)
+	case vec.KindFloat:
+		c.Floats = fit(c.Floats, n)
+	case vec.KindString, vec.KindVariant:
+		c.Ends = fit(c.Ends, n)
+	}
+	if !sparse {
+		n = 0
+	}
+	c.RowIDs = fit(c.RowIDs, n)
+}
+
+type estimate struct {
+	values, bytes   int
+	sparse, pending bool
+}
+
+func columnCost(kind vec.Kind, n, size int, sparse bool) int {
+	if sparse {
+		size += 4 * n
+	}
+	switch kind {
+	case vec.KindBool:
+		size += n
+	case vec.KindInt, vec.KindFloat:
+		size += 8 * n
+	case vec.KindString, vec.KindVariant:
+		size += 4 * n
+	}
+	return size
+}
+
+// Keep each field's share of the target, including offsets, sparse
+// row IDs and payloads, even for compressed Parquet input.
+func (b *Batch) boundHints(rows int) int {
+	if b.opts.TargetBytes <= 0 {
+		return rows
+	}
+	cost := 8 * rows
+	for _, c := range b.cols {
+		cost += columnCost(c.Kind, c.hint.values, c.hint.bytes, c.hint.sparse)
+	}
+	if cost <= b.opts.TargetBytes {
+		return rows
+	}
+	scale := float64(b.opts.TargetBytes) / float64(cost)
+	for _, c := range b.cols {
+		c.hint.values = int(float64(c.hint.values) * scale)
+		c.hint.bytes = int(float64(c.hint.bytes) * scale)
+	}
+	return int(float64(rows) * scale)
+}
+
+// Each observation contributes half the next estimate.
+func (c *Column) predict(n, size int, sparse bool) {
+	if c.hint.values != 0 {
+		n = (c.hint.values + n) / 2
+		size = (c.hint.bytes + size) / 2
+	}
+	c.hint = estimate{n, size, sparse, n > 0}
+}
+
+func (c *Column) prepare() {
+	c.reserve(c.hint.values, c.hint.sparse)
+	c.hint.pending = false
 }
 
 // slackRoom is the room a buffer keeps beyond twice what it is fitted to.
@@ -228,11 +302,11 @@ const slackRoom = 1024
 // fit returns s emptied, with room for n elements and at most about twice
 // that.
 func fit[T any](s []T, n int) []T {
-	if cap(s) > 2*n+slackRoom {
+	if cap(s) < n || cap(s) > 2*n+slackRoom {
 		return make([]T, 0, n)
 	}
 
-	return slices.Grow(s[:0], n)
+	return s[:0]
 }
 
 // Full reports whether the batch cannot take another row.
@@ -244,6 +318,14 @@ func (b *Batch) Full() bool { return b.Rows >= MaxRows }
 // come and not on every path a long-lived batch has met.
 func (b *Batch) Reset() {
 	idle := 0
+	if b.opts.TargetBytes > 0 && b.Rows != 0 {
+		for _, c := range b.cols {
+			c.predict(c.Count, c.base+len(c.Data), c.Sparse)
+		}
+		if cap(b.Times) > 2*b.boundHints(b.Rows)+slackRoom {
+			b.Times = nil
+		}
+	}
 	for _, c := range b.cols {
 		if c.Count == 0 {
 			idle++
@@ -252,6 +334,10 @@ func (b *Batch) Reset() {
 	}
 	if len(b.paths) > b.opts.MaxColumns/2 && 4*idle > len(b.cols) {
 		b.init()
+	}
+	b.slabs.reset()
+	if cap(b.elem) > slabSize {
+		b.elem = nil
 	}
 	b.Rows = 0
 	b.Times = b.Times[:0]
@@ -288,7 +374,7 @@ const (
 // Retained returns the capacity in bytes of the row and column buffers,
 // including those kept across a Reset.
 func (b *Batch) Retained() int {
-	retained := cap(b.Times) * 8
+	retained := cap(b.Times)*8 + len(b.slabs.pages)*slabSize + b.slabs.large + cap(b.slabs.pages)*8
 	for _, c := range b.cols {
 		retained += c.retained()
 	}
@@ -310,6 +396,7 @@ func (b *Batch) hasEnds64() bool {
 
 var batchPool = mem.Pool[Batch]{Reset: func(b *Batch) bool {
 	if b.Retained() > maxRetainedBytes || len(b.cols) > min(2*b.opts.MaxColumns, maxPooledColumns) || b.hasEnds64() {
+		b.slabs.reset()
 		return false
 	}
 	b.Reset()
@@ -334,6 +421,16 @@ func Get(opts Options) *Batch {
 // Put returns b to the pool; the caller must not use it afterwards.
 func Put(b *Batch) { batchPool.Put(b) }
 
+func (b *Batch) newColumn(f *Field, kind vec.Kind) *Column {
+	c := &Column{Path: f.path, Kind: kind, lastRow: -1}
+	if b.opts.TargetBytes > 0 && (kind == vec.KindString || kind == vec.KindVariant) {
+		c.arena = &b.slabs
+	}
+	f.byKind[kind] = c
+	b.cols = append(b.cols, c)
+	return c
+}
+
 // put returns the column for a value of kind at the field, placed on the
 // current row, which holds no value of the field yet: a value that follows
 // another of the same field goes through gather.
@@ -344,9 +441,9 @@ func (b *Batch) put(f *Field, kind vec.Kind) *Column {
 func (b *Batch) putAt(f *Field, kind vec.Kind, row int) *Column {
 	c := f.byKind[kind]
 	if c == nil {
-		c = &Column{Path: f.path, Kind: kind, lastRow: -1}
-		f.byKind[kind] = c
-		b.cols = append(b.cols, c)
+		c = b.newColumn(f, kind)
+	} else if c.hint.pending {
+		c.prepare()
 	}
 	f.seq, f.last, f.gathered = b.seq, c, false
 	c.place(row)
@@ -374,28 +471,35 @@ func (b *Batch) gather(f *Field, row int) *Column {
 	b.elem = appendElement(b.elem[:0], prev, prev.Count-1)
 	prev.pop()
 	if vc == nil {
-		vc = &Column{Path: f.path, Kind: vec.KindVariant, lastRow: -1}
-		f.byKind[vec.KindVariant] = vc
-		b.cols = append(b.cols, vc)
+		vc = b.newColumn(f, vec.KindVariant)
 	}
 	if f.gatheredIn != b.epoch+1 {
 		f.gatheredIn = b.epoch + 1
 		b.gatheredPaths = append(b.gatheredPaths, f.path)
 	}
+	if vc.hint.pending {
+		vc.prepare()
+	}
 	vc.place(row)
+	vc.room(arrayHeader + len(b.elem))
 	vc.Data, _ = variant.BeginArray(vc.Data)
 	vc.Data = append(vc.Data, b.elem...)
-	vc.appendEnd(len(vc.Data))
+	vc.appendEnd(vc.base + len(vc.Data))
 	f.last, f.gathered = vc, true
 
 	return vc
 }
 
 // closeArray ends the array that gather opened after its new element.
-func closeArray(vc *Column) {
-	last := vc.Count - 1
-	vc.Data = variant.End(vc.Data, int(vc.start(last))+arrayHeader)
-	vc.setLastEnd(len(vc.Data))
+func closeArray(vc *Column, value []byte) {
+	start := int(vc.start(vc.Count-1)) - vc.base
+	value = variant.End(value, arrayHeader)
+	// A growing array may have moved. Only the unfinished value ever
+	// crosses a page boundary, never the committed prefix.
+	vc.Data = vc.Data[:start]
+	vc.room(len(value))
+	vc.Data = append(vc.Data, value...)
+	vc.setLastEnd(vc.base + len(vc.Data))
 }
 
 // arrayHeader is the bytes of an array's tag and length.
@@ -513,8 +617,7 @@ func (b *Batch) addText(text []byte, ts, since int64) bool {
 	}
 	b.seq++
 	c := b.put(b.field(RawPath), vec.KindString)
-	c.Data = append(c.Data, text...)
-	c.appendEnd(len(c.Data))
+	c.push(text)
 	b.Times = append(b.Times, ts)
 	b.Bytes += len(text)
 	b.Rows++
@@ -579,8 +682,7 @@ func (b *Batch) endRow(ts, since int64, size int) bool {
 	if b.restMark != 0 {
 		b.rest = variant.End(b.rest, b.restMark)
 		c := b.put(b.field(RestPath), vec.KindVariant)
-		c.Data = append(c.Data, b.rest...)
-		c.appendEnd(len(c.Data))
+		c.push(b.rest)
 		b.rest, b.restMark = b.rest[:0], 0
 		b.restSpilled += b.restSpilledRow
 		b.restSpilledRow = 0

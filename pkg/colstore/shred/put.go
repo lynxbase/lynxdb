@@ -63,8 +63,7 @@ func (b *Batch) PutNull(f *Field, row int) {
 //go:noinline
 func (b *Batch) gatherNull(f *Field, row int) {
 	vc := b.gather(f, row)
-	vc.Data = variant.AppendNull(vc.Data)
-	closeArray(vc)
+	closeArray(vc, variant.AppendNull(vc.Bytes(vc.Count-1)))
 }
 
 // PutInt appends an integer.
@@ -80,8 +79,7 @@ func (b *Batch) PutInt(f *Field, row int, v int64) {
 //go:noinline
 func (b *Batch) gatherInt(f *Field, row int, v int64) {
 	vc := b.gather(f, row)
-	vc.Data = variant.AppendInt(vc.Data, v)
-	closeArray(vc)
+	closeArray(vc, variant.AppendInt(vc.Bytes(vc.Count-1), v))
 }
 
 // PutFloat appends a float.
@@ -97,8 +95,7 @@ func (b *Batch) PutFloat(f *Field, row int, v float64) {
 //go:noinline
 func (b *Batch) gatherFloat(f *Field, row int, v float64) {
 	vc := b.gather(f, row)
-	vc.Data = variant.AppendFloat(vc.Data, v)
-	closeArray(vc)
+	closeArray(vc, variant.AppendFloat(vc.Bytes(vc.Count-1), v))
 }
 
 // PutBool appends a boolean.
@@ -118,8 +115,7 @@ func (b *Batch) PutBool(f *Field, row int, v bool) {
 //go:noinline
 func (b *Batch) gatherBool(f *Field, row int, v bool) {
 	vc := b.gather(f, row)
-	vc.Data = variant.AppendBool(vc.Data, v)
-	closeArray(vc)
+	closeArray(vc, variant.AppendBool(vc.Bytes(vc.Count-1), v))
 }
 
 // PutString appends a string.
@@ -129,15 +125,13 @@ func (b *Batch) PutString(f *Field, row int, s []byte) {
 		return
 	}
 	c := b.putAt(f, vec.KindString, row)
-	c.Data = append(c.Data, s...)
-	c.appendEnd(len(c.Data))
+	c.push(s)
 }
 
 //go:noinline
 func (b *Batch) gatherString(f *Field, row int, s []byte) {
 	vc := b.gather(f, row)
-	vc.Data = variant.AppendString(vc.Data, s)
-	closeArray(vc)
+	closeArray(vc, variant.AppendString(vc.Bytes(vc.Count-1), s))
 }
 
 // PutStr appends a string without converting it to a byte slice.
@@ -147,15 +141,13 @@ func (b *Batch) PutStr(f *Field, row int, s string) {
 		return
 	}
 	c := b.putAt(f, vec.KindString, row)
-	c.Data = append(c.Data, s...)
-	c.appendEnd(len(c.Data))
+	c.push([]byte(s))
 }
 
 //go:noinline
 func (b *Batch) gatherStr(f *Field, row int, s string) {
 	vc := b.gather(f, row)
-	vc.Data = variant.AppendStr(vc.Data, s)
-	closeArray(vc)
+	closeArray(vc, variant.AppendStr(vc.Bytes(vc.Count-1), s))
 }
 
 // PutVariant appends a value in the encoding of package variant.
@@ -165,15 +157,13 @@ func (b *Batch) PutVariant(f *Field, row int, v []byte) {
 		return
 	}
 	c := b.putAt(f, vec.KindVariant, row)
-	c.Data = append(c.Data, v...)
-	c.appendEnd(len(c.Data))
+	c.push(v)
 }
 
 //go:noinline
 func (b *Batch) gatherVariant(f *Field, row int, v []byte) {
 	vc := b.gather(f, row)
-	vc.Data = append(vc.Data, v...)
-	closeArray(vc)
+	closeArray(vc, append(vc.Bytes(vc.Count-1), v...))
 }
 
 // PutRest keeps a member that has no field of its own, for want of room, in
@@ -244,12 +234,12 @@ func (b *Batch) placeRest() {
 		row := members[i].row
 		c := b.putAt(f, vec.KindVariant, int(row))
 		var mark int
-		c.Data, mark = variant.BeginObject(c.Data)
+		b.elem, mark = variant.BeginObject(b.elem[:0])
 		for ; i < len(members) && members[i].row == row; i++ {
-			c.Data = append(c.Data, b.restLater[members[i].start:members[i].end]...)
+			b.elem = append(b.elem, b.restLater[members[i].start:members[i].end]...)
 		}
-		c.Data = variant.End(c.Data, mark)
-		c.appendEnd(len(c.Data))
+		b.elem = variant.End(b.elem, mark)
+		c.push(b.elem)
 	}
 	b.restSpilled += int64(len(b.restEntries))
 	b.restLater, b.restEntries = b.restLater[:0], b.restEntries[:0]

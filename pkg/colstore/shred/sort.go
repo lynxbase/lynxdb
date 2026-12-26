@@ -63,7 +63,7 @@ func (s *sortScratch) reserve(b *Batch) {
 		case vec.KindFloat:
 			floats = max(floats, c.Count)
 		case vec.KindString, vec.KindVariant:
-			data, strs = max(data, len(c.Data)), max(strs, c.Count)
+			data, strs = max(data, c.base+len(c.Data)), max(strs, c.Count)
 			if c.Ends64 != nil {
 				strs64 = max(strs64, c.Count)
 			}
@@ -433,11 +433,14 @@ func (b *Batch) rankBytes(c *Column, dst []uint32, base uint32) uint32 {
 	var prev []byte
 	id := uint32(0)
 	if c.Ends64 == nil {
-		ends, data := c.Ends, c.Data
+		ends, page := c.Ends, c.firstChunk()
 		var lo uint32
 		for i := 0; i < c.Count; i++ {
 			hi := ends[i]
-			v := data[lo:hi]
+			if int(hi) > page.base+len(page.data) {
+				page = c.chunkAt(int(lo))
+			}
+			v := page.data[int(lo)-page.base : int(hi)-page.base]
 			lo = hi
 			if i == 0 || !bytes.Equal(v, prev) {
 				id, prev = uint32(table.ID(v)), v
@@ -562,13 +565,13 @@ func (b *Batch) permuteRuns() bool {
 				start := c.start(first)
 				if c.Ends64 == nil {
 					shift := uint32(len(s.data)) - uint32(start)
-					s.data = append(s.data, c.Data[start:c.Ends[end-1]]...)
+					s.data = c.appendRange(s.data, int(start), int(c.Ends[end-1]))
 					for _, e := range c.Ends[first:end] {
 						s.ends = append(s.ends, e+shift)
 					}
 				} else {
 					shift := uint64(len(s.data)) - start
-					s.data = append(s.data, c.Data[start:c.Ends64[end-1]]...)
+					s.data = c.appendRange(s.data, int(start), int(c.Ends64[end-1]))
 					for _, e := range c.Ends64[first:end] {
 						s.ends64 = append(s.ends64, e+shift)
 					}
@@ -588,7 +591,15 @@ func (b *Batch) permuteRuns() bool {
 		case vec.KindFloat:
 			copy(c.Floats, s.floats)
 		case vec.KindString, vec.KindVariant:
-			copy(c.Data, s.data)
+			if c.base != 0 {
+				if c.Ends64 == nil {
+					repack(c, s.data, s.ends)
+				} else {
+					repack(c, s.data, s.ends64)
+				}
+			} else {
+				copy(c.Data, s.data)
+			}
 			if c.Ends64 == nil {
 				copy(c.Ends, s.ends)
 			} else {
@@ -640,9 +651,9 @@ func (b *Batch) permute() {
 			gatherValues(c.Floats, s.floats, order)
 		case vec.KindString, vec.KindVariant:
 			if c.Ends64 == nil {
-				gatherPayloads(c.Data, s.data, c.Ends, s.ends, order)
+				gatherPayloads(c, s.data, c.Ends, s.ends, order)
 			} else {
-				gatherPayloads(c.Data, s.data, c.Ends64, s.ends64, order)
+				gatherPayloads(c, s.data, c.Ends64, s.ends64, order)
 			}
 		}
 	}
@@ -694,7 +705,12 @@ func gatherValues[T any](values, scratch []T, order []uint32) {
 	copy(values, dst)
 }
 
-func gatherPayloads[T uint32 | uint64](data, scratch []byte, ends, offsets []T, order []uint32) {
+func gatherPayloads[T uint32 | uint64](c *Column, scratch []byte, ends, offsets []T, order []uint32) {
+	if c.base != 0 {
+		gatherChunks(c, scratch, ends, offsets, order)
+		return
+	}
+	data := c.Data
 	dst := scratch[:len(data)]
 	offsets = offsets[:len(order)]
 	at := 0
@@ -708,4 +724,99 @@ func gatherPayloads[T uint32 | uint64](data, scratch []byte, ends, offsets []T, 
 	}
 	copy(data, dst)
 	copy(ends, offsets)
+}
+
+// Gather from one contiguous scratch column into the original pages.
+// Only the page transitions need to check where a whole value fits.
+func gatherChunks[T uint32 | uint64](c *Column, scratch []byte, ends, offsets []T, order []uint32) {
+	src := c.appendRange(scratch[:0], 0, c.base+len(c.Data))
+	// Fixed-width values keep both their offsets and their page boundaries.
+	if width := fixedWidth(ends, len(src)); width > 0 {
+		for _, p := range c.chunks {
+			gatherFixed(p.data, src, order[p.base/width:], width)
+		}
+		gatherFixed(c.Data, src, order[c.base/width:], width)
+		return
+	}
+	offsets = offsets[:len(order)]
+	pages := append(c.chunks, chunk{c.base, c.Data})
+	c.chunks, c.base, c.Data = pages[:0], 0, nil
+	var dst []byte
+	at := 0
+	for i, row := range order {
+		var lo T
+		if row > 0 {
+			lo = ends[row-1]
+		}
+		v := src[lo:ends[row]]
+		if len(v) > len(dst) {
+			c.Data = c.Data[:at-c.base]
+			pages = c.reuse(pages, len(v))
+			dst = c.Data[:cap(c.Data)]
+		}
+		at += copy(dst, v)
+		dst = dst[len(v):]
+		offsets[i] = T(at)
+	}
+	c.Data = c.Data[:at-c.base]
+	clear(pages)
+	copy(ends, offsets)
+}
+
+func fixedWidth[T uint32 | uint64](ends []T, size int) int {
+	width := int(ends[0])
+	if width == 0 || size != width*len(ends) {
+		return 0
+	}
+	for i, end := range ends {
+		if int(end) != (i+1)*width {
+			return 0
+		}
+	}
+	return width
+}
+
+func gatherFixed(dst, src []byte, order []uint32, width int) {
+	for _, row := range order[:len(dst)/width] {
+		from := int(row) * width
+		copy(dst, src[from:from+width])
+		dst = dst[width:]
+	}
+}
+
+// reuse consumes old chunks in order. The output list never overtakes
+// the unused suffix, even if a large value now appears earlier.
+func (c *Column) reuse(pages []chunk, need int) []chunk {
+	for i, p := range pages {
+		if cap(p.data) < need {
+			continue
+		}
+		pages[i] = pages[0]
+		pages[0] = chunk{}
+		pages = pages[1:]
+		if len(c.Data) > 0 {
+			c.chunks = append(c.chunks, chunk{c.base, c.Data})
+			c.base += len(c.Data)
+		}
+		c.Data = p.data[:0]
+		return pages
+	}
+	// Every remaining slice is too small. Start a new tail.
+	clear(pages)
+	c.roll(need)
+	return nil
+}
+
+func repack[T uint32 | uint64](c *Column, data []byte, ends []T) {
+	pages := append(c.chunks, chunk{c.base, c.Data})
+	c.chunks, c.base, c.Data = pages[:0], 0, nil
+	var lo T
+	for _, hi := range ends {
+		if int(hi-lo) > cap(c.Data)-len(c.Data) {
+			pages = c.reuse(pages, int(hi-lo))
+		}
+		c.Data = append(c.Data, data[lo:hi]...)
+		lo = hi
+	}
+	clear(pages)
 }

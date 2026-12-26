@@ -389,8 +389,11 @@ func (s *timedScratch) distinct(c *shred.Column) *shred.Column {
 	s.runs = s.runs[:0]
 	n, repeats := c.Count, 0
 	s.repeats = grow(s.repeats, n)
+	prev := c.Bytes(0)
 	for i := 1; i < n; i++ {
-		s.repeats[i] = string(c.Bytes(i)) == string(c.Bytes(i-1))
+		val := c.Bytes(i)
+		s.repeats[i] = string(val) == string(prev)
+		prev = val
 		if s.repeats[i] {
 			repeats++
 		}

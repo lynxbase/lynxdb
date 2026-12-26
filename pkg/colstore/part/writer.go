@@ -699,7 +699,7 @@ func (w *Writer) WriteBatch(b *shred.Batch) error {
 	w.timedRefs = w.timedRefs[:0]
 
 	minT, maxT := vec.MinMaxInt64(b.Times)
-	cols := b.Columns()
+	cols := b.FlatColumns()
 	if w.recent != nil {
 		if err := w.recent.observeBatch(w, b, int32(len(w.index)/indexEntrySize), maxT); err != nil {
 			w.err = err
@@ -714,7 +714,7 @@ func (w *Writer) WriteBatch(b *shred.Batch) error {
 	w.indexInts(&ent, b.Times)
 	w.finish(&ent, start)
 	w.times = b.Times
-	w.findAnchors(w.ownColumns(b), b.Times)
+	w.findAnchors(w.ownColumns(cols), b.Times)
 	if !w.writeColumnsParallel(b, cols, rows) {
 		for i, c := range cols {
 			if c.Count == 0 {
@@ -2053,9 +2053,12 @@ const flatScale = 64
 // appendFlat appends the values of the column one after another, packed
 // when stride, their modal length, is set and packing suits them.
 func (w *Writer) appendFlat(slot int, c *shred.Column, stride, lenOutliers int) {
-	w.ints = w.ints[:0]
-	for i := 0; i < c.Count; i++ {
-		w.ints = append(w.ints, int64(len(c.Bytes(i))))
+	w.ints = grow(w.ints, c.Count)
+	var prev uint64
+	for i := range w.ints {
+		end := c.End(i)
+		w.ints[i] = int64(end - prev)
+		prev = end
 	}
 	w.block = appendInts(w.block, w.ints, &w.blobs, &w.e)
 	data := c.Data[:c.DataEnd()]
