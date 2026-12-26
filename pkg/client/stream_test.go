@@ -188,3 +188,40 @@ func TestReadNDJSON_MetaStatsAndWarnings(t *testing.T) {
 		t.Fatalf("stats = %s", meta.Stats)
 	}
 }
+
+func TestReadNDJSON_RequiresCompleteStream(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		input     string
+		wantRows  int
+		wantError string
+	}{
+		{"missing terminal", "{\"id\":1}\n", 1, "missing terminal __meta"},
+		{"empty body", "", 0, "missing terminal __meta"},
+		{"malformed terminal", "{\"id\":1}\n{\"__meta\":{", 1, "decode stream metadata"},
+		{"null terminal", "{\"__meta\":null}\n", 0, "missing stream metadata"},
+		{"row count mismatch", "{\"id\":1}\n{\"__meta\":{\"total\":2}}\n", 1, "row count mismatch"},
+		{"row after terminal", "{\"__meta\":{\"total\":0}}\n{\"id\":1}\n", 0, "after terminal __meta"},
+		{"malformed error", "{\"id\":1}\n{\"__error\":{\n", 1, "decode stream error"},
+		{"valid empty stream", "{\"__meta\":{\"total\":0,\"took_ms\":1}}\n", 0, ""},
+		{"valid result", "{\"id\":1}\n{\"__meta\":{\"total\":1,\"took_ms\":1}}\n", 1, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := 0
+			meta, err := readNDJSON(strings.NewReader(tc.input), func(_ json.RawMessage) error {
+				rows++
+				return nil
+			})
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Errorf("error = %v, want %q", err, tc.wantError)
+				}
+			} else if err != nil || meta == nil || meta.Total != tc.wantRows {
+				t.Errorf("meta = %+v, error = %v, want total=%d", meta, err, tc.wantRows)
+			}
+			if rows != tc.wantRows {
+				t.Errorf("delivered %d rows, want %d", rows, tc.wantRows)
+			}
+		})
+	}
+}
