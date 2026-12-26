@@ -400,6 +400,13 @@ func (c *compiler) lowerFrom(refs []ast.TableRef, outer *fromScope) (ir.Node, *f
 		return nil, nil, err
 	}
 	for _, r := range refs[1:] {
+		if tf, ok := r.(*ast.TableFunc); ok && strings.EqualFold(tf.Name, "unnest") {
+			node, scope, err = c.applyUnnestTableFunc(node, scope, tf)
+			if err != nil {
+				return nil, nil, err
+			}
+			continue
+		}
 		rNode, rScope, err := c.lowerTableRef(r, outer)
 		if err != nil {
 			return nil, nil, err
@@ -410,6 +417,50 @@ func (c *compiler) lowerFrom(refs []ast.TableRef, outer *fromScope) (ir.Node, *f
 		}
 	}
 	return node, scope, nil
+}
+
+func (c *compiler) applyUnnestTableFunc(left ir.Node, scope *fromScope, tf *ast.TableFunc) (ir.Node, *fromScope, error) {
+	if len(tf.Args) != 1 || len(tf.NamedArgs) > 0 {
+		return nil, nil, typeErr(tf, "UNNEST expects 1 array expression argument")
+	}
+	b := &exprBinder{c: c, scope: scope}
+	arg, err := b.expr(tf.Args[0])
+	if err != nil {
+		return nil, nil, err
+	}
+	colName := ""
+	if len(tf.Columns) > 1 {
+		return nil, nil, semanticErr(tf, "UNNEST accepts at most one column alias")
+	}
+	if len(tf.Columns) == 1 {
+		colName = tf.Columns[0]
+	} else if tf.Alias != "" {
+		colName = tf.Alias
+	} else if fr, ok := arg.(*ir.FieldRef); ok {
+		colName = fr.Name
+	} else {
+		colName = "unnest"
+	}
+
+	elemType := ir.Any
+	if arg.Type().Kind == ir.KindArray {
+		elemType = arg.Type().ElemType()
+	}
+
+	var out ir.Node
+	if fr, ok := arg.(*ir.FieldRef); ok {
+		as := ""
+		if colName != fr.Name {
+			as = colName
+		}
+		out = &ir.Unnest{Input: left, Field: fr.Name, As: as}
+	} else {
+		comp := &ir.Compute{Input: left, Assigns: []ir.Assign{{Name: colName, Expr: arg}}}
+		out = &ir.Unnest{Input: comp, Field: colName}
+	}
+	nextScope := scope.clone()
+	nextScope.addUnnestCol(tf.Alias, colName, elemType)
+	return out, nextScope, nil
 }
 
 func (c *compiler) lowerTableRef(ref ast.TableRef, outer *fromScope) (ir.Node, *fromScope, error) {
@@ -496,6 +547,17 @@ func (c *compiler) lowerTableRef(ref ast.TableRef, outer *fromScope) (ir.Node, *
 		lNode, lScope, err := c.lowerTableRef(t.Left, outer)
 		if err != nil {
 			return nil, nil, err
+		}
+		if tf, ok := t.Right.(*ast.TableFunc); ok && strings.EqualFold(tf.Name, "unnest") {
+			if t.Kind != ast.JoinCross && t.Kind != ast.JoinInner {
+				return nil, nil, unsupportedFeature(t, "UNNEST is only supported with CROSS JOIN or comma FROM")
+			}
+			if t.On != nil {
+				if bl, ok := t.On.(*ast.BoolLit); !ok || !bl.Value {
+					return nil, nil, unsupportedFeature(t.On, "UNNEST join only supports CROSS JOIN or ON TRUE")
+				}
+			}
+			return c.applyUnnestTableFunc(lNode, lScope, tf)
 		}
 		rNode, rScope, err := c.lowerTableRef(t.Right, outer)
 		if err != nil {
@@ -971,6 +1033,66 @@ func (c *compiler) lowerSelect(sel *ast.SelectBody, outer *ast.QueryStmt) (ir.No
 		node = &ir.Filter{Input: node, Cond: cond}
 	}
 
+	// 1b. Expand top-level SELECT unnest(expr) [AS alias] targets into ir.Unnest.
+	targets := sel.Targets
+	unnestRewritten := false
+	for i, item := range targets {
+		if item.Star {
+			continue
+		}
+		ce, ok := item.Expr.(*ast.CallExpr)
+		if !ok || len(ce.Qualifier()) != 0 || !strings.EqualFold(ce.Name, "unnest") {
+			continue
+		}
+		if len(ce.Args) != 1 {
+			return nil, typeErr(ce, "unnest expects 1 argument, got %d", len(ce.Args))
+		}
+		if !unnestRewritten {
+			targets = slices.Clone(sel.Targets)
+			unnestRewritten = true
+		}
+		arg, err := fromBinder.expr(ce.Args[0])
+		if err != nil {
+			return nil, err
+		}
+		colName := item.Alias
+		if colName == "" {
+			if fr, isRef := arg.(*ir.FieldRef); isRef {
+				colName = fr.Name
+			} else {
+				colName = "unnest"
+			}
+		}
+		elemType := ir.Any
+		if arg.Type().Kind == ir.KindArray {
+			elemType = arg.Type().ElemType()
+		}
+		if fr, isRef := arg.(*ir.FieldRef); isRef {
+			as := ""
+			if colName != fr.Name {
+				as = colName
+			}
+			node = &ir.Unnest{Input: node, Field: fr.Name, As: as}
+		} else {
+			node = &ir.Unnest{
+				Input: &ir.Compute{Input: node, Assigns: []ir.Assign{{Name: colName, Expr: arg}}},
+				Field: colName,
+			}
+		}
+		scope = scope.clone()
+		scope.addUnnestCol("", colName, elemType)
+		fromBinder = &exprBinder{c: c, scope: scope}
+		id := &ast.IdentRef{Parts: []ast.IdentPart{{Name: colName}}}
+		sPos, ePos := ce.Span()
+		id.SetSpan(sPos, ePos)
+		targets[i].Expr = id
+	}
+	if unnestRewritten {
+		cp := *sel
+		cp.Targets = targets
+		sel = &cp
+	}
+
 	// Build SELECT alias map lazily only when at least one target has an alias.
 	var selectAliases map[string]ast.Expr
 	for _, t := range sel.Targets {
@@ -1008,13 +1130,13 @@ func (c *compiler) lowerSelect(sel *ast.SelectBody, outer *ast.QueryStmt) (ir.No
 
 	if hasWindows {
 		var err error
-		node, curBinder, err = c.lowerWindowsAndQualify(node, sel, orderBy, curBinder)
+		node, curBinder, err = c.lowerWindowsAndQualify(node, sel, orderBy, curBinder, selectAliases)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	// 4. SELECT targets, DISTINCT / DISTINCT ON, ORDER BY, LIMIT / OFFSET.
+	// 4. SELECT targets, DISTINCT / DISTINCT ON, ORDER BY, LIMIT BY, LIMIT / OFFSET.
 	return c.lowerProjectionAndModifiers(node, sel, outer, scope, curBinder)
 }
 
@@ -1166,6 +1288,49 @@ func (c *compiler) lowerAggregateAndHaving(node ir.Node, sel *ast.SelectBody, or
 				}
 				if f := x.Filter(); f != nil && (exprHasAgg(f) || exprHasWindow(f)) {
 					return semanticErr(f, "aggregate or window functions are not allowed in FILTER")
+				}
+				// string_agg(x [, sep]) / group_concat(x [, sep]) lowers to
+				// mvjoin(list(x), sep) (or mvjoin(values(x), sep) for DISTINCT).
+				if lname := strings.ToLower(x.Name); lname == "string_agg" || lname == "group_concat" {
+					if len(x.Args) < 1 || len(x.Args) > 2 {
+						return typeErr(x, "%s expects 1 or 2 arguments (expr [, separator]), got %d", x.Name, len(x.Args))
+					}
+					target, err := aggInputBinder.expr(x.Args[0])
+					if err != nil {
+						return err
+					}
+					var sep ir.Expr = ir.StringLit(",")
+					if len(x.Args) == 2 {
+						sep, err = aggInputBinder.expr(x.Args[1])
+						if err != nil {
+							return err
+						}
+					}
+					aggIR := "list"
+					if x.Distinct {
+						aggIR = "values"
+					}
+					call, err := aggInputBinder.checkedAgg(x, aggIR, []ir.Expr{target})
+					if err != nil {
+						return err
+					}
+					if f := x.Filter(); f != nil {
+						fe, err := aggInputBinder.expr(f)
+						if err != nil {
+							return err
+						}
+						if err := requireBool(f, fe); err != nil {
+							return err
+						}
+						call.Filter = fe
+					}
+					ref := registerAggCall(call, "")
+					joined, err := aggInputBinder.checkedCall(x, "mvjoin", []ir.Expr{ref, sep})
+					if err != nil {
+						return err
+					}
+					aggSubs[x] = joined
+					return nil
 				}
 				call, err := aggInputBinder.lowerAggCall(x)
 				if err != nil {
@@ -1320,7 +1485,7 @@ func (c *compiler) lowerAggregateAndHaving(node ir.Node, sel *ast.SelectBody, or
 // lowerWindowsAndQualify lowers all WindowExprs across targets, QUALIFY, and
 // ORDER BY, grouping functions with identical specs into shared *ir.Window nodes,
 // and emits ir.Filter(qualify) directly above ir.Window.
-func (c *compiler) lowerWindowsAndQualify(node ir.Node, sel *ast.SelectBody, orderBy []ast.OrderItem, baseBinder *exprBinder) (ir.Node, *exprBinder, error) {
+func (c *compiler) lowerWindowsAndQualify(node ir.Node, sel *ast.SelectBody, orderBy []ast.OrderItem, baseBinder *exprBinder, selectAliases map[string]ast.Expr) (ir.Node, *exprBinder, error) {
 	namedWins := make(map[string]ast.WindowSpec, len(sel.Windows))
 	for _, nw := range sel.Windows {
 		namedWins[nw.Name] = nw.Spec
@@ -1448,6 +1613,9 @@ func (c *compiler) lowerWindowsAndQualify(node ir.Node, sel *ast.SelectBody, ord
 	nextBinder := *baseBinder
 	nextBinder.postSchema = &winSchema
 	nextBinder.winSubs = winSubs
+	if nextBinder.selectAliases == nil && len(selectAliases) > 0 {
+		nextBinder.selectAliases = selectAliases
+	}
 	_ = aliasWin
 
 	if sel.Qualify != nil {
@@ -1637,6 +1805,11 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 	var replaceAssigns []ir.Assign
 	hasOpenStar := false
 
+	// Work on a shallow copy of binder so lateral SELECT aliases stay scoped
+	// to this SELECT block and subsequent ORDER BY / LIMIT BY clauses.
+	projBinder := *binder
+	isSimpleDistinct := sel.Distinct && len(sel.DistinctOn) == 0
+
 	for _, item := range sel.Targets {
 		if item.Star {
 			if item.StarSpec != nil && len(item.StarSpec.Table) > 0 {
@@ -1651,7 +1824,7 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 						excludeCols = append(excludeCols, item.StarSpec.Exclude...)
 					}
 					for _, r := range item.StarSpec.Replace {
-						re, err := binder.expr(r.Expr)
+						re, err := projBinder.expr(r.Expr)
 						if err != nil {
 							return nil, err
 						}
@@ -1671,7 +1844,7 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 					var expr ir.Expr
 					if rAst, isRep := replaced[col.Name]; isRep {
 						var err error
-						expr, err = binder.expr(rAst)
+						expr, err = projBinder.expr(rAst)
 						if err != nil {
 							return nil, err
 						}
@@ -1696,7 +1869,7 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 				if item.StarSpec != nil {
 					excludeCols = append(excludeCols, item.StarSpec.Exclude...)
 					for _, r := range item.StarSpec.Replace {
-						re, err := binder.expr(r.Expr)
+						re, err := projBinder.expr(r.Expr)
 						if err != nil {
 							return nil, err
 						}
@@ -1720,7 +1893,7 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 				var expr ir.Expr = &ir.FieldRef{Name: col.Name, T: col.Type}
 				if rAst, isRep := replaced[col.Name]; isRep {
 					var err error
-					expr, err = binder.expr(rAst)
+					expr, err = projBinder.expr(rAst)
 					if err != nil {
 						return nil, err
 					}
@@ -1737,7 +1910,7 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 			continue
 		}
 
-		irExpr, err := binder.expr(item.Expr)
+		irExpr, err := projBinder.expr(item.Expr)
 		if err != nil {
 			return nil, err
 		}
@@ -1766,6 +1939,22 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 			alias:    item.Alias,
 			isDirect: isRef && fr.Name == name,
 		})
+		// Register explicit aliases as lateral column aliases so subsequent
+		// SELECT targets can build eval-style expression chains.
+		if item.Alias != "" {
+			if projBinder.lateralAliases == nil {
+				projBinder.lateralAliases = make(map[string]ir.Expr, len(sel.Targets))
+				projBinder.lateralExprs = make(map[string]ir.Expr, len(sel.Targets))
+			}
+			projBinder.lateralExprs[item.Alias] = irExpr
+			if isSimpleDistinct {
+				// SELECT DISTINCT lowers straight to ir.Aggregate without a preceding
+				// ir.Compute, so inline the bound expression directly.
+				projBinder.lateralAliases[item.Alias] = irExpr
+			} else {
+				projBinder.lateralAliases[item.Alias] = &ir.FieldRef{Name: name, T: irExpr.Type()}
+			}
+		}
 	}
 
 	// Open star mixed with extra expressions: Compute extra expressions & drop exclusions.
@@ -1784,13 +1973,13 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 			node = &ir.Project{Input: node, Names: excludeCols, Drop: true}
 		}
 		if outer != nil {
-			return c.applyOuterModifiers(node, outer, binder)
+			return c.applyOuterModifiers(node, outer, &projBinder)
 		}
 		return node, nil
 	}
 
 	// SELECT DISTINCT a, b FROM t -> Aggregate{Groups: [a, b], DropNullGroups: false}.
-	if sel.Distinct && len(sel.DistinctOn) == 0 {
+	if isSimpleDistinct {
 		groups := make([]ir.NamedExpr, len(targets))
 		for i, t := range targets {
 			groups[i] = ir.NamedExpr{Name: t.name, Expr: t.expr}
@@ -1825,7 +2014,7 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 	var sortKeys []ir.SortKey
 	var err error
 	if outer != nil && (outer.OrderAll || len(outer.OrderBy) > 0) {
-		sortKeys, err = c.bindOrderBy(outer, outNames, binder)
+		sortKeys, err = c.bindOrderBy(outer, outNames, &projBinder)
 		if err != nil {
 			return nil, err
 		}
@@ -1850,12 +2039,18 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 		}
 		dedupKeys := make([]ir.Expr, len(sel.DistinctOn))
 		for i, dk := range sel.DistinctOn {
-			dedupKeys[i], err = binder.expr(dk)
+			dedupKeys[i], err = projBinder.expr(dk)
 			if err != nil {
 				return nil, err
 			}
 		}
 		node = &ir.Dedup{Input: node, Keys: dedupKeys, Count: 1, Nulls: ir.DedupNullGroups}
+		if outer != nil && len(outer.LimitBy) > 0 {
+			node, err = c.applyLimitBy(node, outer, sortKeys, &projBinder)
+			if err != nil {
+				return nil, err
+			}
+		}
 		if !alreadyExact {
 			node = &ir.Project{Input: node, Names: outNames}
 		}
@@ -1871,6 +2066,13 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 	// opt.BoundSort and irplan.aboveSort handle Project above Sort/TopN natively.
 	if len(sortKeys) > 0 {
 		node = &ir.Sort{Input: node, Keys: sortKeys}
+	}
+
+	if outer != nil && len(outer.LimitBy) > 0 {
+		node, err = c.applyLimitBy(node, outer, sortKeys, &projBinder)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	if !alreadyExact {
@@ -2043,13 +2245,99 @@ func (c *compiler) applyOuterModifiers(node ir.Node, outer *ast.QueryStmt, binde
 		return node, nil
 	}
 	var err error
+	var sortKeys []ir.SortKey
 	if outer.OrderAll || len(outer.OrderBy) > 0 {
 		node, err = c.applyOrderOnly(node, outer, binder)
 		if err != nil {
 			return nil, err
 		}
+		if s, ok := node.(*ir.Sort); ok {
+			sortKeys = s.Keys
+		}
+	}
+	if len(outer.LimitBy) > 0 {
+		b := binder
+		if b == nil {
+			sc := node.Schema()
+			b = &exprBinder{c: c, postSchema: &sc}
+		}
+		node, err = c.applyLimitBy(node, outer, sortKeys, b)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return c.applyLimitOffset(node, outer)
+}
+
+// applyLimitBy lowers ClickHouse's LIMIT n [OFFSET m] BY expr, ... clause.
+// When offset == 0 it emits ir.Dedup{Count: n, Nulls: ir.DedupNullGroups} so
+// the columnar executor handles top-N per group natively. When offset > 0 it
+// filters on row_number() over the BY partition.
+func (c *compiler) applyLimitBy(node ir.Node, outer *ast.QueryStmt, sortKeys []ir.SortKey, binder *exprBinder) (ir.Node, error) {
+	cb := &exprBinder{c: c}
+	count, err := cb.constIntExpr(outer.LimitByCount)
+	if err != nil || count < 0 {
+		return nil, semanticErr(outer.LimitByCount, "LIMIT BY count must be a non-negative constant integer")
+	}
+	var offset int64
+	if outer.LimitByOffset != nil {
+		offset, err = cb.constIntExpr(outer.LimitByOffset)
+		if err != nil || offset < 0 {
+			return nil, semanticErr(outer.LimitByOffset, "LIMIT BY OFFSET must be a non-negative constant integer")
+		}
+	}
+	if count == 0 {
+		return &ir.Limit{Input: node, Count: 0}, nil
+	}
+
+	keys := make([]ir.Expr, len(outer.LimitBy))
+	for i, k := range outer.LimitBy {
+		e, err := binder.expr(k)
+		if err != nil {
+			return nil, err
+		}
+		keys[i] = e
+	}
+	if offset == 0 {
+		return &ir.Dedup{
+			Input: node,
+			Keys:  keys,
+			Count: count,
+			Nulls: ir.DedupNullGroups,
+		}, nil
+	}
+
+	partBy := make([]ir.NamedExpr, len(keys))
+	for i, k := range keys {
+		name := k.String()
+		if fr, ok := k.(*ir.FieldRef); ok {
+			name = fr.Name
+		}
+		partBy[i] = ir.NamedExpr{Name: name, Expr: k}
+	}
+	rnCol := c.nextTemp("limitby_rn")
+	rnCall := &ir.AggCall{Func: ir.MustFunc("row_number"), T: ir.Int}
+	win := &ir.Window{
+		Input:       node,
+		PartitionBy: partBy,
+		OrderBy:     sortKeys,
+		Funcs:       []ir.NamedAgg{{Name: rnCol, Agg: rnCall}},
+		Frame: ir.Frame{
+			Kind:  ir.FrameBounds,
+			Unit:  ir.FrameUnitRows,
+			Start: ir.FrameBound{Kind: ir.BoundUnboundedPreceding},
+			End:   ir.FrameBound{Kind: ir.BoundCurrentRow},
+		},
+	}
+	rnRef := &ir.FieldRef{Name: rnCol, T: ir.Int}
+	cond := &ir.Binary{
+		Op: ir.OpAnd,
+		L:  &ir.Binary{Op: ir.OpGt, L: rnRef, R: ir.IntLit(offset), T: ir.Bool},
+		R:  &ir.Binary{Op: ir.OpLe, L: rnRef, R: ir.IntLit(offset + count), T: ir.Bool},
+		T:  ir.Bool,
+	}
+	filt := &ir.Filter{Input: win, Cond: cond}
+	return &ir.Project{Input: filt, Names: []string{rnCol}, Drop: true}, nil
 }
 
 func (c *compiler) applyLimitOffset(node ir.Node, outer *ast.QueryStmt) (ir.Node, error) {

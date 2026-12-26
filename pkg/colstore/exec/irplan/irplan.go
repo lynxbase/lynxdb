@@ -791,6 +791,7 @@ var aggFuncs = map[string]exec.AggFunc{
 	"distinct_count": exec.CountDistinct, "distinct_count_approx": exec.ApproxDistinct,
 	"percentile": exec.Percentile,
 	"earliest":   exec.Earliest, "latest": exec.Latest, "first": exec.First, "last": exec.Last,
+	"arg_min": exec.ArgMin, "arg_max": exec.ArgMax,
 	"list": exec.List, "take": exec.Take, "values": exec.Values,
 }
 
@@ -952,6 +953,18 @@ func (t *translator) aggCall(a ir.NamedAgg) (exec.Agg, error) {
 			return exec.Agg{}, refused
 		}
 		args = args[:1]
+	case (fn == exec.ArgMin || fn == exec.ArgMax) && len(args) == 2:
+		// Columnar ArgMin/ArgMax orders by numeric/timestamp keys only; fall
+		// back to the row engine when the ordering key is statically non-numeric.
+		if k := args[1].Type().Kind; k == ir.KindString || k == ir.KindBool {
+			return exec.Agg{}, refused
+		}
+		by, err := t.expr(args[1])
+		if err != nil {
+			return exec.Agg{}, err
+		}
+		out.By = by
+		args = args[:1]
 	case fn != exec.Count && len(args) != 1:
 		return exec.Agg{}, refused
 	}
@@ -972,6 +985,9 @@ func (t *translator) aggCall(a ir.NamedAgg) (exec.Agg, error) {
 			out.Arg = exec.Bool(true)
 		}
 		out.Arg = exec.If(cond, out.Arg, &exec.Expr{Op: exec.OpLiteral})
+		if out.By != nil {
+			out.By = exec.If(cond, out.By, &exec.Expr{Op: exec.OpLiteral})
+		}
 	}
 
 	return out, nil

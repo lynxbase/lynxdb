@@ -45,9 +45,11 @@ LynxDB compiles every query language to one relational IR (`pkg/ir`) before
 optimization and execution:
 
 - **SQL** — analytical SQL with DuckDB ergonomics (`GROUP BY ALL`, `ORDER BY ALL`,
-  `QUALIFY`, `SELECT * EXCLUDE/REPLACE`), ClickHouse-compatible aggregate
-  aliases (`uniq`, `quantile(0.99)(x)`), full-text search (`MATCH`, `@@@`, `@@`),
-  `system.*` introspection, and lake indexer DDL.
+  `QUALIFY`, `SELECT * EXCLUDE/REPLACE`, lateral `SELECT` aliases, `UNNEST`),
+  ClickHouse shorthands (`countIf`, `quantile(0.99)(x)`, `toStartOf*`,
+  `LIMIT n BY`), Splunk-style log parsing (`grok`, `log_pattern`, `p95`/`p99`,
+  `bin`, `sma`/`wma`), full-text search (`MATCH`, `@@@`, `@@`), `system.*`
+  introspection, and lake indexer DDL.
 - **[OpenSearch PPL](../ppl/overview.md)** — pipe-oriented log exploration on
   the exact same indexes, external lakes, and `system.*` tables.
 - **LogsQL (coming soon)** — not yet supported; planned as a third frontend
@@ -58,6 +60,7 @@ optimization and execution:
 | Topic | Page |
 | --- | --- |
 | Run SQL on local files, S3/Iceberg lakes, server, and HTTP | [Getting started](./getting-started.md) |
+| Grok, regex, `eval` chains, `stats`/percentiles, trends, and PPL-to-SQL mapping | [Log analytics](./log-analytics.md) |
 | Schema-on-read dotted paths, types, casts, JSON access, DuckDB ergonomics | [Syntax and schema-on-read](./syntax-and-schema.md) |
 | Joins, subqueries, CTEs, set operations, and window functions | [Queries, joins, and windows](./queries-and-joins.md) |
 | Full-text search (`MATCH`, `@@@`, `@@`) and scalar/aggregate function reference | [Search and functions](./search-and-functions.md) |

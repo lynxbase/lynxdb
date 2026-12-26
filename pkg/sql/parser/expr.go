@@ -24,26 +24,30 @@ const (
 
 // Pratt operator precedence tables for O(1) infix/exit checks.
 var kindPrec = [64]uint8{
-	lexer.DoubleColon: precCast,
-	lexer.Arrow:       precAccess,
-	lexer.ArrowText:   precAccess,
-	lexer.LBracket:    precAccess,
-	lexer.Star:        precMul,
-	lexer.Slash:       precMul,
-	lexer.Percent:     precMul,
-	lexer.Plus:        precAdd,
-	lexer.Minus:       precAdd,
-	lexer.Concat:      precConcat,
-	lexer.HashHash:    precConcat,
-	lexer.Eq:          precCompare,
-	lexer.NotEq:       precCompare,
-	lexer.Lt:          precCompare,
-	lexer.Le:          precCompare,
-	lexer.Gt:          precCompare,
-	lexer.Ge:          precCompare,
-	lexer.NullSafeEq:  precCompare,
-	lexer.AtAt:        precCompare,
-	lexer.MatchOp:     precCompare,
+	lexer.DoubleColon:  precCast,
+	lexer.Arrow:        precAccess,
+	lexer.ArrowText:    precAccess,
+	lexer.LBracket:     precAccess,
+	lexer.Star:         precMul,
+	lexer.Slash:        precMul,
+	lexer.Percent:      precMul,
+	lexer.Plus:         precAdd,
+	lexer.Minus:        precAdd,
+	lexer.Concat:       precConcat,
+	lexer.HashHash:     precConcat,
+	lexer.Eq:           precCompare,
+	lexer.NotEq:        precCompare,
+	lexer.Lt:           precCompare,
+	lexer.Le:           precCompare,
+	lexer.Gt:           precCompare,
+	lexer.Ge:           precCompare,
+	lexer.NullSafeEq:   precCompare,
+	lexer.AtAt:         precCompare,
+	lexer.MatchOp:      precCompare,
+	lexer.Tilde:        precCompare,
+	lexer.TildeStar:    precCompare,
+	lexer.NotTilde:     precCompare,
+	lexer.NotTildeStar: precCompare,
 }
 
 var kwPrec = [128]uint8{
@@ -55,6 +59,8 @@ var kwPrec = [128]uint8{
 	lexer.KWBetween: precCompare,
 	lexer.KWLike:    precCompare,
 	lexer.KWILike:   precCompare,
+	lexer.KWRegexp:  precCompare,
+	lexer.KWRlike:   precCompare,
 }
 
 func (p *parser) parseExprList() []ast.Expr {
@@ -111,7 +117,8 @@ func (p *parser) parseExpr(minPrec int) ast.Expr {
 			left = p.makeBinary(op, left, p.parseExpr(precMul+1))
 			continue
 
-		case lexer.Eq, lexer.NotEq, lexer.Lt, lexer.Le, lexer.Gt, lexer.Ge, lexer.NullSafeEq, lexer.AtAt:
+		case lexer.Eq, lexer.NotEq, lexer.Lt, lexer.Le, lexer.Gt, lexer.Ge, lexer.NullSafeEq, lexer.AtAt,
+			lexer.Tilde, lexer.TildeStar, lexer.NotTilde, lexer.NotTildeStar:
 			op := tokenBinaryOp(t.Kind)
 			p.i++
 			left = p.makeBinary(op, left, p.parseExpr(precCompare+1))
@@ -219,7 +226,8 @@ func (p *parser) parseExpr(minPrec int) ast.Expr {
 
 func (p *parser) atNonAssocCompare() bool {
 	switch p.toks[p.i].Kind {
-	case lexer.Eq, lexer.NotEq, lexer.Lt, lexer.Le, lexer.Gt, lexer.Ge, lexer.NullSafeEq, lexer.AtAt, lexer.MatchOp:
+	case lexer.Eq, lexer.NotEq, lexer.Lt, lexer.Le, lexer.Gt, lexer.Ge, lexer.NullSafeEq, lexer.AtAt, lexer.MatchOp,
+		lexer.Tilde, lexer.TildeStar, lexer.NotTilde, lexer.NotTildeStar:
 		return true
 	}
 	return false
@@ -243,6 +251,14 @@ func tokenBinaryOp(k lexer.Kind) ast.BinaryOp {
 		return ast.OpNullSafeEq
 	case lexer.AtAt:
 		return ast.OpAtAt
+	case lexer.Tilde:
+		return ast.OpRegexMatch
+	case lexer.NotTilde:
+		return ast.OpRegexNotMatch
+	case lexer.TildeStar:
+		return ast.OpRegexIMatch
+	case lexer.NotTildeStar:
+		return ast.OpRegexINotMatch
 	default:
 		return 0
 	}
@@ -279,15 +295,24 @@ func (p *parser) parseCompareKeyword(left ast.Expr) (ast.Expr, bool) {
 			b := &ast.IsBoolExpr{Expr: left, Value: false, Not: not}
 			b.SetSpan(ls, p.prevEnd())
 			return b, true
+		case p.acceptKW(lexer.KWDistinct):
+			p.expectKW(lexer.KWFrom)
+			right := p.parseExpr(precCompare + 1)
+			op := ast.OpDistinctFrom
+			if not {
+				op = ast.OpNotDistinctFrom
+			}
+			return p.makeBinary(op, left, right), true
 		default:
-			p.fail(p.peek(), "", "NULL", "TRUE", "FALSE")
+			p.fail(p.peek(), "", "NULL", "TRUE", "FALSE", "DISTINCT")
 		}
 	}
 
 	not := false
 	if t.KW == lexer.KWNot {
 		nkw := p.peekAt(1).KW
-		if nkw != lexer.KWIn && nkw != lexer.KWBetween && nkw != lexer.KWLike && nkw != lexer.KWILike {
+		if nkw != lexer.KWIn && nkw != lexer.KWBetween && nkw != lexer.KWLike && nkw != lexer.KWILike &&
+			nkw != lexer.KWRegexp && nkw != lexer.KWRlike {
 			return nil, false
 		}
 		p.i++
@@ -349,6 +374,15 @@ func (p *parser) parseCompareKeyword(left ast.Expr) (ast.Expr, bool) {
 		}
 		lk.SetSpan(ls, p.prevEnd())
 		return lk, true
+
+	case lexer.KWRegexp, lexer.KWRlike:
+		p.i++
+		right := p.parseExpr(precConcat)
+		op := ast.OpRegexMatch
+		if not {
+			op = ast.OpRegexNotMatch
+		}
+		return p.makeBinary(op, left, right), true
 	}
 
 	return nil, false

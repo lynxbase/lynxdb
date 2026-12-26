@@ -78,7 +78,20 @@ LynxDB supports PostgreSQL-style JSON extraction operators:
 | `expr ->> 'key'` or `expr ->> 0` | Extract JSON member or array element as `STRING` |
 
 Simple string-key chains on open-schema fields fold directly to dotted column
-references when possible, avoiding JSON re-parsing at scan time.
+references when possible, avoiding JSON re-parsing at scan time. Accessing a
+named field of `grok(...)` or `grok_parse(...)` with `->` or `->>` similarly
+folds directly onto columnar `regexp_extract`.
+
+## Regex and null-safe comparison operators
+
+| Operator | Meaning |
+| --- | --- |
+| `s ~ 'pat'`, `s REGEXP 'pat'`, `s RLIKE 'pat'` | Case-sensitive RE2 regex match |
+| `s !~ 'pat'`, `s NOT REGEXP 'pat'`, `s NOT RLIKE 'pat'` | Negated case-sensitive RE2 regex match |
+| `s ~* 'pat'` | Case-insensitive RE2 regex match |
+| `s !~* 'pat'` | Negated case-insensitive RE2 regex match |
+| `a <=> b`, `a IS NOT DISTINCT FROM b` | Null-safe equality (`NULL <=> NULL` is `TRUE`) |
+| `a IS DISTINCT FROM b` | Null-safe inequality (`NULL IS DISTINCT FROM NULL` is `FALSE`) |
 
 ## Literals, intervals, and casts
 
@@ -120,10 +133,25 @@ names map onto LynxDB IR types:
 | `OBJECT`, `MAP`, `STRUCT` | `Object` |
 | `<TYPE>[]` | `Array<TYPE>` |
 
-## DuckDB-style analytical ergonomics
+## DuckDB and ClickHouse analytical ergonomics
 
-LynxDB's SQL compiler supports several analytical shorthands that reduce
-boilerplate in ad-hoc log queries:
+LynxDB's SQL compiler supports analytical shorthands that reduce boilerplate in
+ad-hoc log and trace queries:
+
+### Lateral column aliases (`eval` chains)
+
+Expressions in a `SELECT` list can reference aliases defined by earlier targets
+in the same `SELECT` clause, evaluating each step sequentially without nested
+subqueries:
+
+```sql
+SELECT
+  response_time / 1000.0 AS sec,
+  multiIf(sec >= 1.0, 'critical', sec >= 0.2, 'slow', 'ok') AS tier,
+  concat(service, ':', tier) AS label
+FROM main
+LIMIT 20;
+```
 
 ### `SELECT * EXCLUDE` and `SELECT * REPLACE`
 
@@ -188,4 +216,29 @@ SELECT DISTINCT ON (service) service, _time, host, message
 FROM main
 WHERE level = 'ERROR'
 ORDER BY service, _time DESC
+```
+
+### ClickHouse `LIMIT n BY`
+
+`LIMIT n [OFFSET m] BY expr, ...` keeps up to `n` rows per distinct `BY` group
+in `ORDER BY` order, and can be followed by an outer `LIMIT` / `OFFSET`:
+
+```sql
+SELECT service, _time, trace_id, duration_ms
+FROM main
+ORDER BY service ASC, duration_ms DESC
+LIMIT 3 BY service
+LIMIT 30
+```
+
+### Array expansion with `UNNEST`
+
+Expand array expressions into rows using `FROM ..., UNNEST(expr)` /
+`CROSS JOIN UNNEST(expr)` or top-level `SELECT unnest(expr)`:
+
+```sql
+SELECT host, t.tag
+FROM main
+CROSS JOIN UNNEST(tags) AS t(tag)
+WHERE t.tag = 'prod'
 ```

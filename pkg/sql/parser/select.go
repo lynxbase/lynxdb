@@ -363,7 +363,31 @@ func (p *parser) parseQueryModifiers(q *ast.QueryStmt) {
 			if p.acceptKW(lexer.KWAll) {
 				continue
 			}
-			q.Limit = p.parseExpr(0)
+			limExpr := p.parseExpr(0)
+			var offExpr ast.Expr
+			if q.LimitBy == nil && p.atKW(lexer.KWOffset) {
+				p.next()
+				candOff := p.parseExpr(0)
+				if p.acceptKW(lexer.KWRows) || p.acceptKW(lexer.KWRow) {
+					q.Limit = limExpr
+					q.Offset = candOff
+					continue
+				}
+				if p.atKW(lexer.KWBy) {
+					offExpr = candOff
+				} else {
+					q.Limit = limExpr
+					q.Offset = candOff
+					continue
+				}
+			}
+			if q.LimitBy == nil && p.acceptKW(lexer.KWBy) {
+				q.LimitByCount = limExpr
+				q.LimitByOffset = offExpr
+				q.LimitBy = p.parseExprList()
+				continue
+			}
+			q.Limit = limExpr
 			continue
 		}
 		if q.Offset == nil && p.acceptKW(lexer.KWOffset) {

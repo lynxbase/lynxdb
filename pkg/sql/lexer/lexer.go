@@ -19,79 +19,87 @@ type Kind uint8
 const (
 	EOF Kind = iota
 	Illegal
-	Ident       // unquoted identifier/keyword, or quoted "..." / `...` with Quoted=true
-	String      // '...' or E'...' string literal
-	Int         // integer or hex literal (0x...)
-	Float       // decimal or scientific notation literal
-	Param       // $1 or $name parameter
-	LParen      // (
-	RParen      // )
-	LBracket    // [
-	RBracket    // ]
-	Comma       // ,
-	Dot         // .
-	Semicolon   // ;
-	Colon       // :
-	DoubleColon // ::
-	Question    // ?
-	Plus        // +
-	Minus       // -
-	Star        // *
-	Slash       // /
-	Percent     // %
-	Eq          // =
-	NotEq       // != or <>
-	Lt          // <
-	Le          // <=
-	Gt          // >
-	Ge          // >=
-	NullSafeEq  // <=>
-	Concat      // ||
-	Arrow       // ->
-	ArrowText   // ->>
-	FatArrow    // =>
-	MatchOp     // @@@
-	AtAt        // @@
-	HashHash    // ##
+	Ident        // unquoted identifier/keyword, or quoted "..." / `...` with Quoted=true
+	String       // '...' or E'...' string literal
+	Int          // integer or hex literal (0x...)
+	Float        // decimal or scientific notation literal
+	Param        // $1 or $name parameter
+	LParen       // (
+	RParen       // )
+	LBracket     // [
+	RBracket     // ]
+	Comma        // ,
+	Dot          // .
+	Semicolon    // ;
+	Colon        // :
+	DoubleColon  // ::
+	Question     // ?
+	Plus         // +
+	Minus        // -
+	Star         // *
+	Slash        // /
+	Percent      // %
+	Eq           // =
+	NotEq        // != or <>
+	Lt           // <
+	Le           // <=
+	Gt           // >
+	Ge           // >=
+	NullSafeEq   // <=>
+	Concat       // ||
+	Arrow        // ->
+	ArrowText    // ->>
+	FatArrow     // =>
+	MatchOp      // @@@
+	AtAt         // @@
+	HashHash     // ##
+	Tilde        // ~
+	TildeStar    // ~*
+	NotTilde     // !~
+	NotTildeStar // !~*
 )
 
 var kindNames = [...]string{
-	EOF:         "end of query",
-	Illegal:     "illegal token",
-	Ident:       "identifier",
-	String:      "string",
-	Int:         "integer",
-	Float:       "number",
-	Param:       "parameter",
-	LParen:      "'('",
-	RParen:      "')'",
-	LBracket:    "'['",
-	RBracket:    "']'",
-	Comma:       "','",
-	Dot:         "'.'",
-	Semicolon:   "';'",
-	Colon:       "':'",
-	DoubleColon: "'::'",
-	Question:    "'?'",
-	Plus:        "'+'",
-	Minus:       "'-'",
-	Star:        "'*'",
-	Slash:       "'/'",
-	Percent:     "'%'",
-	Eq:          "'='",
-	NotEq:       "'!='",
-	Lt:          "'<'",
-	Le:          "'<='",
-	Gt:          "'>'",
-	Ge:          "'>='",
-	NullSafeEq:  "'<=>'",
-	Concat:      "'||'",
-	Arrow:       "'->'",
-	ArrowText:   "'->>'",
-	FatArrow:    "'=>'",
-	MatchOp:     "'@@@'",
-	AtAt:        "'@@'",
-	HashHash:    "'##'",
+	EOF:          "end of query",
+	Illegal:      "illegal token",
+	Ident:        "identifier",
+	String:       "string",
+	Int:          "integer",
+	Float:        "number",
+	Param:        "parameter",
+	LParen:       "'('",
+	RParen:       "')'",
+	LBracket:     "'['",
+	RBracket:     "']'",
+	Comma:        "','",
+	Dot:          "'.'",
+	Semicolon:    "';'",
+	Colon:        "':'",
+	DoubleColon:  "'::'",
+	Question:     "'?'",
+	Plus:         "'+'",
+	Minus:        "'-'",
+	Star:         "'*'",
+	Slash:        "'/'",
+	Percent:      "'%'",
+	Eq:           "'='",
+	NotEq:        "'!='",
+	Lt:           "'<'",
+	Le:           "'<='",
+	Gt:           "'>'",
+	Ge:           "'>='",
+	NullSafeEq:   "'<=>'",
+	Concat:       "'||'",
+	Arrow:        "'->'",
+	ArrowText:    "'->>'",
+	FatArrow:     "'=>'",
+	MatchOp:      "'@@@'",
+	AtAt:         "'@@'",
+	HashHash:     "'##'",
+	Tilde:        "'~'",
+	TildeStar:    "'~*'",
+	NotTilde:     "'!~'",
+	NotTildeStar: "'!~*'",
 }
 
 // String returns a human-readable description of k.
@@ -179,8 +187,10 @@ const (
 	KWQualify
 	KWRange
 	KWRecursive
+	KWRegexp
 	KWReplace
 	KWRight
+	KWRlike
 	KWRow
 	KWRows
 	KWScore
@@ -282,8 +292,10 @@ var keywordNames = [...]string{
 	KWQualify:      "QUALIFY",
 	KWRange:        "RANGE",
 	KWRecursive:    "RECURSIVE",
+	KWRegexp:       "REGEXP",
 	KWReplace:      "REPLACE",
 	KWRight:        "RIGHT",
+	KWRlike:        "RLIKE",
 	KWRow:          "ROW",
 	KWRows:         "ROWS",
 	KWScore:        "SCORE",
@@ -552,6 +564,9 @@ func lookupKeyword(s string) Keyword {
 			if eqUpper(s, "RANGE") {
 				return KWRange
 			}
+			if eqUpper(s, "RLIKE") {
+				return KWRlike
+			}
 		case 's':
 			if eqUpper(s, "SCORE") {
 				return KWScore
@@ -606,6 +621,10 @@ func lookupKeyword(s string) Keyword {
 		case 'o':
 			if eqUpper(s, "OFFSET") {
 				return KWOffset
+			}
+		case 'r':
+			if eqUpper(s, "REGEXP") {
+				return KWRegexp
 			}
 		case 's':
 			if eqUpper(s, "SELECT") {
@@ -1231,6 +1250,25 @@ func (l *scanner) nextSlow(tok *Token, start Pos) {
 			l.emitPunct(tok, NotEq, start)
 			return
 		}
+		if d == '~' {
+			if l.peekByte(2) == '*' {
+				l.advanceASCII(3)
+				l.emitPunct(tok, NotTildeStar, start)
+				return
+			}
+			l.advanceASCII(2)
+			l.emitPunct(tok, NotTilde, start)
+			return
+		}
+	case '~':
+		if d == '*' {
+			l.advanceASCII(2)
+			l.emitPunct(tok, TildeStar, start)
+			return
+		}
+		l.advanceASCII(1)
+		l.emitPunct(tok, Tilde, start)
+		return
 	case '<':
 		switch d {
 		case '>':

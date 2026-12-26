@@ -160,7 +160,7 @@ func TestTokenizeErrors(t *testing.T) {
 		{"invalid utf8 in comment", "SELECT /* \xff */ 1", "invalid UTF-8"},
 		{"invalid utf8 in line comment", "-- \xff\nSELECT 1", "invalid UTF-8"},
 		{"invalid utf8 in quoted ident", "SELECT \"a\xffb\"", "invalid UTF-8"},
-		{"unexpected char", "SELECT ~1", "unexpected character"},
+		{"unexpected char", "SELECT ^1", "unexpected character"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

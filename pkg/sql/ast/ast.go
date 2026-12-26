@@ -101,6 +101,9 @@ type QueryStmt struct {
 	Body               QueryBody
 	OrderBy            []OrderItem
 	OrderAllNullsFirst *bool
+	LimitBy            []Expr
+	LimitByCount       Expr
+	LimitByOffset      Expr
 	Limit              Expr
 	Offset             Expr
 	Start, End         lexer.Pos
@@ -520,6 +523,12 @@ const (
 	OpGt
 	OpGe
 	OpNullSafeEq
+	OpDistinctFrom
+	OpNotDistinctFrom
+	OpRegexMatch
+	OpRegexNotMatch
+	OpRegexIMatch
+	OpRegexINotMatch
 	OpAtAt
 	OpConcat
 	OpHashHash
@@ -550,6 +559,18 @@ func (op BinaryOp) String() string {
 		return ">="
 	case OpNullSafeEq:
 		return "<=>"
+	case OpDistinctFrom:
+		return "IS DISTINCT FROM"
+	case OpNotDistinctFrom:
+		return "IS NOT DISTINCT FROM"
+	case OpRegexMatch:
+		return "~"
+	case OpRegexNotMatch:
+		return "!~"
+	case OpRegexIMatch:
+		return "~*"
+	case OpRegexINotMatch:
+		return "!~*"
 	case OpAtAt:
 		return "@@"
 	case OpConcat:
