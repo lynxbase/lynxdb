@@ -160,3 +160,22 @@ func buildOTelWideBlocks(b *testing.B, numBlocks, blockRows int) ([]*shred.Batch
 	}
 	return blocks, totalBytes
 }
+
+func BenchmarkDictBuild(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		run  int
+	}{{"clustered", 64}, {"cycling", 1}} {
+		b.Run(tc.name, func(b *testing.B) {
+			var c shred.Column
+			for i := range 16384 {
+				c.AppendBytes(i, fmt.Appendf(nil, "service-%02d", i/tc.run%32))
+			}
+			var d dictBuilder
+			d.build(&c, false)
+			for b.Loop() {
+				d.build(&c, false)
+			}
+		})
+	}
+}
