@@ -7,11 +7,11 @@ description: Build .lxidx or Apache Iceberg Puffin (.puffin) sidecars over S3 Pa
 
 # `lynxdb index-lake`
 
-`lynxdb index-lake` scans an immutable Apache Parquet or Apache Iceberg prefix on S3 and builds `.lxidx` (`LXIX v1`) or Puffin (`PFA1`, `.puffin`) sidecars without modifying the source bucket.
+`lynxdb index-lake` scans an immutable ![Apache Parquet](pathname:///img/logos/parquet-color.svg) Apache Parquet or ![Apache Iceberg](pathname:///img/logos/iceberg-color.svg) Apache Iceberg prefix on ![AWS](pathname:///img/logos/aws-mono.svg) S3 and builds `.lxidx` (`LXIX v1`) or Puffin (`PFA1`, `.puffin`) sidecars without modifying the source bucket.
 
 By default, `index-lake` runs embedded inside the CLI process (no running server required). Pass `--remote` (or `--server`) to dispatch an asynchronous job to a LynxDB server via [`POST /api/v1/lake/index`](../api/lake.md#one-shot-indexing-post-apiv1lakeindex).
 
-```text
+```bash
 lynxdb index-lake <s3-prefix-or-iceberg-uri> (--index-prefix <s3://...> | --index-dir <path>) [flags]
 ```
 

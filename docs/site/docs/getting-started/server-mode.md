@@ -1,14 +1,17 @@
 ---
 sidebar_position: 4
 title: Server Mode
-description: Run LynxDB as a persistent server with on-disk storage and a REST API.
+description: Run LynxDB as a persistent server with on-disk or S3 storage, REST SQL/PPL APIs, and ClickHouse HTTP.
 ---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
 
 # Server Mode
 
-`lynxdb server` runs LynxDB as an HTTP server. It stores events on disk,
+`lynxdb server` runs LynxDB as an HTTP server. It stores events on disk or S3,
 accepts data from the CLI, the REST API and log shippers, and answers
-[PPL](../ppl/overview.md) queries.
+[SQL](../sql/overview.md) and [PPL](../ppl/overview.md) queries.
 
 ## Start the server
 
@@ -101,8 +104,29 @@ or syslog. See [Ingest Data](../guides/ingest-data.md).
 
 ### CLI
 
-`lynxdb query` sends the query to the server at `http://localhost:3100`
-(`--server` or `LYNXDB_SERVER` changes it):
+`lynxdb sql` and `lynxdb query` send queries to the server at
+`http://localhost:3100` (`--server` or `LYNXDB_SERVER` changes it):
+
+<Tabs groupId="query-lang">
+<TabItem value="sql" label="SQL" default>
+
+```bash
+# Filter
+lynxdb sql "SELECT * FROM main WHERE level = 'ERROR' LIMIT 20"
+
+# Aggregate
+lynxdb sql "SELECT count(*) AS errors, host FROM main WHERE level = 'ERROR' GROUP BY host ORDER BY errors DESC"
+
+# Time range
+lynxdb sql "SELECT count(*) FROM main WHERE level = 'ERROR'" --since 1h
+
+# Output formats
+lynxdb sql "SELECT host, count(*) AS errors FROM main WHERE level = 'ERROR' GROUP BY host" --format table
+lynxdb sql "SELECT host, count(*) AS errors FROM main WHERE level = 'ERROR' GROUP BY host" --format csv > report.csv
+```
+
+</TabItem>
+<TabItem value="ppl" label="PPL">
 
 ```bash
 # Search
@@ -119,7 +143,22 @@ lynxdb query 'source=main level=ERROR | stats count() by host' --format table
 lynxdb query 'source=main level=ERROR | stats count() by host' --format csv > report.csv
 ```
 
+</TabItem>
+</Tabs>
+
 ### REST API
+
+<Tabs groupId="query-lang">
+<TabItem value="sql" label="SQL" default>
+
+```bash
+curl -s -X POST localhost:3100/api/v1/sql \
+  -H 'Content-Type: application/json' \
+  -d '{"q": "SELECT count(*) AS errors, host FROM main WHERE level = '\''ERROR'\'' GROUP BY host ORDER BY errors DESC LIMIT 3"}'
+```
+
+</TabItem>
+<TabItem value="ppl" label="PPL">
 
 ```bash
 curl -s -X POST localhost:3100/api/v1/query \
@@ -127,12 +166,27 @@ curl -s -X POST localhost:3100/api/v1/query \
   -d '{"q": "source=main level=ERROR | stats count() as errors by host | sort - errors | head 3"}'
 ```
 
+</TabItem>
+</Tabs>
+
 ```json
 {"data":{"type":"aggregate","columns":["errors","host"],"rows":[[67,"api-02"],[58,"web-02"],[57,"web-03"]],"total_rows":3,"has_more":false},"meta":{"took_ms":0.1,"query_id":"qry_a3938b4846474ae2","rows":3}}
 ```
 
-`POST /api/v1/query/stream` returns one JSON object per row, then a
-`__meta` line:
+Stream NDJSON rows via `/api/v1/sql?format=ndjson` (or ClickHouse HTTP `/ch`)
+in SQL, or `POST /api/v1/query/stream` in PPL:
+
+<Tabs groupId="query-lang">
+<TabItem value="sql" label="SQL" default>
+
+```bash
+curl -s 'http://localhost:3100/api/v1/sql?format=ndjson' \
+  -H 'Content-Type: text/plain' \
+  --data-binary "SELECT _time, host, status FROM main WHERE level = 'ERROR' ORDER BY _time LIMIT 2"
+```
+
+</TabItem>
+<TabItem value="ppl" label="PPL">
 
 ```bash
 curl -s -X POST localhost:3100/api/v1/query/stream \
@@ -140,13 +194,15 @@ curl -s -X POST localhost:3100/api/v1/query/stream \
   -d '{"q": "source=main level=ERROR | sort _time | fields _time, host, status | head 2"}'
 ```
 
+</TabItem>
+</Tabs>
+
 ```json
 {"_time":"2025-01-15T08:00:00.105Z","host":"web-03","status":502}
 {"_time":"2025-01-15T08:00:00.543Z","host":"api-02","status":502}
-{"__meta":{"total":2,"took_ms":0}}
 ```
 
-See the [Query API](../api/query.md) for jobs and errors.
+See the [SQL HTTP & ClickHouse API](../sql/http-and-system-tables.md) and [Query API](../api/query.md) for jobs, streaming formats, and errors.
 
 ## Inspect the server
 

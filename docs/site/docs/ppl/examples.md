@@ -17,7 +17,7 @@ Try them on a file with `lynxdb query --file access.log '<query>'`.
 
 ## Error rate per host
 
-```
+```ppl
 source=main
 | stats count() as total, count(eval(status >= 500)) as errors by host
 | eval error_rate = round(errors * 100.0 / total, 1)
@@ -38,7 +38,7 @@ would divide integers.
 
 ## Slowest endpoints
 
-```
+```ppl
 source=main
 | stats count() as hits, p50(response_time) as p50, p95(response_time) as p95 by path
 | where hits > 50
@@ -48,20 +48,20 @@ source=main
 
 ## Most frequent error messages
 
-```
+```ppl
 source=main level=ERROR | top 5 msg
 ```
 
 ## Errors over time
 
-```
+```ppl
 source=main level=ERROR OR level=WARN earliest=-1h
 | timechart span=1m count() by level
 ```
 
 ## Status classes
 
-```
+```ppl
 source=main
 | eval class = case(status >= 500, '5xx', status >= 400, '4xx', status >= 300, '3xx' else '2xx')
 | stats count() as n by class
@@ -78,7 +78,7 @@ class  n
 
 ## Requests far above their host's average
 
-```
+```ppl
 source=main
 | eventstats avg(response_time) as host_avg by host
 | where response_time > host_avg * 1.8
@@ -87,7 +87,7 @@ source=main
 
 ## Extract fields at query time
 
-```
+```ppl
 source=main
 | rex field=msg "(?<verb>[A-Z]+) (?<route>\S+)"
 | stats count() as n by verb, route
@@ -106,7 +106,7 @@ n   route            verb
 
 ## Read JSON
 
-```
+```ppl
 makeresults count=1
 | eval payload = '{"user":{"id":7},"items":[{"sku":"a"},{"sku":"b"}]}'
 | spath input=payload path=user.id output=uid
@@ -116,7 +116,7 @@ makeresults count=1
 
 ## Users who saw a 503, and their traffic
 
-```
+```ppl
 source=main
 | where user IN [ source=main | where status = 503 | fields user ]
 | stats count() as requests by user
@@ -126,13 +126,13 @@ source=main
 
 ## Latest event per host
 
-```
+```ppl
 source=main | sort - _time | dedup host | fields host, _time, status, path
 ```
 
 ## First and last seen
 
-```
+```ppl
 source=main
 | stats earliest(_time) as first_seen, latest(_time) as last_seen, count() as n by user
 | sort user
@@ -140,7 +140,7 @@ source=main
 
 ## Failed logins per user
 
-```
+```ppl
 source=main "auth/login" status>=400
 | stats count() as failures by user
 | sort - failures
@@ -149,7 +149,7 @@ source=main "auth/login" status>=400
 
 ## Moving average
 
-```
+```ppl
 source=main
 | where host = 'web-01'
 | trendline sma(10, response_time) as rt_sma10
@@ -158,14 +158,14 @@ source=main
 
 ## Pivot
 
-```
+```ppl
 source=main | chart count() over host by method
 source=main | stats count() as n by host, level | xyseries host level in ('ERROR', 'WARN') n
 ```
 
 ## Totals row
 
-```
+```ppl
 source=main | stats count() as n by level | addcoltotals label='total' labelfield=level n
 ```
 
@@ -179,7 +179,7 @@ total  1000
 
 ## Traffic per host in 5-minute buckets
 
-```
+```ppl
 source=main
 | eval kb = bytes / 1024.0
 | stats sum(kb) as kb by span(_time, 5m), host
@@ -187,7 +187,7 @@ source=main
 
 ## Enrich from another index
 
-```
+```ppl
 source=main
 | stats count() as n by host
 | lookup owners host append owner, team
@@ -195,6 +195,6 @@ source=main
 
 ## A fixed time window
 
-```
+```ppl
 source=main earliest='2025-01-15 08:00:00' latest='2025-01-15 08:01:00' | stats count()
 ```

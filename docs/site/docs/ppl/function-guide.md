@@ -51,7 +51,7 @@ a `SEMANTIC_ERROR`.
 
 ## Math
 
-```
+```ppl
 eval a = abs(-3), b = round(3.14159, 2), c = pow(2, 10), d = log10(1000), e = mod(7, 3)
 ```
 
@@ -63,7 +63,7 @@ outside an aggregation compare or combine their arguments.
 
 ## Strings
 
-```
+```ppl
 eval a = concat(host, ':', status), b = concat_ws('-', host, level), c = length(host),
      d = substring(path, 1, 4), e = upper(level), f = locate('v1', path)
 eval r = replace(path, '/api/v[0-9]+', ''), m = regexp_match(path, 'users$')
@@ -77,7 +77,7 @@ and `ilike(s, pattern)` matches case-insensitively. Regular expressions are RE2.
 
 ## Conditions
 
-```
+```ppl
 eval class = if(status >= 500, 'error', 'ok'), who = coalesce(user, 'anonymous')
 eval y = nullif(status, 200)
 where isnotnull(user) AND NOT isblank(user)
@@ -87,7 +87,7 @@ See [Expressions](./expressions.md#null-and-missing-values).
 
 ## Date and time
 
-```
+```ppl
 eval day = date_format(_time, '%Y-%m-%d'), h = hour(_time), dow = dayofweek(_time)
 eval t = strftime(_time, '%H:%M:%S'), epoch = unix_timestamp(_time)
 eval age_days = datediff(now(), _time), mins = timestampdiff(MINUTE, start, _time)
@@ -106,7 +106,7 @@ where latest('-1d', _time)
 
 ## Type conversion
 
-```
+```ppl
 eval s = cast(status as string), n = tonumber('ff', 16), c = tostring(1234567, 'commas')
 ```
 
@@ -114,7 +114,7 @@ See [Data types](./data-types.md#conversions).
 
 ## JSON
 
-```
+```ppl
 eval id = json_extract(payload, '$.user.id'), keys = json_keys(payload), ok = json_valid(payload)
 eval o = json_object('host', host, 'status', status), a = json_array(1, 2, 3)
 ```
@@ -125,7 +125,7 @@ command extracts JSON values into columns.
 
 ## Arrays and lambdas
 
-```
+```ppl
 eval tags = split(tag_list, ','), n = array_length(tags), first = mvindex(tags, 0)
 eval doubled = transform(values, x -> x * 2), big = filter(values, x -> x > 10)
 eval total = reduce(values, 0, (acc, x) -> acc + x), any_big = exists(values, x -> x > 10)
@@ -136,7 +136,7 @@ eval total = reduce(values, 0, (acc, x) -> acc + x), any_big = exists(values, x 
 `filter`, `transform` and `reduce`. The lambda of `transform` takes the
 element, or the element and its 0-based index:
 
-```
+```ppl
 makeresults count=1 | eval a = array(10, 20, 30) | eval d = transform(a, x -> x * 2), i = transform(a, (x, i) -> x + i) | fields a, d, i
 ```
 
@@ -150,7 +150,7 @@ element.
 
 ## IP, hashing, system
 
-```
+```ppl
 where cidrmatch(client_ip, '10.0.0.0/8')
 eval h = md5(user), s = sha2(user, 256), t = typeof(status)
 ```

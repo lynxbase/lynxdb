@@ -91,9 +91,9 @@
 }
 
 .example {
-  --lynx-code-bg: #0f1210;
-  --lynx-code-text: #e4e7e2;
-  --lynx-code-comment: #aab0a8;
+  --lynx-code-bg: #171b17;
+  --lynx-code-text: #f1f3ef;
+  --lynx-code-comment: #a0a9b3;
   --lynx-code-keyword: #b5e280;
   --lynx-code-function: #8dccf9;
   --lynx-code-string: #fbd26b;
@@ -110,10 +110,56 @@
 }
 
 .example figcaption {
-  padding: 0.75rem 1.25rem;
+  padding: 0.625rem 1rem 0.625rem 1.25rem;
   border-bottom: 1px solid var(--terminal-line);
   font-size: 0.875rem;
   font-weight: 500;
+}
+
+.exampleHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.langSwitch {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.1875rem;
+  padding: 0.1875rem;
+  border: 1px solid var(--terminal-line);
+  border-radius: var(--lynx-radius-sm);
+  background: #171b17;
+  flex-shrink: 0;
+}
+
+.langButton,
+.langButtonActive {
+  appearance: none;
+  border: 0;
+  border-radius: 3px;
+  padding: 0.22rem 0.55rem;
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.75rem;
+  font-weight: 550;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background-color 140ms var(--lynx-ease), color 140ms var(--lynx-ease);
+}
+
+.langButton {
+  background: transparent;
+  color: #aab0a8;
+}
+
+.langButton:hover {
+  color: #e4e7e2;
+}
+
+.langButtonActive {
+  background: #2c332d;
+  color: #b5e280;
 }
 
 .command {

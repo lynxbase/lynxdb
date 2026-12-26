@@ -9,7 +9,7 @@ description: Show, validate, edit and reload LynxDB configuration, and manage co
 
 Show and manage the server's configuration file and the CLI's connection profiles.
 
-```
+```bash
 lynxdb config [subcommand] [flags]
 ```
 
@@ -64,7 +64,7 @@ lynxdb config --data-dir /var/lib/lynxdb --log-level debug
 
 ## config init
 
-```
+```bash
 lynxdb config init [--system]
 ```
 
@@ -72,7 +72,7 @@ Writes a commented template with every setting and its default. `--system` write
 
 ## config validate
 
-```
+```bash
 lynxdb config validate
 ```
 
@@ -86,7 +86,7 @@ Loads and validates the config file, warns about unknown keys, and lists the val
 
 ## config get
 
-```
+```bash
 lynxdb config get <key>
 ```
 
@@ -106,7 +106,7 @@ With no config file, `config get storage.partition` prints `1d (default)`, and w
 
 ## config set
 
-```
+```bash
 lynxdb config set <key> <value> [--dry-run]
 ```
 
@@ -122,7 +122,7 @@ A running server picks up the settings that a reload applies on [`config reload`
 
 ## config edit
 
-```
+```bash
 lynxdb config edit
 ```
 
@@ -130,7 +130,7 @@ Opens the config file in `$EDITOR` (or `$VISUAL`), creating it from the template
 
 ## config path
 
-```
+```bash
 lynxdb config path
 ```
 
@@ -138,7 +138,7 @@ Prints the path `init`, `set`, `edit` and `reset` write to.
 
 ## config reset
 
-```
+```bash
 lynxdb config reset [--dry-run]
 ```
 
@@ -146,7 +146,7 @@ Overwrites the config file with the default template after you type `reset` to c
 
 ## config reload
 
-```
+```bash
 lynxdb config reload
 ```
 
@@ -154,7 +154,7 @@ Sends `SIGHUP` to the running server. The CLI finds the server's PID in `<data_d
 
 ## config add-profile
 
-```
+```bash
 lynxdb config add-profile <name> --url <url> [--token <token>]
 ```
 
@@ -180,7 +180,7 @@ LYNXDB_PROFILE=prod lynxdb jobs --status running
 
 ## config list-profiles
 
-```
+```bash
 lynxdb config list-profiles
 ```
 
@@ -188,7 +188,7 @@ Lists profiles with their URL and whether they hold a key. In JSON, each profile
 
 ## config remove-profile
 
-```
+```bash
 lynxdb config remove-profile <name>
 ```
 

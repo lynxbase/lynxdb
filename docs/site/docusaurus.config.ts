@@ -11,18 +11,20 @@ const codeTheme: PrismTheme = {
     backgroundColor: 'var(--lynx-code-bg)',
   },
   styles: [
-    {types: ['comment', 'prolog', 'doctype', 'cdata'], style: {color: 'var(--lynx-code-comment)'}},
-    {types: ['keyword', 'tag', 'atrule', 'inserted'], style: {color: 'var(--lynx-code-keyword)'}},
-    {types: ['function', 'property', 'attr-name', 'class-name'], style: {color: 'var(--lynx-code-function)'}},
-    {types: ['string', 'char', 'attr-value', 'regex'], style: {color: 'var(--lynx-code-string)'}},
-    {types: ['number', 'boolean', 'constant'], style: {color: 'var(--lynx-code-number)'}},
+    {types: ['comment', 'prolog', 'doctype', 'cdata'], style: {color: 'var(--lynx-code-comment)', fontStyle: 'italic'}},
+    {types: ['keyword', 'tag', 'atrule', 'inserted', 'shebang'], style: {color: 'var(--lynx-code-keyword)'}},
+    {types: ['function', 'property', 'attr-name', 'class-name', 'builtin', 'assign-left'], style: {color: 'var(--lynx-code-function)'}},
+    {types: ['string', 'char', 'attr-value', 'regex', 'url'], style: {color: 'var(--lynx-code-string)'}},
+    {types: ['number', 'boolean', 'constant', 'symbol', 'variable', 'environment'], style: {color: 'var(--lynx-code-number)'}},
+    {types: ['operator', 'pipe'], style: {color: 'var(--lynx-code-operator)'}},
+    {types: ['punctuation', 'parameter'], style: {color: 'var(--lynx-code-punctuation)'}},
     {types: ['deleted', 'important'], style: {color: 'var(--lynx-code-error)'}},
   ],
 };
 
 const config: Config = {
   title: 'LynxDB',
-  tagline: 'Log analytics in one binary',
+  tagline: 'S3-native search and analytics in one binary',
   favicon: 'img/lynxdb-appicon-moss.svg',
   url: docsUrl,
   baseUrl: '/',
@@ -160,8 +162,16 @@ const config: Config = {
           title: 'Docs',
           items: [
             {
+              label: 'Installation',
+              to: '/docs/getting-started/install',
+            },
+            {
               label: 'Quick start',
               to: '/docs/getting-started/quickstart',
+            },
+            {
+              label: 'SQL guide',
+              to: '/docs/sql/overview',
             },
             {
               label: 'PPL guide',
@@ -227,7 +237,21 @@ const config: Config = {
     prism: {
       theme: codeTheme,
       darkTheme: codeTheme,
-      additionalLanguages: ['bash', 'yaml', 'json', 'go', 'sql'],
+      additionalLanguages: [
+        'bash',
+        'yaml',
+        'json',
+        'go',
+        'sql',
+        'ini',
+        'diff',
+        'ebnf',
+        'powershell',
+        'toml',
+        'ruby',
+        'docker',
+        'csv',
+      ],
     },
   } satisfies Preset.ThemeConfig,
 };

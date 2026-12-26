@@ -2,6 +2,7 @@ import type {ReactNode} from 'react';
 import Head from '@docusaurus/Head';
 import Link from '@docusaurus/Link';
 import useDocusaurusContext from '@docusaurus/useDocusaurusContext';
+import {useStorageSlot} from '@docusaurus/theme-common';
 import CodeBlock from '@theme/CodeBlock';
 import Heading from '@theme/Heading';
 import Layout from '@theme/Layout';
@@ -10,6 +11,9 @@ import MarkdownAlternate from '../components/MarkdownAlternate';
 import content from '../../homepage.json';
 
 import styles from './index.module.css';
+
+const QUERY_LANG_STORAGE_KEY = 'docusaurus.tab.query-lang';
+type QueryLang = 'sql' | 'ppl';
 
 const {title, description, lead, example, actions, guides, references} = content;
 const [quickStart, install] = actions;
@@ -24,6 +28,15 @@ function Arrow(): ReactNode {
 
 export default function Home(): ReactNode {
   const {siteConfig} = useDocusaurusContext();
+  const [savedLang, langStorage] = useStorageSlot(QUERY_LANG_STORAGE_KEY);
+  const lang: QueryLang = savedLang === 'ppl' ? 'ppl' : 'sql';
+
+  const selectLang = (next: QueryLang) => {
+    langStorage.set(next);
+  };
+
+  const activeCommand = example.variants?.[lang] ?? example.command;
+
   return (
     <Layout
       title="Documentation"
@@ -72,10 +85,30 @@ export default function Home(): ReactNode {
                 <Link className={styles.secondary} to={install.to}>{install.title}</Link>
               </div>
             </div>
-            <figure className={styles.example}>
-              <figcaption>{example.title}</figcaption>
+            <figure className={`${styles.example} terminal`}>
+              <figcaption className={styles.exampleHeader}>
+                <span>{example.title}</span>
+                <div className={styles.langSwitch} role="tablist" aria-label="Query language">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={lang === 'sql'}
+                    className={lang === 'sql' ? styles.langButtonActive : styles.langButton}
+                    onClick={() => selectLang('sql')}>
+                    SQL
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={lang === 'ppl'}
+                    className={lang === 'ppl' ? styles.langButtonActive : styles.langButton}
+                    onClick={() => selectLang('ppl')}>
+                    PPL
+                  </button>
+                </div>
+              </figcaption>
               <div className={styles.command}>
-                <CodeBlock language="bash">{example.command}</CodeBlock>
+                <CodeBlock language="bash">{activeCommand}</CodeBlock>
               </div>
               <div className={styles.result} aria-label="Example output">
                 <pre>{example.output}</pre>

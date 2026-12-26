@@ -9,7 +9,7 @@ description: Start the LynxDB server - flags, data directory, TLS, authenticatio
 
 Start the LynxDB server.
 
-```
+```bash
 lynxdb server [flags]
 ```
 

@@ -29,7 +29,7 @@ With `--ready`, the command checks [`GET /ready`](../api/server.md#get-ready) an
 
 ## status
 
-```
+```bash
 lynxdb status
 ```
 
@@ -53,7 +53,7 @@ lynxdb status --format json
 
 ## indexes
 
-```
+```bash
 lynxdb indexes
 ```
 
@@ -124,7 +124,7 @@ Drop, detach and attach print the affected partition's totals. New queries see t
 
 ## jobs
 
-```
+```bash
 lynxdb jobs [job_id] [flags]
 ```
 
@@ -159,7 +159,7 @@ A single job shows its state, its query, the time it has run and its error, if a
 
 ## fields
 
-```
+```bash
 lynxdb fields [name] [flags]
 ```
 
@@ -205,7 +205,7 @@ An unknown field name fails with the closest known names. Field names tab-comple
 
 ## version
 
-```
+```bash
 lynxdb version [--short | --json]
 ```
 

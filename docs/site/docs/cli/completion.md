@@ -6,7 +6,7 @@ description: Tab completion for the LynxDB CLI in Bash, Zsh, Fish and PowerShell
 
 # Shell Completion
 
-```
+```bash
 lynxdb completion bash|zsh|fish|powershell
 ```
 

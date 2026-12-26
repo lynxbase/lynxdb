@@ -14,7 +14,7 @@ of a query; [Grammar](./grammar.md) lists every production.
 
 A query is one pipeline: a source command, then commands separated by `|`.
 
-```
+```ppl
 source=main level=ERROR | stats count() by host | sort - `count()`
 ```
 
@@ -125,7 +125,7 @@ follows the OpenSearch search grammar: `NOT` binds tightest, then `OR`, then
 `//` starts a comment that runs to the end of the line; `/* ... */` is a
 block comment.
 
-```
+```ppl
 source=main /* web tier only */ host=web-*
 | stats count() by status // per status code
 ```

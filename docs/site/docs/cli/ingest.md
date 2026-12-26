@@ -9,7 +9,7 @@ description: Send log lines, NDJSON, CSV, Elasticsearch bulk and Parquet files t
 
 `lynxdb ingest` sends files, or standard input, to a running server.
 
-```
+```bash
 lynxdb ingest [file ...] [flags]
 ```
 

@@ -10,7 +10,7 @@ Aggregation functions run in `stats`, `eventstats`, `streamstats`, `chart`
 and `timechart`. The [aggregation table](./aggregations.md) lists every name
 with its support and how its partial results merge.
 
-```
+```ppl
 source=main
 | stats count() as n,
         count(eval(status >= 500)) as errors,
@@ -67,7 +67,7 @@ variants for none.
 
 ## Percentiles
 
-```
+```ppl
 stats percentile(response_time, 99), p95(response_time), perc99.9(response_time), median(response_time)
 ```
 
@@ -81,7 +81,7 @@ the `n` numeric values before it, the greatest for `p = 100`, without
 interpolation between neighbours. Over the values 1, 2, 3 and 4, the median
 is 3 and `percentile(x, 25)` is 2:
 
-```
+```ppl
 makeresults count=4 | streamstats count() as x | stats percentile(x, 25) as p25, median(x) as p50, percentile(x, 100) as p100
 ```
 
@@ -105,7 +105,7 @@ OpenSearch allows a second argument naming the time field of `earliest` and
 `earliest(x, @timestamp)` are accepted, and any other second argument fails
 to compile with `UNSUPPORTED_FEATURE`:
 
-```
+```ppl
 source=main | stats earliest(msg, response_time) by host
 ```
 
@@ -131,7 +131,7 @@ array.
 only in `timechart`: the sum of `x` in each bucket scaled to the unit, so a
 `span=1h` bucket with `per_minute(bytes)` reports bytes per minute.
 
-```
+```ppl
 source=main | timechart span=1h per_minute(bytes) by host
 ```
 

@@ -199,7 +199,7 @@ counted as OpenSearch counts it. With `slop=2`, `failed order` matches
 of the phrase takes a token of its own in the text, so a phrase that holds
 `a` twice needs it twice in the text, whatever the slop. The default is 0.
 
-```
+```ppl
 source=otel_logs | where match_phrase(Body, 'post to email service expected 200 got 500') | stats count()
 source=otel_logs | where match_phrase(Body, 'failed order', slop=2) | stats count()
 source=otel_logs | where match(Body, 'error failed charge cache', minimum_should_match=2) | stats count()
@@ -305,7 +305,7 @@ case: `url:\/api\/v1`. `escape=true` reads the whole query as text with
 `AND`, `OR` and `NOT` between its terms. Inside a PPL string, write `\\`
 for a backslash before a quote or another backslash.
 
-```
+```ppl
 source=otel_logs | where query_string(['Body'], 'c?che OR *tion') | stats count()
 source=otel_logs | where query_string(['Body'], '"failed order"~2 AND NOT cache') | stats count()
 source=otel_logs | where query_string(['Body'], 'charg* AND SeverityNumber:[9 TO 12] AND ServiceName:(payment OR checkout)') | head 20
@@ -339,7 +339,7 @@ to read, joined by `|`: `ALL`, `NONE`, `AND`, `OR`, `NOT`, `PREFIX`,
 The characters of an operator that is left out are text.
 `minimum_should_match` counts the optional clauses of the query itself.
 
-```
+```ppl
 source=otel_logs | where simple_query_string(['Body', 'LogAttributes.details'], 'charg* +card') | head 20
 ```
 

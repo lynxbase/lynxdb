@@ -113,7 +113,7 @@ lynxdb fields --source kv
 In a query, `describe <index>` returns one row per stored column with its
 type:
 
-```
+```ppl
 describe kv
 ```
 
@@ -144,7 +144,7 @@ Extracted values are strings. Convert them before numeric comparisons with
 `parse <field> '<regex>'` adds one field per named group `(?<name>...)`.
 Rows that do not match get empty strings.
 
-```
+```ppl
 source=main "Invalid user"
 | parse _raw 'Invalid user (?<user>\S+) from (?<ip>\S+)'
 | where user != ''
@@ -163,7 +163,7 @@ attempts,user
 `parse` works on any string field, not only `_raw`. Over the JSON events of a
 backend service:
 
-```
+```ppl
 source=main | parse path '/api/v2/(?<resource>[a-z]+)' | stats count() as n by resource | sort - n | head 3
 ```
 
@@ -180,7 +180,7 @@ Regular expressions use RE2 syntax: no lookaround and no backreferences.
 
 `rex field=<field> "<regex>"` extracts named groups like `parse`:
 
-```
+```ppl
 source=main "Invalid user"
 | rex field=_raw "Invalid user (?<user>\S+) from (?<ip>\S+)"
 | where ip != ''
@@ -199,7 +199,7 @@ attempts,ip,users
 With `mode=sed`, `rex` rewrites the field with an `s/regex/replacement/[g]`
 expression, for example to mask addresses:
 
-```
+```ppl
 source=main | rex field=_raw mode=sed "s/\d+\.\d+\.\d+\.\d+/x.x.x.x/g" | fields _raw | head 2
 ```
 
@@ -215,7 +215,7 @@ a built-in library (`IP`, `WORD`, `NOTSPACE`, `NUMBER`, `POSINT`,
 `HOSTNAME`, `HTTPDATE`, `SYSLOGTIMESTAMP`, `GREEDYDATA`, `COMMONAPACHELOG`,
 `COMBINEDAPACHELOG` and more). Custom pattern definitions are not supported.
 
-```
+```ppl
 source=main
 | grok _raw '%{SYSLOGTIMESTAMP:ts} %{HOSTNAME:host} %{WORD:program}\[%{POSINT:pid}\]: %{GREEDYDATA:message}'
 | where like(message, 'Failed password%')
@@ -229,7 +229,7 @@ LabSZ,518
 
 A whole access log line in one pattern:
 
-```
+```ppl
 source=nginx | grok _raw '%{COMBINEDAPACHELOG}' | stats count() as n by response | sort - n, response
 ```
 
@@ -251,7 +251,7 @@ The fields of a JSON event need no extraction. `spath` reads JSON that sits
 inside a text field, such as the `log` field of Docker `json-file` lines.
 With `path=`, it extracts one value; `{0}` indexes an array:
 
-```
+```ppl
 source=main | spath input=log path=request.id output=request_id | where isnotnull(request_id) | fields _time, request_id
 ```
 
@@ -263,7 +263,7 @@ source=main | spath input=log path=request.id output=request_id | where isnotnul
 The `regex` command keeps rows whose field matches (`=`) or does not match
 (`!=`) a regular expression:
 
-```
+```ppl
 source=main | regex _raw = 'Failed password' | stats count() as failures
 source=main | regex _raw != 'pam_unix' | stats count() as n
 ```
@@ -280,13 +280,13 @@ Inside `eval` and `where`:
 | `like(s, pattern)` | SQL `LIKE` with `%` and `_` |
 | `split(s, sep)` | array of the parts of `s` |
 
-```
+```ppl
 source=main
 | where regexp_match(_raw, 'Failed password for (invalid user )?root')
 | stats count() as root_failures
 ```
 
-```
+```ppl
 source=main "Failed password"
 | eval ip = regexp_replace(_raw, '.* from (\S+) port .*', '$1')
 | top 3 ip
@@ -307,7 +307,7 @@ and date functions.
 Extracted strings need a cast before arithmetic. This query pulls the port
 out of failed logins and reports the lowest port per address:
 
-```
+```ppl
 source=main "Failed password"
 | parse _raw 'from (?<ip>\d+\.\d+\.\d+\.\d+) port (?<port>\d+)'
 | eval port = cast(port as int)
@@ -325,7 +325,7 @@ ip,min_port,n
 
 On access logs, `convert` casts several fields at once:
 
-```
+```ppl
 source=nginx
 | parse _raw '"(?<method>[A-Z]+) (?<uri>\S+) [^"]*" (?<status>\d{3}) (?<bytes>\d+)'
 | convert num(status), num(bytes)

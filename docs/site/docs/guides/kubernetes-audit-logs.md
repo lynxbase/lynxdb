@@ -3,6 +3,9 @@ title: Analyze Kubernetes Audit Logs
 description: Query Kubernetes API audit JSON Lines with LynxDB to find anonymous requests, source IPs, and targeted resources.
 ---
 
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
 # Analyze Kubernetes Audit Logs
 
 The Kubernetes API server's log audit backend writes one JSON event per line.
@@ -55,6 +58,21 @@ The pipeline does the following:
 
 To see which resource types anonymous clients asked for:
 
+<Tabs groupId="query-lang">
+<TabItem value="sql" label="SQL" default>
+
+```bash
+sudo cat /var/log/kubernetes/audit/audit.log | lynxdb sql --file - "
+  SELECT objectRef.resource, count(*) AS requests, userAgent
+  FROM main
+  WHERE user.username = 'system:anonymous'
+  GROUP BY userAgent, objectRef.resource
+  ORDER BY userAgent, objectRef.resource"
+```
+
+</TabItem>
+<TabItem value="ppl" label="PPL">
+
 ```bash
 sudo cat /var/log/kubernetes/audit/audit.log | lynxdb query --file - '
   source=main
@@ -62,6 +80,9 @@ sudo cat /var/log/kubernetes/audit/audit.log | lynxdb query --file - '
   | stats count() as requests by userAgent, objectRef.resource
   | sort userAgent, objectRef.resource'
 ```
+
+</TabItem>
+</Tabs>
 
 ```text
 objectRef.resource,requests,userAgent
@@ -85,6 +106,21 @@ clues, not identity proof.
 To see which API operations and resources produce error responses, group by
 the response code:
 
+<Tabs groupId="query-lang">
+<TabItem value="sql" label="SQL" default>
+
+```bash
+sudo cat /var/log/kubernetes/audit/audit.log | lynxdb sql --file - '
+  SELECT objectRef.resource, count(*) AS requests, responseStatus.code, verb
+  FROM main
+  WHERE responseStatus.code >= 400
+  GROUP BY responseStatus.code, verb, objectRef.resource
+  ORDER BY requests DESC, objectRef.resource'
+```
+
+</TabItem>
+<TabItem value="ppl" label="PPL">
+
 ```bash
 sudo cat /var/log/kubernetes/audit/audit.log | lynxdb query --file - '
   source=main
@@ -92,6 +128,9 @@ sudo cat /var/log/kubernetes/audit/audit.log | lynxdb query --file - '
   | stats count() as requests by responseStatus.code, verb, objectRef.resource
   | sort - requests, objectRef.resource'
 ```
+
+</TabItem>
+</Tabs>
 
 ```text
 objectRef.resource,requests,responseStatus.code,verb

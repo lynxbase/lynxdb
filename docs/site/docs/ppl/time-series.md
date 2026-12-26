@@ -14,7 +14,7 @@ line of text, and otherwise from the time the event arrives.
 
 ## Restricting the time range
 
-```
+```ppl
 source=main earliest=-1h
 source=main earliest=-1d@d latest=@d
 source=main earliest='2025-01-15 08:00:00' latest='2025-01-15 09:00:00'
@@ -36,7 +36,7 @@ start time in UTC; snaps round down (`@d` is midnight, `@w1` is Monday,
 
 `stats ... by span(field, width)` groups by time buckets in one step:
 
-```
+```ppl
 source=main | stats count() by span(_time, 5m), status
 source=main | stats count() by span(_time, 1m) as minute, level | sort minute
 ```
@@ -44,7 +44,7 @@ source=main | stats count() by span(_time, 1m) as minute, level | sort minute
 `bin` rewrites a column to its bucket and lets any later command group by
 it:
 
-```
+```ppl
 source=main | bin _time span=5m | stats count() by _time
 source=main | bin _time span=1h as hour | stats count() by hour
 source=main | bin response_time span=100 | stats count() by response_time
@@ -61,7 +61,7 @@ LynxDB supports `span=` with numeric and time units. `bins`, `minspan`,
 
 ## timechart
 
-```
+```ppl
 source=main | timechart span=1m count() by level
 source=main | timechart span=5m avg(response_time) by host
 source=main | timechart span=1m limit=3 count() by host
@@ -87,7 +87,7 @@ series column and the aggregate, sorted by time.
 
 ## chart
 
-```
+```ppl
 source=main | chart count() over host by level
 source=main | chart limit=5 useother=false avg(response_time) by path
 source=main | chart count() over response_time span=200 by level
@@ -100,7 +100,7 @@ or time split. It accepts `limit` (`N`, `topN`), `useother`, `otherstr`,
 
 ## Moving windows
 
-```
+```ppl
 source=main | trendline sma(5, response_time) as sma5
 source=main | trendline sort _time wma(5, response_time) as wma5
 source=main | streamstats window=10 avg(response_time) as moving
@@ -116,7 +116,7 @@ before it.
 
 ## Time functions
 
-```
+```ppl
 eval hour = hour(_time), day = date_format(_time, '%Y-%m-%d'), dow = dayname(_time)
 eval age_s = timestampdiff(SECOND, _time, now())
 eval next_day = date_add(_time, INTERVAL 1 DAY), shifted = _time - INTERVAL 30 MINUTE

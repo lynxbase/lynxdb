@@ -3,6 +3,9 @@ title: Working with JSON Logs
 description: How LynxDB stores JSON events and how to query them with dotted field names, expand, flatten, spath and the json_* functions.
 ---
 
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
 # Working with JSON Logs
 
 LynxDB stores a JSON event as the object it is. Every key is a field with its
@@ -48,21 +51,50 @@ group whose key is null.
 
 ## Dotted field names
 
-A nested field is referred to by its path. Backticks quote a name
-explicitly:
+A nested field is referred to by its path. Quotes (`"http.status"` or
+`` `http.status` ``) name a field explicitly:
 
+<Tabs groupId="query-lang">
+<TabItem value="sql" label="SQL" default>
+
+```sql
+SELECT http.method, count(*) AS n, service
+FROM main
+WHERE http.status >= 400
+GROUP BY service, http.method
 ```
+
+</TabItem>
+<TabItem value="ppl" label="PPL">
+
+```ppl
 source=main | where http.status >= 400 | stats count() as n by service, http.method
 ```
+
+</TabItem>
+</Tabs>
 
 ```text
 http.method,n,service
 POST,2,checkout
 ```
 
+<Tabs groupId="query-lang">
+<TabItem value="sql" label="SQL" default>
+
+```sql
+SELECT "http.status", service FROM main WHERE "http.status" >= 400
 ```
+
+</TabItem>
+<TabItem value="ppl" label="PPL">
+
+```ppl
 source=main | where `http.status` >= 400 | fields service, `http.status`
 ```
+
+</TabItem>
+</Tabs>
 
 ```text
 http.status,service
@@ -70,10 +102,24 @@ http.status,service
 503,checkout
 ```
 
+<Tabs groupId="query-lang">
+<TabItem value="sql" label="SQL" default>
+
+```sql
+SELECT service, duration_ms FROM main WHERE user.plan = 'pro';
+SELECT count(*) AS requests, user.id FROM main GROUP BY user.id ORDER BY requests DESC, user.id;
 ```
+
+</TabItem>
+<TabItem value="ppl" label="PPL">
+
+```ppl
 source=main | where user.plan = "pro" | fields service, duration_ms
 source=main | stats count() as requests by user.id | sort - requests, user.id
 ```
+
+</TabItem>
+</Tabs>
 
 ```text
 requests,user.id
@@ -86,7 +132,7 @@ requests,user.id
 
 `expand` (or `mvexpand`) emits one row per array element:
 
-```
+```ppl
 source=main | expand tags | stats count() as n by tags | sort - n, tags
 ```
 
@@ -104,7 +150,7 @@ group above.
 For an array of objects, `flatten` then turns the members of each element
 into columns:
 
-```
+```ppl
 source=main
 | expand items | flatten items
 | stats sum(qty) as units by sku
@@ -121,7 +167,7 @@ B3,1
 
 `json_array_length` counts the elements of an array:
 
-```
+```ppl
 source=main | eval n_items = json_array_length(items) | fields service, user.plan, n_items
 ```
 
@@ -146,7 +192,7 @@ functions read it. The examples use Docker lines such as:
 `spath input=<field> path=<path>` extracts one value into `output=<field>`.
 Use dots for object members and `{N}` for array positions:
 
-```
+```ppl
 source=main | spath input=log path=request.id output=request_id | where isnotnull(request_id) | stats count() as n by request_id | sort request_id
 ```
 
@@ -160,7 +206,7 @@ n,request_id
 Without `path=`, `spath` parses the whole document into one object, and
 `flatten` turns its members into columns:
 
-```
+```ppl
 source=main | spath input=log output=doc | flatten doc | where isnotnull(status) | fields status, request.id, msg
 ```
 
@@ -173,7 +219,7 @@ db error,r-3,500
 
 `json_extract` reads a value at a JSONPath and keeps its JSON type:
 
-```
+```ppl
 source=main | eval code = json_extract(log, '$.status') | where code = 500 | fields stream, code
 ```
 
@@ -185,7 +231,7 @@ code,stream
 
 When a field mixes JSON and plain text, `json_valid` separates them:
 
-```
+```ppl
 source=main | eval is_json = json_valid(log) | stats count() as n by is_json
 ```
 
@@ -215,7 +261,7 @@ These functions work in `eval` and `where`:
 
 Build a compact JSON summary for export:
 
-```
+```ppl
 source=main | eval summary = json_object('service', service, 'status', http.status) | fields summary
 ```
 

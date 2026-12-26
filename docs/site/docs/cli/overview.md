@@ -9,7 +9,7 @@ description: How the lynxdb binary runs queries, global flags, connection settin
 
 LynxDB ships as one binary, `lynxdb`. It runs the server and is also the client for it. Queries are written in [PPL](../ppl/overview.md), the OpenSearch Piped Processing Language.
 
-```
+```bash
 lynxdb [command] [flags]
 ```
 

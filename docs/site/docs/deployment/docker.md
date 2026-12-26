@@ -5,6 +5,8 @@ description: Run LynxDB with Docker and Docker Compose - image tags, volumes, en
 
 # Docker Deployment
 
+Run LynxDB with ![Docker](pathname:///img/logos/docker-color.svg) Docker or Docker Compose using the official `ghcr.io/lynxbase/lynxdb` image.
+
 ## Quick Start
 
 ```bash
