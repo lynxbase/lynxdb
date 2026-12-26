@@ -1,7 +1,9 @@
 package parser
 
 import (
+	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/lynxbase/lynxdb/pkg/sql/ast"
 	"github.com/lynxbase/lynxdb/pkg/sql/lexer"
@@ -856,7 +858,17 @@ func (p *parser) parseCall(start lexer.Pos, qual []ast.IdentPart, nameTok *lexer
 
 	// Fast path for single-argument function calls (SUM(x), COUNT(*), MIN(x), ...).
 	cur := &p.toks[p.i]
-	if cur.Kind != lexer.RParen && !(cur.Kind == lexer.Ident && !cur.Quoted && p.toks[p.i+1].Kind == lexer.FatArrow) {
+	canFastArg0 := cur.Kind != lexer.RParen
+	if canFastArg0 {
+		if cur.Kind == lexer.Ident {
+			if nk := p.toks[p.i+1].Kind; (nk == lexer.FatArrow || nk == lexer.Arrow) && !cur.Quoted {
+				canFastArg0 = nk != lexer.FatArrow && !p.startsIdentLambdaFirstArg(qual, nameTok, cur)
+			}
+		} else if cur.Kind == lexer.LParen {
+			canFastArg0 = !p.atParenLambdaArrow()
+		}
+	}
+	if canFastArg0 {
 		arg0 := p.parseExpr(0)
 		if p.toks[p.i].Kind == lexer.RParen {
 			endPos := p.toks[p.i].EndPos()
@@ -893,11 +905,318 @@ func (p *parser) parseCall(start lexer.Pos, qual []ast.IdentPart, nameTok *lexer
 	return p.parseCallRest(start, qual, nameTok, distinct, base, false)
 }
 
+func (p *parser) startsIdentLambdaFirstArg(qual []ast.IdentPart, nameTok *lexer.CompactToken, cur *lexer.CompactToken) bool {
+	if len(qual) != 0 || nameTok.Quoted || !isLambdaParamIdent(cur) {
+		return false
+	}
+	fnName := p.src[nameTok.StartOff:nameTok.EndOff]
+	if lambdaArgMask(fnName)&1 == 0 {
+		return false
+	}
+	return !isOverloadedSortHOF(fnName) || p.callHasComma()
+}
+
+// lambdaArgMask returns a bitmask of 0-indexed argument positions that accept
+// a lambda expression for known higher-order array functions (supporting both
+// DuckDB/SQL/PPL and ClickHouse argument orders).
+func lambdaArgMask(funcName string) uint8 {
+	const (
+		arg0     = 1 << 0
+		arg1     = 1 << 1
+		arg2And3 = (1 << 2) | (1 << 3)
+	)
+	if len(funcName) < 6 || len(funcName) > 17 {
+		return 0
+	}
+	c0 := funcName[0] | 0x20
+	switch len(funcName) {
+	case 6:
+		if c0 == 'f' && strings.EqualFold(funcName, "forall") {
+			return arg1
+		}
+		if c0 == 'r' && strings.EqualFold(funcName, "reduce") {
+			return arg2And3
+		}
+	case 8:
+		if c0 == 'l' && (strings.EqualFold(funcName, "list_any") || strings.EqualFold(funcName, "list_all")) {
+			return arg1
+		}
+		if c0 == 'a' && (strings.EqualFold(funcName, "arraymap") || strings.EqualFold(funcName, "arrayall")) {
+			return arg0
+		}
+	case 9:
+		if c0 == 't' && strings.EqualFold(funcName, "transform") {
+			return arg1
+		}
+		if c0 == 'a' {
+			if strings.EqualFold(funcName, "array_map") ||
+				strings.EqualFold(funcName, "any_match") ||
+				strings.EqualFold(funcName, "all_match") ||
+				strings.EqualFold(funcName, "array_all") {
+				return arg1
+			}
+			if strings.EqualFold(funcName, "arraysort") {
+				return arg0
+			}
+		}
+	case 10:
+		if (c0 == 'l' && strings.EqualFold(funcName, "list_apply")) ||
+			(c0 == 'n' && strings.EqualFold(funcName, "none_match")) {
+			return arg1
+		}
+		if c0 == 'a' {
+			if strings.EqualFold(funcName, "array_none") || strings.EqualFold(funcName, "array_sort") {
+				return arg1
+			}
+			if strings.EqualFold(funcName, "arraycount") || strings.EqualFold(funcName, "arrayfirst") {
+				return arg0
+			}
+		}
+	case 11:
+		if c0 == 'l' {
+			if strings.EqualFold(funcName, "list_filter") {
+				return arg1
+			}
+			if strings.EqualFold(funcName, "list_reduce") {
+				return arg2And3
+			}
+		}
+		if c0 == 'a' {
+			if strings.EqualFold(funcName, "array_count") || strings.EqualFold(funcName, "array_first") {
+				return arg1
+			}
+			if strings.EqualFold(funcName, "arrayfilter") || strings.EqualFold(funcName, "arrayexists") {
+				return arg0
+			}
+		}
+	case 12:
+		if c0 == 'a' {
+			if strings.EqualFold(funcName, "array_filter") || strings.EqualFold(funcName, "array_exists") {
+				return arg1
+			}
+			if strings.EqualFold(funcName, "array_reduce") {
+				return arg2And3
+			}
+		}
+	case 13:
+		if c0 == 'a' && strings.EqualFold(funcName, "array_sort_by") {
+			return arg1
+		}
+	case 14:
+		if c0 == 'l' && strings.EqualFold(funcName, "list_transform") {
+			return arg1
+		}
+	case 15:
+		if c0 == 'a' {
+			if strings.EqualFold(funcName, "array_transform") {
+				return arg1
+			}
+			if strings.EqualFold(funcName, "arrayfirstindex") {
+				return arg0
+			}
+		}
+	case 16:
+		if c0 == 'a' && strings.EqualFold(funcName, "arrayreversesort") {
+			return arg0
+		}
+	case 17:
+		if c0 == 'a' && strings.EqualFold(funcName, "array_first_index") {
+			return arg1
+		}
+	}
+	return 0
+}
+
+func isOverloadedSortHOF(funcName string) bool {
+	return (len(funcName) == 9 && strings.EqualFold(funcName, "arraysort")) ||
+		(len(funcName) == 16 && strings.EqualFold(funcName, "arrayreversesort"))
+}
+
+func isLambdaParamIdent(t *lexer.CompactToken) bool {
+	if t.Kind != lexer.Ident || t.Quoted {
+		return false
+	}
+	switch t.KW {
+	case lexer.KWNull, lexer.KWTrue, lexer.KWFalse, lexer.KWNot, lexer.KWCase, lexer.KWSelect, lexer.KWWith:
+		return false
+	}
+	return true
+}
+
+func (p *parser) callHasComma() bool {
+	depth := 0
+	for k := p.i; k < len(p.toks); k++ {
+		switch p.toks[k].Kind {
+		case lexer.LParen, lexer.LBracket:
+			depth++
+		case lexer.RParen, lexer.RBracket:
+			if depth == 0 {
+				return false
+			}
+			depth--
+		case lexer.Comma:
+			if depth == 0 {
+				return true
+			}
+		case lexer.EOF:
+			return false
+		}
+	}
+	return false
+}
+
+// atParenLambdaArrow reports whether p.toks[p.i:] starts with () -> or
+// (ident [, ident]*) -> without mutating parser state.
+func (p *parser) atParenLambdaArrow() bool {
+	j := p.i + 1
+	if p.toks[j].Kind == lexer.RParen {
+		return p.toks[j+1].Kind == lexer.Arrow
+	}
+	if !isLambdaParamIdent(&p.toks[j]) {
+		return false
+	}
+	j++
+	for p.toks[j].Kind == lexer.Comma {
+		j++
+		if !isLambdaParamIdent(&p.toks[j]) {
+			return false
+		}
+		j++
+	}
+	return p.toks[j].Kind == lexer.RParen && p.toks[j+1].Kind == lexer.Arrow
+}
+
+type lambda1Alloc struct {
+	node   ast.LambdaExpr
+	params [1]string
+}
+
+type lambda2Alloc struct {
+	node   ast.LambdaExpr
+	params [2]string
+}
+
+func newLambdaExpr(params []string, body ast.Expr, start, end lexer.Pos) *ast.LambdaExpr {
+	switch len(params) {
+	case 1:
+		a := new(lambda1Alloc)
+		a.params[0] = params[0]
+		a.node.Params = a.params[:1:1]
+		a.node.Body = body
+		a.node.SetSpan(start, end)
+		return &a.node
+	case 2:
+		a := new(lambda2Alloc)
+		a.params[0] = params[0]
+		a.params[1] = params[1]
+		a.node.Params = a.params[:2:2]
+		a.node.Body = body
+		a.node.SetSpan(start, end)
+		return &a.node
+	default:
+		out := make([]string, len(params))
+		copy(out, params)
+		lam := &ast.LambdaExpr{
+			Params: out,
+			Body:   body,
+		}
+		lam.SetSpan(start, end)
+		return lam
+	}
+}
+
+func (p *parser) tryParseLambdaArg(allowSingle bool) (*ast.LambdaExpr, bool) {
+	cur := &p.toks[p.i]
+	if allowSingle && isLambdaParamIdent(cur) && p.toks[p.i+1].Kind == lexer.Arrow {
+		start := cur.StartPos()
+		param := p.tokVal(cur)
+		p.i += 2 // ident ->
+		body := p.parseExpr(0)
+		_, be := body.Span()
+		a := new(lambda1Alloc)
+		a.params[0] = param
+		a.node.Params = a.params[:1:1]
+		a.node.Body = body
+		a.node.SetSpan(start, be)
+		return &a.node, true
+	}
+
+	if cur.Kind != lexer.LParen {
+		return nil, false
+	}
+	j := p.i + 1
+	if p.toks[j].Kind == lexer.RParen && p.toks[j+1].Kind == lexer.Arrow {
+		p.fail(&p.toks[j], "lambda expression requires at least one parameter", "identifier")
+	}
+	if !isLambdaParamIdent(&p.toks[j]) {
+		return nil, false
+	}
+	count := 1
+	j++
+	for p.toks[j].Kind == lexer.Comma {
+		j++
+		if !isLambdaParamIdent(&p.toks[j]) {
+			return nil, false
+		}
+		count++
+		j++
+	}
+	if p.toks[j].Kind != lexer.RParen || p.toks[j+1].Kind != lexer.Arrow {
+		return nil, false
+	}
+	if count == 1 && !allowSingle {
+		return nil, false
+	}
+
+	start := cur.StartPos()
+	var stack [4]string
+	params := stack[:0]
+	if count > len(stack) {
+		params = make([]string, 0, count)
+	}
+	k := p.i + 1
+	for idx := 0; idx < count; idx++ {
+		tok := &p.toks[k]
+		name := p.tokVal(tok)
+		for prev := 0; prev < idx; prev++ {
+			if params[prev] == name {
+				p.fail(tok, fmt.Sprintf("duplicate lambda parameter %q", name))
+			}
+		}
+		params = append(params, name)
+		k += 2 // skip ident and ',' or ')'
+	}
+	p.i = j + 2 // skip past ')' and '->'
+	body := p.parseExpr(0)
+	_, be := body.Span()
+	return newLambdaExpr(params, body, start, be), true
+}
+
+func (p *parser) parseCallArg(fnName string, mask uint8, idx int) ast.Expr {
+	allowSingle := idx < 8 && (mask&(1<<idx)) != 0
+	if allowSingle && idx == 0 && isOverloadedSortHOF(fnName) && !p.callHasComma() {
+		allowSingle = false
+	}
+	if allowSingle || p.toks[p.i].Kind == lexer.LParen {
+		if lam, ok := p.tryParseLambdaArg(allowSingle); ok {
+			return lam
+		}
+	}
+	return p.parseExpr(0)
+}
+
 func (p *parser) parseCallRest(start lexer.Pos, qual []ast.IdentPart, nameTok *lexer.CompactToken, distinct bool, base int, hadFirst bool) ast.Expr {
 	var namedArgs []ast.NamedArg
 	var inCallOrder []ast.OrderItem
+	var fnName string
+	var mask uint8
+	if len(qual) == 0 && !nameTok.Quoted {
+		fnName = p.src[nameTok.StartOff:nameTok.EndOff]
+		mask = lambdaArgMask(fnName)
+	}
 
 	if hadFirst {
+		argIdx := 1
 		for p.accept(lexer.Comma) {
 			if p.at(lexer.Ident) && !p.peek().Quoted && p.peekAt(1).Kind == lexer.FatArrow {
 				aStart := p.peek().StartPos()
@@ -910,8 +1229,12 @@ func (p *parser) parseCallRest(start lexer.Pos, qual []ast.IdentPart, nameTok *l
 					Start: aStart,
 					End:   p.prevEnd(),
 				})
-			} else {
+			} else if mask == 0 && p.toks[p.i].Kind != lexer.LParen {
 				p.exprScratch = append(p.exprScratch, p.parseExpr(0))
+				argIdx++
+			} else {
+				p.exprScratch = append(p.exprScratch, p.parseCallArg(fnName, mask, argIdx))
+				argIdx++
 			}
 		}
 		if p.acceptKW(lexer.KWOrder) {
@@ -919,6 +1242,7 @@ func (p *parser) parseCallRest(start lexer.Pos, qual []ast.IdentPart, nameTok *l
 			inCallOrder = p.parseOrderItems()
 		}
 	} else if !p.at(lexer.RParen) {
+		argIdx := 0
 		for {
 			if p.at(lexer.Ident) && !p.peek().Quoted && p.peekAt(1).Kind == lexer.FatArrow {
 				aStart := p.peek().StartPos()
@@ -931,8 +1255,12 @@ func (p *parser) parseCallRest(start lexer.Pos, qual []ast.IdentPart, nameTok *l
 					Start: aStart,
 					End:   p.prevEnd(),
 				})
-			} else {
+			} else if mask == 0 && p.toks[p.i].Kind != lexer.LParen {
 				p.exprScratch = append(p.exprScratch, p.parseExpr(0))
+				argIdx++
+			} else {
+				p.exprScratch = append(p.exprScratch, p.parseCallArg(fnName, mask, argIdx))
+				argIdx++
 			}
 			if !p.accept(lexer.Comma) {
 				break
