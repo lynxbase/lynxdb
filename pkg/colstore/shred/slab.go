@@ -94,6 +94,9 @@ func (c *Column) room(n int) {
 
 func (c *Column) roll(n int) {
 	if len(c.Data) > 0 {
+		if cap(c.chunks) == 0 {
+			c.chunks = make([]chunk, 0, 4)
+		}
 		c.chunks = append(c.chunks, chunk{c.base, c.Data})
 		c.base += len(c.Data)
 	}
@@ -104,6 +107,19 @@ func (c *Column) roll(n int) {
 	}
 	size = min(size, slabSize)
 	c.Data = c.arena.take(max(n, size))
+	// Cold columns have no flush history. Use the observed width to
+	// reserve offsets for the next chunk, at most doubling the count.
+	count := len(c.Ends)
+	if count+1 == c.Count && c.Ends64 == nil && count >= c.hint.values {
+		more := 16
+		if count > 0 {
+			more = min(count, cap(c.Data)/max(1, c.base/count))
+		}
+		c.Ends = slices.Grow(c.Ends, more)
+		if c.Sparse {
+			c.RowIDs = slices.Grow(c.RowIDs, more)
+		}
+	}
 }
 
 func (c *Column) push(v []byte) {
