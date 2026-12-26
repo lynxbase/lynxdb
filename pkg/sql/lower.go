@@ -810,23 +810,22 @@ func tryJoinKeyPair(lExpr, rExpr ast.Expr, lScope, rScope *fromScope, lb, rb *ex
 
 func exprMentionsAnyAlias(e ast.Expr, other *fromScope) bool {
 	found := false
-	walkASTExpr(e, func(x ast.Expr) bool {
-		if id, ok := x.(*ast.IdentRef); ok && len(id.Parts) >= 2 {
+	walkFreeIdents(e, func(id *ast.IdentRef) bool {
+		if len(id.Parts) >= 2 {
 			if _, ok := other.lookupAlias(id.Parts[0].Name); ok {
 				found = true
 				return false
 			}
 		}
-		return !found
+		return true
 	})
 	return found
 }
 
 func exprBelongsToSide(e ast.Expr, side, other *fromScope) bool {
 	ok := true
-	walkASTExpr(e, func(x ast.Expr) bool {
-		id, isID := x.(*ast.IdentRef)
-		if !isID || len(id.Parts) == 0 {
+	walkFreeIdents(e, func(id *ast.IdentRef) bool {
+		if len(id.Parts) == 0 {
 			return ok
 		}
 		if len(id.Parts) >= 2 {
@@ -972,9 +971,8 @@ func tryCorrPair(outerAST, innerAST ast.Expr, outerScope, innerScope *fromScope,
 
 func exprReferencesOuter(e ast.Expr, outerScope, innerScope *fromScope) bool {
 	hasOuter := false
-	walkASTExpr(e, func(x ast.Expr) bool {
-		id, ok := x.(*ast.IdentRef)
-		if !ok || len(id.Parts) == 0 {
+	walkFreeIdents(e, func(id *ast.IdentRef) bool {
+		if len(id.Parts) == 0 {
 			return true
 		}
 		if len(id.Parts) >= 2 {
@@ -1261,6 +1259,15 @@ func (c *compiler) lowerAggregateAndHaving(node ir.Node, sel *ast.SelectBody, or
 			return nil
 		}
 		switch x := e.(type) {
+		case *ast.LambdaExpr:
+			if exprHasAgg(x.Body) {
+				return semanticErr(x, "aggregate functions are not allowed inside lambda expressions")
+			}
+			if exprHasWindow(x.Body) {
+				return semanticErr(x, "window functions are not allowed inside lambda expressions")
+			}
+			return nil
+
 		case *ast.WindowExpr:
 			// Window call itself is NOT a group aggregate; its arguments may contain
 			// group aggregates (e.g. sum(count(*)) OVER ()).
@@ -1423,7 +1430,7 @@ func (c *compiler) lowerAggregateAndHaving(node ir.Node, sel *ast.SelectBody, or
 				return false
 			}
 			switch child.(type) {
-			case *ast.CallExpr, *ast.ParamCallExpr, *ast.WindowExpr:
+			case *ast.CallExpr, *ast.ParamCallExpr, *ast.WindowExpr, *ast.LambdaExpr:
 				firstErr = collectAggs(child, "")
 				return false
 			}
@@ -1519,6 +1526,12 @@ func (c *compiler) lowerWindowsAndQualify(node ir.Node, sel *ast.SelectBody, ord
 		var firstErr error
 		walkASTExpr(e, func(x ast.Expr) bool {
 			if firstErr != nil {
+				return false
+			}
+			if lam, isLam := x.(*ast.LambdaExpr); isLam {
+				if exprHasWindow(lam.Body) {
+					firstErr = semanticErr(lam, "window functions are not allowed inside lambda expressions")
+				}
 				return false
 			}
 			w, ok := x.(*ast.WindowExpr)
@@ -2427,6 +2440,8 @@ func exprHasAgg(e ast.Expr) bool {
 			return false
 		}
 		switch v := x.(type) {
+		case *ast.LambdaExpr:
+			return false
 		case *ast.WindowExpr:
 			// A window call's outer function is a window op, not a group agg,
 			// though its arguments may hold group aggs.
@@ -2460,6 +2475,11 @@ func checkNoNestedAgg(e ast.Expr) error {
 			return false
 		}
 		switch v := x.(type) {
+		case *ast.LambdaExpr:
+			if exprHasAgg(v.Body) {
+				err = semanticErr(v, "aggregate functions are not allowed inside lambda expressions")
+			}
+			return false
 		case *ast.WindowExpr:
 			return false
 		case *ast.CallExpr:

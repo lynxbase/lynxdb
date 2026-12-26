@@ -442,3 +442,94 @@ func TestSQLIRPrimitivesValidateAndRender(t *testing.T) {
 		t.Fatal("unbound CTERef must fail validation")
 	}
 }
+
+func TestHigherOrderCollectionFuncsValidate(t *testing.T) {
+	inScan := &Scan{
+		Sources: []Source{{Name: "traces"}},
+		Out: ClosedSchema(
+			Column{Name: TimeColumn, Type: Timestamp},
+			Column{Name: "nums", Type: ArrayOf(Int)},
+			Column{Name: "tags", Type: ArrayOf(String)},
+			Column{Name: "flag", Type: Bool},
+		),
+	}
+
+	px := &LambdaParam{Name: "x", T: Int}
+	predInt := &Lambda{
+		Params: []*LambdaParam{px},
+		Body:   &Binary{Op: OpGt, L: px, R: IntLit(10), T: Bool},
+	}
+
+	pt := &LambdaParam{Name: "t", T: String}
+	predStr := &Lambda{
+		Params: []*LambdaParam{pt},
+		Body:   &Binary{Op: OpEq, L: pt, R: StringLit("err"), T: Bool},
+	}
+
+	keyInt := &Lambda{
+		Params: []*LambdaParam{px},
+		Body:   &Unary{Op: OpNeg, X: px, T: Int},
+	}
+
+	mustCall := func(name string, args ...Expr) *Call {
+		t.Helper()
+		fn := MustFunc(name)
+		types := make([]Type, len(args))
+		for i, a := range args {
+			types[i] = a.Type()
+		}
+		rt, err := fn.Check(types)
+		if err != nil {
+			t.Fatalf("%s.Check: %v", name, err)
+		}
+		return &Call{Func: fn, Args: args, T: rt}
+	}
+
+	numsRef := &FieldRef{Name: "nums", T: ArrayOf(Int)}
+	tagsRef := &FieldRef{Name: "tags", T: ArrayOf(String)}
+
+	cnt := mustCall("array_count", numsRef, predInt)
+	if !cnt.Type().Equal(Int) {
+		t.Fatalf("array_count type = %s, want int", cnt.Type())
+	}
+	firstStr := mustCall("array_first", tagsRef, predStr)
+	if !firstStr.Type().Equal(String) {
+		t.Fatalf("array_first(array<string>) type = %s, want string", firstStr.Type())
+	}
+	firstIdx := mustCall("array_first_index", numsRef, predInt)
+	if !firstIdx.Type().Equal(Int) {
+		t.Fatalf("array_first_index type = %s, want int", firstIdx.Type())
+	}
+	sortAsc := mustCall("array_sort_by", numsRef, keyInt)
+	if !sortAsc.Type().Equal(ArrayOf(Int)) {
+		t.Fatalf("array_sort_by type = %s, want array<int>", sortAsc.Type())
+	}
+	sortDesc := mustCall("array_sort_by", numsRef, keyInt, BoolLit(true))
+	if !sortDesc.Type().Equal(ArrayOf(Int)) {
+		t.Fatalf("array_sort_by(desc) type = %s, want array<int>", sortDesc.Type())
+	}
+
+	comp := &Compute{
+		Input: inScan,
+		Assigns: []Assign{
+			{Name: "cnt", Expr: cnt},
+			{Name: "first_tag", Expr: firstStr},
+			{Name: "first_idx", Expr: firstIdx},
+			{Name: "sorted_asc", Expr: sortAsc},
+			{Name: "sorted_desc", Expr: sortDesc},
+		},
+	}
+	if err := Validate(&Plan{Root: comp}); err != nil {
+		t.Fatalf("Validate valid HOF plan: %v", err)
+	}
+
+	// Non-constant 3rd arg to array_sort_by must fail Validate.
+	badSort := &Call{
+		Func: MustFunc("array_sort_by"),
+		Args: []Expr{numsRef, keyInt, &FieldRef{Name: "flag", T: Bool}},
+		T:    ArrayOf(Int),
+	}
+	if err := Validate(&Plan{Root: &Compute{Input: inScan, Assigns: []Assign{{Name: "b", Expr: badSort}}}}); err == nil {
+		t.Fatal("array_sort_by with non-constant desc must fail Validate")
+	}
+}

@@ -977,3 +977,16 @@ type SubqueryExpr struct {
 func (s *SubqueryExpr) SetSpan(start, end lexer.Pos) { s.span = makeCompactSpan(start, end) }
 func (s *SubqueryExpr) Span() (lexer.Pos, lexer.Pos) { return s.span.unpack() }
 func (*SubqueryExpr) isExpr()                        {}
+
+// LambdaExpr represents an arrow lambda expression inside a function argument:
+// x -> body, (x) -> body, or (x, y) -> body.
+type LambdaExpr struct {
+	Params []string
+	Body   Expr
+	span   compactSpan
+}
+
+// SetSpan sets the source span of l.
+func (l *LambdaExpr) SetSpan(start, end lexer.Pos) { l.span = makeCompactSpan(start, end) }
+func (l *LambdaExpr) Span() (lexer.Pos, lexer.Pos) { return l.span.unpack() }
+func (*LambdaExpr) isExpr()                        {}

@@ -22,11 +22,15 @@ import (
 
 // notNative lists the scalar functions without a builder of irfunc and why.
 var notNative = map[string]string{
-	"forall":    "takes a lambda, which irplan computes",
-	"exists":    "takes a lambda, which irplan computes",
-	"filter":    "takes a lambda, which irplan computes",
-	"transform": "takes a lambda, which irplan computes",
-	"reduce":    "takes a lambda, which irplan computes",
+	"forall":            "takes a lambda, which irplan computes",
+	"exists":            "takes a lambda, which irplan computes",
+	"filter":            "takes a lambda, which irplan computes",
+	"transform":         "takes a lambda, which irplan computes",
+	"reduce":            "takes a lambda, which irplan computes",
+	"array_count":       "takes a lambda, which irplan computes",
+	"array_first":       "takes a lambda, which irplan computes",
+	"array_first_index": "takes a lambda, which irplan computes",
+	"array_sort_by":     "takes a lambda, which irplan computes",
 }
 
 func strValue(s string) exec.Value { return exec.Value{Kind: vec.KindString, Bytes: []byte(s)} }

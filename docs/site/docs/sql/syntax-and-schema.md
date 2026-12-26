@@ -68,7 +68,7 @@ GROUP BY ALL
 ORDER BY bucket
 ```
 
-## JSON access operators
+## JSON access operators and `->` lambdas
 
 LynxDB supports PostgreSQL-style JSON extraction operators:
 
@@ -81,6 +81,19 @@ Simple string-key chains on open-schema fields fold directly to dotted column
 references when possible, avoiding JSON re-parsing at scan time. Accessing a
 named field of `grok(...)` or `grok_parse(...)` with `->` or `->>` similarly
 folds directly onto columnar `regexp_extract`.
+
+Inside [higher-order array functions](search-and-functions.md#lambda-expressions-and-higher-order-array-functions)
+such as `array_filter`, `array_transform`, `array_exists`, and ClickHouse
+`arrayFilter` / `arrayMap`, `->` also introduces lambda parameter bindings
+(`x -> expr`, `(x) -> expr`, `(x, y) -> expr`) at lowest expression precedence.
+Inside the lambda body, `->` and `->>` keep their normal JSON extraction
+precedence, and dotted member paths on lambda parameters (`e.name`,
+`e.meta.tier`) extract object fields directly:
+
+```sql
+SELECT array_filter(payload->'items', e -> e->'status' >= 500 AND e.level = 'ERROR')
+FROM main;
+```
 
 ## Regex and null-safe comparison operators
 
