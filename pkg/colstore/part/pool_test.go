@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -112,6 +113,7 @@ func TestPooledWriterBuffersHoldNoBatch(t *testing.T) {
 	seen := map[uintptr]bool{}
 	// A block of fewer indexed columns after one of more leaves columns of
 	// the first past the length of the writer's.
+	var batches []*shred.Batch
 	docs := pagedDocs(8192)
 	most := 0
 	for from := 0; from < len(docs); from += 4096 {
@@ -128,6 +130,7 @@ func TestPooledWriterBuffersHoldNoBatch(t *testing.T) {
 			t.Fatal(err)
 		}
 		most = max(most, len(w.ix.cols))
+		batches = append(batches, batch)
 		reachedMemory(reflect.ValueOf(batch), "batch", seen, func(s memSpan) { spans = append(spans, s) })
 	}
 	if most < 2 || len(w.ix.cols) >= most {
@@ -163,6 +166,9 @@ func TestPooledWriterBuffersHoldNoBatch(t *testing.T) {
 			t.Errorf("%s points into the batch at %s", s.path, b.path)
 		}
 	})
+	// The spans hold only uintptrs. Keep both batches live so the allocator
+	// cannot reuse their addresses for unrelated writer buffers.
+	runtime.KeepAlive(batches)
 }
 
 // heldMemory returns the bytes of the distinct memory that v reaches.

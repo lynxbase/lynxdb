@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -265,12 +266,21 @@ func TestIngestBudgetFlushesLargestStoreFirst(t *testing.T) {
 
 func TestIngestBudgetTimeoutAndCancel(t *testing.T) {
 	t.Parallel()
-	const limit int64 = 64 << 10
+	// Advance time only when Reserve blocks, independent of scheduler load.
+	synctest.Test(t, testIngestBudgetTimeoutAndCancel)
+}
+
+func testIngestBudgetTimeoutAndCancel(t *testing.T) {
+	const (
+		limit     int64 = 64 << 10
+		timeout         = 80 * time.Millisecond
+		wakeAfter       = 15 * time.Millisecond
+	)
 	pool := mem.NewBytePool("ingest", limit)
 	obs := &recordingIngestObserver{}
 	budget := NewIngestBudget(IngestBudgetConfig{
 		Pool:        pool,
-		WaitTimeout: 80 * time.Millisecond,
+		WaitTimeout: timeout,
 		Observer:    obs,
 	})
 	budget.ObserveFlush(limit, 250*time.Millisecond)
@@ -291,8 +301,8 @@ func TestIngestBudgetTimeoutAndCancel(t *testing.T) {
 	if fullErr.Used != limit || fullErr.Limit != limit || fullErr.RetryAfter < time.Second {
 		t.Fatalf("fullErr = %+v, want Used=%d Limit=%d RetryAfter>=1s", fullErr, limit, limit)
 	}
-	if elapsed < 50*time.Millisecond {
-		t.Fatalf("timed out too early: %v", elapsed)
+	if elapsed != timeout {
+		t.Fatalf("timeout after %v, want %v", elapsed, timeout)
 	}
 	if obs.rejects.Load() != 1 || obs.reason.Load() != "buffer_full" {
 		t.Fatalf("observer rejects=%d reason=%v, want 1 buffer_full", obs.rejects.Load(), obs.reason.Load())
@@ -300,27 +310,25 @@ func TestIngestBudgetTimeoutAndCancel(t *testing.T) {
 
 	// 2. Canceled context returns context.Canceled immediately on disconnect.
 	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(15 * time.Millisecond)
-		cancel()
-	}()
+	time.AfterFunc(wakeAfter, cancel)
 	start = time.Now()
 	_, err = budget.Reserve(ctx, "idx-b", 4096)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled err = %v, want context.Canceled", err)
 	}
-	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
-		t.Fatalf("cancel took %v, expected immediate return", elapsed)
+	if elapsed := time.Since(start); elapsed != wakeAfter {
+		t.Fatalf("cancel after %v, want %v", elapsed, wakeAfter)
 	}
 
 	// 3. Releasing frees headroom and wakes waiting caller.
-	go func() {
-		time.Sleep(15 * time.Millisecond)
-		rel()
-	}()
+	time.AfterFunc(wakeAfter, rel)
+	start = time.Now()
 	rel2, err := budget.Reserve(context.Background(), "idx-b", 4096)
 	if err != nil {
 		t.Fatalf("reserve after release: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed != wakeAfter {
+		t.Fatalf("reserve after release took %v, want %v", elapsed, wakeAfter)
 	}
 	rel2()
 	// Double release must be idempotent.
