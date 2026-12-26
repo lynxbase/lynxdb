@@ -1,0 +1,131 @@
+global:
+  scrape_interval: 1s
+  scrape_timeout: 900ms
+  evaluation_interval: 10s
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+scrape_configs:
+  # All running EC2 Linux hosts in eu-north-1 (monitoring host + benchmark VMs).
+  - job_name: linux-nodes
+    scrape_interval: 1s
+    scrape_timeout: 900ms
+    ec2_sd_configs:
+      - region: eu-north-1
+        port: 9100
+        refresh_interval: 15s
+        filters:
+          - name: instance-state-name
+            values: [running]
+    relabel_configs:
+      - source_labels: [__meta_ec2_tag_monitoring]
+        regex: (false|off|0)
+        action: drop
+      - source_labels: [__meta_ec2_private_ip]
+        regex: (.+)
+        replacement: $1:9100
+        target_label: __address__
+      - source_labels: [__meta_ec2_instance_id]
+        target_label: instance_id
+      - source_labels: [__meta_ec2_instance_id]
+        target_label: node_name
+      - source_labels: [__meta_ec2_tag_Name]
+        regex: (.+)
+        target_label: node_name
+      - source_labels: [__meta_ec2_instance_id]
+        regex: (i-[0-9a-f]{8}).*
+        target_label: __tmp_short_id
+      - source_labels: [node_name, __meta_ec2_instance_type, __tmp_short_id]
+        separator: " / "
+        target_label: instance
+      - source_labels: [__meta_ec2_instance_type]
+        target_label: instance_type
+      - source_labels: [__meta_ec2_availability_zone]
+        target_label: az
+      - source_labels: [__meta_ec2_private_ip]
+        target_label: private_ip
+      - source_labels: [__meta_ec2_architecture]
+        target_label: arch
+      - source_labels: [__meta_ec2_instance_lifecycle]
+        target_label: lifecycle
+      - source_labels: [lifecycle]
+        regex: ^$
+        replacement: on-demand
+        target_label: lifecycle
+      - source_labels: [__meta_ec2_tag_project]
+        regex: (.+)
+        target_label: project
+      - source_labels: [__meta_ec2_tag_lynxdb_role]
+        regex: (.+)
+        target_label: role
+
+  # LynxDB servers running on benchmark/workload EC2 instances in eu-north-1.
+  - job_name: lynxdb
+    metrics_path: /metrics
+    scrape_interval: 1s
+    scrape_timeout: 900ms
+    # When --auth is enabled on LynxDB, supply a query-scoped API key to
+    # include per-index metrics (lynxdb_storage_*, lynxdb_ingest_index_*):
+    # authorization:
+    #   type: Bearer
+    #   credentials_file: /etc/prometheus/lynxdb.key
+    ec2_sd_configs:
+      - region: eu-north-1
+        port: 3100
+        refresh_interval: 15s
+        filters:
+          - name: instance-state-name
+            values: [running]
+    relabel_configs:
+      # Never probe port 3100 on the monitoring server itself or opted-out VMs.
+      - source_labels: [__meta_ec2_tag_lynxdb_role]
+        regex: monitoring
+        action: drop
+      - source_labels: [__meta_ec2_tag_monitoring]
+        regex: (false|off|0)
+        action: drop
+      - source_labels: [__meta_ec2_tag_lynxdb_metrics]
+        regex: (false|off|0)
+        action: drop
+      - source_labels: [__meta_ec2_private_ip]
+        regex: (.+)
+        replacement: $1:3100
+        target_label: __address__
+      - source_labels: [__meta_ec2_instance_id]
+        target_label: instance_id
+      - source_labels: [__meta_ec2_instance_id]
+        target_label: node_name
+      - source_labels: [__meta_ec2_tag_Name]
+        regex: (.+)
+        target_label: node_name
+      - source_labels: [__meta_ec2_instance_id]
+        regex: (i-[0-9a-f]{8}).*
+        target_label: __tmp_short_id
+      - source_labels: [node_name, __meta_ec2_instance_type, __tmp_short_id]
+        separator: " / "
+        target_label: instance
+      - source_labels: [__meta_ec2_instance_type]
+        target_label: instance_type
+      - source_labels: [__meta_ec2_availability_zone]
+        target_label: az
+      - source_labels: [__meta_ec2_private_ip]
+        target_label: private_ip
+      - source_labels: [__meta_ec2_architecture]
+        target_label: arch
+      - source_labels: [__meta_ec2_instance_lifecycle]
+        target_label: lifecycle
+      - source_labels: [lifecycle]
+        regex: ^$
+        replacement: on-demand
+        target_label: lifecycle
+      - source_labels: [__meta_ec2_tag_project]
+        regex: (.+)
+        target_label: project
+
+  # Self-monitoring of Prometheus TSDB and EC2 service discovery health.
+  - job_name: prometheus
+    scrape_interval: 5s
+    static_configs:
+      - targets:
+          - localhost:9090
