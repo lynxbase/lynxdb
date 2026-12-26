@@ -119,7 +119,7 @@ type ShardWriter struct {
 	seq       int
 	part      export.PartWriter
 	cw        countingWriter
-	pw        *pq.GenericWriter[any]
+	pw        *pq.Writer //nolint:staticcheck // GenericWriter builds unused row converters. ColumnWriters use the base Writer directly.
 	cws       []*pq.ColumnWriter
 	open      bool
 	rgRows    int64
@@ -187,7 +187,7 @@ func (w *ShardWriter) ensureOpen(ctx context.Context) error {
 	w.cw = countingWriter{w: part}
 
 	if w.pw != nil {
-		// Reuse the existing parquet.GenericWriter and its column/dictionary
+		// Reuse the existing parquet.Writer and its column/dictionary
 		// buffers across rolled shards of the same schema.
 		w.pw.Reset(&w.cw)
 		w.cws = w.pw.ColumnWriters()
@@ -221,7 +221,7 @@ func (w *ShardWriter) ensureOpen(ctx context.Context) error {
 			opts = append(opts, pq.BloomFilters(filters...))
 		}
 	}
-	w.pw = pq.NewGenericWriter[any](&w.cw, opts...)
+	w.pw = pq.NewWriter(&w.cw, opts...)
 	w.cws = w.pw.ColumnWriters()
 	w.open = true
 	w.rgRows = 0
