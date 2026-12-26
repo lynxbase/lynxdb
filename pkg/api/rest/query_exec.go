@@ -28,8 +28,9 @@ import (
 
 // compiledQuery is a query ready to run with the time range of its request.
 type compiledQuery struct {
-	c    *query.Compiled
-	opts database.QueryOptions
+	policy query.Policy
+	c      *query.Compiled
+	opts   database.QueryOptions
 }
 
 // compileQuery compiles src as PPL and parses the from and to of its request;
@@ -78,7 +79,7 @@ func (s *Server) compileQueryWithOptions(w http.ResponseWriter, r *http.Request,
 			return nil, false
 		}
 	}
-	cq := &compiledQuery{c: c}
+	cq := &compiledQuery{c: c, policy: p}
 	if err := queryTimeRangeInto(&cq.opts, req.effectiveFrom(), req.effectiveTo()); err != nil {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
 		return nil, false

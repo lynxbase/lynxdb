@@ -137,6 +137,16 @@ paths:
               schema:
                 type: string
           content:
+            text/csv:
+              schema: {type: string}
+            text/tab-separated-values:
+              schema: {type: string}
+            application/vnd.apache.arrow.stream:
+              schema: {type: string, format: binary}
+            application/vnd.apache.parquet:
+              schema: {type: string, format: binary}
+            application/x-ndjson:
+              schema: {type: string}
             application/json:
               schema:
                 $ref: '#/components/schemas/QueryResponse'
@@ -232,11 +242,24 @@ paths:
           in: query
           schema:
             type: string
-            enum: [json]
+            enum: [json, ndjson, csv, tsv, arrow, parquet]
+        - name: arrow_compression
+          in: query
+          schema: {type: string, enum: [zstd]}
       responses:
         '200':
           description: The query finished
           content:
+            text/csv:
+              schema: {type: string}
+            text/tab-separated-values:
+              schema: {type: string}
+            application/vnd.apache.arrow.stream:
+              schema: {type: string, format: binary}
+            application/vnd.apache.parquet:
+              schema: {type: string, format: binary}
+            application/x-ndjson:
+              schema: {type: string}
             application/json:
               schema:
                 $ref: '#/components/schemas/QueryResponse'
@@ -261,9 +284,9 @@ paths:
     post:
       operationId: queryStream
       tags: [Query]
-      summary: Run a PPL query and stream rows as NDJSON
+      summary: Run a PPL query and stream the results
       description: |
-        Streams one JSON object per row as NDJSON as columnar blocks are produced, ending with
+        By default, streams one JSON object per row as NDJSON as columnar blocks are produced, ending with
         `{"__meta": {"total", "took_ms"}}` (plus optional `stats`, `io`, and `warnings`).
         Scans without `sort` or `stats` stream in scan order with bounded memory; blocking
         plans emit once their blocking stage completes. Needs `query` scope.
@@ -276,7 +299,7 @@ paths:
         in place of `__meta`. Discard the partial result.
 
         Accepts `q`/`query`, `from`/`earliest`, `to`/`latest`, `timeout` and `restrict`.
-        `limit`, `offset`, `wait`, and `format` are rejected with `400 VALIDATION_ERROR`.
+        `limit`, `offset`, and `wait` are rejected with `400 VALIDATION_ERROR`.
         No row cap applies; use `head` in the query.
         Closing the connection while the query runs cancels scan workers immediately.
       requestBody:
@@ -289,8 +312,18 @@ paths:
               q: 'source=main | stats count() as n by level'
       responses:
         '200':
-          description: NDJSON rows
+          description: Streamed results in the requested format
           content:
+            text/csv:
+              schema: {type: string}
+            text/tab-separated-values:
+              schema: {type: string}
+            application/vnd.apache.arrow.stream:
+              schema: {type: string, format: binary}
+            application/vnd.apache.parquet:
+              schema: {type: string, format: binary}
+            application/json:
+              schema: {type: array, items: {type: object}}
             application/x-ndjson:
               schema:
                 type: string
@@ -1706,8 +1739,8 @@ components:
               value:
                 error:
                   code: VALIDATION_ERROR
-                  message: 'unsupported format "csv"; only "json" is supported'
-                  suggestion: Use the default JSON response, or POST /api/v1/query/stream for NDJSON exports.
+                  message: 'unsupported format "xml"'
+                  suggestion: Use json, ndjson, csv, tsv, arrow or parquet.
     QueryLimit:
       description: |
         Execution exceeded its time (`QUERY_TIMEOUT`) or memory (`QUERY_MEMORY_LIMIT`) limit.
@@ -2099,11 +2132,13 @@ components:
           description: Absent or null for sync, 0 for async, N seconds for hybrid
         format:
           type: string
-          enum: [json]
-          description: '`json` or empty. Any other value is a `400 VALIDATION_ERROR`'
+          enum: [json, ndjson, csv, tsv, arrow, parquet]
+        arrow_compression:
+          type: string
+          enum: [zstd]
     QueryStreamRequest:
       type: object
-      description: '`limit`, `offset`, `wait`, and `format` are rejected with `400 VALIDATION_ERROR`.'
+      description: '`limit`, `offset`, and `wait` are rejected with `400 VALIDATION_ERROR`.'
       additionalProperties: false
       properties:
         timeout:
@@ -2122,6 +2157,16 @@ components:
           type: string
         latest:
           type: string
+        format:
+          type: string
+          enum: [json, ndjson, csv, tsv, arrow, parquet]
+        arrow_compression:
+          type: string
+          enum: [zstd]
+        lang:
+          type: string
+        no_cache:
+          type: boolean
     EventsResult:
       type: object
       properties:

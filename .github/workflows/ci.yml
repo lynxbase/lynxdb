@@ -94,6 +94,13 @@ jobs:
           persist-credentials: false
       - uses: $/.github/actions/mise
       - run: mise run test
+      - name: Read HTTP exports with PyArrow, Polars and DuckDB
+        if: matrix.platform == 'linux amd64'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/readers"
+          python="$RUNNER_TEMP/readers/bin/python"
+          "$python" -m pip install --only-binary=:all: pyarrow==27.0.0 polars==2.2.0 duckdb==2.0.1
+          LYNXDB_INTEROP_PYTHON="$python" mise exec -- go test ./pkg/api/rest -run '^TestQueryExportInterop$' -count=1
       - run: mise run test:simd-widths
       - if: matrix.platform == 'linux amd64'
         run: mise run test:e2e

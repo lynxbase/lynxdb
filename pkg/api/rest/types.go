@@ -39,21 +39,22 @@ func (t *queryTimeout) fromURL(params url.Values) error {
 
 // QueryRequest is the request body for POST /api/v1/query and POST /api/v1/sql.
 type QueryRequest struct {
-	Restrict   json.RawMessage `json:"restrict,omitempty"`
-	Q          string          `json:"q"`
-	Query      string          `json:"query"`          // alias for q
-	Lang       string          `json:"lang,omitempty"` // ppl (default on /query), sql (default on /sql), auto
-	From       string          `json:"from"`           // "-1h", "now", ISO 8601
-	To         string          `json:"to"`
-	Earliest   string          `json:"earliest"` // alias for from
-	Latest     string          `json:"latest"`   // alias for to
-	ExactTotal bool            `json:"exact_total"`
-	NoCache    bool            `json:"no_cache,omitempty"`
-	Limit      int             `json:"limit"`
-	Offset     int             `json:"offset"`
-	Format     string          `json:"format"` // json (default)
-	Timeout    queryTimeout    `json:"timeout,omitempty"`
-	Wait       *float64        `json:"wait"` // nil=sync, 0=async, N=hybrid
+	Restrict         json.RawMessage `json:"restrict,omitempty"`
+	Q                string          `json:"q"`
+	Query            string          `json:"query"`          // alias for q
+	Lang             string          `json:"lang,omitempty"` // ppl (default on /query), sql (default on /sql), auto
+	From             string          `json:"from"`           // "-1h", "now", ISO 8601
+	To               string          `json:"to"`
+	Earliest         string          `json:"earliest"` // alias for from
+	Latest           string          `json:"latest"`   // alias for to
+	ExactTotal       bool            `json:"exact_total"`
+	NoCache          bool            `json:"no_cache,omitempty"`
+	Limit            int             `json:"limit"`
+	Offset           int             `json:"offset"`
+	Format           string          `json:"format"` // json (default)
+	ArrowCompression string          `json:"arrow_compression,omitempty"`
+	Timeout          queryTimeout    `json:"timeout,omitempty"`
+	Wait             *float64        `json:"wait"` // nil=sync, 0=async, N=hybrid
 }
 
 func (r *QueryRequest) effectiveQuery() string {

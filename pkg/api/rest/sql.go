@@ -179,6 +179,7 @@ func (s *Server) dispatchSQLQuery(w http.ResponseWriter, r *http.Request, req Qu
 
 	fmtLower := strings.ToLower(strings.TrimSpace(req.Format))
 	if fmtLower == "" || fmtLower == "json" {
+		req.Format = fmtLower
 		s.executeQueryWithDialect(w, r, req, dialect)
 		return
 	}

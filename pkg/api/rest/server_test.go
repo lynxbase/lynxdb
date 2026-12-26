@@ -1497,7 +1497,7 @@ func TestQuery_FormatValidation(t *testing.T) {
 	defer cleanup()
 
 	t.Run("POST rejects unsupported format", func(t *testing.T) {
-		body := strings.NewReader(`{"q":"source=main","format":"csv"}`)
+		body := strings.NewReader(`{"q":"source=main","format":"xml"}`)
 		resp, err := http.Post(fmt.Sprintf("http://%s/api/v1/query", srv.Addr()), "application/json", body)
 		if err != nil {
 			t.Fatalf("POST: %v", err)
@@ -1510,7 +1510,7 @@ func TestQuery_FormatValidation(t *testing.T) {
 	})
 
 	t.Run("GET rejects unsupported format", func(t *testing.T) {
-		resp, err := http.Get(fmt.Sprintf("http://%s/api/v1/query?q=%s&format=csv", srv.Addr(), url.QueryEscape("source=main")))
+		resp, err := http.Get(fmt.Sprintf("http://%s/api/v1/query?q=%s&format=xml", srv.Addr(), url.QueryEscape("source=main")))
 		if err != nil {
 			t.Fatalf("GET: %v", err)
 		}

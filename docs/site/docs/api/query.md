@@ -13,7 +13,7 @@ Queries are written in [OpenSearch PPL](../ppl/overview.md). Every query starts 
 |---|---|---|
 | `POST` | `/api/v1/query` | Run a query and return the result or a job handle |
 | `GET` | `/api/v1/query` | Same, with query-string parameters |
-| `POST` | `/api/v1/query/stream` | Run a query and stream the rows as NDJSON |
+| `POST` | `/api/v1/query/stream` | Run a query and stream the rows in the requested format |
 | `GET` | `/api/v1/query/explain` | Compile a query and return its plans without running it |
 | `GET` | `/api/v1/catalog` | List the PPL commands and functions and their support level |
 | `GET` | `/api/v1/query/jobs` | List jobs |
@@ -69,7 +69,8 @@ A proxy must enforce its own URL layer on every read, prevent direct access to t
 | `restrict` | object | [Row and field restrictions](#row-and-field-restrictions) |
 | `timeout` | string | [Execution timeout](#execution-timeout), such as `500ms` or `2m` |
 | `wait` | number | Execution mode, see [below](#execution-modes) |
-| `format` | string | `json` or empty. Any other value is a `400 VALIDATION_ERROR`; use [`/query/stream`](#post-querystream) for NDJSON |
+| `format` | string | `json`, `ndjson`, `csv`, `tsv`, `arrow`, or `parquet` |
+| `arrow_compression` | string | Optional `zstd` compression of Arrow IPC buffers |
 
 Unknown or duplicate body fields return `400 VALIDATION_ERROR` on both query POST routes.
 
@@ -292,7 +293,7 @@ That second error comes from `source=main | stats count() as n by host | where s
 | `QUERY_TOO_LARGE` | 400 | The query is longer than `query.max_query_length` bytes |
 | `TIME_RANGE_TOO_WIDE` | 400 | At least one scan of the query (including subsearches) covers a wider time range than `query.max_time_range` (or an index override) allows, or has no lower time bound |
 | `TOO_MANY_REQUESTS` | 429 | `query.max_concurrent` queries are already running, or the per-IP rate limit was hit. The `Retry-After` header says when to retry |
-| `VALIDATION_ERROR` | 400 | The request is malformed: no query, a `format` other than `json`, an unparsable `from` or `to`, `from` after `to`, an unsupported field on `/query/stream`, an invalid job status filter |
+| `VALIDATION_ERROR` | 400 | The request is malformed: no query, an unknown `format`, an unparsable `from` or `to`, `from` after `to`, an unsupported field on `/query/stream`, an invalid job status filter |
 | `INVALID_JSON` | 400 | The body is not valid JSON |
 
 ```bash
@@ -324,7 +325,8 @@ Runs a query from query-string parameters, in sync mode, and returns the same en
 | `limit`, `offset` | Rows to return and rows to skip |
 | `exact_total` | Set to `true` to count all matches |
 | `timeout` | [Execution timeout](#execution-timeout) |
-| `format` | `json` or empty |
+| `format` | `json`, `ndjson`, `csv`, `tsv`, `arrow`, or `parquet` |
+| `arrow_compression` | Optional `zstd` for Arrow IPC |
 
 ```bash
 curl -s -G localhost:3100/api/v1/query \
@@ -345,11 +347,35 @@ curl -s -G localhost:3100/api/v1/query \
 }
 ```
 
+## Output formats
+
+Both query routes accept `format` in the URL or POST body. The body takes priority, followed by the URL and then the HTTP `Accept` header. The default is JSON for pages and NDJSON for streams. Errors and asynchronous job handles use JSON.
+
+| Format | Media type | Representation |
+|---|---|---|
+| `json` | `application/json` | Standard result envelope for pages, array of row objects for streams |
+| `ndjson` | `application/x-ndjson` | One row per line followed by `__meta` |
+| `csv` | `text/csv` | Header and comma-separated rows, with doubled quotes inside quoted fields |
+| `tsv` | `text/tab-separated-values` | Header and tab-separated rows, with backslash escapes |
+| `arrow` | `application/vnd.apache.arrow.stream` | Arrow IPC stream with UTC nanosecond timestamps and JSON text for mixed types |
+| `parquet` | `application/vnd.apache.parquet` | Single Zstd-compressed file |
+
+CSV and TSV use UTF-8, empty cells for nulls and RFC3339 timestamps in UTC. Paged exports include `X-LynxDB-Total`, `X-LynxDB-Total-Exact`, `X-LynxDB-Rows` and `X-LynxDB-Has-More`. Check the `X-LynxDB-Error` trailer before accepting an exported file. A failed transfer can leave an incomplete file.
+
+For CSV, TSV, Arrow and Parquet, `fields` sets the output order. Open scans use the visible fields in the snapshot, with `_time` first and the rest in alphabetical order. Sources without schema metadata use the first batch. Select explicit fields if later batches can introduce new columns.
+
+Request HTTP compression with `Accept-Encoding: zstd, gzip`. Responses under 1 KiB normally stay uncompressed. Parquet and Arrow with `arrow_compression=zstd` use only internal compression.
+
+```bash
+curl -fsS localhost:3100/api/v1/query/stream -H 'Content-Type: application/json' \
+  -d '{"q":"source=main | fields _time, host, status","format":"arrow"}' -o events.arrows
+```
+
 ## POST /query/stream
 
-Runs a query and streams one JSON object per row as NDJSON (`Content-Type: application/x-ndjson`) as columnar blocks are produced, then writes a `__meta` line with `total`, `took_ms`, `stats` (for unrestricted columnar queries), `io` (when remote storage I/O occurred), and `warnings` (if any).
+By default, streams one JSON object per row as NDJSON (`Content-Type: application/x-ndjson`) as columnar blocks are produced, then writes a `__meta` line with `total`, `took_ms`, `stats` (for unrestricted columnar queries), `io` (when remote storage I/O occurred), and `warnings` (if any).
 
-The body accepts `q` or `query`, `from` or `earliest`, `to` or `latest`, `timeout` and `restrict`. `limit`, `offset`, `wait`, and `format` are rejected with `400 VALIDATION_ERROR`. There is no row cap: limit the output with `head` in the query.
+The body accepts `q` or `query`, `from` or `earliest`, `to` or `latest`, `timeout` and `restrict`. It also accepts `lang`, `no_cache`, `format` and `arrow_compression`. `limit`, `offset`, and `wait` are rejected with `400 VALIDATION_ERROR`. There is no row cap: limit the output with `head` in the query.
 
 ```bash
 curl -s localhost:3100/api/v1/query/stream \
