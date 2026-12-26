@@ -69,11 +69,17 @@ func TestAnalyticsIRFuncs(t *testing.T) {
 	if got := evalIRFunc(t, "lpad", ir.StringLit("42"), ir.IntLit(5), ir.StringLit("0")); string(got.Bytes) != "00042" {
 		t.Fatalf("lpad = %q, want 00042", string(got.Bytes))
 	}
+	if got := evalIRFunc(t, "lpad", ir.StringLit("42"), ir.IntLit(1<<62), ir.StringLit("0")); got.Kind != vec.KindNull {
+		t.Fatalf("lpad overflow = %+v, want null", got)
+	}
 	if got := evalIRFunc(t, "rpad", ir.StringLit("hi"), ir.IntLit(5), ir.StringLit(".")); string(got.Bytes) != "hi..." {
 		t.Fatalf("rpad = %q, want hi...", string(got.Bytes))
 	}
 	if got := evalIRFunc(t, "repeat", ir.StringLit("ab"), ir.IntLit(3)); string(got.Bytes) != "ababab" {
 		t.Fatalf("repeat = %q, want ababab", string(got.Bytes))
+	}
+	if got := evalIRFunc(t, "repeat", ir.StringLit("ab"), ir.IntLit(1<<62)); got.Kind != vec.KindNull {
+		t.Fatalf("repeat overflow = %+v, want null", got)
 	}
 	if got := evalIRFunc(t, "url_protocol", ir.StringLit("https://app.example.com:8443/v1/logs?k=v&x=2")); string(got.Bytes) != "https" {
 		t.Fatalf("url_protocol = %q", string(got.Bytes))

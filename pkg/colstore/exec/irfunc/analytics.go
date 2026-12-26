@@ -90,25 +90,35 @@ func registerAnalyticsString() {
 			}
 			padRunes := int64(utf8.RuneCountInString(pad))
 			need := target - sRunes
-			if int64(len(s))+need*int64(len(pad))/padRunes > maxRepeatLen {
+			if need > maxRepeatLen || int64(len(s)) > maxRepeatLen {
+				return null
+			}
+			full := need / padRunes
+			rem := need % padRunes
+			if full > (maxRepeatLen-int64(len(s)))/int64(len(pad)) {
+				return null
+			}
+			remBytes := 0
+			if rem > 0 {
+				var i int64
+				for off := range pad {
+					if i == rem {
+						remBytes = off
+						break
+					}
+					i++
+				}
+			}
+			if int64(len(s))+full*int64(len(pad))+int64(remBytes) > maxRepeatLen {
 				return null
 			}
 			start := len(c.out)
 			appendPad := func() {
-				full := need / padRunes
-				rem := need % padRunes
 				for range full {
 					c.out = append(c.out, pad...)
 				}
-				if rem > 0 {
-					var i int64
-					for off := range pad {
-						if i == rem {
-							c.out = append(c.out, pad[:off]...)
-							break
-						}
-						i++
-					}
+				if remBytes > 0 {
+					c.out = append(c.out, pad[:remBytes]...)
 				}
 			}
 			if left {
@@ -132,7 +142,7 @@ func registerAnalyticsString() {
 		if n <= 0 || s == "" {
 			return strVal("")
 		}
-		if n > maxRepeatLen || int64(len(s))*n > maxRepeatLen {
+		if n > maxRepeatLen || int64(len(s)) > maxRepeatLen || n > maxRepeatLen/int64(len(s)) {
 			return null
 		}
 		start := len(c.out)
@@ -379,7 +389,7 @@ func registerAnalyticsArray() {
 			if length <= 0 {
 				return c.encoded(kArray, []any{})
 			}
-			if from+length < to {
+			if length < to-from {
 				to = from + length
 			}
 		}
@@ -393,7 +403,8 @@ func registerAnalyticsBucketing() {
 		lo, ok2 := numFloat(a[1])
 		hi, ok3 := numFloat(a[2])
 		cnt, ok4 := numInt(a[3])
-		if !ok1 || !ok2 || !ok3 || !ok4 || cnt <= 0 || hi <= lo || math.IsNaN(x) {
+		if !ok1 || !ok2 || !ok3 || !ok4 || cnt <= 0 || cnt == math.MaxInt64 ||
+			math.IsNaN(x) || math.IsNaN(lo) || math.IsNaN(hi) || math.IsInf(lo, 0) || math.IsInf(hi, 0) || hi <= lo {
 			return null
 		}
 		if x < lo {
