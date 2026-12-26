@@ -772,11 +772,13 @@ func (w *Window) schemaFrom(in Schema) Schema {
 }
 
 // SortKey is one ordering key. NULLs sort before all values when NullsFirst
-// is set and after them otherwise.
+// is set and after them otherwise. When Lexical is set, string values compare
+// purely by byte order instead of parsing numeric strings as numbers.
 type SortKey struct {
 	Expr       Expr
 	Desc       bool
 	NullsFirst bool
+	Lexical    bool
 }
 
 func sortKeysString(keys []SortKey) string {

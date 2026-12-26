@@ -707,7 +707,13 @@ func runSQLWindowStage(ctx context.Context, budget *mem.Budget, acct *mem.Accoun
 			}
 			cmpEntry := func(a, b sortEntry) int {
 				for k := 0; k < nOrder; k++ {
-					if c := exec.Compare(sortKeys[a.keyBase+k], sortKeys[b.keyBase+k], orderBy[k].Desc, orderBy[k].NullsFirst); c != 0 {
+					var c int
+					if orderBy[k].Lexical {
+						c = exec.CompareLexical(sortKeys[a.keyBase+k], sortKeys[b.keyBase+k], orderBy[k].Desc, orderBy[k].NullsFirst)
+					} else {
+						c = exec.Compare(sortKeys[a.keyBase+k], sortKeys[b.keyBase+k], orderBy[k].Desc, orderBy[k].NullsFirst)
+					}
+					if c != 0 {
 						return c
 					}
 				}
@@ -771,7 +777,13 @@ func runSQLWindowStage(ctx context.Context, budget *mem.Budget, acct *mem.Accoun
 func peersEqual(keys []exec.Value, i, j, nOrder int, orderBy []ir.SortKey) bool {
 	bi, bj := i*nOrder, j*nOrder
 	for k := 0; k < nOrder; k++ {
-		if exec.Compare(keys[bi+k], keys[bj+k], orderBy[k].Desc, orderBy[k].NullsFirst) != 0 {
+		var c int
+		if orderBy[k].Lexical {
+			c = exec.CompareLexical(keys[bi+k], keys[bj+k], orderBy[k].Desc, orderBy[k].NullsFirst)
+		} else {
+			c = exec.Compare(keys[bi+k], keys[bj+k], orderBy[k].Desc, orderBy[k].NullsFirst)
+		}
+		if c != 0 {
 			return false
 		}
 	}

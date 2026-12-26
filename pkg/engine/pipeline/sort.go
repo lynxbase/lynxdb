@@ -29,6 +29,7 @@ type SortField struct {
 	Name       string
 	Desc       bool
 	NullsFirst bool
+	Lexical    bool
 }
 
 // sortKeys holds the values of the sort fields of rows as the executor
@@ -51,7 +52,13 @@ func (k *sortKeys) add(v event.Value) {
 func (k *sortKeys) compare(a, b int) int {
 	n := len(k.fields)
 	for f, field := range k.fields {
-		if c := exec.Compare(k.vals[a*n+f], k.vals[b*n+f], field.Desc, field.NullsFirst); c != 0 {
+		var c int
+		if field.Lexical {
+			c = exec.CompareLexical(k.vals[a*n+f], k.vals[b*n+f], field.Desc, field.NullsFirst)
+		} else {
+			c = exec.Compare(k.vals[a*n+f], k.vals[b*n+f], field.Desc, field.NullsFirst)
+		}
+		if c != 0 {
 			return c
 		}
 	}
@@ -385,7 +392,7 @@ func (s *SortIterator) feedBatchToExtSorter(ctx context.Context, batch *Batch, k
 				}
 				ev, vb = ExecValue(v, vb)
 			}
-			kb = spill.AppendSortKey(kb, ev.Kind, ev.Int, ev.Float, ev.Bool, ev.Bytes, field.Desc, field.NullsFirst)
+			kb = spill.AppendSortKeyWithLexical(kb, ev.Kind, ev.Int, ev.Float, ev.Bool, ev.Bytes, field.Desc, field.NullsFirst, field.Lexical)
 		}
 		*keyBuf = kb
 		*varBuf = vb
@@ -472,7 +479,7 @@ func (s *SortIterator) sortColumnar(ctx context.Context) error {
 				}
 				ev, varBuf = ExecValue(v, varBuf)
 			}
-			keyArena = spill.AppendSortKey(keyArena, ev.Kind, ev.Int, ev.Float, ev.Bool, ev.Bytes, field.Desc, field.NullsFirst)
+			keyArena = spill.AppendSortKeyWithLexical(keyArena, ev.Kind, ev.Int, ev.Float, ev.Bool, ev.Bytes, field.Desc, field.NullsFirst, field.Lexical)
 		}
 		key := keyArena[off:]
 		entries[i] = spill.SortEntry{

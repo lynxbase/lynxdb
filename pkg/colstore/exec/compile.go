@@ -166,6 +166,7 @@ type orderSpec struct {
 	col        int
 	desc       bool
 	nullsFirst bool
+	lexical    bool
 }
 
 // sexpr is a scalar expression over the columns of a block.
@@ -404,7 +405,7 @@ func compilePlanWithExt(ctx context.Context, snap *colstore.Snapshot, plan Node,
 				return nil, unsupported("sort by unknown column %q", o.Column)
 			}
 			q.early = q.early || (q.final != nil && q.final[col] != nil)
-			q.order = append(q.order, orderSpec{col: col, desc: o.Desc, nullsFirst: o.NullsFirst})
+			q.order = append(q.order, orderSpec{col: col, desc: o.Desc, nullsFirst: o.NullsFirst, lexical: o.Lexical})
 		}
 	}
 	q.ranked = q.order

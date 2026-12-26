@@ -570,7 +570,7 @@ func (t *translator) order(keys []ir.SortKey, limit int64) error {
 	t.sort = &exec.Sort{Limit: int(limit)}
 	for i, k := range keys {
 		if ref, ok := k.Expr.(*ir.FieldRef); ok {
-			t.sort.By = append(t.sort.By, exec.Order{Column: ref.Name, Desc: k.Desc, NullsFirst: k.NullsFirst})
+			t.sort.By = append(t.sort.By, exec.Order{Column: ref.Name, Desc: k.Desc, NullsFirst: k.NullsFirst, Lexical: k.Lexical})
 
 			continue
 		}
@@ -584,7 +584,7 @@ func (t *translator) order(keys []ir.SortKey, limit int64) error {
 		}
 		name := fmt.Sprintf("\x00sort%d", i)
 		t.unseen = append(t.unseen, exec.Named{Name: name, Expr: e})
-		t.sort.By = append(t.sort.By, exec.Order{Column: name, Desc: k.Desc, NullsFirst: k.NullsFirst})
+		t.sort.By = append(t.sort.By, exec.Order{Column: name, Desc: k.Desc, NullsFirst: k.NullsFirst, Lexical: k.Lexical})
 	}
 
 	return nil

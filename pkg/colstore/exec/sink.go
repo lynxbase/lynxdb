@@ -185,7 +185,7 @@ func (s *sink) spillBatchToExtSort(batch []colVec, n int) error {
 func appendOrderKey(dst []byte, q *query, cols []colVec, row int) []byte {
 	for _, o := range q.order {
 		v := cols[o.col].value(row)
-		dst = spill.AppendSortKey(dst, v.Kind, v.Int, v.Float, v.Bool, v.Bytes, o.desc, o.nullsFirst)
+		dst = spill.AppendSortKeyWithLexical(dst, v.Kind, v.Int, v.Float, v.Bool, v.Bytes, o.desc, o.nullsFirst, o.lexical)
 	}
 	return dst
 }
@@ -444,6 +444,37 @@ func btoi(b bool) int {
 	return 0
 }
 
+// compareValuesLexical orders two non-null values like compareValues, except
+// string values always compare purely by byte order (rank 3) without parsing
+// numeric strings as numbers.
+func compareValuesLexical(a, b Value) int {
+	if a.Kind == vec.KindString && b.Kind == vec.KindString {
+		return bytes.Compare(a.Bytes, b.Bytes)
+	}
+	if a.Kind == vec.KindInt && b.Kind == vec.KindInt {
+		return order(a.Int, b.Int)
+	}
+	ra, rb := kindRank(a.Kind), kindRank(b.Kind)
+	if ra != rb {
+		return order(ra, rb)
+	}
+	switch ra {
+	case 1:
+		if a.Bool == b.Bool {
+			return 0
+		}
+		if b.Bool {
+			return -1
+		}
+
+		return 1
+	case 2:
+		return compareNumbers(a, b)
+	}
+
+	return bytes.Compare(a.Bytes, b.Bytes)
+}
+
 // compareOrdered orders two values by one sort column: nulls at their end,
 // then by value in the column's direction.
 func compareOrdered(a, b Value, o orderSpec) int {
@@ -456,7 +487,12 @@ func compareOrdered(a, b Value, o orderSpec) int {
 	case an || bn:
 		return -1
 	}
-	c := compareValues(a, b)
+	var c int
+	if o.lexical {
+		c = compareValuesLexical(a, b)
+	} else {
+		c = compareValues(a, b)
+	}
 	if o.desc {
 		return -c
 	}
@@ -526,7 +562,7 @@ func (t *topK) beforeFrom(batch []colVec, i int, row []Value, from int) bool {
 func (t *topK) offer(batch []colVec, n int, publishRowTop, leadNonNumStr bool) {
 	first := t.order[0]
 	lead := &batch[first.col]
-	leadFastStr := leadNonNumStr && lead.kind == vec.KindString
+	leadFastStr := (leadNonNumStr || first.lexical) && lead.kind == vec.KindString
 	bounded, worst := t.bound != nil && lead.kind == vec.KindInt, int64(0)
 	if bounded {
 		worst = t.bound.Load()
@@ -549,7 +585,7 @@ func (t *topK) offer(batch []colVec, n int, publishRowTop, leadNonNumStr bool) {
 			case lead.kind == vec.KindInt && snap.worst.Kind == vec.KindInt:
 				snapInt = true
 				snapWorstInt = snap.worst.Int
-			case leadFastStr && snap.worstStrNonNum:
+			case leadFastStr && (snap.worstStrNonNum || (first.lexical && snap.worst.Kind == vec.KindString)):
 				snapNonNumStr = true
 				snapWorstBytes = snap.worst.Bytes
 			}
@@ -560,7 +596,7 @@ func (t *topK) offer(batch []colVec, n int, publishRowTop, leadNonNumStr bool) {
 	refreshRoot := func() {
 		if leadFastStr && len(t.rows) == t.k && t.rows[0][first.col].Kind == vec.KindString {
 			rootBytes = t.rows[0][first.col].Bytes
-			rootNonNumStr = t.leadNonNum || !part.IsNumericText(rootBytes)
+			rootNonNumStr = first.lexical || t.leadNonNum || !part.IsNumericText(rootBytes)
 		} else {
 			rootNonNumStr = false
 		}

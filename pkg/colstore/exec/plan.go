@@ -155,11 +155,12 @@ type Project struct {
 }
 
 // Order names a column to sort by; nulls sort last, or first with
-// NullsFirst.
+// NullsFirst. When Lexical is set, strings compare purely by byte order.
 type Order struct {
 	Column     string
 	Desc       bool
 	NullsFirst bool
+	Lexical    bool
 }
 
 // Dedup keeps the first Count rows of each combination of Keys, in the order

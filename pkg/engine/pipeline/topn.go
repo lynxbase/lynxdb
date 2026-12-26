@@ -204,7 +204,13 @@ func (h *topNHeap) beats(keys []exec.Value, seq int) bool {
 	root := h.rows[0]
 	n := len(h.keys.fields)
 	for f, field := range h.keys.fields {
-		if c := exec.Compare(keys[f], h.keys.vals[root.at*n+f], field.Desc, field.NullsFirst); c != 0 {
+		var c int
+		if field.Lexical {
+			c = exec.CompareLexical(keys[f], h.keys.vals[root.at*n+f], field.Desc, field.NullsFirst)
+		} else {
+			c = exec.Compare(keys[f], h.keys.vals[root.at*n+f], field.Desc, field.NullsFirst)
+		}
+		if c != 0 {
 			return c < 0
 		}
 	}

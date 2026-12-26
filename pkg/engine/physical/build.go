@@ -322,7 +322,7 @@ func (b *builder) sort(input ir.Node, keys []ir.SortKey, count, offset int64, to
 	var temps []ir.Assign
 	fields := make([]pipeline.SortField, 0, len(keys))
 	for _, k := range keys {
-		fields = append(fields, pipeline.SortField{Name: b.fieldOrTemp(k.Expr, &temps), Desc: k.Desc, NullsFirst: k.NullsFirst})
+		fields = append(fields, pipeline.SortField{Name: b.fieldOrTemp(k.Expr, &temps), Desc: k.Desc, NullsFirst: k.NullsFirst, Lexical: k.Lexical})
 	}
 	var it pipeline.Iterator = child
 	if len(temps) > 0 {

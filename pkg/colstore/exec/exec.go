@@ -1204,7 +1204,9 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 		x.workers[n] = w
 	}
 	w.open(p, b)
-	if x.skipByTopBound(w) {
+	if skip, err := x.skipByTopBound(w); err != nil {
+		return err
+	} else if skip {
 		return nil
 	}
 	q := x.q

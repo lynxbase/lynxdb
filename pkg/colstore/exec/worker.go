@@ -103,9 +103,11 @@ type scratch struct {
 	entryCols   []vec.Column
 	entryColsOK []bool
 	// cands and other hold the values that the lists of a match leave to
-	// it, and candText their text.
+	// it, and candText their text. topDict holds decoded dictionary entries
+	// for top-N string bound checks without decoding row codes.
 	cands, other []uint32
 	candText     vec.Column
+	topDict      vec.Column
 	// wants says what the plan reads of the paths of the open part: first
 	// of the filter's paths that a block asks for as it opens (query.use),
 	// up to early; then of the filter's other paths, up to filtered; then
