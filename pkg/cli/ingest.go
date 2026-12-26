@@ -81,7 +81,11 @@ the files that failed and exits with a non-zero code.`,
 			if len(paths) == 1 {
 				in, err := runIngest(paths[0], opts)
 				if err == nil {
-					in.summary(true)
+					if err := in.summary(true); err != nil {
+						printError("%v", err)
+
+						return err
+					}
 				}
 
 				return err
@@ -150,15 +154,26 @@ func runIngestFiles(paths []string, opts ingestOptions) error {
 		}
 		in, err := runIngest(path, opts)
 		if err != nil {
-			printWarning("%s: %v", name, err)
+			if !globalQuiet {
+				printError("%s: %v", name, err)
+			}
 			failed = append(failed, name)
 
 			continue
 		}
-		in.summary(false)
+		if err := in.summary(false); err != nil {
+			printError("%v", err)
+			failed = append(failed, name)
+
+			continue
+		}
 		total.add(in)
 	}
-	total.summary(true)
+	if err := total.summary(true); err != nil {
+		printError("%v", err)
+
+		return err
+	}
 	if len(failed) > 0 {
 		return fmt.Errorf("%d of %d files did not load: %s", len(failed), len(paths), strings.Join(failed, ", "))
 	}
@@ -528,8 +543,10 @@ func (in *ingester) uploadProgress(size int64) {
 }
 
 // summary prints the totals of the ingest, and with next the commands to
-// run next.
-func (in *ingester) summary(next bool) {
+// run next. When the server stored none of the events, it prints an error
+// that says why and how to load the file anyway, and returns it for the
+// caller to fail the command with.
+func (in *ingester) summary(next bool) error {
 	if !globalQuiet && isTTY() {
 		fmt.Fprintf(os.Stderr, "\r%s\r", strings.Repeat(" ", 80))
 	}
@@ -539,6 +556,11 @@ func (in *ingester) summary(next bool) {
 		eps := float64(in.accepted) / elapsed.Seconds()
 		printSuccess("Ingested %s events in %s (%s events/sec)",
 			formatCount(int64(in.accepted)), formatElapsed(elapsed), formatCount(int64(eps)))
+	} else if in.expired > 0 && in.accepted == 0 {
+		printError(
+			"none of the %s events was stored: all are older than %s. "+
+				"To load old data, start the server with LYNXDB_RETENTION=0 (keeps every event), or raise the retention and restart it.",
+			formatCount(int64(in.sent)), in.retentionName())
 	} else {
 		printSuccess("Ingested %s events", formatCount(int64(in.accepted)))
 	}
@@ -566,6 +588,39 @@ func (in *ingester) summary(next bool) {
 			"lynxdb fields                            Explore field names",
 		)
 	}
+
+	if in.expired > 0 && in.accepted == 0 {
+		return fmt.Errorf("none of the %s events was stored: all are older than %s. "+
+			"To load old data, start the server with LYNXDB_RETENTION=0 (keeps every event), or raise the retention and restart it.",
+			formatCount(int64(in.sent)), in.retentionName())
+	}
+
+	return nil
+}
+
+// retentionName returns the human-readable retention that expired the events,
+// naming the index it went to when the server reports it. When the lookup
+// fails it says where to look instead of hiding the cause.
+func (in *ingester) retentionName() string {
+	ctx := context.Background()
+	c := apiClient()
+
+	target := in.opts.index
+	if target == "" {
+		target = "main"
+	}
+	if idxs, err := c.Indexes(ctx); err == nil {
+		for _, ix := range idxs {
+			if ix.Name == target && ix.Retention != "" {
+				return "the " + target + " index retention of " + ix.Retention
+			}
+		}
+	}
+	if st, err := c.Status(ctx); err == nil && st.Retention != nil && st.Retention.Policy != "" {
+		return "the server retention of " + st.Retention.Policy
+	}
+
+	return "the server retention (see lynxdb status)"
 }
 
 // countingReader counts the bytes read through it.

@@ -133,6 +133,13 @@ func printWarning(format string, args ...interface{}) {
 	ui.Stderr.PrintWarning(globalQuiet, format, args...)
 }
 
+// printError prints a red error message to stderr. Unlike the success and
+// warning lines, it prints even with --quiet: an error that only shows when
+// the command fails is the one line a script must see.
+func printError(format string, args ...interface{}) {
+	ui.Stderr.PrintError(false, format, args...)
+}
+
 // printHint prints a dim hint to stderr (TTY only, respects --quiet).
 func printHint(format string, args ...interface{}) {
 	if !isTTY() {
