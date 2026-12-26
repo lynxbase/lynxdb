@@ -12,7 +12,13 @@ import (
 // RunNoRowTop runs plan over snap with the dynamic numeric top-N bound disabled,
 // for differential testing against Run.
 func RunNoRowTop(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) (*Result, error) {
-	return run(ctx, snap, plan, opts, false, defaultLimits())
+	return run(ctx, snap, plan, opts, false, true, defaultLimits())
+}
+
+// RunNoSeededLimit runs plan over snap with two-phase seeded-key LIMIT
+// aggregation disabled, for differential testing and benchmarking against Run.
+func RunNoSeededLimit(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) (*Result, error) {
+	return run(ctx, snap, plan, opts, true, false, defaultLimits())
 }
 
 // Pushdown exposes the scan options derived from a filter.
@@ -38,7 +44,7 @@ type Limits = aggLimits
 func DefaultLimits() Limits { return defaultLimits() }
 
 func (l aggLimits) Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) (*Result, error) {
-	return run(ctx, snap, plan, opts, true, l)
+	return run(ctx, snap, plan, opts, true, true, l)
 }
 
 // ErrComputedStrings fails a query whose expression gives one block more

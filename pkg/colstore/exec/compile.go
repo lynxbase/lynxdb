@@ -152,6 +152,7 @@ type query struct {
 	// least is set for an aggregate that a sort with a limit orders by its
 	// groups' earliest or latest times.
 	least        *leastPlan
+	seeded       *seededLimitPlan
 	dedup        *dedupPlan
 	stream       *streamPlan
 	firstRowSkip *firstRowSkipPlan
@@ -417,6 +418,9 @@ func compilePlanWithExt(ctx context.Context, snap *colstore.Snapshot, plan Node,
 			}
 		}
 		q.planPostAfterTop()
+	}
+	if agg != nil && q.stream == nil && q.limit > 0 && len(q.order) == 0 {
+		q.seeded = q.planSeededLimit()
 	}
 	if agg == nil {
 		if q.stream == nil && len(q.order) > 0 && (q.limit > 0 || (srt != nil && srt.Dedup != nil)) {

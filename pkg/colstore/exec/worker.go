@@ -104,7 +104,7 @@ type scratch struct {
 	entryColsOK []bool
 	// cands and other hold the values that the lists of a match leave to
 	// it, and candText their text. topDict holds decoded dictionary entries
-	// for top-N string bound checks without decoding row codes.
+	// for top-N string bound and dictionary-head pruning without decoding row codes.
 	cands, other []uint32
 	candText     vec.Column
 	topDict      vec.Column

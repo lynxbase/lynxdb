@@ -111,6 +111,9 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 	if plan.chart != nil {
 		return x.finishChart(ws, floats, staged, total)
 	}
+	if x.seeded != nil {
+		return x.finishSeededAggregate(ws, floats)
+	}
 	if x.keyEmbedded.Load() {
 		if err := x.finishKeyEmbeddedAggregate(ws, floats); err != nil {
 			return nil, err

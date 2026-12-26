@@ -150,6 +150,12 @@ type aggScratch struct {
 	picked []uint32
 	ckeys  []uint64
 	value  []byte
+
+	// Buffers for two-phase seeded-key LIMIT aggregation.
+	seededIdx      []uint32
+	seededIdx2     []uint32
+	seededMatchIdx []uint32
+	seededGid      []uint32
 }
 
 // empty truncates every buffer, so that held counts the ones a query fills.
@@ -160,6 +166,7 @@ func (s *aggScratch) empty() {
 	s.hashes = s.hashes[:0]
 	s.lkeys, s.lends, s.lrows, s.lhash, s.lwords, s.lglobal = s.lkeys[:0], s.lends[:0], s.lrows[:0], s.lhash[:0], s.lwords[:0], s.lglobal[:0]
 	s.picked, s.ckeys, s.value = s.picked[:0], s.ckeys[:0], s.value[:0]
+	s.seededIdx, s.seededIdx2, s.seededMatchIdx, s.seededGid = s.seededIdx[:0], s.seededIdx2[:0], s.seededMatchIdx[:0], s.seededGid[:0]
 	for i := range s.parts {
 		s.parts[i].buf, s.parts[i].vbuf = s.parts[i].buf[:0], s.parts[i].vbuf[:0]
 	}
@@ -172,7 +179,8 @@ func (s *aggScratch) held() int {
 	n := 4*(used(s.gid)+used(s.gid2)+used(s.idx2)+used(s.locRows)+used(s.hist)+used(s.cache)+used(s.lends)+used(s.lrows)+used(s.lglobal)+used(s.lstarts)) +
 		2*(used(s.codes)+used(s.tmp)) + used(s.key) + used(s.rec) + used(s.lkeys) +
 		8*(used(s.dense)+used(s.lhash)+used(s.lwords)+used(s.hashes)) + s.lookup.held() + 4*cap(s.busy) +
-		4*used(s.picked) + 8*used(s.ckeys) + used(s.value)
+		4*used(s.picked) + 8*used(s.ckeys) + used(s.value) +
+		4*(used(s.seededIdx)+used(s.seededIdx2)+used(s.seededMatchIdx)+used(s.seededGid))
 	for i := range s.parts {
 		n += 8*used(s.parts[i].buf) + used(s.parts[i].vbuf)
 	}
@@ -239,6 +247,10 @@ type aggWorker struct {
 	// coded is what the worker aggregates by the codes of part
 	// dictionaries.
 	coded codedWorker
+	// seededWords holds per-worker aggregate state words for the K frozen
+	// keys in two-phase seeded-key LIMIT execution.
+	seededWords []int64
+	seeded      bool
 	// err is what kept a string of a dictionary from being read where
 	// nothing returns an error.
 	err  error
@@ -247,6 +259,7 @@ type aggWorker struct {
 
 func (a *aggWorker) init(w *worker) {
 	a.w, a.s, a.plan = w, &w.scratch.agg, w.q.agg
+	a.seeded = w.x.seeded != nil
 	a.acct.Init(w.x.budget, w.x.op)
 	a.stride = len(a.plan.words)
 	tableArena := w.arena
@@ -609,7 +622,7 @@ func (a *aggWorker) classifyKey(e *sexpr, p *keyPart, n int, idx []uint32, onlyV
 		// A count of the rows of every value needs no more of a column
 		// than its dictionary, where that says how many rows hold each
 		// entry, whenever every other key is constant in the block.
-		if a.plan.rowsOnly && onlyVar && idx == nil && w.shared == nil && n == w.rows && ref.Counted() &&
+		if !a.seeded && a.plan.rowsOnly && onlyVar && idx == nil && w.shared == nil && n == w.rows && ref.Counted() &&
 			w.state[e.path*kindSlots+int(kind)-1] != slotDecoded {
 			var err error
 			if p.counts, err = w.b.DecodeCounts(ref, &p.held, p.counts); err != nil {

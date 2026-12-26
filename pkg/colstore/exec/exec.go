@@ -237,6 +237,7 @@ type execution struct {
 	rowTop *rowTopState
 	// least holds the groups that a leastPlan found so far.
 	least        *leastScan
+	seeded       *seededLimitState
 	dedup        *dedupScan
 	fusedDC      *fusedDCState
 	skippedByKey atomic.Int64
@@ -793,7 +794,7 @@ func EachParallel(ctx context.Context, snap *colstore.Snapshot, plan Node, opts 
 
 // Run executes plan over snap and returns its rows.
 func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) (*Result, error) {
-	return run(ctx, snap, plan, opts, true, defaultLimits())
+	return run(ctx, snap, plan, opts, true, true, defaultLimits())
 }
 
 // RunLake executes plan over an external LakeSource (Tier 0 metadata fast paths
@@ -803,7 +804,7 @@ func RunLake(ctx context.Context, src LakeSource, plan Node, opts Options) (*Res
 	return runLake(ctx, src, plan, opts)
 }
 
-func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, allowRowTop bool, limits aggLimits) (*Result, error) {
+func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, allowRowTop, allowSeeded bool, limits aggLimits) (*Result, error) {
 	if snap.NeedsPrepare() {
 		minT, maxT := scanTimeBounds(plan)
 		prepared, owned, err := snap.PrepareTimeRange(ctx, minT, maxT)
@@ -821,6 +822,9 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 	}
 	if !allowRowTop {
 		q.rowTop = nil
+	}
+	if !allowSeeded {
+		q.seeded = nil
 	}
 	n, tracked := resolveWorkers(opts.Workers, opts.MaxWorkers)
 	if tracked {
@@ -950,6 +954,16 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 		}
 	} else if q.stream != nil {
 		scanStats, err := x.runStreamStats(ctx, snap, scan, n)
+		addScanStats(&stats, scanStats)
+		if err != nil && !errors.Is(err, errEnough) {
+			return nil, budget.Check(err)
+		}
+		if err := budget.Err(); err != nil {
+			return nil, err
+		}
+	} else if q.seeded != nil {
+		x.seeded = newSeededLimitState(q, budget, op)
+		scanStats, err := x.runSeededLimit(ctx, snap, scan, n)
 		addScanStats(&stats, scanStats)
 		if err != nil && !errors.Is(err, errEnough) {
 			return nil, budget.Check(err)
@@ -1098,6 +1112,9 @@ func (x *execution) held() int64 {
 	if x.fusedDC != nil {
 		n += x.fusedDC.held()
 	}
+	if x.seeded != nil {
+		n += x.seeded.held()
+	}
 	if x.shared != nil {
 		n += x.shared.held()
 	}
@@ -1113,6 +1130,7 @@ func (x *execution) held() int64 {
 			if w.agg.table != nil {
 				n += w.agg.table.Retained() + 8*cap(w.agg.words)
 			}
+			n += 8 * cap(w.agg.seededWords)
 			for _, users := range w.agg.users {
 				n += 8 * cap(users)
 			}
@@ -1151,6 +1169,9 @@ func (x *execution) release() {
 	}
 	if x.fusedDC != nil {
 		x.fusedDC.release()
+	}
+	if x.seeded != nil {
+		x.seeded.release()
 	}
 	if x.shared != nil {
 		x.shared.release()

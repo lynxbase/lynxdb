@@ -228,7 +228,7 @@ type codedWorker struct {
 func (c *codedWorker) init(a *aggWorker) {
 	plan := a.plan
 	c.a, c.args = a, make([]bool, len(plan.args))
-	if a.streaming || a.w.x.least != nil {
+	if a.streaming || a.w.x.least != nil || a.w.x.seeded != nil {
 		return
 	}
 	// A group whose distinct values are counted has an id that every
