@@ -3,6 +3,8 @@
 package shred
 
 import (
+	"slices"
+
 	"github.com/lynxbase/lynxdb/pkg/timestamp"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -15,8 +17,8 @@ var ends64Threshold = defaultEnds64Threshold
 
 // Column accumulates the values of one path that share a kind: value i
 // belongs to row i, or to row RowIDs[i] when Sparse is set, and string and
-// variant payloads live in Data with value i ending at Ends[i] (or Ends64[i]
-// once Data exceeds 2 GiB).
+// variant payloads end at Ends[i] (Ends64[i] past 2 GiB). With TargetBytes
+// set, Data is only the last chunk. Use Bytes or Batch.FlatColumns for these columns.
 type Column struct {
 	Path   string
 	Kind   vec.Kind
@@ -31,9 +33,13 @@ type Column struct {
 	Floats []float64
 	Bools  []uint8
 	Ends   []uint32
-	Ends64 []uint64 // nil until len(Data) > 1<<31 (2 GiB)
+	Ends64 []uint64 // nil until payload > 1<<31 (2 GiB)
 	Data   []byte
 
+	arena   *slabArena
+	chunks  []chunk
+	base    int
+	hint    estimate
 	lastRow int32
 	fitted  bool // set while Reserve fits the batch's buffers
 }
@@ -43,15 +49,19 @@ func (c *Column) place(row int) {
 	if c.Sparse {
 		c.RowIDs = append(c.RowIDs, uint32(row))
 	} else if c.Count != row {
-		c.Sparse = true
-		c.RowIDs = c.RowIDs[:0]
-		for i := 0; i < c.Count; i++ {
-			c.RowIDs = append(c.RowIDs, uint32(i))
-		}
+		c.makeSparse(1)
 		c.RowIDs = append(c.RowIDs, uint32(row))
 	}
 	c.lastRow = int32(row)
 	c.Count++
+}
+
+func (c *Column) makeSparse(n int) {
+	c.Sparse = true
+	c.RowIDs = slices.Grow(c.RowIDs[:0], c.Count+n)[:c.Count]
+	for i := range c.Count {
+		c.RowIDs[i] = uint32(i)
+	}
 }
 
 func (c *Column) pop() {
@@ -70,7 +80,14 @@ func (c *Column) pop() {
 		} else {
 			c.Ends64 = c.Ends64[:n]
 		}
-		c.Data = c.Data[:c.start(n)]
+		end := int(c.start(n))
+		if end < c.base {
+			i := len(c.chunks) - 1
+			c.base, c.Data = c.chunks[i].base, c.chunks[i].data
+			c.chunks[i] = chunk{}
+			c.chunks = c.chunks[:i]
+		}
+		c.Data = c.Data[:end-c.base]
 	}
 	if c.Sparse {
 		c.RowIDs = c.RowIDs[:n]
@@ -78,7 +95,7 @@ func (c *Column) pop() {
 	c.lastRow = -1
 }
 
-// appendEnd records the byte end offset in Data for a newly appended value,
+// appendEnd records the logical byte end offset for a newly appended value,
 // promoting Ends to Ends64 once the offset exceeds ends64Threshold.
 func (c *Column) appendEnd(n int) {
 	if c.Ends64 == nil && uint64(n) <= ends64Threshold {
@@ -128,7 +145,7 @@ func (c *Column) promoteEnds() {
 // payload offsets rather than AppendPlaces-only row markers.
 func (c *Column) HasPayloads() bool { return len(c.Ends) > 0 || len(c.Ends64) > 0 }
 
-// End returns the byte end offset in Data for string or variant value i.
+// End returns the logical byte end offset for string or variant value i.
 func (c *Column) End(i int) uint64 {
 	if c.Ends64 == nil {
 		return uint64(c.Ends[i])
@@ -139,7 +156,7 @@ func (c *Column) End(i int) uint64 {
 
 // DataEnd returns the total payload byte length of all values in c.
 func (c *Column) DataEnd() uint64 {
-	if c.Count == 0 {
+	if c.Count == 0 || !c.HasPayloads() {
 		return 0
 	}
 
@@ -159,20 +176,20 @@ func (c *Column) start(i int) uint64 {
 
 // Bytes returns the payload of string or variant value i.
 func (c *Column) Bytes(i int) []byte {
-	if c.Ends64 == nil {
-		var lo uint32
-		if i > 0 {
-			lo = c.Ends[i-1]
-		}
-
-		return c.Data[lo:c.Ends[i]]
+	if c.base != 0 || c.Ends64 != nil {
+		return c.chunkBytes(i)
 	}
-	var lo uint64
+	var lo uint32
 	if i > 0 {
-		lo = c.Ends64[i-1]
+		lo = c.Ends[i-1]
 	}
+	return c.Data[lo:c.Ends[i]]
+}
 
-	return c.Data[lo:c.Ends64[i]]
+func (c *Column) chunkBytes(i int) []byte {
+	lo, hi := int(c.start(i)), int(c.End(i))
+	p := c.chunkAt(lo)
+	return p.data[lo-p.base : hi-p.base]
 }
 
 // ValueAt returns the index of the value that row holds, if it holds one.
@@ -195,6 +212,24 @@ func (c *Column) Row(i int) int {
 }
 
 func (c *Column) reset() {
+	if c.hint.pending || c.arena != nil {
+		n := 2*c.hint.values + slackRoom
+		if cap(c.Ints) > n {
+			c.Ints = nil
+		}
+		if cap(c.Floats) > n {
+			c.Floats = nil
+		}
+		if cap(c.Bools) > n {
+			c.Bools = nil
+		}
+		if cap(c.Ends) > n {
+			c.Ends = nil
+		}
+		if cap(c.RowIDs) > n {
+			c.RowIDs = nil
+		}
+	}
 	c.Count = 0
 	c.fold, c.folded = 0, 0
 	c.Sparse = false
@@ -204,10 +239,22 @@ func (c *Column) reset() {
 	c.Bools = c.Bools[:0]
 	c.Ends = c.Ends[:0]
 	c.Ends64 = nil
-	c.Data = c.Data[:0]
+	if c.arena != nil {
+		if cap(c.chunks) > slackRoom {
+			c.chunks = nil
+		}
+		clear(c.chunks)
+		c.chunks, c.base, c.Data = c.chunks[:0], 0, nil
+	} else {
+		c.Data = c.Data[:0]
+	}
 	c.lastRow = -1
 }
 
 func (c *Column) retained() int {
-	return cap(c.RowIDs)*4 + cap(c.Ints)*8 + cap(c.Floats)*8 + cap(c.Bools) + cap(c.Ends)*4 + cap(c.Ends64)*8 + cap(c.Data)
+	data := cap(c.Data)
+	if c.arena != nil {
+		data = cap(c.chunks) * 32
+	}
+	return cap(c.RowIDs)*4 + cap(c.Ints)*8 + cap(c.Floats)*8 + cap(c.Bools) + cap(c.Ends)*4 + cap(c.Ends64)*8 + data
 }

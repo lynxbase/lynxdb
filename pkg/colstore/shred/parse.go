@@ -51,21 +51,9 @@ func (b *Batch) object(n *node, depth int) error {
 	if b.pos < len(b.src) && b.src[b.pos] == '}' {
 		b.pos++
 		if n != b.root {
-			gathered := b.holds(n.cols, b.Rows)
-			var c *Column
-			if gathered {
-				c = b.gather(n.cols, b.Rows)
-			} else {
-				c = b.put(n.cols, vec.KindVariant)
-			}
-			var mark int
-			c.Data, mark = variant.BeginObject(c.Data)
-			c.Data = variant.End(c.Data, mark)
-			if gathered {
-				closeArray(c)
-			} else {
-				c.appendEnd(len(c.Data))
-			}
+			var empty [arrayHeader]byte
+			obj, mark := variant.BeginObject(empty[:0])
+			b.PutVariant(n.cols, b.Rows, variant.End(obj, mark))
 		}
 
 		return nil
@@ -214,9 +202,8 @@ func (b *Batch) value(n *node, depth int) error {
 	}
 	if b.holds(n.cols, b.Rows) {
 		vc := b.gather(n.cols, b.Rows)
-		var err error
-		vc.Data, err = b.variantValue(vc.Data, 0)
-		closeArray(vc)
+		value, err := b.variantValue(vc.Bytes(vc.Count-1), 0)
+		closeArray(vc, value)
 
 		return err
 	}
@@ -228,16 +215,17 @@ func (b *Batch) value(n *node, depth int) error {
 			return err
 		}
 		col := b.put(n.cols, vec.KindString)
+		col.room(len(s))
 		if escaped {
 			if col.Data, err = unescape(col.Data, s); err != nil {
-				col.appendEnd(len(col.Data))
+				col.appendEnd(col.base + len(col.Data))
 
 				return b.syntax(err.Error())
 			}
 		} else {
 			col.Data = append(col.Data, s...)
 		}
-		col.appendEnd(len(col.Data))
+		col.appendEnd(col.base + len(col.Data))
 
 		return nil
 	case '{', '[':
@@ -273,8 +261,8 @@ func (b *Batch) value(n *node, depth int) error {
 		switch {
 		case num.digits != nil:
 			col := b.put(n.cols, vec.KindVariant)
-			col.Data = variant.AppendNumber(col.Data, num.digits)
-			col.appendEnd(len(col.Data))
+			b.elem = variant.AppendNumber(b.elem[:0], num.digits)
+			col.push(b.elem)
 		case num.isInt:
 			col := b.put(n.cols, vec.KindInt)
 			col.Ints = append(col.Ints, num.i)
@@ -290,8 +278,8 @@ func (b *Batch) value(n *node, depth int) error {
 func (b *Batch) variantInto(n *node) error {
 	col := b.put(n.cols, vec.KindVariant)
 	var err error
-	col.Data, err = b.variantValue(col.Data, 0)
-	col.appendEnd(len(col.Data))
+	b.elem, err = b.variantValue(b.elem[:0], 0)
+	col.push(b.elem)
 
 	return err
 }

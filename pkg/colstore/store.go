@@ -1111,7 +1111,7 @@ func effectiveBatchBytes(src *shred.Batch) int {
 		case vec.KindFloat:
 			est += len(c.Floats) * 8
 		case vec.KindString, vec.KindVariant:
-			est += len(c.Data)
+			est += int(c.DataEnd())
 		}
 	}
 	return max(src.Rows, est)
@@ -1316,6 +1316,7 @@ func (s *Store) AskFlush() {
 // GC can reclaim their backing slabs without pinning them in sync.Pool, and
 // returns the bytes released from IngestBudget.
 func (s *Store) DropSpareNow() int64 {
+	shred.ReleaseSlabs(0)
 	return s.spare.discard(s.opts.IngestBudget) + s.cut.discard(s.opts.IngestBudget)
 }
 
@@ -1610,10 +1611,12 @@ func (s *Store) dropSpare() {
 	s.spare.drop(spareIdle, s.opts.IngestBudget, true)
 	s.cut.drop(spareIdle, s.opts.IngestBudget, true)
 	shred.ReleaseSorting(spareIdle)
+	shred.ReleaseSlabs(spareIdle)
 }
 
 func (s *Store) shredOptions() shred.Options {
 	return shred.Options{
+		TargetBytes:           min(s.opts.FlushBytes, s.opts.BufferBytes),
 		TimeField:             s.opts.TimeField,
 		TimeFields:            s.opts.TimeFields,
 		MaxColumns:            s.opts.MaxColumns,

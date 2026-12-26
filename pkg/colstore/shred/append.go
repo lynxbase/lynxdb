@@ -12,9 +12,7 @@ func (b *Batch) Col(path string, kind vec.Kind) *Column {
 	f := b.field(path)
 	c := f.byKind[kind]
 	if c == nil {
-		c = &Column{Path: path, Kind: kind, lastRow: -1}
-		f.byKind[kind] = c
-		b.cols = append(b.cols, c)
+		c = b.newColumn(f, kind)
 	}
 
 	return c
@@ -41,12 +39,11 @@ func (b *Batch) AppendRows(times []int64, size int) {
 // placeRun records that the next n appended values belong to rows row to
 // row+n-1.
 func (c *Column) placeRun(row, n int) {
+	if c.hint.pending {
+		c.prepare()
+	}
 	if !c.Sparse && c.Count != row {
-		c.Sparse = true
-		c.RowIDs = c.RowIDs[:0]
-		for i := 0; i < c.Count; i++ {
-			c.RowIDs = append(c.RowIDs, uint32(i))
-		}
+		c.makeSparse(n)
 	}
 	if c.Sparse {
 		for i := 0; i < n; i++ {
@@ -102,8 +99,7 @@ func (c *Column) AppendFloats(row int, vals []float64) {
 // AppendBytes appends a string or variant payload at row.
 func (c *Column) AppendBytes(row int, v []byte) {
 	c.placeRun(row, 1)
-	c.Data = append(c.Data, v...)
-	c.appendEnd(len(c.Data))
+	c.push(v)
 }
 
 // AppendByteRun appends payloads for the consecutive rows starting at row;
@@ -114,20 +110,45 @@ func (c *Column) AppendByteRun(row int, data []byte, offsets []uint32) {
 		return
 	}
 	c.placeRun(row, n)
-	base := uint64(len(c.Data))
-	span := uint64(offsets[n] - offsets[0])
-	c.Data = append(c.Data, data[offsets[0]:offsets[n]]...)
-	if c.Ends64 == nil && base+span <= ends64Threshold {
-		shift := uint32(base) - offsets[0]
-		for _, end := range offsets[1:] {
-			c.Ends = append(c.Ends, end+shift)
-		}
+	c.appendRun(data, offsets[0], offsets[1:])
+}
 
+// appendRun copies complete values up to the next page boundary.
+func (c *Column) appendRun(data []byte, start uint32, ends []uint32) {
+	base := uint64(c.base + len(c.Data))
+	if c.arena == nil {
+		c.Data = append(c.Data, data[start:ends[len(ends)-1]]...)
+	} else {
+		c.copyRun(data, start, ends)
+	}
+	if c.Ends64 == nil && base+uint64(ends[len(ends)-1]-start) <= ends64Threshold {
+		shift := uint32(base) - start
+		at := len(c.Ends)
+		c.Ends = slices.Grow(c.Ends, len(ends))[:at+len(ends)]
+		dst := c.Ends[at:][:len(ends)]
+		for i, e := range ends {
+			dst[i] = e + shift
+		}
 		return
 	}
-	off0 := uint64(offsets[0])
-	for _, end := range offsets[1:] {
-		c.appendEnd64(base + uint64(end) - off0)
+	for _, e := range ends {
+		c.appendEnd64(base + uint64(e-start))
+	}
+}
+
+func (c *Column) copyRun(data []byte, start uint32, ends []uint32) {
+	for len(ends) > 0 {
+		n := len(ends)
+		span := int(ends[n-1] - start)
+		if int(ends[0]-start) > cap(c.Data)-len(c.Data) {
+			c.roll(max(int(ends[0]-start), min(slabSize, span)))
+		}
+		if span > cap(c.Data)-len(c.Data) {
+			n = lowerBound(ends, start+uint32(cap(c.Data)-len(c.Data))+1)
+		}
+		end := ends[n-1]
+		c.Data = append(c.Data, data[start:end]...)
+		ends, start = ends[n:], end
 	}
 }
 
@@ -136,19 +157,24 @@ func (c *Column) AppendByteRun(row int, data []byte, offsets []uint32) {
 // fill.
 func (c *Column) ReserveRun(row, n, width int) []byte {
 	c.placeRun(row, n)
+	c.room(n * width)
 	start := len(c.Data)
-	total := start + n*width
-	c.Data = slices.Grow(c.Data, n*width)[:total]
-	if c.Ends64 == nil && uint64(total) <= ends64Threshold {
-		for end := start + width; end <= total; end += width {
-			c.Ends = append(c.Ends, uint32(end))
+	c.Data = slices.Grow(c.Data, n*width)[:start+n*width]
+	end := c.base + start
+	if c.Ends64 == nil && uint64(end+n*width) <= ends64Threshold {
+		at := len(c.Ends)
+		c.Ends = slices.Grow(c.Ends, n)[:at+n]
+		dst := c.Ends[at:]
+		for i := range dst {
+			end += width
+			dst[i] = uint32(end)
 		}
 	} else {
-		for end := start + width; end <= total; end += width {
+		for range n {
+			end += width
 			c.appendEnd64(uint64(end))
 		}
 	}
-
 	return c.Data[start:]
 }
 
@@ -187,10 +213,20 @@ func (b *Batch) CopyRows(dst *Batch, from, to int) {
 			if !c.HasPayloads() {
 				continue
 			}
+			if out.arena != nil {
+				if c.base == 0 && c.Ends64 == nil {
+					out.appendRun(c.Data, uint32(c.start(first)), c.Ends[first:end])
+				} else {
+					for i := first; i < end; i++ {
+						out.push(c.Bytes(i))
+					}
+				}
+				continue
+			}
 			start := c.start(first)
 			srcEnd := c.End(end - 1)
 			base := uint64(len(out.Data))
-			out.Data = append(out.Data, c.Data[start:srcEnd]...)
+			out.Data = c.appendRange(out.Data, int(start), int(srcEnd))
 			if c.Ends64 == nil && out.Ends64 == nil && base+(srcEnd-start) <= ends64Threshold {
 				shift := uint32(base - start)
 				for _, e := range c.Ends[first:end] {
@@ -250,6 +286,7 @@ func (b *Batch) SplitHead(n int, fn func(*Batch) error) error {
 		if c.Count == 0 {
 			continue
 		}
+		c.flatten()
 		var k int
 		if c.Sparse {
 			k = lowerBound(c.RowIDs, uint32(n))

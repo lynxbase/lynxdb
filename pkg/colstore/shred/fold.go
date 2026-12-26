@@ -630,12 +630,10 @@ func (f *IndexedFolder) flushJSONRow(b *Batch) {
 		if fld != nil {
 			if b.holds(fld, b.Rows) {
 				vc := b.gather(fld, b.Rows)
-				vc.Data = append(vc.Data, f.outBuf...)
-				closeArray(vc)
+				closeArray(vc, append(vc.Bytes(vc.Count-1), f.outBuf...))
 			} else {
 				c := b.put(fld, vec.KindVariant)
-				c.Data = append(c.Data, f.outBuf...)
-				c.appendEnd(len(c.Data))
+				c.push(f.outBuf)
 			}
 		} else {
 			if b.restMark == 0 {

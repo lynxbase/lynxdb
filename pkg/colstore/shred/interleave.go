@@ -91,6 +91,7 @@ func (b *Batch) Interleave(runs []Run, picks []uint32) {
 	for slot, out := range g.outs {
 		b.interleaveColumn(out, g.cols[slot*len(runs):(slot+1)*len(runs)], runs, base, n, words)
 	}
+	clear(g.cols)
 	g.next = g.next[:0]
 	for _, r := range runs {
 		g.next = append(g.next, r.From)
@@ -116,6 +117,9 @@ func (b *Batch) Interleave(runs []Run, picks []uint32) {
 // rows that the call takes.
 func (b *Batch) interleaveColumn(out *Column, cols []*Column, runs []Run, base, n, words int) {
 	g := b.interleave
+	if out.hint.pending {
+		out.prepare()
+	}
 	if !out.Sparse && out.Count == base && g.dense(cols, runs) {
 		g.interleaveDense(out, cols, runs, n)
 		out.placeRun(base, n)
@@ -185,9 +189,17 @@ func (b *Batch) interleaveColumn(out *Column, cols []*Column, runs []Run, base, 
 			from, to := runs[ri].From, runs[ri].From+g.taken[ri]
 			first, last := c.valueRange(from, to)
 			at := g.at[g.starts[ri]:]
+			page := c.firstChunk()
+			prev := int(c.start(first))
 			for v := first; v < last; v++ {
 				i := start + rank(at[c.Row(v)-from])
-				copy(out.Data[out.start(i):out.End(i)], c.Bytes(v))
+				end := int(c.End(v))
+				if end > page.base+len(page.data) {
+					page = c.chunkAt(prev)
+				}
+				dst := int(out.End(i)) - out.base
+				copy(out.Data[dst-(end-prev):dst], page.data[prev-page.base:end-page.base])
+				prev = end
 			}
 		}
 	}
@@ -258,11 +270,15 @@ func (g *interleaveScratch) interleaveDense(out *Column, cols []*Column, runs []
 			continue
 		}
 		from := runs[ri].From
-		prev := c.start(from)
+		page := c.firstChunk()
+		prev := int(c.start(from))
 		for i, pos := range g.at[g.starts[ri]:][:k] {
-			end := c.End(from + i)
-			dst := out.End(start + int(pos))
-			copy(out.Data[dst-(end-prev):dst], c.Data[prev:end])
+			end := int(c.End(from + i))
+			if end > page.base+len(page.data) {
+				page = c.chunkAt(prev)
+			}
+			dst := int(out.End(start+int(pos))) - out.base
+			copy(out.Data[dst-(end-prev):dst], page.data[prev-page.base:end-page.base])
 			prev = end
 		}
 	}
@@ -278,7 +294,7 @@ func scatterDense[T any](dst, src []T, at []uint32) {
 // growPayloads appends the end offsets and reserves the bytes they span.
 func (out *Column) growPayloads(lens []uint64) {
 	total := len(lens)
-	end := uint64(len(out.Data))
+	end := uint64(out.base + len(out.Data))
 	var addBytes uint64
 	for _, l := range lens {
 		addBytes += l
@@ -299,8 +315,8 @@ func (out *Column) growPayloads(lens []uint64) {
 			out.Ends64 = append(out.Ends64, end)
 		}
 	}
-	data := len(out.Data)
-	out.Data = slices.Grow(out.Data, int(end)-data)[:end]
+	out.room(int(addBytes))
+	out.Data = slices.Grow(out.Data, int(addBytes))[:int(end)-out.base]
 }
 
 // valueRange returns the values of the column whose rows are from to to-1.
