@@ -94,6 +94,10 @@ type Options struct {
 	// string and variant columns, storing compressed payload frames in
 	// [COLD REGION] (or an immutable .lxblob sidecar).
 	BlobTier bool
+	// ZstdDict enables trained cold-frame dictionaries on merges only.
+	ZstdDict bool
+	// ZstdDictSize is the target dictionary size in bytes (32-112 KiB, default 64 KiB).
+	ZstdDictSize int
 	// BlobMinAvgBytes overrides DefaultBlobMinAvgBytes (4 KiB) for automatic
 	// column promotion to flagBlob. Zero uses the default.
 	BlobMinAvgBytes int
@@ -180,6 +184,7 @@ type Writer struct {
 	hasWordRows            bool
 	hasPackedExceptions    bool
 	hasBlobTier            bool
+	zdicts                 *zdictPlans
 	passthroughSidecarUsed bool
 	blockBlobBytes         uint64
 	blobStage              blobStager
@@ -1139,8 +1144,8 @@ func (w *Writer) copies(src *Part, i int) bool {
 		(!w.opts.NoWordIndex && (!src.NoWordIndex() || !src.HasStringColumns()))
 	return wordIndexMatch &&
 		(w.opts.NoTokenFilter || src.hasNgrams == !w.opts.NoNgramFilter) &&
-		(!src.HasBlobTier() || w.opts.BlobTier) &&
-		w.opts.Level != LevelCompact && w.opts.Codec == CodecZstd &&
+		(!src.HasBlobTier() || w.opts.BlobTier || w.opts.ZstdDict) &&
+		w.copyZstdCompatible(src) && w.opts.Codec == CodecZstd &&
 		(w.opts.NoTokenFilter || len(src.groups) > 0) && (w.opts.Stored == nil || w.opts.Stored(src)) &&
 		((w.planned == 0 && src.dicts == nil) || w.sharesAlike(src, i))
 }
@@ -2612,6 +2617,7 @@ func (w *Writer) Close() error {
 		w.blobStage.close()
 	}
 
+	zsection := w.writeZstdDicts()
 	var dicts []byte
 	var hasDicts, hasCompactExc bool
 	if w.opts.Dictionary {
@@ -2729,6 +2735,13 @@ func (w *Writer) Close() error {
 		fb.addRaw(secBlobTier, secRequired, encodeBlobTierSection(blobMeta))
 	}
 
+	if len(zsection) > 0 {
+		var flags uint16
+		if len(w.zdicts.plans) > 0 {
+			flags = secRequired
+		}
+		fb.addRaw(secZstdDicts, flags, zsection)
+	}
 	// SEC_DICTIONARIES (required iff IncompatPartDict; optional if only tried is present)
 	if len(dicts) > 0 {
 		flags := uint16(0)
@@ -2844,6 +2857,9 @@ func (w *Writer) Close() error {
 	}
 	if w.hasBlobTier {
 		incompatFlags |= IncompatBlobTier
+		if w.zdicts != nil && len(w.zdicts.plans) > 0 {
+			incompatFlags |= IncompatZstdDicts
+		}
 	}
 
 	eof := footerOff + footerLen + trailerSize

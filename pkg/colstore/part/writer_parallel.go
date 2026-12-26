@@ -198,6 +198,7 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 			times:         w.times,
 			trials:        w.trials,
 			plans:         w.plans,
+			zdicts:        w.zdicts,
 			planned:       w.planned,
 			blobs:         blobCodec{codec: w.blobs.codec, level: w.blobs.level},
 			values:        blobCodec{codec: w.values.codec, level: w.values.level},

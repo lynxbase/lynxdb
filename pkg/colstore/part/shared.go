@@ -846,6 +846,10 @@ func (w *Writer) dropPlan(sp *sharedPlan, skip bool) {
 
 // dropPlans gives up every plan.
 func (w *Writer) dropPlans() {
+	if z := w.zdicts; z != nil {
+		z.mem.release(z.mem.bytes)
+		w.zdicts = nil
+	}
 	w.releaseRecent()
 	w.needMemory.release(w.needMemory.bytes)
 	w.needMemory = mergeReservation{}

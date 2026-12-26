@@ -18,6 +18,7 @@ import (
 //	blobs    [COLD REGION] contiguous sequence of independently compressed
 //	         blob frames for flagBlob columns (optional, IncompatBlobTier; may
 //	         alternatively live in an immutable .lxblob sidecar object)
+//	zdicts   optional RFC 8878 frame dictionaries, each followed by CRC32C
 //	dicts    the dictionaries of the string columns that blocks store as
 //	         codes of them (optional, IncompatPartDict)
 //	dirs     the column directory of every block

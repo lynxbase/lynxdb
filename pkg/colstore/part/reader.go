@@ -165,7 +165,8 @@ type Part struct {
 
 	// Cold blob tier metadata (SEC_BLOB_TIER) and lazy sidecar/verification state.
 	// Remains nil on non-blob parts (0 bytes allocated).
-	blob *partBlobState
+	blob   *partBlobState
+	zdicts *zdictState
 
 	// cacheID uniquely identifies this immutable part within the process for
 	// result reuse; assigned monotonically on open.
@@ -401,10 +402,10 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 	if err != nil {
 		return nil, err
 	}
-	var sec [secBlobTier + 1]sectionDesc
-	var has [secBlobTier + 1]bool
+	var sec [secZstdDicts + 1]sectionDesc
+	var has [secZstdDicts + 1]bool
 	for _, d := range descs {
-		if d.id >= secPaths && d.id <= secBlobTier {
+		if d.id >= secPaths && d.id <= secZstdDicts {
 			sec[d.id] = d
 			has[d.id] = true
 		}
@@ -978,6 +979,16 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 		}
 	}
 
+	required := tr.incompatFlags&IncompatZstdDicts != 0
+	if has[secZstdDicts] {
+		d := sec[secZstdDicts]
+		if d.flags&secZstd != 0 || (d.flags&secRequired != 0) != required ||
+			p.readZstdDicts(footer[d.off:uint64(d.off)+uint64(d.storedLen)], required) != nil {
+			return nil, ErrCorrupt
+		}
+	} else if required {
+		return nil, ErrCorrupt
+	}
 	return p, nil
 }
 
@@ -1458,6 +1469,9 @@ func (p *Part) collectKinds() {
 // Close releases any cached remote SectionViews and metadata memory held by
 // the part (such as pinned dictionary DictMetaTail views). It is idempotent.
 func (p *Part) Close() error {
+	if p.zdicts != nil {
+		p.closeZstdDicts()
+	}
 	for _, d := range p.dicts {
 		if d != nil {
 			d.close()
