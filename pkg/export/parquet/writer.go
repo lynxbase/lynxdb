@@ -119,7 +119,7 @@ type ShardWriter struct {
 	seq       int
 	part      export.PartWriter
 	cw        countingWriter
-	pw        *pq.GenericWriter[any]
+	pw        *pq.Writer //nolint:staticcheck // GenericWriter builds unused row converters. ColumnWriters use the base Writer directly.
 	cws       []*pq.ColumnWriter
 	open      bool
 	rgRows    int64
@@ -187,7 +187,7 @@ func (w *ShardWriter) ensureOpen(ctx context.Context) error {
 	w.cw = countingWriter{w: part}
 
 	if w.pw != nil {
-		// Reuse the existing parquet.GenericWriter and its column/dictionary
+		// Reuse the existing parquet.Writer and its column/dictionary
 		// buffers across rolled shards of the same schema.
 		w.pw.Reset(&w.cw)
 		w.cws = w.pw.ColumnWriters()
@@ -221,7 +221,7 @@ func (w *ShardWriter) ensureOpen(ctx context.Context) error {
 			opts = append(opts, pq.BloomFilters(filters...))
 		}
 	}
-	w.pw = pq.NewGenericWriter[any](&w.cw, opts...)
+	w.pw = pq.NewWriter(&w.cw, opts...)
 	w.cws = w.pw.ColumnWriters()
 	w.open = true
 	w.rgRows = 0
@@ -802,66 +802,12 @@ func (w *ShardWriter) encodeStringFast(
 	offset, n int,
 	indices []uint32,
 ) error {
-	buf := w.valBuf[:n]
-	if n == 0 {
-		return nil
-	}
-	_ = buf[n-1]
 	valid := src.Valid()
-	ends, data, ok := src.StringParts()
-
-	if ok && indices == nil {
-		if valid == nil {
-			var prev uint32
-			if offset > 0 {
-				prev = ends[offset-1]
-			}
-			endSlice := ends[offset : offset+n]
-			_ = endSlice[n-1]
-			for i, e := range endSlice {
-				buf[i] = pq.ByteArrayValue(data[prev:e])
-				buf[i].SetDefinitionLevel(defValue)
-				prev = e
-			}
-		} else {
-			var prev uint32
-			if offset > 0 {
-				prev = ends[offset-1]
-			}
-			for i := range n {
-				row := offset + i
-				e := ends[row]
-				if valid.Get(row) {
-					buf[i] = pq.ByteArrayValue(data[prev:e])
-					buf[i].SetDefinitionLevel(defValue)
-				} else {
-					buf[i] = pq.Value{}
-				}
-				prev = e
-			}
-		}
-		_, err := cw.WriteRowValues(buf)
-		return err
+	if offsets, data, ok := src.StringParts(); ok {
+		return w.encodeFlatStrings(cw, offsets, data, valid, offset, n, indices)
 	}
 
-	if ok && indices != nil {
-		for i, row := range indices {
-			r := int(row)
-			if valid != nil && !valid.Get(r) {
-				buf[i] = pq.Value{}
-				continue
-			}
-			var prev uint32
-			if r > 0 {
-				prev = ends[r-1]
-			}
-			buf[i] = pq.ByteArrayValue(data[prev:ends[r]])
-			buf[i].SetDefinitionLevel(defValue)
-		}
-		_, err := cw.WriteRowValues(buf)
-		return err
-	}
-
+	buf := w.valBuf[:n]
 	// Fallback when string data wrapped past 4 GiB.
 	for i := range n {
 		row := offset + i
@@ -872,6 +818,49 @@ func (w *ShardWriter) encodeStringFast(
 			buf[i] = pq.Value{}
 		} else {
 			buf[i] = pq.ByteArrayValue(src.Bytes(row))
+			buf[i].SetDefinitionLevel(defValue)
+		}
+	}
+	_, err := cw.WriteRowValues(buf)
+	return err
+}
+
+// encodeFlatStrings reads the same row boundaries for exec and flat vec columns.
+// ColumnWriter already identifies the column, so only the definition level is needed.
+func (w *ShardWriter) encodeFlatStrings(
+	cw *pq.ColumnWriter, offsets []uint32, data []byte, valid vec.Bitmap,
+	offset, n int, indices []uint32,
+) error {
+	buf := w.valBuf[:n]
+	if indices == nil {
+		// A sliced result can start partway through the byte arena.
+		start := offsets[offset]
+		ends := offsets[offset+1 : offset+n+1]
+		if valid == nil {
+			for i, end := range ends {
+				buf[i] = pq.ByteArrayValue(data[start:end])
+				buf[i].SetDefinitionLevel(defValue)
+				start = end
+			}
+		} else {
+			for i, end := range ends {
+				if valid.Get(offset + i) {
+					buf[i] = pq.ByteArrayValue(data[start:end])
+					buf[i].SetDefinitionLevel(defValue)
+				} else {
+					buf[i] = pq.Value{}
+				}
+				start = end
+			}
+		}
+	} else {
+		for i, index := range indices {
+			row := int(index)
+			if valid != nil && !valid.Get(row) {
+				buf[i] = pq.Value{}
+				continue
+			}
+			buf[i] = pq.ByteArrayValue(data[offsets[row]:offsets[row+1]])
 			buf[i].SetDefinitionLevel(defValue)
 		}
 	}
@@ -1272,25 +1261,7 @@ func (w *ShardWriter) encodeVecColumnChunk(cw *pq.ColumnWriter, spec *ColumnSpec
 	case ColBool:
 		return w.encodeBoolFast(cw, src.Bools, valid, offset, n, nil)
 	case ColString:
-		offs := src.Offsets
-		data := src.Data
-		if valid == nil {
-			for i := range n {
-				r := offset + i
-				buf[i] = pq.ByteArrayValue(data[offs[r]:offs[r+1]]).Level(0, defValue, colIdx)
-			}
-		} else {
-			for i := range n {
-				r := offset + i
-				if valid.Get(r) {
-					buf[i] = pq.ByteArrayValue(data[offs[r]:offs[r+1]]).Level(0, defValue, colIdx)
-				} else {
-					buf[i] = nullVal
-				}
-			}
-		}
-		_, err := cw.WriteRowValues(buf)
-		return err
+		return w.encodeFlatStrings(cw, src.Offsets, src.Data, valid, offset, n, nil)
 	default:
 		if cap(w.spans) < n {
 			w.spans = make([]textSpan, max(n, encodeChunkRows))

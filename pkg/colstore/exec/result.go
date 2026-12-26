@@ -170,7 +170,8 @@ func (c *Column) Bytes(row int) []byte {
 }
 
 // StringParts returns the flat offset and byte buffers of c when no 4 GiB wrap
-// is present, allowing direct bounds-checked indexing in serialization loops.
+// is present. Row i is data[ends[i]:ends[i+1]]. The first offset may be
+// nonzero for a sliced result.
 func (c *Column) StringParts() (ends []uint32, data []byte, ok bool) {
 	if len(c.strs.wraps) != 0 {
 		return nil, nil, false
