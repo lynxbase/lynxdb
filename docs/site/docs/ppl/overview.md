@@ -40,8 +40,8 @@ The PPL pages keep three things apart:
    implements a feature fully, the OpenSearch documentation applies.
 2. **LynxDB execution behavior.** LynxDB stores schema-on-read log events,
    not OpenSearch documents. Free-text search matches the tokens of every
-   string field of an event, every index is local, and there are no
-   relevance scores. Where this changes a result, the pages say so under a
+   string field of an event. A search computes BM25 relevance scores when
+   a command reads `_score`. Where this changes a result, the pages say so under a
    *LynxDB behavior* heading.
 3. **OpenSearch features LynxDB does not support.** Unsupported commands,
    functions and options fail at compile time with an `UNSUPPORTED_COMMAND`,

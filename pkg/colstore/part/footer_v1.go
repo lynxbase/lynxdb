@@ -147,6 +147,7 @@ const (
 	secBlobTier     uint16 = 0x000E
 	secTimeFolds    uint16 = 0x000F
 	secZstdDicts    uint16 = 0x0010
+	secBM25Stats    uint16 = 0x0011
 
 	// hotTailMaxBytes caps EOF - dirsOff for which hotTailOff starts at dirsOff
 	// so a single ranged GET brings dirs and footer together.
@@ -413,7 +414,7 @@ func parseSectionTable(footer []byte, dst []sectionDesc) ([]sectionDesc, error) 
 		} else if uint64(d.rawLen) > maxFooterSectionBytes {
 			return nil, ErrCorrupt
 		}
-		if d.id >= secPaths && d.id <= secZstdDicts {
+		if d.id >= secPaths && d.id <= secBM25Stats {
 			bit := uint32(1) << d.id
 			if seenKnown&bit != 0 {
 				return nil, ErrCorrupt
@@ -662,6 +663,8 @@ func footerRegionName(id uint16) string {
 		return "footer.zstd_dicts"
 	case secBlobTier:
 		return "footer.blob_tier"
+	case secBM25Stats:
+		return "footer.bm25_stats"
 	default:
 		return "footer.other"
 	}

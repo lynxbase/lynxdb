@@ -42,6 +42,7 @@ var rules = [...]rule{
 	{"prune-scan", pruneScan},
 	{"time-range-to-scan", timeRangeToScan},
 	{"sort-limit-to-topn", sortLimitToTopN},
+	{"bm25-filter-and-topn-fusion", fuseBM25TopN},
 	{"push-topn-below-union", pushTopNBelowUnion},
 	{"push-limit-below-union", pushLimitBelowUnion},
 	{"push-project-below-union", pushProjectBelowUnion},
@@ -149,7 +150,7 @@ func hasFoldable(e ir.Expr) bool {
 // that is not already a literal.
 func foldable(e ir.Expr) bool {
 	switch x := e.(type) {
-	case *ir.Literal, *ir.FieldRef, *ir.LambdaParam, *ir.Lambda, *ir.Subquery, *ir.AggCall, *ir.Search, *ir.RelativeTime, *ir.InSet, *ir.Lookup:
+	case *ir.Literal, *ir.FieldRef, *ir.LambdaParam, *ir.Lambda, *ir.Subquery, *ir.AggCall, *ir.Search, *ir.BM25, *ir.RelativeTime, *ir.InSet, *ir.Lookup:
 		return false
 	case *ir.Call:
 		if !x.Func.Foldable() {

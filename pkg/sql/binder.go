@@ -29,9 +29,13 @@ type relBinding struct {
 // Single-table queries (the common case) store the sole relation inline in
 // relsBuf without allocating an aliases map.
 type fromScope struct {
-	rels    []*relBinding
-	relsBuf [1]*relBinding
-	aliases map[string]*relBinding
+	// All implicit score references in this SELECT share the same search.
+	where        ir.Expr
+	score        *ir.BM25
+	bindingWhere bool
+	rels         []*relBinding
+	relsBuf      [1]*relBinding
+	aliases      map[string]*relBinding
 	// unnestCols maps qualified "alias.col" (and bare "col") produced by
 	// FROM ..., UNNEST(expr) AS alias(col) to the underlying unnested column.
 	unnestCols map[string]ir.Column
@@ -75,7 +79,7 @@ func (s *fromScope) lookupAlias(name string) (*relBinding, bool) {
 }
 
 func (s *fromScope) clone() *fromScope {
-	cp := &fromScope{outer: s.outer}
+	cp := &fromScope{outer: s.outer, where: s.where, score: s.score}
 	for _, r := range s.rels {
 		cp.addRel(r)
 	}

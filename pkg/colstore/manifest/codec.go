@@ -332,6 +332,9 @@ func estimatePayloadSize(rec *DeltaRecord) (size int, hasKeyBounds bool, keyBoun
 	for i := range rec.Add {
 		p := &rec.Add[i]
 		n += 76 + len(p.Key) + len(p.ETag)
+		if ref := p.Impacts; ref != nil {
+			n += 52 + len(ref.ETag)
+		}
 		if p.TimeFolds != "" {
 			n += 12 + len(p.TimeFolds)
 		}
@@ -613,7 +616,18 @@ func appendPayloadTail(dst []byte, rec *DeltaRecord, hasKeyBounds bool, keyBound
 		dst = append(dst, k...)
 	}
 
+	// Sparse (index, size, tail length, ETag) records cost nothing for
+	// local-only snapshots. The even tag lets older readers skip this cache.
+	impactLen := 0
+	for i := range rec.Add {
+		if ref := rec.Add[i].Impacts; ref != nil {
+			impactLen += uvarintSize(uint64(i)) + uvarintSize(ref.Size) + uvarintSize(ref.Tail) + uvarintSize(uint64(len(ref.ETag))) + len(ref.ETag)
+		}
+	}
 	extCount := len(rec.Extensions)
+	if impactLen > 0 {
+		extCount++
+	}
 	foldsLen := 0
 	for i := range rec.Add {
 		n := len(rec.Add[i].TimeFolds)
@@ -637,6 +651,19 @@ func appendPayloadTail(dst []byte, rec *DeltaRecord, hasKeyBounds bool, keyBound
 		dst = binary.AppendUvarint(dst, ext.Tag)
 		dst = binary.AppendUvarint(dst, uint64(len(ext.Value)))
 		dst = append(dst, ext.Value...)
+	}
+	if impactLen > 0 {
+		dst = binary.AppendUvarint(dst, ExtTagPartImpacts)
+		dst = binary.AppendUvarint(dst, uint64(impactLen))
+		for i := range rec.Add {
+			if ref := rec.Add[i].Impacts; ref != nil {
+				dst = binary.AppendUvarint(dst, uint64(i))
+				dst = binary.AppendUvarint(dst, ref.Size)
+				dst = binary.AppendUvarint(dst, ref.Tail)
+				dst = binary.AppendUvarint(dst, uint64(len(ref.ETag)))
+				dst = append(dst, ref.ETag...)
+			}
+		}
 	}
 	if foldsLen > 0 {
 		dst = binary.AppendUvarint(dst, ExtTagPartTimeFolds)
@@ -1341,6 +1368,16 @@ func decodePayloadTail(r *payloadReader, arena *stringArena, rec *DeltaRecord) e
 			case ExtTagPartKeyBounds:
 				if err := decodePartKeyBounds(val, arena, rec.Add); err != nil {
 					return err
+				}
+			case ExtTagPartImpacts:
+				ir := payloadReader{buf: val}
+				for len(ir.buf) > 0 {
+					idx, size, tail := ir.uvarint(), ir.uvarint(), ir.uvarint()
+					etag := ir.readBytes(ir.uvarint())
+					if ir.bad || idx >= uint64(len(rec.Add)) || rec.Add[idx].Impacts != nil || tail == 0 || tail > size || size > 1<<32 {
+						return fmt.Errorf("%w: invalid impact directory reference", ErrCorrupt)
+					}
+					rec.Add[idx].Impacts = &ImpactRef{Size: size, Tail: tail, ETag: arena.clone(etag)}
 				}
 			case ExtTagPartBlobSidecars:
 				if err := decodePartBlobSidecars(val, arena, rec.Add); err != nil {

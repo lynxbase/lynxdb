@@ -1014,6 +1014,7 @@ func (c *compiler) lowerSelect(sel *ast.SelectBody, outer *ast.QueryStmt) (ir.No
 	}
 
 	fromBinder := &exprBinder{c: c, scope: scope}
+	scope.bindingWhere = sel.Where != nil
 
 	// 1. WHERE clause (no aggregates or window functions allowed).
 	if sel.Where != nil {
@@ -1029,6 +1030,14 @@ func (c *compiler) lowerSelect(sel *ast.SelectBody, outer *ast.QueryStmt) (ir.No
 		}
 		if err := requireBool(sel.Where, cond); err != nil {
 			return nil, err
+		}
+		scope.where = cond
+		scope.bindingWhere = false
+		if scope.score != nil {
+			// SCORE() in WHERE can precede its MATCH in source order.
+			if err := scope.bindScore(sel.Where); err != nil {
+				return nil, err
+			}
 		}
 		node = &ir.Filter{Input: node, Cond: cond}
 	}

@@ -315,30 +315,39 @@ func pattern(text string) (string, bool) {
 // that no operator joins are required, as with a default operator of AND.
 // It returns nil for a query without text.
 func Parse(query string, and bool) (Node, error) {
+	n, _, err := ParseWithBoosts(query, and)
+	return n, err
+}
+
+// ParseWithBoosts also returns the multipliers attached to clauses and
+// subqueries with ^. The map is nil for queries without explicit boosts.
+func ParseWithBoosts(query string, and bool) (Node, map[Node]float64, error) {
 	if strings.TrimSpace(query) == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	tokens, err := lex(query)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	p := &parser{tokens: tokens, and: and}
 	n, err := p.query("")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if t := p.peek(0); t.kind != kEOF {
-		return nil, errorf(t.pos, "unexpected %s", kindNames[t.kind])
+		return nil, nil, errorf(t.pos, "unexpected %s", kindNames[t.kind])
 	}
 
-	return n, nil
+	return n, p.boosts, nil
 }
 
 type parser struct {
-	tokens []token
-	at     int
-	and    bool
-	depth  int
+	tokens     []token
+	at         int
+	and        bool
+	depth      int
+	multiplier float64
+	boosts     map[Node]float64
 }
 
 // maxDepth bounds the parentheses inside one another.
@@ -482,6 +491,16 @@ func (p *parser) query(field string) (Node, error) {
 		if err != nil {
 			return nil, err
 		}
+		if p.multiplier != 0 {
+			if p.boosts == nil {
+				p.boosts = make(map[Node]float64)
+			}
+			if prior, ok := p.boosts[n]; ok {
+				p.multiplier *= prior
+			}
+			p.boosts[n] = p.multiplier
+			p.multiplier = 0
+		}
 		clauses = p.add(clauses, join, mod, n)
 		if first && mod == modNone {
 			alone = n
@@ -524,14 +543,20 @@ func (p *parser) clause(field string) (Node, error) {
 	return p.term(field)
 }
 
-// boost reads a caret and its number, which a filter does not use.
+// boost records a multiplier for the clause whose suffix is being parsed.
 func (p *parser) boost() error {
 	if !p.accept(kCaret) {
 		return nil
 	}
-	if t := p.next(); t.kind != kNumber {
+	t := p.next()
+	if t.kind != kNumber {
 		return errorf(t.pos, "a boost needs a number after ^")
 	}
+	v, err := strconv.ParseFloat(t.text, 64)
+	if err != nil || v <= 0 {
+		return errorf(t.pos, "a boost must be a positive number")
+	}
+	p.multiplier = v
 
 	return nil
 }

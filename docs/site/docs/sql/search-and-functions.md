@@ -73,12 +73,43 @@ SELECT * FROM main WHERE message @@@ paradedb.fuzzy_term('message', 'timeout', d
 | `col @@ ts_levenshtein('term', 1)` | Fuzzy token match (1 or 2 edits) |
 | `col @@ ts_like('err_%')` | Token glob match converted from SQL `LIKE` pattern |
 
-:::note Relevance scoring (`BM25`, `SCORE`, `pdb.score`)
-`BM25(...)`, `SCORE()`, and `pdb.score(...)` / `paradedb.score(...)` currently
-compile and execute as a `0.0` placeholder value so SearchBench-style queries
-parse and validate cleanly. Full BM25 relevance scoring in the storage engine is
-not yet implemented.
-:::
+### Relevance scoring
+
+`BM25(field, 'query'[, k1[, b]])` sums the contributions of matching
+query terms. The default saturation parameter `k1` is 1.2 and must be
+positive. Length normalization `b` defaults to 0.75 and ranges from 0 to 1.
+Missing fields and rows matching no terms score zero.
+
+```sql
+SELECT id, BM25(body, 'connection timeout') AS relevance
+FROM logs
+ORDER BY relevance DESC
+LIMIT 10;
+```
+
+This query can return zero-score rows when fewer than ten rows match.
+Add `WHERE BM25(body, 'connection timeout') > 0` to require at least one
+term, or use `MATCH` to require both terms by default.
+
+```sql
+SELECT id, SCORE() AS relevance
+FROM logs
+WHERE MATCH(body, 'connection timeout')
+ORDER BY relevance DESC
+LIMIT 10;
+```
+
+`SCORE()` uses the full-text predicates in the same query's `WHERE`
+clause. The SereneDB spelling `BM25(logs.tableoid)` and the ParadeDB
+spellings `pdb.score(id)` and `paradedb.score(id)` use the same search.
+
+For a term present in `df` of the `N` documents containing a text field,
+the inverse document frequency is `ln(1 + (N - df + 0.5) / (df + 0.5))`.
+Each occurrence increases the term's contribution, with diminishing returns.
+The calculation uses the field's mean token count across the snapshot
+before applying filters. Field lengths use a one-byte norm that rounds
+longer lengths down. The same scoring model powers
+[PPL ranking](../ppl/search-and-types.md#ranking-search-results).
 
 ## Aggregate functions
 

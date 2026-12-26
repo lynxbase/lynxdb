@@ -434,3 +434,23 @@ func TestNestedObjectOperations(t *testing.T) {
 		}
 	}
 }
+
+func TestBM25RowSnapshot(t *testing.T) {
+	db := agreeDB(t)
+	compiled, err := query.Compile("source=events | where match(msg,'disk') AND _score > 0 | sort - _score | head 3 | fields n,_score")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []string
+	for _, rows := range []bool{false, true} {
+		result, err := Run(t.Context(), compiled.Plan, db, Options{Now: testNow, Workers: 1, rows: rows})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := shownRows(result.Maps())
+		if len(got) != 3 || rows && strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Fatalf("row mode %v: got %v, columnar %v", rows, got, want)
+		}
+		want = got
+	}
+}

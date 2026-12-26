@@ -153,8 +153,8 @@ before opening blocks.
 ## Searching one field
 
 The relevance functions search the tokens of columns, case-insensitively,
-with the same tokens as the search command. LynxDB computes no relevance
-scores, so they are plain filters.
+with the same tokens as the search command. A query that never reads
+`_score` uses these functions only as filters.
 
 | Function | LynxDB semantics |
 | --- | --- |
@@ -168,7 +168,7 @@ scores, so they are plain filters.
 | `match_bool_prefix(f, 'a b cr')` | the column contains the token `a`, the token `b` or a token that starts with `cr`; with `operator='AND'`, all three |
 
 `match` joins several tokens with OR by default, as OpenSearch does.
-`boost` is accepted and ignored. `zero_terms_query` (`none` or `all`)
+`boost` multiplies the score of the match. `zero_terms_query` (`none` or `all`)
 decides the result when the text has no tokens; the default `none` matches
 nothing.
 
@@ -211,13 +211,34 @@ A function of one field gives NULL where the field holds no text, so
 `where not match(f, 'a')` keeps the events whose `f` holds text without
 the token, and not those without `f`.
 
+## Ranking search results
+
+Use `_score` to sort, project or filter the results of a text search.
+For example, find the ten events with the highest scores for either
+`timeout` or `connection` in the message field.
+
+```ppl
+source=otel_logs
+| where match(Body, 'timeout connection')
+| sort - _score
+| head 10
+| fields Body, _score
+```
+
+The [BM25 score](../sql/search-and-functions.md#relevance-scoring) uses
+term frequencies in the event and field statistics across the snapshot.
+A positive `boost` multiplies a clause's contribution. For example,
+`query_string(['Body'], '+error retry^2')` requires `error` and adds
+twice the contribution of `retry` when present. Prohibited terms add
+nothing. A reference to `_score` requires a text search in the pipeline.
+
 ## Searching several fields
 
 `multi_match`, `query_string` and `simple_query_string` take a list of
 fields and a text: `query_string(['Body', 'LogAttributes.details'],
 'charg* AND card')`. Without the list, or with `['*']`, they search every
 field of the event, as a free-text term of the search command does. A boost
-after a field name (`'Body^2'`) is accepted and ignored. A pattern of field
+after a field name (`'Body^2'`) multiplies that field's contribution. A pattern of field
 names other than `*` (`'Log*'`) fails with `UNSUPPORTED_FEATURE`.
 
 They give TRUE or FALSE, never NULL: an event matches the query or does
@@ -257,7 +278,7 @@ fails with the other types, as in OpenSearch.
 | `status:[400 TO 499]`, `dur:{0.5 TO *}`, `status:>=500` | the value of the field is in the range: `[` `]` include a bound, `{` `}` exclude it, `*` leaves it open |
 | `_exists_:TraceId`, `TraceId:*` | the field holds a value |
 | `a AND b`, `a OR b`, `NOT a`, `+a`, `-a`, `( )` | both, either, not; `+` requires a clause and `-` forbids it; `&&`, `\|\|` and `!` are the same operators |
-| `a^2` | a boost, accepted and ignored |
+| `a^2` | double the score contribution of `a` |
 
 The operators have no precedence, as in OpenSearch. `AND` makes the
 clauses on both its sides required, `OR` leaves them optional, and
@@ -359,11 +380,15 @@ source=otel_logs | where simple_query_string(['Body', 'LogAttributes.details'], 
 | `escape` | `query_string` | `true` reads the operators of the query as text |
 | `flags` | `simple_query_string` | the operators to read |
 
-`boost`, `tie_breaker`, `lenient`, `auto_generate_synonyms_phrase_query`,
+`boost` sets a positive multiplier, default 1. For `multi_match` and
+`query_string`, `tie_breaker` sets how much of the scores from the other
+fields to add to the best field score. A value of 0 keeps only the best
+field, and 1 (the default) sums all fields.
+
+`lenient`, `auto_generate_synonyms_phrase_query`,
 `enable_position_increments`, `max_determinized_states`,
 `analyze_wildcard`, `rewrite` and `fuzzy_rewrite` are accepted where
-OpenSearch takes them and change nothing: they order results or shape a
-query for an index of scores. A `rewrite` of `top_terms_N`, which keeps
+OpenSearch takes them and have no effect. A `rewrite` of `top_terms_N`, which keeps
 some of the matching words, fails. `analyzer`, `quote_analyzer`,
 `quote_field_suffix`, `max_expansions`, `fuzzy_max_expansions`,
 `cutoff_frequency` and `time_zone` fail with `UNSUPPORTED_FEATURE`, as

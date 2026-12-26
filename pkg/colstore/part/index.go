@@ -321,6 +321,7 @@ func summaryPrefix4Bit(w []byte) uint {
 
 // indexColumn is a column of the block being written that gets an index.
 type indexColumn struct {
+	bm bm25Loc
 	// ent numbers its directory entry among the block's; from and to bound
 	// its tokens among the writer's pairs, keysFrom and keysTo the words of
 	// its distinct tokens among reps.
@@ -360,6 +361,7 @@ type indexToken struct {
 	// tokens so equal-row ties admit alphabetic words ahead of hex/numeric IDs.
 	bytes    uint8
 	hasDigit bool
+	repeated bool
 }
 
 // wordRep is one distinct word of a column: its folded bytes, at and n in
@@ -375,6 +377,7 @@ type wordRep struct {
 
 // indexBuffers holds what building the indexes of a block reuses.
 type indexBuffers struct {
+	bmOut []byte
 	// pairTokens and pairIDs hold each token of a value of the columns
 	// being collected, by its place among the tokens of its column, with
 	// the number of its value or entry.
@@ -446,7 +449,7 @@ type indexBuffers struct {
 
 // held returns the bytes that the buffers hold.
 func (ix *indexBuffers) held() int {
-	n := 4*(cap(ix.pairTokens)+cap(ix.pairIDs)+cap(ix.entryRows)+cap(ix.order)+cap(ix.byWord)+cap(ix.buckets)+
+	n := cap(ix.bmOut) + 4*(cap(ix.pairTokens)+cap(ix.pairIDs)+cap(ix.entryRows)+cap(ix.order)+cap(ix.byWord)+cap(ix.buckets)+
 		cap(ix.postings)+cap(ix.rowIDs)+cap(ix.last)+cap(ix.values)+cap(ix.rowsOf)+cap(ix.rowCounts)+cap(ix.sorted)+
 		cap(ix.spans)) +
 		4*cap(ix.scales) + int(unsafe.Sizeof(indexToken{}))*cap(ix.tokens) +
@@ -693,6 +696,9 @@ func (w *Writer) buildIndexes() {
 	}
 	if len(ix.pageFilterRefs) > 0 {
 		w.splicePageFilters()
+	}
+	for i := len(ix.cols) - 1; i >= 0; i-- {
+		w.appendBM25(ix.cols[i].bm, ix.bmOut)
 	}
 	if smallText > 0 {
 		smallBudget := int((block / indexShare) * int64(smallText) / max(text, 1))
@@ -1403,6 +1409,7 @@ func (w *Writer) writeGroupWordIndexes(cg *closedGroupEntry) {
 // resetIndexes empties what the indexes of a block were built from.
 func (w *Writer) resetIndexes() {
 	ix := &w.ix
+	ix.bmOut = ix.bmOut[:0]
 	ix.pairTokens, ix.pairIDs = ix.pairTokens[:0], ix.pairIDs[:0]
 	ix.reps, ix.keyHashes, ix.pageCuts, ix.words = ix.reps[:0], ix.keyHashes[:0], ix.pageCuts[:0], ix.words[:0]
 	ix.cols, ix.entryRows = ix.cols[:0], ix.entryRows[:0]
@@ -1490,7 +1497,7 @@ func (w *Writer) columnIndex(c *indexColumn, budget int) (out, pf []byte) {
 			if more == 0 {
 				more = kept
 			}
-			if more > kept || len(g.tail) < len(out) {
+			if (more > kept || len(g.tail) < len(out)) && ix.groupFrequenciesFit(ix.order[:more]) {
 				out, finalKeep = g.tail, more
 			}
 		}
@@ -1507,6 +1514,9 @@ func (w *Writer) columnIndex(c *indexColumn, budget int) (out, pf []byte) {
 		}
 	}
 
+	if finalKeep > 0 {
+		w.buildBM25(c, w.sortWords(c, ix.order[:finalKeep]), universe)
+	}
 	return out, pf
 }
 
@@ -2058,14 +2068,23 @@ func (w *Writer) gatherPostings(c *indexColumn, least uint32) {
 	}
 	clear(last)
 	postings := grow(ix.postings, int(at))
+	// Spans are dead after tokenization. Retain the posting of each duplicate
+	// until the final index budget and page masks have been settled.
+	repeats := ix.spans[:0]
 	for k, t := range toks {
-		if next[t] == skip || last[t] == ids[k]+1 {
+		if next[t] == skip {
+			continue
+		}
+		if last[t] == ids[k]+1 {
+			tokens[t].repeated = true
+			repeats = append(repeats, next[t]-1)
 			continue
 		}
 		last[t] = ids[k] + 1
 		postings[next[t]] = ids[k]
 		next[t]++
 	}
+	ix.spans = repeats
 	ix.postings = postings
 }
 
@@ -2416,6 +2435,7 @@ type WordIndex struct {
 	codesBuf    []byte
 	secAcct     mem.Account
 	secBudget   *mem.Budget
+	bm          *BM25Index
 }
 
 // bindWordDir populates x's directory metadata, validates secTable CRC,
@@ -3107,7 +3127,7 @@ func (x *WordIndex) accountScratch() error {
 		x.secAcct.Init(budget, "part.word_index")
 		x.secBudget = budget
 	}
-	total := int64(cap(x.decoded) + cap(x.codesBuf))
+	total := int64(cap(x.decoded) + cap(x.codesBuf) + x.bm.held())
 	for k := range int(x.secCount) {
 		total += int64(cap(x.secDecoded[k]))
 	}
@@ -3314,7 +3334,7 @@ func (x *WordIndex) reserveScratchGrowth(budget *mem.Budget, growth int) error {
 		x.secAcct.Init(budget, "part.word_index")
 		x.secBudget = budget
 	}
-	total := int64(cap(x.decoded)+cap(x.codesBuf)) + int64(growth)
+	total := int64(cap(x.decoded)+cap(x.codesBuf)+x.bm.held()) + int64(growth)
 	for k := range int(x.secCount) {
 		total += int64(cap(x.secDecoded[k]))
 	}

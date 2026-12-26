@@ -254,7 +254,15 @@ func (c *compiler) command(st *pipe, cmd ast.Command) error {
 	if cs := c.activeCorr(); cs != nil && cs.hasCorr {
 		return c.commandAfterCorr(st, cs, cmd)
 	}
-	return c.runCommand(st, cmd)
+	input := st.node
+	if err := c.runCommand(st, cmd); err != nil {
+		return err
+	}
+	if st.scoreRequested {
+		st.scoreRequested = false
+		return st.addScore(cmd, input)
+	}
+	return nil
 }
 
 func (c *compiler) materializeCorr(st *pipe, cs *corrScope) {
@@ -519,6 +527,11 @@ func (c *compiler) fields(st *pipe, n *ast.FieldsCommand) error {
 	var renames []ir.Rename
 	for i, f := range n.Fields {
 		name := canonicalField(c.stripSelfQualifier(f, s))
+		if name == "_score" && !n.Exclude {
+			if _, exists := s.Lookup(name); !exists {
+				st.scoreRequested = true
+			}
+		}
 		if !ir.IsNamePattern(name) {
 			t, ok := s.Resolve(name)
 			if !ok {

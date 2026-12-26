@@ -125,6 +125,7 @@ type Options struct {
 
 // Writer encodes batches into a part, one block per batch.
 type Writer struct {
+	bm25 []bm25Loc
 	w    io.Writer
 	opts Options
 	off  uint64
@@ -589,6 +590,7 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 		w.writerBuffers = writerPool.Get()
 	}
 	w.w, w.opts, w.off, w.err, w.copied, w.listed = out, opts, 0, nil, 0, 0
+	w.bm25 = w.bm25[:0]
 	w.fastWordIndex = false
 	w.dropPlans()
 	w.dry = false
@@ -1221,7 +1223,16 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 	entries := size + int(n)*dirEntrySize
 
 	w.resetBlockWordIndexes()
-	if err := w.copyChunks(src, i, data, dir[size:entries], dir[entries:]); err != nil {
+	chunks := data
+	score := src.bm25Block(i)
+	if len(score) > 0 {
+		chunks = data[:score[0].off]
+	}
+	if err := w.copyChunks(src, i, chunks, dir[size:entries], dir[entries:]); err != nil {
+		return err
+	}
+	bmStart := len(w.bm25)
+	if err := w.copyBM25(score, data); err != nil {
 		return err
 	}
 	newDir := len(w.block)
@@ -1268,6 +1279,13 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 	}
 	if len(ents) > 0 && src.incompatFlags&IncompatPackedExceptions != 0 {
 		w.hasPackedExceptions = true
+	}
+	for k := bmStart; k < len(w.bm25); k++ {
+		srcID := w.bm25[k].path
+		if uint64(srcID) >= uint64(len(pathMap)) || pathMap[srcID] == noPath {
+			return ErrCorrupt
+		}
+		w.bm25[k].path = pathMap[srcID]
 	}
 	for k := range w.blockWordEntries {
 		srcID := w.blockWordEntries[k].pathID
@@ -2733,6 +2751,10 @@ func (w *Writer) Close() error {
 	totals = binary.AppendUvarint(totals, dirsOff)
 	totals = binary.AppendUvarint(totals, dirsLen)
 	fb.addRaw(secTotals, secRequired, totals)
+
+	if len(w.bm25) > 0 {
+		fb.addCompressible(secBM25Stats, 0, w.bm25Footer(), footerCountsZstdMin, w.opts.Level)
+	}
 
 	// SEC_COUNTS (optional, present iff at least one path is counted)
 	if !w.noCounts {

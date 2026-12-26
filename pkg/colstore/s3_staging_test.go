@@ -13,6 +13,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
 	"github.com/lynxbase/lynxdb/pkg/objstore/cache"
 )
@@ -303,5 +304,96 @@ func TestS3PrimaryColdBootStagingOutageAndPartialReads(t *testing.T) {
 	}
 	if total != 2600 {
 		t.Fatalf("total rows after recovery = %d, want 2600", total)
+	}
+}
+
+func TestS3PrimaryImpactCache(t *testing.T) {
+	ctx := t.Context()
+	store := objstore.NewFaultStore(objstore.NewMemStore())
+	var gets, puts, heads atomic.Int64
+	store.SetHook(func(op objstore.Op, key string, _ int64) objstore.FaultAction {
+		if filepath.Ext(key) == ".lxidx" {
+			switch op {
+			case objstore.OpGet, objstore.OpGetRange:
+				gets.Add(1)
+			case objstore.OpPut:
+				puts.Add(1)
+			case objstore.OpHead:
+				heads.Add(1)
+			}
+		}
+		return objstore.FaultAction{}
+	})
+	l1, err := cache.NewL1(cache.L1Config{MaxBytes: 16 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l1.Close()
+	open := func() *colstore.Dir {
+		const prefix = "indexes/impact"
+		d, err := colstore.OpenDirWithOptions(t.TempDir(), colstore.DirOptions{
+			Mode: colstore.StorageModeS3Primary, ObjStore: store, ObjPrefix: prefix,
+			S3Manifest:       manifest.NewS3Store(manifest.S3Options{Store: store, Prefix: prefix}),
+			OpenRemoteSource: openRemoteOpener(store, l1, nil),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	d := open()
+	pf, err := d.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := part.NewWriter(pf, part.Options{})
+	b := shred.NewBatch(shred.Options{})
+	const rows = 16384
+	for i := range rows {
+		raw := fmt.Appendf(nil, `{"body":"error error credentials unavailable %d %016x %016x"}`, i%103, uint64(i)*0x9e3779b97f4a7c15, uint64(i)*0xbf58476d1ce4e5b9)
+		if err := b.AddJSON(raw, int64(i+1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.WriteBatch(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Commit([]*colstore.PartFile{pf}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	d = open()
+	defer d.Close()
+	snap := d.Table().Snapshot()
+	defer snap.Release()
+	if len(snap.Parts()) != 1 {
+		t.Fatalf("parts %d", len(snap.Parts()))
+	}
+	h := snap.Parts()[0]
+	p, err := h.EnsureOpen(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if puts.Load() != 1 || gets.Load() != 0 || h.Entry.Impacts == nil {
+		t.Fatalf("wrong publication: puts=%d gets=%d ref=%+v", puts.Load(), gets.Load(), h.Entry.Impacts)
+	}
+	for range 2 {
+		idx, err := p.OpenImpacts(ctx)
+		if err != nil || idx == nil {
+			t.Fatalf("opening impacts: %v", err)
+		}
+		runs, err := idx.LookupMany(ctx, "body", []string{"error", "credentials"})
+		idx.Close()
+		if err != nil || len(runs) != 2 || !runs[0][0].Known || runs[0][0].DF != rows || runs[0][0].MaxTF != 2 || runs[1][0].MaxTF != 1 {
+			t.Fatalf("impacts: %+v %v", runs, err)
+		}
+	}
+	if gets.Load() != 1 || heads.Load() != 0 {
+		t.Fatalf("cold+warm lookup: %d GETs, %d HEADs", gets.Load(), heads.Load())
 	}
 }

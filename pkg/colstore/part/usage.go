@@ -257,6 +257,10 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 		if lead > 0 {
 			u.Regions["presence.shared"] += int64(lead)
 		}
+		for _, m := range p.bm25Block(i) {
+			u.Regions["blocks.bm25"] += int64(m.size)
+			chunks += int64(m.size)
+		}
 		if rest := int64(size) - int64(lead) - chunks; rest != 0 {
 			u.Regions["blocks.unaccounted"] += rest
 		}

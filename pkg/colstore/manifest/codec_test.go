@@ -64,6 +64,7 @@ func TestLXMFCodecRoundTripRawAndZstd(t *testing.T) {
 					parts[i].TimeFolds = "\x01\x02ts\x11\x03msg\xff"
 				}
 			}
+			parts[2].Impacts = &ImpactRef{ETag: "impact-tag", Size: 32768, Tail: 4096}
 			want := DeltaRecord{
 				Seq:             512,
 				ParentSeq:       511,

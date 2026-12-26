@@ -1,6 +1,7 @@
 package colstore
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -17,6 +18,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/blevesearch/mmap-go"
+
 	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -24,9 +27,8 @@ import (
 )
 
 const (
-	stagingDirName        = "staging"
-	stagingDrainInterval  = 500 * time.Millisecond
-	partTailInspectWindow = 1 << 20 // 1 MiB hot-tail window for local metadata inspection
+	stagingDirName       = "staging"
+	stagingDrainInterval = 500 * time.Millisecond
 )
 
 var stagingCRC32CTable = crc32.MakeTable(crc32.Castagnoli)
@@ -116,63 +118,45 @@ func StreamUploadPartFile(
 	return meta, sum, nil
 }
 
-// inspectLocalPartFile reads only the trailing footer/directories of an LXPT v1
-// file on disk to construct its self-describing manifest.PartEntry without
-// mapping or buffering the full file in RAM.
-func inspectLocalPartFile(filePath, key string, loc manifest.Location, meta PartMeta) (manifest.PartEntry, error) {
-	f, err := os.Open(filePath)
+// inspectLocalPartFile maps only while collecting the footer, word
+// directories and scoring metadata. No column data or postings are decoded.
+func inspectLocalPartFile(ctx context.Context, path, key string, meta PartMeta) (manifest.PartEntry, []byte, int, error) {
+	f, err := os.Open(path)
 	if err != nil {
-		return manifest.PartEntry{}, err
+		return manifest.PartEntry{}, nil, 0, err
 	}
 	defer f.Close()
-
-	fi, err := f.Stat()
+	data, err := mmap.Map(f, mmap.RDONLY, 0)
 	if err != nil {
-		return manifest.PartEntry{}, err
+		return manifest.PartEntry{}, nil, 0, err
 	}
-	totalSize := fi.Size()
-	if totalSize < 64 {
-		return manifest.PartEntry{}, part.ErrCorrupt
-	}
-
-	var trailer [64]byte
-	if _, err := f.ReadAt(trailer[:], totalSize-64); err != nil {
-		return manifest.PartEntry{}, err
-	}
-	hint, err := part.ParseTailHint(trailer[:], totalSize)
+	defer func() { _ = data.Unmap() }()
+	p, err := part.Open(data)
 	if err != nil {
-		return manifest.PartEntry{}, err
-	}
-
-	tailOff := hint.HotTailOff
-	if totalSize-tailOff > partTailInspectWindow && hint.FooterOff > 0 {
-		tailOff = hint.FooterOff
-	}
-	if tailOff < 0 || tailOff >= totalSize {
-		tailOff = max(0, totalSize-partTailInspectWindow)
-	}
-	tailLen := totalSize - tailOff
-	tailBuf := make([]byte, tailLen)
-	if _, err := f.ReadAt(tailBuf, tailOff); err != nil {
-		return manifest.PartEntry{}, err
-	}
-	p, err := part.OpenTail(tailBuf, totalSize)
-	if err != nil {
-		// Fall back to reading full footer range if HotTailOff was short.
-		if errors.Is(err, part.ErrTailTooShort) && hint.FooterOff > 0 && hint.FooterOff < tailOff {
-			tailBuf = make([]byte, totalSize-hint.FooterOff)
-			if _, rerr := f.ReadAt(tailBuf, hint.FooterOff); rerr != nil {
-				return manifest.PartEntry{}, rerr
-			}
-			p, err = part.OpenTail(tailBuf, totalSize)
-		}
-		if err != nil {
-			return manifest.PartEntry{}, err
-		}
+		return manifest.PartEntry{}, nil, 0, err
 	}
 	defer p.Close()
+	entry := buildPartEntry(key, manifest.LocationS3, meta, p, uint64(len(data)))
+	raw, tail, err := p.BuildImpacts(ctx)
+	return entry, raw, tail, err
+}
 
-	return buildPartEntry(key, loc, meta, p, uint64(totalSize)), nil
+// Publish the immutable directory before the owning part enters the
+// manifest. No HEAD is needed to discover the tail or cache identity.
+func (d *Dir) uploadImpacts(ctx context.Context, key string, raw []byte, tail int) (*manifest.ImpactRef, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	meta, err := d.objStore.PutIfNoneMatch(ctx, manifest.ImpactKey(key), bytes.NewReader(raw), objstore.PutOptions{
+		ContentType:   "application/octet-stream",
+		ContentLength: int64(len(raw)),
+		CRC32C:        crc32.Checksum(raw, stagingCRC32CTable),
+		HasCRC32C:     true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &manifest.ImpactRef{Size: uint64(len(raw)), Tail: uint64(tail), ETag: meta.ETag}, nil
 }
 
 // stagedItem represents one locally staged flushed part awaiting FIFO upload
@@ -544,6 +528,14 @@ func (q *s3StagingQueue) drainItem(ctx context.Context, it *stagedItem) error {
 	}
 
 	entry := it.handle.Entry
+	_, raw, tail, err := inspectLocalPartFile(ctx, it.filePath, entry.Key, it.meta)
+	if err != nil {
+		return err
+	}
+	entry.Impacts, err = d.uploadImpacts(ctx, s3Key, raw, tail)
+	if err != nil {
+		return err
+	}
 	entry.Key = s3Key
 	entry.ETag = meta.ETag
 	entry.SHA256 = shaSum
@@ -700,7 +692,7 @@ func (d *Dir) commitS3WithWALAndLedger(add []*PartFile, remove []*Handle, walFn 
 	s3Entries := make([]manifest.PartEntry, len(add))
 	var stagedSidecarPaths []string
 	for i, pf := range add {
-		entry, ierr := inspectLocalPartFile(pf.tmp, pf.name, manifest.LocationS3, pf.Meta)
+		entry, impacts, tail, ierr := inspectLocalPartFile(ctx, pf.tmp, pf.name, pf.Meta)
 		if ierr != nil {
 			return nil, ierr
 		}
@@ -723,6 +715,9 @@ func (d *Dir) commitS3WithWALAndLedger(add []*PartFile, remove []*Handle, walFn 
 		}
 		s3Key := manifest.FormatPartKey(d.partsPrefix())
 		meta, shaSum, uerr := d.uploadFile(ctx, s3Key, pf.tmp, pf.size)
+		if uerr == nil {
+			entry.Impacts, uerr = d.uploadImpacts(ctx, s3Key, impacts, tail)
+		}
 		if uerr != nil {
 			if objstore.IsUnavailable(uerr) {
 				if d.mode == StorageModeS3Primary && len(remove) == 0 && d.staging != nil {

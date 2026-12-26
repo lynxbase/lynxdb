@@ -19,8 +19,10 @@ import (
 // wildcard, a regular expression and a term with a tilde match one token.
 // A range and a number after a field name compare the value of the field.
 type queryLowering struct {
-	x    *ectx
-	call *ast.Call
+	boosts   map[querystring.Node]float64
+	optional []ir.Expr
+	x        *ectx
+	call     *ast.Call
 	// at is the text of the query, where its errors point.
 	at ast.Node
 	// fields are searched by the clauses that name no field.
@@ -67,7 +69,15 @@ func (l *queryLowering) predicate(tree querystring.Node) (ir.Expr, error) {
 	if e == nil {
 		return ir.BoolLit(false), nil
 	}
-	return definite(e), nil
+	e = definite(e)
+	if len(l.optional) > 0 && l.x.c.st != nil {
+		p := l.x.c.st
+		if p.optional == nil {
+			p.optional = make(map[ir.Expr][]ir.Expr)
+		}
+		p.optional[e] = l.optional
+	}
+	return e, nil
 }
 
 // occur is the place of a clause that no operator sets.
@@ -109,6 +119,10 @@ func (l *queryLowering) join(b branch, top bool) ir.Expr {
 		}
 		if need > 0 {
 			out = ir.And(out, atLeast(need, should))
+		} else if top {
+			// Optional terms affect rank even when a required clause
+			// already determines whether the document is a match.
+			l.optional = should
 		}
 	}
 	// Prohibited clauses alone match everything else.
@@ -119,6 +133,18 @@ func (l *queryLowering) join(b branch, top bool) ir.Expr {
 }
 
 func (l *queryLowering) node(n querystring.Node) (branch, error) {
+	b, err := l.lowerNode(n)
+	if boost, ok := l.boosts[n]; ok && err == nil && l.x.c.st != nil {
+		w := scoreWeight{boost: boost, tie: 1}
+		l.x.c.st.applyWeight(b.expr, w, nil)
+		for _, c := range b.clauses {
+			l.x.c.st.applyWeight(c.expr, w, nil)
+		}
+	}
+	return b, err
+}
+
+func (l *queryLowering) lowerNode(n querystring.Node) (branch, error) {
 	switch n := n.(type) {
 	case *querystring.Bool:
 		out := branch{boolean: true}

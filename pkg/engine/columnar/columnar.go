@@ -466,6 +466,22 @@ func (r *run) push(n ir.Node, root bool) (ir.Node, error) {
 	return n.WithInputs(outs), nil
 }
 
+// singleInputScan returns the scan below a chain of unary operators.
+// A join or union has no unambiguous single scoring corpus.
+func singleInputScan(n ir.Node) *ir.Scan {
+	for n != nil {
+		if scan, ok := n.(*ir.Scan); ok {
+			return scan
+		}
+		in := n.Inputs()
+		if len(in) != 1 {
+			break
+		}
+		n = in[0]
+	}
+	return nil
+}
+
 // columnar gives the plan under n to the columnar executor, or returns nil
 // for a plan that the executor does not take. A part of a larger plan that
 // gives rows as it scans them is left to hand them over block by block;
@@ -474,19 +490,8 @@ func (r *run) columnar(n ir.Node, root bool) (*pushed, error) {
 	if r.opts.rows {
 		return nil, nil
 	}
-	var scan *ir.Scan
-	for at := n; scan == nil; {
-		ins := at.Inputs()
-		switch s, isScan := at.(*ir.Scan); {
-		case isScan:
-			scan = s
-		case len(ins) != 1:
-			return nil, nil
-		default:
-			at = ins[0]
-		}
-	}
-	if scan.TableFunc != nil || (len(scan.Sources) == 1 && r.ran[scan.Sources[0].Name] != nil) {
+	scan := singleInputScan(n)
+	if scan == nil || scan.TableFunc != nil || (len(scan.Sources) == 1 && r.ran[scan.Sources[0].Name] != nil) {
 		return nil, nil
 	}
 	before := r.acct.Held()
@@ -599,7 +604,7 @@ func (r *run) columnar(n ir.Node, root bool) (*pushed, error) {
 		maxCols = r.maxColumnsOf(names[0])
 	}
 
-	return &pushed{table: res, schema: n.Schema(), maxColumns: maxCols}, nil
+	return &pushed{table: res, snap: snap, schema: n.Schema(), maxColumns: maxCols}, nil
 }
 
 // externalSource resolves scan against ExternalTables when scan names a
@@ -1157,8 +1162,24 @@ func kindOf(schema ir.Schema, name string) ir.Kind {
 }
 
 func (r *run) build(root ir.Node) (pipeline.Iterator, error) {
+	before := len(r.snaps)
 	return physical.Build(&ir.Plan{Root: root}, physical.Options{
-		Source:    r.source,
+		Source: r.source,
+		ScoreSnapshot: func() *colstore.Snapshot {
+			scan := singleInputScan(root)
+			if scan == nil {
+				return nil
+			}
+			if len(scan.Sources) == 1 {
+				if part := r.ran[scan.Sources[0].Name]; part != nil {
+					return part.snap
+				}
+			}
+			if len(r.snaps) == before+1 {
+				return r.snaps[before]
+			}
+			return nil
+		},
 		Describe:  r.describe,
 		BatchSize: r.opts.BatchSize,
 		Now:       r.opts.Now,

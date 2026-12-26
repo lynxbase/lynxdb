@@ -282,7 +282,7 @@ func (x *ectx) field(n *ast.Field) (ir.Expr, error) {
 			return nil, unknownField(n, canonicalField(name), x.schema)
 		}
 	}
-	return resolveName(n, name, x.schema)
+	return x.c.resolveRef(n, name, x.schema)
 }
 
 // outerQualifier reports whether q names a source or alias of an outer query only.

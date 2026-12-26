@@ -3,6 +3,7 @@ package ir
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -505,6 +506,18 @@ func (v *validator) expr(n Node, e Expr, in Schema, inLambdaArg bool, scope []*L
 		}
 		if len(x.Keys) == 0 {
 			v.fail(n, "Lookup without keys")
+		}
+	case *BM25:
+		if len(x.Clauses) == 0 || (x.Op != BM25Or && x.Op != BM25And) ||
+			x.MinShouldMatch < 0 || x.MinShouldMatch > len(x.Clauses) ||
+			!(x.K1 > 0 && x.K1 <= math.MaxFloat32 && x.B >= 0 && x.B <= 1 && x.TieBreaker >= 0 && x.TieBreaker <= 1) {
+			v.fail(n, "invalid BM25 parameters")
+		}
+		for _, c := range x.Clauses {
+			if c.Search == nil || c.Must && c.MustNot || !(c.Boost > 0 && c.Boost <= math.MaxFloat32) {
+				v.fail(n, "invalid BM25 clause")
+				return
+			}
 		}
 	case *Search:
 		if x.Pattern == "" {

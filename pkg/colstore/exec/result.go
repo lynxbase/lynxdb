@@ -8,6 +8,8 @@ import (
 
 // Stats describes what a query read and held.
 type Stats struct {
+	// BM25 blocks and 128-row ranges eliminated by score bounds.
+	BM25SkippedBlocks, BM25SkippedMini int64
 	// Blocks is the number of blocks opened; the skipped ones were ruled out
 	// before that by sort key, token filter or time range.
 	Blocks         int64
@@ -94,6 +96,8 @@ type Stats struct {
 
 // Add merges another execution's stats into s.
 func (s *Stats) Add(other Stats) {
+	s.BM25SkippedBlocks += other.BM25SkippedBlocks
+	s.BM25SkippedMini += other.BM25SkippedMini
 	s.Blocks += other.Blocks
 	s.SkippedByKey += other.SkippedByKey
 	s.SkippedByToken += other.SkippedByToken

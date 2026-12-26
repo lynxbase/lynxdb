@@ -687,3 +687,43 @@ func TestTieredMixedColdBlobScanConcurrentWithHotInteractiveQueries(t *testing.T
 			hitRate, snap)
 	}
 }
+
+// A reader with neither cache cannot retain prefetched bytes for PinRange.
+func TestPrefetchWithoutCache(t *testing.T) {
+	r, store := uncachedReader(t)
+	defer r.Close()
+	r.PrefetchRanges(t.Context(), []part.ByteRange{{Off: 0, Len: 64 << 10}})
+	if gets, _, _, _, _ := store.Counts(); gets != 0 {
+		t.Fatalf("discarded %d prefetched ranges", gets)
+	}
+	v, err := r.PinRange(t.Context(), 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.Release()
+	if gets, _, _, _, _ := store.Counts(); gets != 1 {
+		t.Fatalf("expected one demand GET, got %d", gets)
+	}
+}
+
+func uncachedReader(t testing.TB) (*TieredReader, *objstore.FaultStore) {
+	t.Helper()
+	store := objstore.NewFaultStore(objstore.NewMemStore())
+	meta, err := store.Put(t.Context(), "test.part", bytes.NewReader(make([]byte, 64<<10)), objstore.PutOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return NewTieredReader(store, nil, nil, meta), store
+}
+
+func BenchmarkPrefetchWithoutCache(b *testing.B) {
+	r, store := uncachedReader(b)
+	defer r.Close()
+	ctx := b.Context()
+	ranges := []part.ByteRange{{Off: 0, Len: 64 << 10}}
+	for b.Loop() {
+		r.PrefetchRanges(ctx, ranges)
+	}
+	gets, _, _, _, _ := store.Counts()
+	b.ReportMetric(float64(gets)/float64(b.N), "GET/op")
+}

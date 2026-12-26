@@ -19,6 +19,8 @@ import (
 
 // Options sets how a plan runs.
 type Options struct {
+	// Corpus overrides local BM25 statistics for distributed scans.
+	Corpus CorpusStatsProvider
 	// Workers is the number of goroutines; zero means one per CPU.
 	Workers int
 	// MaxWorkers optionally caps the automatic worker count (when Workers <= 0).
@@ -277,6 +279,11 @@ func scanTimeBounds(plan Node) (minT, maxT int64) {
 		lo, hi := timeBound(op, lit.Int)
 		minT, maxT = max(minT, lo), min(maxT, hi)
 	}
+	// A time filter limits candidate rows, but global BM25 document
+	// frequencies must include even the lazy parts outside that range.
+	if (minT != math.MinInt64 || maxT != math.MaxInt64) && scoresCorpus(plan) {
+		return math.MinInt64, math.MaxInt64
+	}
 	return minT, maxT
 }
 
@@ -467,7 +474,7 @@ func Each(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options,
 			snap = prepared
 		}
 	}
-	q, err := compileContext(ctx, snap, plan)
+	q, err := compilePlan(ctx, snap, plan, false)
 	if err != nil {
 		return err
 	}
@@ -481,6 +488,13 @@ func Each(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options,
 	budget := opts.Budget
 	if budget == nil {
 		budget = mem.BudgetFrom(ctx)
+	}
+	if len(q.scores) != 0 {
+		acct := mem.NewAccount(budget, "bm25")
+		defer acct.ReleaseAll()
+		if err := q.prepareScores(mem.WithBudget(ctx, budget), snap, opts, &acct); err != nil {
+			return err
+		}
 	}
 	scanCtx, scanCancel := context.WithCancel(ctx)
 	defer scanCancel()
@@ -659,7 +673,7 @@ func EachParallel(ctx context.Context, snap *colstore.Snapshot, plan Node, opts 
 			snap = prepared
 		}
 	}
-	q, err := compileContext(ctx, snap, plan)
+	q, err := compilePlan(ctx, snap, plan, false)
 	if err != nil {
 		return err
 	}
@@ -673,6 +687,13 @@ func EachParallel(ctx context.Context, snap *colstore.Snapshot, plan Node, opts 
 	budget := opts.Budget
 	if budget == nil {
 		budget = mem.BudgetFrom(ctx)
+	}
+	if len(q.scores) != 0 {
+		acct := mem.NewAccount(budget, "bm25")
+		defer acct.ReleaseAll()
+		if err := q.prepareScores(mem.WithBudget(ctx, budget), snap, opts, &acct); err != nil {
+			return err
+		}
 	}
 	scanCtx, scanCancel := context.WithCancel(ctx)
 	defer scanCancel()
@@ -789,7 +810,7 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 			snap = prepared
 		}
 	}
-	q, err := compileContext(ctx, snap, plan)
+	q, err := compilePlan(ctx, snap, plan, false)
 	if err != nil {
 		return nil, err
 	}
@@ -822,6 +843,13 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 	budget := opts.Budget
 	if budget == nil {
 		budget = mem.BudgetFrom(ctx)
+	}
+	if len(q.scores) != 0 {
+		acct := mem.NewAccount(budget, "bm25")
+		defer acct.ReleaseAll()
+		if err := q.prepareScores(mem.WithBudget(ctx, budget), snap, opts, &acct); err != nil {
+			return nil, err
+		}
 	}
 	store := opts.Spill
 	if store == nil {
@@ -911,7 +939,11 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 	var counted *countedParts
 	var sliced *timeSlicedParts
 	var reusedBlocks int64
-	if q.stream != nil {
+	if q.wand != nil {
+		if err = x.runWand(snap, &stats); err != nil {
+			return nil, budget.Check(err)
+		}
+	} else if q.stream != nil {
 		scanStats, err := x.runStreamStats(ctx, snap, scan, n)
 		addScanStats(&stats, scanStats)
 		if err != nil && !errors.Is(err, errEnough) {
@@ -923,7 +955,7 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 	} else if q.agg == nil || !q.agg.chartDrop {
 		counted = x.countParts(snap)
 		var rp *reusePlan
-		if opts.ResultCache.Enabled() && !opts.NoResultReuse && !opts.Forgetful && !opts.ScanText {
+		if len(q.scores) == 0 && opts.ResultCache.Enabled() && !opts.NoResultReuse && !opts.Forgetful && !opts.ScanText {
 			if sig, ok := buildResultSig(q, findScanNode(plan), opts.ResultScope); ok {
 				rp = planResultReuse(snap, sig, counted, opts.ResultCache)
 			}
@@ -1019,6 +1051,9 @@ func (x *execution) collectStats(stats colstore.ScanStats, recentSkipped, counte
 		HeldBytes:      x.held(),
 		SpilledBytes:   x.spilledBytes.Load(),
 		HashedFor:      hashedFor,
+	}
+	if w := x.q.wand; w != nil {
+		st.BM25SkippedBlocks, st.BM25SkippedMini = w.skippedBlocks, w.skippedMini
 	}
 	for _, w := range x.workers {
 		if w == nil {

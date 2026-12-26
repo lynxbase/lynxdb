@@ -543,6 +543,13 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 			}
 		}
 	}
+	for i := len(results) - 1; i >= 0; i-- {
+		res := &results[i]
+		if res.idxTo > res.idxFrom {
+			ix := &workers[res.worker].ix
+			w.appendBM25(ix.cols[res.ixColIdx].bm, ix.bmOut)
+		}
+	}
 	if len(smallIdx) > 0 {
 		w.stageBlockSharedWordIndex(smallIdx)
 		indexed = true

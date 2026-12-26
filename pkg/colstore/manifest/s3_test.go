@@ -289,3 +289,44 @@ func TestS3StoreZeroGoroutineLeaks(t *testing.T) {
 		t.Fatalf("goroutine leak: before=%d after=%d", base, after)
 	}
 }
+
+func TestImpactSidecarLifecycle(t *testing.T) {
+	ctx := t.Context()
+	ms := objstore.NewMemStore()
+	now := time.Unix(1735000000, 0).UTC()
+	clock := func() time.Time { return now }
+	ms.SetClock(clock)
+	prefix := "indexes/impact"
+	key := FormatPartKey(prefix + "/parts/")
+	for _, k := range []string{key, ImpactKey(key)} {
+		if _, err := ms.Put(ctx, k, bytes.NewReader([]byte("data")), objstore.PutOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w := NewS3Store(S3Options{Store: ms, Prefix: prefix, GCGracePeriod: 15 * time.Minute, OrphanGracePeriod: 24 * time.Hour, Clock: clock})
+	if _, err := w.Open(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if _, err := w.Commit(ctx, CommitDelta{Add: []PartEntry{{Key: key, Location: LocationS3, Size: 4, Impacts: &ImpactRef{Size: 4, Tail: 4, ETag: "x"}}}}); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(25 * time.Hour)
+	if n, err := w.SweepOrphans(ctx); err != nil || n != 0 {
+		t.Fatalf("swept live objects: %d %v", n, err)
+	}
+	if _, err := w.Commit(ctx, CommitDelta{Remove: []RetiredEntry{{Key: key, Location: LocationS3, RetiredAtMs: now.UnixMilli(), RetiredAtSeq: 3}}}); err != nil {
+		t.Fatal(err)
+	}
+	snap, _, err := w.DiscoverHead(ctx)
+	if err != nil || len(snap.PendingGC) != 2 {
+		t.Fatalf("retired objects: %v %v", snap.PendingGC, err)
+	}
+	if n, err := w.SweepGC(ctx); err != nil || n != 0 {
+		t.Fatalf("early deletion: %d %v", n, err)
+	}
+	now = now.Add(time.Hour)
+	if n, err := w.SweepGC(ctx); err != nil || n != 2 {
+		t.Fatalf("retired objects deleted: %d %v", n, err)
+	}
+}

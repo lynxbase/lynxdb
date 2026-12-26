@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"slices"
 	"strings"
@@ -858,15 +859,11 @@ func TestClickBenchAndSearchBenchEndToEnd(t *testing.T) {
 		}
 	}
 
-	// Verify ParadeDB and SereneDB SearchBench queries agree on all non-BM25 queries.
+	// Verify ParadeDB and SereneDB SearchBench queries agree on all queries.
 	parade := loadSQLCorpus(t, "parser/testdata/searchbench_parade.sql")
 	serene := loadSQLCorpus(t, "parser/testdata/searchbench_serenedb.sql")
 	for i := range parade {
 		qNum := i + 1
-		if qNum >= 33 && qNum <= 53 {
-			// BM25 score-ranked Q33-Q53 compile & run, excluded from exact score check until #202.
-			continue
-		}
 		cp, err := query.CompileWith(parade[i], query.Options{Dialect: query.DialectSQL})
 		if err != nil {
 			t.Fatalf("Parade Q%02d compile: %v", qNum, err)
@@ -877,6 +874,18 @@ func TestClickBenchAndSearchBenchEndToEnd(t *testing.T) {
 		}
 		rp := runCompiled(t, cp, tables, sbBase.Add(time.Hour))
 		rs := runCompiled(t, cs, tables, sbBase.Add(time.Hour))
+		if qNum >= 33 && qNum <= 53 && rp.Len() == rs.Len() {
+			paradeRows, sereneRows := rp.Maps(), rs.Maps()
+			prev := math.Inf(1)
+			for i, row := range paradeRows {
+				a, b := row["score"].AsFloat(), sereneRows[i]["score"].AsFloat()
+				if !(a > 0 && b > 0 && a <= prev && math.Abs(a-b) <= 1e-5*b) {
+					t.Errorf("SearchBench Q%02d rank %d: parade=%g serene=%g previous=%g", qNum, i+1, a, b, prev)
+					break
+				}
+				prev = a
+			}
+		}
 		if rp.Len() != rs.Len() {
 			t.Errorf("SearchBench Q%02d row count mismatch: parade=%d serene=%d\n  parade: %s\n  serene: %s", qNum, rp.Len(), rs.Len(), parade[i], serene[i])
 		}
@@ -926,5 +935,56 @@ func TestExternalTableFuncResolver(t *testing.T) {
 	rows := res.Maps()
 	if len(rows) != 2 || rows[0]["host"].AsString() != "a" || rows[1]["host"].AsString() != "b" {
 		t.Fatalf("unexpected table func rows: %+v", rows)
+	}
+}
+
+func TestBM25SQLPPLScores(t *testing.T) {
+	// All non-null fields have length two. The absent field contributes
+	// neither to N nor to average length. Filters must not change IDF.
+	docs := []string{
+		`{"id":1,"body":"error error"}`,
+		`{"id":2,"body":"Error retry"}`,
+		`{"id":3,"body":"retry retry"}`,
+		`{"id":4}`,
+	}
+	tables := &memTables{tables: map[string]*colstore.Table{"logs": buildTableFromJSON(t, docs, nil)}}
+	defer tables.Close()
+	idf := math.Log1p(1.5 / 2.5)
+	twice := idf * 2 * 2.2 / 3.2
+	for _, tc := range []struct {
+		q    string
+		want []float64
+	}{
+		{"SELECT id, BM25(body,'error') AS score FROM logs ORDER BY score DESC LIMIT 4", []float64{twice, idf, 0, 0}},
+		{"SELECT id, SCORE() AS score FROM logs WHERE MATCH(body,'error') ORDER BY score DESC LIMIT 4", []float64{twice, idf}},
+		{"SELECT id, SCORE() AS score FROM logs WHERE MATCH(body,'error') AND id = 1", []float64{twice}},
+		{"SELECT id, BM25(body,'error retry') AS score FROM logs WHERE MATCH(body,'error retry') ORDER BY score DESC LIMIT 4", []float64{2 * idf}},
+		{"source=logs | where query_string('error') | sort - _score | head 4 | fields id,_score", []float64{twice, idf}},
+		{"SELECT id, BM25(body,'error') AS score FROM logs ORDER BY BM25(body,'error') DESC LIMIT 1", []float64{twice}},
+		{"source=logs body=error | sort - _score | head 4 | fields id,_score", []float64{twice, idf}},
+		{"SELECT id, BM25(body,'error') AS score FROM logs WHERE BM25(body,'error') > 0.5", []float64{twice}},
+		{"source=logs | where match(body,'error',boost=2) | sort - _score | head 4 | fields id,_score", []float64{twice * 2, idf * 2}},
+		{"source=logs | where match(body,'error') AND _score > 0.5 | fields id,_score", []float64{twice}},
+		{"source=logs | where query_string(['body'],'+error retry^2') | sort - _score | head 4 | fields id,_score", []float64{idf * 3, twice}},
+	} {
+		t.Run(tc.q, func(t *testing.T) {
+			dialect, col := query.DialectSQL, "score"
+			if strings.HasPrefix(tc.q, "source=") {
+				dialect, col = query.DialectPPL, "_score"
+			}
+			compiled, err := query.CompileWith(tc.q, query.Options{Dialect: dialect})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := runCompiled(t, compiled, tables, time.Now())
+			if result.Len() != len(tc.want) {
+				t.Fatalf("got %s, expected %v", resultJSONLines(result), tc.want)
+			}
+			for i, row := range result.Maps() {
+				if got, ok := row[col].TryAsFloat(); !ok || !(math.Abs(got-tc.want[i]) < 1e-6) {
+					t.Fatalf("row %d: want %g, got %s", i, tc.want[i], resultJSONLines(result))
+				}
+			}
+		})
 	}
 }

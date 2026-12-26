@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/objstore"
@@ -145,6 +146,11 @@ func (s *S3Store) SweepOrphans(ctx context.Context) (int, error) {
 	for _, k := range candidates {
 		if _, isLive := s.live[k]; isLive {
 			continue
+		}
+		if stem, ok := strings.CutSuffix(k, ".lxidx"); ok {
+			if p, live := s.live[stem+".part"]; live && p.entry.Impacts != nil {
+				continue
+			}
 		}
 		if s.sidecarRefs[k] > 0 {
 			continue

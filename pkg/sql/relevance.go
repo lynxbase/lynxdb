@@ -412,21 +412,82 @@ func (b *exprBinder) resolveMatchField(e ast.Expr) (*ir.FieldRef, error) {
 	return fr, nil
 }
 
-// lowerBM25 lowers BM25(...) onto a float64 score expression.
-// Until issue #202 introduces ir.BM25 scoring in the canonical IR and storage
-// engine, BM25() lowers to a 0.0 float64 constant so full SearchBench corpora
-// compile and pass ir.Validate cleanly.
+// BM25(field, query[, k1[, b]]) scores any of the query terms. A separate
+// WHERE MATCH can impose stronger constraints without changing the score.
 func (b *exprBinder) lowerBM25(n *ast.BM25Expr) (ir.Expr, error) {
-	if len(n.Args) == 0 {
-		return nil, typeErr(n, "BM25 expects at least 1 argument")
+	if len(n.Args) == 1 {
+		id, ok := n.Column.(*ast.IdentRef)
+		if !ok || len(id.Parts) == 0 || len(id.Parts) > 2 || !strings.EqualFold(id.Parts[len(id.Parts)-1].Name, "tableoid") {
+			return nil, typeErr(n, "single-argument BM25 expects tableoid")
+		}
+		if len(id.Parts) == 2 {
+			if _, ok := b.scope.lookupAlias(id.Parts[0].Name); !ok {
+				return nil, semanticErr(n, "unknown relation %s", id.Parts[0].Name)
+			}
+		}
+		return b.implicitScore(n)
 	}
-	return ir.FloatLit(0.0), nil
+	if len(n.Args) < 2 || len(n.Args) > 4 {
+		return nil, typeErr(n, "BM25 expects a field, query and optional k1 and b")
+	}
+	field, err := b.resolveMatchField(n.Column)
+	if err != nil {
+		return nil, err
+	}
+	text, err := b.constStringExpr(n.Query)
+	if err != nil {
+		return nil, semanticErr(n.Query, "BM25 query must be a string literal")
+	}
+	score := ir.NewBM25()
+	if n.K1 != nil {
+		if score.K1, err = b.constFloat(n.K1); err != nil || score.K1 <= 0 {
+			return nil, typeErr(n.K1, "BM25 k1 must be a positive number")
+		}
+	}
+	if n.B != nil {
+		if score.B, err = b.constFloat(n.B); err != nil || score.B < 0 || score.B > 1 {
+			return nil, typeErr(n.B, "BM25 b must be a number in [0, 1]")
+		}
+	}
+	for _, token := range tokenizeSearch(text) {
+		s := &ir.Search{Field: field.Name, Mode: ir.SearchWord, Pattern: token}
+		score.Clauses = append(score.Clauses, ir.BM25Clause{Search: s, Boost: 1})
+	}
+	if len(score.Clauses) == 0 {
+		return ir.FloatLit(0), nil
+	}
+	return score, nil
 }
 
-// lowerScore lowers SCORE() onto a float64 score expression (placeholder for
-// #202 relevance scoring).
-func (b *exprBinder) lowerScore(_ *ast.ScoreExpr) (ir.Expr, error) {
-	return ir.FloatLit(0.0), nil
+func (b *exprBinder) lowerScore(n *ast.ScoreExpr) (ir.Expr, error) {
+	if len(n.Args) != 0 {
+		return nil, typeErr(n, "SCORE expects no arguments")
+	}
+	return b.implicitScore(n)
+}
+
+func (b *exprBinder) implicitScore(at spannable) (ir.Expr, error) {
+	if b.scope == nil || (!b.scope.bindingWhere && b.scope.where == nil) {
+		return nil, semanticErr(at, "SCORE requires a search predicate")
+	}
+	if b.scope.score == nil {
+		b.scope.score = ir.NewBM25()
+		if b.scope.where != nil {
+			if err := b.scope.bindScore(at); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return b.scope.score, nil
+}
+
+func (s *fromScope) bindScore(at spannable) error {
+	score, _ := ir.ScoreSearch(s.where)
+	if len(score.Clauses) == 0 {
+		return semanticErr(at, "SCORE requires a search predicate")
+	}
+	*s.score = *score
+	return nil
 }
 
 func makePhraseSearch(field string, tokens []string, slop int) ir.Expr {

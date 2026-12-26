@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec/irplan"
 	"github.com/lynxbase/lynxdb/pkg/engine/pipeline"
 	"github.com/lynxbase/lynxdb/pkg/event"
@@ -34,6 +35,8 @@ type Options struct {
 	Ctx context.Context
 	// Account receives charges for sets held by compiled row expressions.
 	Account *mem.Account
+	// ScoreSnapshot resolves the corpus once Source has opened the scan.
+	ScoreSnapshot func() *colstore.Snapshot
 }
 
 // UnsupportedError reports an IR construct this engine cannot execute.
@@ -76,14 +79,18 @@ func (b *builder) temp() string {
 	return "__t" + strconv.Itoa(b.temps)
 }
 
+func (b *builder) exprOptions() irplan.Options {
+	return irplan.Options{Now: b.opts.Now, Ctx: b.opts.Ctx, Account: b.opts.Account, ScoreSnapshot: b.opts.ScoreSnapshot}
+}
+
 // compile prepares a value expression for the rows.
 func (b *builder) compile(e ir.Expr) (*pipeline.Expr, error) {
-	return pipeline.NewExprWithOptions(e, irplan.Options{Now: b.opts.Now, Ctx: b.opts.Ctx, Account: b.opts.Account})
+	return pipeline.NewExprWithOptions(e, b.exprOptions())
 }
 
 // cond prepares a condition for the rows.
 func (b *builder) cond(e ir.Expr) (*pipeline.Expr, error) {
-	return pipeline.NewCondWithOptions(e, irplan.Options{Now: b.opts.Now, Ctx: b.opts.Ctx, Account: b.opts.Account})
+	return pipeline.NewCondWithOptions(e, b.exprOptions())
 }
 
 func (b *builder) input(n ir.Node) (pipeline.Iterator, error) {

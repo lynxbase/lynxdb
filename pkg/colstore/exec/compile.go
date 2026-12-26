@@ -45,6 +45,8 @@ const (
 
 // query is a plan bound to the snapshot it runs over.
 type query struct {
+	scores   []*scorePlan
+	wand     *wandPlan
 	excluded ir.HiddenFields
 	snap     *colstore.Snapshot
 	extPaths []string
@@ -223,10 +225,14 @@ type sexpr struct {
 }
 
 func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
-	return compileContext(context.Background(), snap, plan)
+	return compilePlan(context.Background(), snap, plan, false)
 }
 func compileContext(ctx context.Context, snap *colstore.Snapshot, plan Node) (*query, error) {
-	return compilePlan(ctx, snap, plan, false)
+	q, err := compilePlan(ctx, snap, plan, false)
+	if err == nil && len(q.scores) > 0 {
+		return nil, unsupported("snapshot statistics required for BM25")
+	}
+	return q, err
 }
 
 func compilePlan(ctx context.Context, snap *colstore.Snapshot, plan Node, forEstimate bool) (*query, error) {
@@ -457,6 +463,10 @@ func compilePlanWithExt(ctx context.Context, snap *colstore.Snapshot, plan Node,
 			q.timeKeys = nil
 			q.firstRowSkip = nil
 		}
+	}
+	if len(q.scores) > 0 {
+		q.opts.Condition = ""
+		q.planWand(prj, scan.Filter)
 	}
 	q.optimizeScalars()
 	q.markScanAhead()
@@ -1176,6 +1186,12 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 	}
 	inOp := e.Op == OpIn || e.Op == OpInNum || e.Op == OpInSet
 	switch e.Op {
+	case opBM25:
+		var err error
+		e, err = q.bindScore(e)
+		if err != nil {
+			return nil, err
+		}
 	case OpIn:
 		e = inCall(e)
 	case OpInNum:

@@ -161,8 +161,9 @@ eval h = md5(user), s = sha2(user, 256), t = typeof(status)
 ## Relevance functions
 
 `match`, `match_phrase`, `match_phrase_prefix` and `match_bool_prefix`
-filter one field by its tokens; `multi_match`, `query_string` and
-`simple_query_string` filter a list of fields, or every field. LynxDB
-computes no scores. See
+filter one field by its tokens. `multi_match`, `query_string` and
+`simple_query_string` filter a list of fields, or every field. Use
+[`_score`](./search-and-types.md#ranking-search-results) to rank matches by
+BM25. See
 [Searching one field](./search-and-types.md#searching-one-field) and
 [Searching several fields](./search-and-types.md#searching-several-fields).
