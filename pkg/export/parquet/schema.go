@@ -125,6 +125,31 @@ func LockSchema(irSchema ir.Schema, firstBatch *exec.Result, useDict bool) *Lock
 	return buildLockedSchema(cols)
 }
 
+// The first batch determines dictionary use only. The resolved schema
+// already accounts for other parts, including incompatible physical kinds.
+func streamColumns(schema ir.Schema, batch *exec.Result) []ColumnSpec {
+	if len(schema.Columns) == 0 {
+		return []ColumnSpec{{Name: ir.TimeColumn, Type: ColTimestamp}}
+	}
+	specs := make([]ColumnSpec, len(schema.Columns))
+	for i, col := range schema.Columns {
+		specs[i] = resolveColumnSpec(col.Name, i, col.Type.Kind, nil, nil, false)
+	}
+	if batch != nil && batch.Rows > 0 {
+		byName := make(map[string]int, len(specs))
+		for i, spec := range specs {
+			byName[spec.Name] = i
+		}
+		for j := range batch.Columns {
+			c := &batch.Columns[j]
+			if i, ok := byName[c.Name]; ok && specs[i].Type == ColString && c.Kind == vec.KindString {
+				specs[i].UseDict = isLowCardinalityExecString(c, batch.Rows)
+			}
+		}
+	}
+	return specs
+}
+
 // LockVecSchema locks a Parquet schema directly from raw vec.Column slices.
 func LockVecSchema(names []string, cols []vec.Column, useDict bool) *LockedSchema {
 	if len(names) == 0 {

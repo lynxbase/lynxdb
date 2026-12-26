@@ -60,6 +60,7 @@ type StreamOptions struct {
 	Start          int
 	End            int
 	WithNames      bool
+	Locked         bool   // Use exactly Columns for fixed-schema table exports.
 	NullText       string // e.g. `\N` for ClickHouse TSV/CSV, "" for REST CSV
 	ElapsedSeconds float64
 	RowsRead       int64
@@ -88,6 +89,9 @@ func WriteTSV(ctx context.Context, w io.Writer, table *exec.Result, rows []map[s
 		var stackNames [stackColLimit]string
 		var stackSpecs [stackColLimit]colSpec
 		names, specs := resolveTableColumns(table, opts.Columns, start, end, stackNames[:0], stackSpecs[:0])
+		if opts.Locked {
+			names, specs = names[:len(opts.Columns)], specs[:len(opts.Columns)]
+		}
 		for j := range specs {
 			initColSpec(&specs[j], names[j], table, opts.Schema, end)
 		}
@@ -201,6 +205,9 @@ func WriteCSV(ctx context.Context, w io.Writer, table *exec.Result, rows []map[s
 		var stackNames [stackColLimit]string
 		var stackSpecs [stackColLimit]colSpec
 		names, specs := resolveTableColumns(table, opts.Columns, start, end, stackNames[:0], stackSpecs[:0])
+		if opts.Locked {
+			names, specs = names[:len(opts.Columns)], specs[:len(opts.Columns)]
+		}
 		for j := range specs {
 			initColSpec(&specs[j], names[j], table, opts.Schema, end)
 		}
