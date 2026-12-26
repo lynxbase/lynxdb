@@ -4171,9 +4171,7 @@ func orListBitmap(dst []uint64, list []byte, form uint16, universe int) error {
 				return ErrCorrupt
 			}
 			list = list[n+m:]
-			for v := end + gap; v <= end+gap+length; v++ {
-				dst[v>>6] |= 1 << (v & 63)
-			}
+			setBitRun(dst, end+gap, end+gap+length)
 			end += gap + length + 1
 		}
 	case listEF:
@@ -4187,24 +4185,55 @@ func orListBitmap(dst []uint64, list []byte, form uint16, universe int) error {
 		if len(list)*8 < high+int(count)+universe>>low+1 {
 			return ErrCorrupt
 		}
-		i, bucket, last := 0, 0, int64(-1)
-		for at := high; i < int(count) && at < len(list)*8; at++ {
-			if list[at>>3]>>(at&7)&1 == 0 {
-				bucket++
-
-				continue
+		lowMask := (uint64(1) << low) - 1
+		i, last := 0, int64(-1)
+		byteOff := high >> 3
+		firstShift := uint(high & 7)
+		for i < int(count) && byteOff < len(list) {
+			var w uint64
+			if byteOff+8 <= len(list) {
+				w = binary.LittleEndian.Uint64(list[byteOff:])
+			} else {
+				for k := byteOff; k < len(list); k++ {
+					w |= uint64(list[k]) << (8 * uint(k-byteOff))
+				}
 			}
-			v := uint32(bucket) << low
-			for k := uint(0); k < low; k++ {
-				b := i*int(low) + int(k)
-				v |= uint32(list[b>>3]>>(b&7)&1) << k
+			if firstShift != 0 {
+				w &= ^uint64(0) << firstShift
+				firstShift = 0
 			}
-			if int(v) >= universe || int64(v) <= last {
-				return ErrCorrupt
+			wordBitBase := byteOff << 3
+			for w != 0 && i < int(count) {
+				tz := bits.TrailingZeros64(w)
+				w &= w - 1
+				bucket := (wordBitBase + tz - high) - i
+				if bucket > universe>>low {
+					return ErrCorrupt
+				}
+				var lowVal uint32
+				if low != 0 {
+					b := i * int(low)
+					bo := b >> 3
+					bs := uint(b & 7)
+					if bo+8 <= len(list) {
+						lowVal = uint32((binary.LittleEndian.Uint64(list[bo:]) >> bs) & lowMask)
+					} else {
+						var u uint64
+						for k := bo; k < len(list); k++ {
+							u |= uint64(list[k]) << (8 * uint(k-bo))
+						}
+						lowVal = uint32((u >> bs) & lowMask)
+					}
+				}
+				v := uint32(bucket)<<low | lowVal
+				if int(v) >= universe || int64(v) <= last {
+					return ErrCorrupt
+				}
+				dst[v>>6] |= 1 << (v & 63)
+				last = int64(v)
+				i++
 			}
-			dst[v>>6] |= 1 << (v & 63)
-			last = int64(v)
-			i++
+			byteOff += 8
 		}
 		if i != int(count) {
 			return ErrCorrupt
@@ -4268,24 +4297,55 @@ func readList(dst []uint32, list []byte, form uint16, universe int) ([]uint32, e
 		if len(list)*8 < high+int(count)+universe>>low+1 {
 			return dst, ErrCorrupt
 		}
-		i, bucket, last := 0, 0, int64(-1)
-		for at := high; i < int(count) && at < len(list)*8; at++ {
-			if list[at>>3]>>(at&7)&1 == 0 {
-				bucket++
-
-				continue
+		lowMask := (uint64(1) << low) - 1
+		i, last := 0, int64(-1)
+		byteOff := high >> 3
+		firstShift := uint(high & 7)
+		for i < int(count) && byteOff < len(list) {
+			var w uint64
+			if byteOff+8 <= len(list) {
+				w = binary.LittleEndian.Uint64(list[byteOff:])
+			} else {
+				for k := byteOff; k < len(list); k++ {
+					w |= uint64(list[k]) << (8 * uint(k-byteOff))
+				}
 			}
-			v := uint32(bucket) << low
-			for k := uint(0); k < low; k++ {
-				b := i*int(low) + int(k)
-				v |= uint32(list[b>>3]>>(b&7)&1) << k
+			if firstShift != 0 {
+				w &= ^uint64(0) << firstShift
+				firstShift = 0
 			}
-			// The values ascend: low bits that do not order a bucket are corrupt.
-			if int(v) >= universe || int64(v) <= last {
-				return dst, ErrCorrupt
+			wordBitBase := byteOff << 3
+			for w != 0 && i < int(count) {
+				tz := bits.TrailingZeros64(w)
+				w &= w - 1
+				bucket := (wordBitBase + tz - high) - i
+				if bucket > universe>>low {
+					return dst, ErrCorrupt
+				}
+				var lowVal uint32
+				if low != 0 {
+					b := i * int(low)
+					bo := b >> 3
+					bs := uint(b & 7)
+					if bo+8 <= len(list) {
+						lowVal = uint32((binary.LittleEndian.Uint64(list[bo:]) >> bs) & lowMask)
+					} else {
+						var u uint64
+						for k := bo; k < len(list); k++ {
+							u |= uint64(list[k]) << (8 * uint(k-bo))
+						}
+						lowVal = uint32((u >> bs) & lowMask)
+					}
+				}
+				v := uint32(bucket)<<low | lowVal
+				// The values ascend: low bits that do not order a bucket are corrupt.
+				if int(v) >= universe || int64(v) <= last {
+					return dst, ErrCorrupt
+				}
+				dst, last = append(dst, v), int64(v)
+				i++
 			}
-			dst, last = append(dst, v), int64(v)
-			i++
+			byteOff += 8
 		}
 		if i != int(count) {
 			return dst, ErrCorrupt
@@ -4295,4 +4355,21 @@ func readList(dst []uint32, list []byte, form uint16, universe int) ([]uint32, e
 	}
 
 	return dst, nil
+}
+
+// setBitRun sets inclusive bits [lo, hi] in dst one 64-bit word at a time.
+func setBitRun(dst []uint64, lo, hi uint64) {
+	wLo, wHi := lo>>6, hi>>6
+	loMask := ^uint64(0) << (lo & 63)
+	hiMask := ^uint64(0) >> (63 - (hi & 63))
+	if wLo == wHi {
+		dst[wLo] |= loMask & hiMask
+
+		return
+	}
+	dst[wLo] |= loMask
+	for w := wLo + 1; w < wHi; w++ {
+		dst[w] = ^uint64(0)
+	}
+	dst[wHi] |= hiMask
 }
