@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -58,6 +59,88 @@ func writeEvents(t *testing.T, lines ...string) string {
 	}
 
 	return path
+}
+
+// Read the exported file directly so these checks do not depend on the
+// LynxDB scanner or on the order in which the query returns rows.
+func TestParquetExportTraceAlignment(t *testing.T) {
+	in := writeEvents(t,
+		`{"service":"api","status":403,"trace_id":"a1","message":"access denied"}`,
+		`{"service":"api","status":403,"trace_id":"b2","message":"access denied"}`,
+		`{"service":"billing","status":403,"trace_id":"c3","message":"access denied"}`,
+		`{"service":"api","status":200,"trace_id":"d4","message":"ok"}`,
+	)
+	type event struct {
+		Service string `parquet:"service"`
+		Status  int64  `parquet:"status"`
+		TraceID string `parquet:"trace_id"`
+		Message string `parquet:"message"`
+	}
+	want := map[string]event{
+		"a1": {"api", 403, "a1", "access denied"},
+		"b2": {"api", 403, "b2", "access denied"},
+		"c3": {"billing", 403, "c3", "access denied"},
+		"d4": {"api", 200, "d4", "ok"},
+	}
+	for cmd, query := range map[string]string{
+		"query": "source=main | fields service, status, trace_id, message",
+		"sql":   "SELECT service, status, trace_id, message FROM main",
+	} {
+		t.Run(cmd, func(t *testing.T) {
+			out := filepath.Join(t.TempDir(), "auth.parquet")
+			if _, _, err := runCmd(t, cmd, "--file", in, "-F", "parquet", "-o", out, query); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := parquet.ReadFile[event](out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := make(map[string]event)
+			for _, row := range rows {
+				if _, exists := got[row.TraceID]; exists {
+					t.Fatalf("duplicate trace ID %q", row.TraceID)
+				}
+				got[row.TraceID] = row
+			}
+			if !maps.Equal(got, want) {
+				t.Fatalf("exported events = %#v, want %#v", got, want)
+			}
+		})
+	}
+}
+
+func TestParquetExportGzipGlobAlignment(t *testing.T) {
+	dir := t.TempDir()
+	data := compressGzip(t, []byte(`{"status":503,"service":"gateway"}
+{"status":500,"service":"api"}
+{"status":200,"service":"api"}
+`))
+	for _, name := range []string{"api-01.ndjson.gz", "api-02.ndjson.gz"} {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := filepath.Join(dir, "sample.parquet")
+	if _, _, err := runCmd(t, "query", "--file", filepath.Join(dir, "api-*.ndjson.gz"),
+		"--format", "parquet", "-o", out, "fields service, status"); err != nil {
+		t.Fatal(err)
+	}
+	type pair struct {
+		Service string `parquet:"service"`
+		Status  int64  `parquet:"status"`
+	}
+	rows, err := parquet.ReadFile[pair](out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[pair]int)
+	for _, row := range rows {
+		got[row]++
+	}
+	want := map[pair]int{{"gateway", 503}: 2, {"api", 500}: 2, {"api", 200}: 2}
+	if !maps.Equal(got, want) {
+		t.Fatalf("exported pair counts = %v, want %v", got, want)
+	}
 }
 
 // TestQueryFileParquetOutput pins that -o *.parquet writes the result of a

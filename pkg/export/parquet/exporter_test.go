@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -230,6 +231,66 @@ func TestParquetExporter_RoundTripMetadataAndParquetscanParity(t *testing.T) {
 	}
 	if scannedRows.Load() != wantRows {
 		t.Fatalf("parquetscan rows = %d, want %d", scannedRows.Load(), wantRows)
+	}
+}
+
+func TestParquetExporter_StringOffsets(t *testing.T) {
+	str := func(s string) exec.Value { return exec.Value{Kind: vec.KindString, Bytes: []byte(s)} }
+	batch := &exec.Result{
+		Columns: []exec.Column{
+			exec.NewColumn("key", false, []exec.Value{str("skip"), str("a"), str("bb"), str("c"), str("ddd")}),
+			exec.NewColumn("value", false, []exec.Value{str("skip"), str("first"), {Kind: exec.KindAny}, str(""), str("last")}),
+		},
+		Rows: 5,
+	}
+	// Slice retains the original byte arena, so the first offset is nonzero.
+	batch = batch.Slice(1, 5)
+	schema := pqexport.LockSchema(ir.Schema{Open: true}, batch, true)
+	var buf bytes.Buffer
+	sw, err := pqexport.NewShardWriter(export.NewWriterSink(&buf, "out.parquet"), schema,
+		pqexport.ShardConfig{SingleFile: true, RowGroupRows: 2}, func(int) string { return "out.parquet" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	if err := sw.WriteBatch(ctx, batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := sw.WriteBatchIndices(ctx, batch, []uint32{3, 1, 0, 2}); err != nil {
+		t.Fatal(err)
+	}
+	// Flat vectors share the offset layout with result columns.
+	cols := make([]vec.Column, len(batch.Columns))
+	for i := range batch.Columns {
+		col := &batch.Columns[i]
+		offsets, data, ok := col.StringParts()
+		if !ok {
+			t.Fatal("expected flat string offsets")
+		}
+		cols[i] = vec.Column{Kind: col.Kind, Layout: vec.Flat, Rows: batch.Rows, Valid: col.Valid(), Offsets: offsets, Data: data}
+	}
+	if err := sw.WriteVecBatch(ctx, []string{"key", "value"}, cols, batch.Rows); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sw.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	type row struct {
+		Key   string  `parquet:"key"`
+		Value *string `parquet:"value,optional"`
+	}
+	got, err := pq.Read[row](bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, empty, last := "first", "", "last"
+	rows := []row{{"a", &first}, {"bb", nil}, {"c", &empty}, {"ddd", &last}}
+	want := append(rows, rows[3], rows[1], rows[0], rows[2])
+	want = append(want, rows...)
+	if !reflect.DeepEqual(got, want) {
+		actual, _ := json.Marshal(got)
+		expected, _ := json.Marshal(want)
+		t.Fatalf("exported rows = %s, want %s", actual, expected)
 	}
 }
 

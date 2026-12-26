@@ -245,3 +245,35 @@ func BenchmarkParquetExport_HivePartitioned(b *testing.B) {
 	}
 	b.ReportMetric(float64(totalOutBytes)/b.Elapsed().Seconds()/(1<<20), "MB_out/s")
 }
+
+// BenchmarkParquetExport_FlatStrings isolates flat string conversion from
+// dictionary lookup and compression. Every iteration writes a complete file.
+func BenchmarkParquetExport_FlatStrings(b *testing.B) {
+	const rows = 65536
+	names := []string{"service"}
+	cols := []vec.Column{{Kind: vec.KindString, Layout: vec.Flat}}
+	services := [...]string{"gateway", "api", "billing", "search"}
+	for i := range rows {
+		cols[0].AppendString(services[i%len(services)])
+	}
+	schema := pqexport.LockVecSchema(names, cols, false)
+	cfg := pqexport.ShardConfig{SingleFile: true, Compression: export.CompressionUncompressed}
+	ctx := b.Context()
+	var size int64
+	b.ReportAllocs()
+	for b.Loop() {
+		sw, err := pqexport.NewShardWriter(&discardSink{}, schema, cfg, func(int) string { return "out.parquet" })
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := sw.WriteVecBatch(ctx, names, cols, rows); err != nil {
+			b.Fatal(err)
+		}
+		parts, err := sw.Close(ctx)
+		if err != nil {
+			b.Fatal(err)
+		}
+		size = parts[0].Bytes
+	}
+	b.ReportMetric(float64(size), "out_bytes/op")
+}
