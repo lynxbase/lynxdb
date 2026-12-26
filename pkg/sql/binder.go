@@ -3,6 +3,7 @@ package sql
 import (
 	"fmt"
 	"math"
+	"regexp"
 	"strings"
 	"time"
 
@@ -31,7 +32,10 @@ type fromScope struct {
 	rels    []*relBinding
 	relsBuf [1]*relBinding
 	aliases map[string]*relBinding
-	outer   *fromScope
+	// unnestCols maps qualified "alias.col" (and bare "col") produced by
+	// FROM ..., UNNEST(expr) AS alias(col) to the underlying unnested column.
+	unnestCols map[string]ir.Column
+	outer      *fromScope
 }
 
 func newFromScope(outer *fromScope) *fromScope {
@@ -75,7 +79,24 @@ func (s *fromScope) clone() *fromScope {
 	for _, r := range s.rels {
 		cp.addRel(r)
 	}
+	if len(s.unnestCols) > 0 {
+		cp.unnestCols = make(map[string]ir.Column, len(s.unnestCols))
+		for k, v := range s.unnestCols {
+			cp.unnestCols[k] = v
+		}
+	}
 	return cp
+}
+
+func (s *fromScope) addUnnestCol(alias, col string, typ ir.Type) {
+	if s.unnestCols == nil {
+		s.unnestCols = make(map[string]ir.Column, 2)
+	}
+	c := ir.Column{Name: col, Type: typ}
+	s.unnestCols[col] = c
+	if alias != "" && alias != col {
+		s.unnestCols[alias+"."+col] = c
+	}
 }
 
 // exprBinder lowers SQL AST expressions into canonical ir.Expr nodes against a
@@ -97,6 +118,12 @@ type exprBinder struct {
 	// selectAliases maps SELECT target aliases to their AST expressions (for
 	// GROUP BY / HAVING / ORDER BY / QUALIFY alias resolution).
 	selectAliases map[string]ast.Expr
+	// lateralAliases maps prior SELECT target aliases to their bound IR
+	// expressions/references so later targets can chain eval-style calculations.
+	lateralAliases map[string]ir.Expr
+	// lateralExprs stores the original bound IR expression of prior SELECT
+	// targets (used to fold grok/regexp_extract_groups field accesses).
+	lateralExprs map[string]ir.Expr
 	// aliasStack guards against recursive SELECT alias expansion (e.g. SELECT a + 1 AS a GROUP BY a).
 	aliasStack map[string]bool
 	// outerOnly restricts resolution to outer columns only (used when extracting
@@ -290,6 +317,13 @@ func (b *exprBinder) resolveIdent(n *ast.IdentRef) (ir.Expr, error) {
 	rest := canonicalField(joinIdentParts(parts[1:]))
 	full := canonicalField(joinIdentParts(parts))
 
+	// Check UNNEST alias.col mappings (e.g. FROM logs, UNNEST(tags) AS t(tag) -> t.tag).
+	if b.scope != nil && b.scope.unnestCols != nil {
+		if uc, ok := b.scope.unnestCols[full]; ok {
+			return &ir.FieldRef{Name: uc.Name, T: uc.Type}, nil
+		}
+	}
+
 	// Check post-aggregate/window schema first if present and exact/prefix matches.
 	if b.postSchema != nil {
 		// In post-aggregate scope, still allow single-table alias stripping if the
@@ -391,6 +425,13 @@ func (b *exprBinder) resolveIdent(n *ast.IdentRef) (ir.Expr, error) {
 }
 
 func (b *exprBinder) resolveUnqualifiedName(n *ast.IdentRef, name string, allowAlias bool) (ir.Expr, error) {
+	// Check lateral column aliases defined by earlier targets in the same SELECT list.
+	if allowAlias && b.lateralAliases != nil {
+		if ref, ok := b.lateralAliases[name]; ok {
+			return ref, nil
+		}
+	}
+
 	// Check post-aggregate / post-window schema first.
 	if b.postSchema != nil {
 		if c, ok := b.postSchema.Lookup(name); ok {
@@ -419,6 +460,13 @@ func (b *exprBinder) resolveUnqualifiedName(n *ast.IdentRef, name string, allowA
 			if !identMentionsName(aliasExpr, name) {
 				return b.expandSelectAlias(name, aliasExpr)
 			}
+		}
+	}
+
+	// Check UNNEST column bindings from FROM ..., UNNEST(...) AS col.
+	if b.scope != nil && b.scope.unnestCols != nil {
+		if uc, ok := b.scope.unnestCols[name]; ok {
+			return &ir.FieldRef{Name: uc.Name, T: uc.Type}, nil
 		}
 	}
 
@@ -527,6 +575,19 @@ func canonicalField(name string) string {
 // directly to ir.FieldRef{Name: "base.k1.k2", T: ir.Any} so shredded columns
 // hit the zero-parse columnar fast path.
 func (b *exprBinder) lowerJSONAccess(n *ast.JSONAccessExpr) (ir.Expr, error) {
+	// Fast path: fold grok(_raw, '%{...}')->>'field' or lateral alias g->>'field'
+	// directly onto columnar regexp_extract(src, re, groupIdx) without allocating
+	// an intermediate object when the field is a named capture group.
+	if lit, ok := n.Path.(*ast.StringLit); ok {
+		if keys, simple := parseSimpleJSONPath(lit.Value); simple && len(keys) == 1 {
+			if folded, ok, err := b.tryFoldGrokAccess(n, keys[0]); err != nil {
+				return nil, err
+			} else if ok {
+				return folded, nil
+			}
+		}
+	}
+
 	if ref, ok, err := b.tryFoldJSONFieldRef(n); err != nil {
 		return nil, err
 	} else if ok {
@@ -566,6 +627,50 @@ func (b *exprBinder) lowerJSONAccess(n *ast.JSONAccessExpr) (ir.Expr, error) {
 		return &ir.Cast{X: call, To: ir.String}, nil
 	}
 	return call, nil
+}
+
+// tryFoldGrokAccess detects base -> 'field' / base ->> 'field' where base is a
+// regexp_extract_groups(src, re) call (directly or via a lateral SELECT alias)
+// and rewrites it to regexp_extract(src, re, groupIdx) for columnar execution.
+func (b *exprBinder) tryFoldGrokAccess(n *ast.JSONAccessExpr, field string) (ir.Expr, bool, error) {
+	var call *ir.Call
+	switch base := n.Base.(type) {
+	case *ast.IdentRef:
+		if len(base.Parts) == 1 && !base.Parts[0].Quoted && b.lateralExprs != nil {
+			if orig, ok := b.lateralExprs[base.Parts[0].Name]; ok {
+				call, _ = orig.(*ir.Call)
+			}
+		}
+	case *ast.CallExpr:
+		lname := strings.ToLower(base.Name)
+		if len(base.Qualifier()) == 0 && (lname == "grok" || lname == "grok_extract" || lname == "grok_parse" || lname == "regexp_extract_groups") {
+			bound, err := b.lowerScalarCall(base)
+			if err != nil {
+				return nil, false, err
+			}
+			call, _ = bound.(*ir.Call)
+		}
+	}
+	if call == nil || call.Func == nil || call.Func.Name != "regexp_extract_groups" || len(call.Args) != 2 {
+		return nil, false, nil
+	}
+	pat, ok := constString(call.Args[1])
+	if !ok {
+		return nil, false, nil
+	}
+	re, err := regexp.Compile(pat)
+	if err != nil {
+		return nil, false, nil
+	}
+	idx := re.SubexpIndex(field)
+	if idx <= 0 {
+		return nil, false, nil
+	}
+	ext, err := b.checkedCall(n, "regexp_extract", []ir.Expr{call.Args[0], call.Args[1], ir.IntLit(int64(idx))})
+	if err != nil {
+		return nil, false, err
+	}
+	return ext, true, nil
 }
 
 func (b *exprBinder) tryFoldJSONFieldRef(n *ast.JSONAccessExpr) (*ir.FieldRef, bool, error) {
@@ -735,7 +840,7 @@ func (b *exprBinder) lowerBinary(n *ast.BinaryExpr) (ir.Expr, error) {
 		return &ir.Binary{Op: ir.OpOr, L: l, R: r, T: ir.Bool}, nil
 	case ast.OpConcat:
 		return b.checkedCall(n, "concat", []ir.Expr{l, r})
-	case ast.OpNullSafeEq:
+	case ast.OpNullSafeEq, ast.OpNotDistinctFrom:
 		// CASE WHEN is_null(l) THEN is_null(r) WHEN is_null(r) THEN FALSE ELSE l = r END
 		lNull, err := b.checkedCall(n, "is_null", []ir.Expr{l})
 		if err != nil {
@@ -753,6 +858,43 @@ func (b *exprBinder) lowerBinary(n *ast.BinaryExpr) (ir.Expr, error) {
 			Else: &ir.Binary{Op: ir.OpEq, L: l, R: r, T: ir.Bool},
 			T:    ir.Bool,
 		}, nil
+	case ast.OpDistinctFrom:
+		// CASE WHEN is_null(l) THEN NOT is_null(r) WHEN is_null(r) THEN TRUE ELSE l != r END
+		lNull, err := b.checkedCall(n, "is_null", []ir.Expr{l})
+		if err != nil {
+			return nil, err
+		}
+		rNull, err := b.checkedCall(n, "is_null", []ir.Expr{r})
+		if err != nil {
+			return nil, err
+		}
+		return &ir.Case{
+			Whens: []ir.When{
+				{Cond: lNull, Then: &ir.Unary{Op: ir.OpNot, X: rNull, T: ir.Bool}},
+				{Cond: rNull, Then: ir.BoolLit(true)},
+			},
+			Else: &ir.Binary{Op: ir.OpNe, L: l, R: r, T: ir.Bool},
+			T:    ir.Bool,
+		}, nil
+	case ast.OpRegexMatch, ast.OpRegexNotMatch, ast.OpRegexIMatch, ast.OpRegexINotMatch:
+		pat, ok := constString(r)
+		if !ok {
+			return nil, semanticErr(n.Right, "%s requires a constant string pattern", n.Op)
+		}
+		if n.Op == ast.OpRegexIMatch || n.Op == ast.OpRegexINotMatch {
+			pat = "(?i)" + pat
+		}
+		if _, err := regexp.Compile(pat); err != nil {
+			return nil, semanticErr(n.Right, "invalid regular expression: %v", err)
+		}
+		call, err := b.checkedCall(n, "regexp_match", []ir.Expr{l, ir.StringLit(pat)})
+		if err != nil {
+			return nil, err
+		}
+		if n.Op == ast.OpRegexNotMatch || n.Op == ast.OpRegexINotMatch {
+			return &ir.Unary{Op: ir.OpNot, X: call, T: ir.Bool}, nil
+		}
+		return call, nil
 	case ast.OpEq, ast.OpNotEq, ast.OpLt, ast.OpLe, ast.OpGt, ast.OpGe:
 		op := mapCompareOp(n.Op)
 		return &ir.Binary{Op: op, L: l, R: r, T: ir.Bool}, nil

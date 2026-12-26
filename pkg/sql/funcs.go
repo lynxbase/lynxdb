@@ -8,8 +8,20 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/buildinfo"
 	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/ppl/grok"
 	"github.com/lynxbase/lynxdb/pkg/sql/ast"
 )
+
+// defaultLogPatternRegex masks UUIDs, IPv4 addresses, hex literals, and
+// numeric tokens with <*> for log template clustering.
+const defaultLogPatternRegex = `[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|(?:\d{1,3}\.){3}\d{1,3}|0[xX][0-9a-fA-F]+|\b\d+(?:\.\d+)?\b`
+
+// namedGroupCompatRe rewrites Perl/PCRE (?<name>...) to RE2 (?P<name>...).
+var namedGroupCompatRe = regexp.MustCompile(`\(\?<([A-Za-z_][A-Za-z0-9_]*)>`)
+
+func normalizeNamedGroups(pat string) string {
+	return namedGroupCompatRe.ReplaceAllString(pat, "(?P<$1>")
+}
 
 // directScalarFuncs maps lowercase SQL function names onto registered IR
 // scalar function names with identical argument order and semantics.
@@ -36,17 +48,32 @@ var directScalarFuncs = map[string]string{
 	"substring": "substring", "substr": "substring",
 	"locate": "locate", "position": "locate",
 	"ascii": "ascii", "strcmp": "strcmp",
-	"regexp_match": "regexp_match", "regexp_matches": "regexp_match",
+	"regexp_match": "regexp_match", "regexp_matches": "regexp_match", "regexp_like": "regexp_match",
 	"regexp_replace": "regexp_replace", "regexp_replace_first": "regexp_replace_first",
-	"regexp_extract": "regexp_extract", "contains": "contains",
+	"wildcard_replace": "wildcard_replace",
+	"contains": "contains",
+	"starts_with": "starts_with", "startswith": "starts_with",
+	"ends_with": "ends_with", "endswith": "ends_with",
+	"split_part": "split_part",
+	"lpad": "lpad", "rpad": "rpad", "repeat": "repeat",
+	"url_protocol": "url_protocol", "protocol": "url_protocol",
+	"url_host": "url_host", "domain": "url_host",
+	"url_path": "url_path", "path": "url_path",
+	"url_query": "url_query", "querystring": "url_query",
+	"url_param": "url_param", "extracturlparameter": "url_param",
 
 	// Condition
 	"coalesce": "coalesce", "ifnull": "coalesce", "nvl": "coalesce",
 	"is_null": "is_null", "isnull": "is_null",
-	"is_empty": "is_empty", "is_blank": "is_blank",
+	"is_empty": "is_empty", "empty": "is_empty", "is_blank": "is_blank",
 
 	// Conversion & crypto
 	"tostring": "tostring", "tonumber": "tonumber", "parse_json": "parse_json",
+	"convert_auto": "convert_auto", "convert_num": "convert_num",
+	"rmcomma": "rmcomma", "rmunit": "rmunit", "memk": "memk",
+	"dur2sec": "dur2sec", "parse_duration": "dur2sec",
+	"mstime": "mstime", "ctime": "ctime", "mktime": "mktime",
+	"format_bytes": "format_bytes", "formatreadablesize": "format_bytes",
 	"md5": "md5", "sha1": "sha1", "sha2": "sha2",
 
 	// Datetime
@@ -56,8 +83,8 @@ var directScalarFuncs = map[string]string{
 	"date": "date", "time": "time", "timestamp": "timestamp", "datetime": "datetime",
 	"addtime": "addtime", "subtime": "subtime", "convert_tz": "convert_tz",
 	"date_format": "date_format", "time_format": "time_format",
-	"strftime": "strftime", "str_to_date": "str_to_date",
-	"datediff": "datediff", "timediff": "timediff",
+	"strftime": "strftime", "str_to_date": "str_to_date", "get_format": "get_format",
+	"timediff": "timediff",
 	"timestampadd": "timestampadd", "timestampdiff": "timestampdiff",
 	"year": "year", "quarter": "quarter", "month": "month", "day": "day",
 	"dayofmonth": "day", "dayofweek": "dayofweek", "weekday": "weekday",
@@ -69,10 +96,19 @@ var directScalarFuncs = map[string]string{
 	"from_unixtime": "from_unixtime", "to_timestamp": "from_unixtime",
 	"makedate": "makedate", "maketime": "maketime",
 	"period_add": "period_add", "period_diff": "period_diff",
-	"sec_to_time": "sec_to_time", "unix_timestamp": "unix_timestamp",
+	"sec_to_time": "sec_to_time",
+	"unix_timestamp": "unix_timestamp", "epoch": "unix_timestamp", "tounixtimestamp": "unix_timestamp",
+
+	// Bucketing
+	"num_bucket": "num_bucket", "width_bucket": "width_bucket",
 
 	// IP
-	"cidrmatch": "cidrmatch",
+	"cidrmatch": "cidrmatch", "isipaddressinrange": "cidrmatch",
+	"is_ipv4": "is_ipv4", "isipv4string": "is_ipv4",
+	"is_ipv6": "is_ipv6", "isipv6string": "is_ipv6",
+	"is_private_ip": "is_private_ip",
+	"ipv4_to_int": "ipv4_to_int", "ipv4stringtonum": "ipv4_to_int",
+	"int_to_ipv4": "int_to_ipv4", "ipv4numtostring": "int_to_ipv4",
 
 	// JSON
 	"json": "json", "json_valid": "json_valid", "json_object": "json_object",
@@ -82,11 +118,14 @@ var directScalarFuncs = map[string]string{
 	"json_extend": "json_extend", "json_keys": "json_keys",
 
 	// Collection
-	"array": "array", "array_length": "array_length", "cardinality": "array_length",
-	"split": "split", "string_to_array": "split",
-	"mvjoin": "mvjoin", "array_to_string": "mvjoin",
-	"mvappend": "mvappend", "mvdedup": "mvdedup", "mvfind": "mvfind",
-	"mvindex": "mvindex", "mvzip": "mvzip",
+	"array": "array", "array_length": "array_length", "cardinality": "array_length", "mvcount": "array_length",
+	"split": "split", "string_to_array": "split", "string_split": "split",
+	"mvjoin": "mvjoin", "array_to_string": "mvjoin", "array_join": "mvjoin",
+	"mvappend": "mvappend", "mvdedup": "mvdedup", "array_distinct": "mvdedup",
+	"mvfind": "mvfind", "mvindex": "mvindex", "mvzip": "mvzip",
+	"array_contains": "array_contains", "has": "array_contains",
+	"array_position": "array_position", "indexof": "array_position",
+	"array_sort": "array_sort", "array_slice": "array_slice",
 
 	// System
 	"typeof": "typeof", "pg_typeof": "typeof",
@@ -112,13 +151,16 @@ var aggregateFuncs = map[string]string{
 	"uniqexact":             "distinct_count",
 	"distinct_count_approx": "distinct_count_approx",
 	"approx_count_distinct": "distinct_count_approx",
+	"estdc":                 "distinct_count_approx",
 	"uniq":                  "distinct_count_approx",
 	"uniqhll12":             "distinct_count_approx",
 	"uniqcombined":          "distinct_count_approx",
 	"earliest":              "earliest",
-	"arg_min":               "earliest",
+	"arg_min":               "arg_min",
+	"argmin":                "arg_min",
 	"latest":                "latest",
-	"arg_max":               "latest",
+	"arg_max":               "arg_max",
+	"argmax":                "arg_max",
 	"first":                 "first",
 	"any":                   "first",
 	"any_value":             "first",
@@ -127,6 +169,8 @@ var aggregateFuncs = map[string]string{
 	"list":                  "list",
 	"array_agg":             "list",
 	"values":                "values",
+	"string_agg":            "list",
+	"group_concat":          "list",
 	"median":                "percentile",
 	"percentile":            "percentile",
 	"percentile_approx":     "percentile",
@@ -137,18 +181,75 @@ var aggregateFuncs = map[string]string{
 	"quantiletdigest":       "percentile",
 	"approx_quantile":       "percentile",
 	"quantiles":             "percentile",
+	// Splunk-style percentile shorthands
+	"p50":    "percentile",
+	"p75":    "percentile",
+	"p90":    "percentile",
+	"p95":    "percentile",
+	"p99":    "percentile",
+	"p995":   "percentile",
+	"p99_5":  "percentile",
+	"p999":   "percentile",
+	"p99_9":  "percentile",
+	"p99_99": "percentile",
+	// ClickHouse-style conditional *If aggregates
+	"countif":      "count",
+	"count_if":     "count",
+	"sumif":        "sum",
+	"avgif":        "avg",
+	"minif":        "min",
+	"maxif":        "max",
+	"uniqif":       "distinct_count_approx",
+	"uniqexactif":  "distinct_count",
+	"dcif":         "distinct_count",
+	"stddevif":     "stddev_samp",
+	"stddevsampif": "stddev_samp",
+	"stddevpopif":  "stddev_pop",
+	"varsampif":    "var_samp",
+	"varpopif":     "var_pop",
+	"medianif":     "percentile",
+	"anyif":        "first",
+	"firstif":      "first",
+	"lastif":       "last",
+	"p50if":        "percentile",
+	"p75if":        "percentile",
+	"p90if":        "percentile",
+	"p95if":        "percentile",
+	"p99if":        "percentile",
+	"p999if":       "percentile",
+}
+
+// percentileShorthands maps Splunk-style pNN function names to percentages in [0, 100].
+var percentileShorthands = map[string]float64{
+	"p50":    50,
+	"p75":    75,
+	"p90":    90,
+	"p95":    95,
+	"p99":    99,
+	"p995":   99.5,
+	"p99_5":  99.5,
+	"p999":   99.9,
+	"p99_9":  99.9,
+	"p99_99": 99.99,
 }
 
 // windowOnlyFuncs lists lowercase SQL window-only function names.
 var windowOnlyFuncs = map[string]string{
-	"row_number":  "row_number",
-	"rank":        "rank",
-	"dense_rank":  "dense_rank",
-	"ntile":       "ntile",
-	"lag":         "lag",
-	"lead":        "lead",
-	"first_value": "first_value",
-	"last_value":  "last_value",
+	"row_number":          "row_number",
+	"rank":                "rank",
+	"dense_rank":          "dense_rank",
+	"percent_rank":        "percent_rank",
+	"cume_dist":           "cume_dist",
+	"ntile":               "ntile",
+	"lag":                 "lag",
+	"lead":                "lead",
+	"first_value":         "first_value",
+	"last_value":          "last_value",
+	"nth_value":           "nth_value",
+	"moving_avg":          "moving_avg",
+	"sma":                 "moving_avg",
+	"weighted_moving_avg": "weighted_moving_avg",
+	"wma":                 "weighted_moving_avg",
 }
 
 func isAggregateName(name string) bool {
@@ -292,6 +393,270 @@ func (b *exprBinder) lowerScalarCall(n *ast.CallExpr) (ir.Expr, error) {
 			return nil, err
 		}
 		return &ir.Unary{Op: ir.OpNot, X: call, T: ir.Bool}, nil
+
+	case "notempty":
+		args, err := b.bindArgs(n, n.Args, 1, 1)
+		if err != nil {
+			return nil, err
+		}
+		call, err := b.checkedCall(n, "is_empty", args)
+		if err != nil {
+			return nil, err
+		}
+		return &ir.Unary{Op: ir.OpNot, X: call, T: ir.Bool}, nil
+
+	case "zeroifnull":
+		args, err := b.bindArgs(n, n.Args, 1, 1)
+		if err != nil {
+			return nil, err
+		}
+		return b.checkedCall(n, "coalesce", []ir.Expr{args[0], ir.IntLit(0)})
+
+	case "nullifzero":
+		args, err := b.bindArgs(n, n.Args, 1, 1)
+		if err != nil {
+			return nil, err
+		}
+		eq := &ir.Binary{Op: ir.OpEq, L: args[0], R: ir.IntLit(0), T: ir.Bool}
+		return &ir.Case{Whens: []ir.When{{Cond: eq, Then: ir.NullLit()}}, Else: args[0], T: args[0].Type()}, nil
+
+	case "clamp":
+		args, err := b.bindArgs(n, n.Args, 3, 3)
+		if err != nil {
+			return nil, err
+		}
+		hi, err := b.checkedCall(n, "greatest", []ir.Expr{args[0], args[1]})
+		if err != nil {
+			return nil, err
+		}
+		return b.checkedCall(n, "least", []ir.Expr{hi, args[2]})
+
+	case "multiif":
+		if len(n.Args) < 3 || len(n.Args)%2 == 0 {
+			return nil, typeErr(n, "multiIf expects an odd number of arguments >= 3 (cond1, val1, ..., else)")
+		}
+		args, err := b.bindArgs(n, n.Args, 3, -1)
+		if err != nil {
+			return nil, err
+		}
+		whens := make([]ir.When, 0, len(args)/2)
+		resType := ir.Null
+		for i := 0; i < len(args)-1; i += 2 {
+			if err := requireBool(n.Args[i], args[i]); err != nil {
+				return nil, err
+			}
+			whens = append(whens, ir.When{Cond: args[i], Then: args[i+1]})
+			resType = ir.Unify(resType, args[i+1].Type())
+		}
+		elseExpr := args[len(args)-1]
+		resType = ir.Unify(resType, elseExpr.Type())
+		return &ir.Case{Whens: whens, Else: elseExpr, T: resType}, nil
+
+	case "regexp_extract":
+		return b.lowerRegexpExtract(n, false)
+
+	case "regexp_extract_all", "extractall":
+		return b.lowerRegexpExtract(n, true)
+
+	case "regexp_extract_groups":
+		args, err := b.bindArgs(n, n.Args, 2, 2)
+		if err != nil {
+			return nil, err
+		}
+		pat, ok := constString(args[1])
+		if !ok {
+			return nil, semanticErr(n.Args[1], "regexp_extract_groups: pattern must be a string literal")
+		}
+		pat = normalizeNamedGroups(pat)
+		re, err := regexp.Compile(pat)
+		if err != nil {
+			return nil, semanticErr(n.Args[1], "invalid regular expression: %v", err)
+		}
+		hasNamed := false
+		for _, nm := range re.SubexpNames()[1:] {
+			if nm != "" {
+				hasNamed = true
+				break
+			}
+		}
+		if !hasNamed {
+			return nil, semanticErr(n.Args[1], "regexp_extract_groups: pattern must contain at least one named capture group (?P<name>...)")
+		}
+		return b.checkedCall(n, "regexp_extract_groups", []ir.Expr{args[0], ir.StringLit(pat)})
+
+	case "grok", "grok_extract":
+		return b.lowerGrok(n, false)
+
+	case "grok_parse":
+		return b.lowerGrok(n, true)
+
+	case "grok_match":
+		args, err := b.bindArgs(n, n.Args, 2, 2)
+		if err != nil {
+			return nil, err
+		}
+		pat, ok := constString(args[1])
+		if !ok {
+			return nil, semanticErr(n.Args[1], "grok_match: pattern must be a string literal")
+		}
+		compiled, err := grok.Compile(pat)
+		if err != nil {
+			return nil, semanticErr(n.Args[1], "%v", err)
+		}
+		return b.checkedCall(n, "regexp_match", []ir.Expr{args[0], ir.StringLit(compiled.Regex)})
+
+	case "log_pattern":
+		args, err := b.bindArgs(n, n.Args, 1, 2)
+		if err != nil {
+			return nil, err
+		}
+		pat := defaultLogPatternRegex
+		if len(args) == 2 {
+			p, ok := constString(args[1])
+			if !ok {
+				return nil, semanticErr(n.Args[1], "log_pattern: custom pattern must be a string literal")
+			}
+			if _, err := regexp.Compile(p); err != nil {
+				return nil, semanticErr(n.Args[1], "invalid regular expression: %v", err)
+			}
+			pat = p
+		}
+		return b.checkedCall(n, "regexp_replace", []ir.Expr{args[0], ir.StringLit(pat), ir.StringLit("<*>")})
+
+	case "tostartofsecond":
+		return b.lowerStartOf(n, 1, "s")
+	case "tostartofminute":
+		return b.lowerStartOf(n, 1, "m")
+	case "tostartoffiveminutes":
+		return b.lowerStartOf(n, 5, "m")
+	case "tostartoftenminutes":
+		return b.lowerStartOf(n, 10, "m")
+	case "tostartoffifteenminutes":
+		return b.lowerStartOf(n, 15, "m")
+	case "tostartofhour":
+		return b.lowerStartOf(n, 1, "h")
+	case "tostartofday":
+		return b.lowerStartOf(n, 1, "d")
+	case "tostartofweek":
+		return b.lowerStartOf(n, 1, "w")
+	case "tostartofmonth":
+		return b.lowerStartOf(n, 1, "mon")
+	case "tostartofquarter":
+		return b.lowerStartOf(n, 1, "q")
+	case "tostartofyear":
+		return b.lowerStartOf(n, 1, "y")
+
+	case "tostartofinterval":
+		if len(n.Args) != 2 {
+			return nil, typeErr(n, "toStartOfInterval expects 2 arguments (timestamp, interval), got %d", len(n.Args))
+		}
+		ts, err := b.expr(n.Args[0])
+		if err != nil {
+			return nil, err
+		}
+		count, unit, err := parseBucketInterval(n.Args[1])
+		if err != nil {
+			return nil, err
+		}
+		return b.checkedCall(n, "time_bucket", []ir.Expr{ts, ir.IntLit(count), ir.StringLit(unit)})
+
+	case "bin", "bucket":
+		return b.lowerBinBucket(n)
+
+	case "date_diff", "datediff":
+		if len(n.Args) == 3 {
+			args, err := b.bindArgs(n, n.Args, 3, 3)
+			if err != nil {
+				return nil, err
+			}
+			unitStr, ok := constString(args[0])
+			if !ok {
+				return nil, semanticErr(n.Args[0], "%s: unit must be a string literal", n.Name)
+			}
+			cal, ok := mapCalendarUnit(unitStr)
+			if !ok {
+				return nil, semanticErr(n.Args[0], "%s: unsupported unit %q", n.Name, unitStr)
+			}
+			return b.checkedCall(n, "timestampdiff", []ir.Expr{ir.StringLit(cal), args[1], args[2]})
+		}
+		if lname == "datediff" && len(n.Args) == 2 {
+			args, err := b.bindArgs(n, n.Args, 2, 2)
+			if err != nil {
+				return nil, err
+			}
+			return b.checkedCall(n, "datediff", args)
+		}
+		return nil, typeErr(n, "%s expects (unit, start, end) or (date1, date2)", n.Name)
+
+	case "epoch_ms":
+		args, err := b.bindArgs(n, n.Args, 0, 1)
+		if err != nil {
+			return nil, err
+		}
+		ts, err := b.checkedCall(n, "unix_timestamp", args)
+		if err != nil {
+			return nil, err
+		}
+		ms := &ir.Binary{Op: ir.OpMul, L: ts, R: ir.FloatLit(1000.0), T: ir.Float}
+		return &ir.Cast{X: ms, To: ir.Int}, nil
+
+	case "format_duration", "formatreadabletimedelta":
+		args, err := b.bindArgs(n, n.Args, 1, 1)
+		if err != nil {
+			return nil, err
+		}
+		return b.checkedCall(n, "tostring", []ir.Expr{args[0], ir.StringLit("duration")})
+
+	case "splitbychar", "splitbystring":
+		args, err := b.bindArgs(n, n.Args, 2, 2)
+		if err != nil {
+			return nil, err
+		}
+		// ClickHouse splitByChar(sep, s) has reversed argument order from IR split(s, sep).
+		return b.checkedCall(n, "split", []ir.Expr{args[1], args[0]})
+
+	case "json_extract_int":
+		return b.lowerTypedJSONExtract(n, ir.Int)
+
+	case "json_extract_float":
+		return b.lowerTypedJSONExtract(n, ir.Float)
+
+	case "json_extract_bool":
+		return b.lowerTypedJSONExtract(n, ir.Bool)
+
+	case "json_exists", "jsonhas":
+		args, err := b.bindArgs(n, n.Args, 2, -1)
+		if err != nil {
+			return nil, err
+		}
+		ex, err := b.checkedCall(n, "json_extract", args)
+		if err != nil {
+			return nil, err
+		}
+		isN, err := b.checkedCall(n, "is_null", []ir.Expr{ex})
+		if err != nil {
+			return nil, err
+		}
+		return &ir.Unary{Op: ir.OpNot, X: isN, T: ir.Bool}, nil
+
+	case "json_type":
+		args, err := b.bindArgs(n, n.Args, 1, 2)
+		if err != nil {
+			return nil, err
+		}
+		var target ir.Expr
+		if len(args) == 1 {
+			target, err = b.checkedCall(n, "parse_json", args)
+		} else {
+			target, err = b.checkedCall(n, "json_extract", args)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return b.checkedCall(n, "typeof", []ir.Expr{target})
+
+	case "unnest":
+		return nil, semanticErr(n, "unnest() is only supported as a top-level SELECT item or in FROM / CROSS JOIN")
 	}
 
 	if irName, ok := directScalarFuncs[lname]; ok {
@@ -328,8 +693,9 @@ func (b *exprBinder) lowerDateTrunc(n *ast.CallExpr) (ir.Expr, error) {
 	return b.checkedCall(n, "time_bucket", []ir.Expr{args[1], ir.IntLit(1), ir.StringLit(unit)})
 }
 
-// lowerTimeBucket lowers time_bucket('1m', ts) or time_bucket(ts, 1, 'm') onto
-// ir.time_bucket(ts, count, unit).
+// lowerTimeBucket lowers time_bucket('1m', ts), time_bucket(ts, '1m'),
+// time_bucket(INTERVAL ..., ts), time_bucket(ts, INTERVAL ...), or
+// time_bucket(ts, 1, 'm') onto ir.time_bucket(ts, count, unit).
 func (b *exprBinder) lowerTimeBucket(n *ast.CallExpr) (ir.Expr, error) {
 	if len(n.Args) == 3 {
 		args, err := b.bindArgs(n, n.Args, 3, 3)
@@ -349,15 +715,141 @@ func (b *exprBinder) lowerTimeBucket(n *ast.CallExpr) (ir.Expr, error) {
 	if len(n.Args) != 2 {
 		return nil, typeErr(n, "time_bucket expects 2 or 3 arguments, got %d", len(n.Args))
 	}
-	ts, err := b.expr(n.Args[1])
+	// Accept either (interval, ts) [DuckDB/TimescaleDB] or (ts, interval).
+	if count, unit, err := parseBucketInterval(n.Args[0]); err == nil {
+		ts, err := b.expr(n.Args[1])
+		if err != nil {
+			return nil, err
+		}
+		return b.checkedCall(n, "time_bucket", []ir.Expr{ts, ir.IntLit(count), ir.StringLit(unit)})
+	}
+	if count, unit, err := parseBucketInterval(n.Args[1]); err == nil {
+		ts, err := b.expr(n.Args[0])
+		if err != nil {
+			return nil, err
+		}
+		return b.checkedCall(n, "time_bucket", []ir.Expr{ts, ir.IntLit(count), ir.StringLit(unit)})
+	}
+	_, _, err := parseBucketInterval(n.Args[0])
+	return nil, err
+}
+
+func (b *exprBinder) lowerStartOf(n *ast.CallExpr, count int64, unit string) (ir.Expr, error) {
+	args, err := b.bindArgs(n, n.Args, 1, 1)
 	if err != nil {
 		return nil, err
 	}
-	count, unit, err := parseBucketInterval(n.Args[0])
+	return b.checkedCall(n, "time_bucket", []ir.Expr{args[0], ir.IntLit(count), ir.StringLit(unit)})
+}
+
+func (b *exprBinder) lowerBinBucket(n *ast.CallExpr) (ir.Expr, error) {
+	if len(n.Args) != 2 {
+		return nil, typeErr(n, "%s expects 2 arguments (expr, span_or_width), got %d", n.Name, len(n.Args))
+	}
+	val, err := b.expr(n.Args[0])
 	if err != nil {
 		return nil, err
 	}
-	return b.checkedCall(n, "time_bucket", []ir.Expr{ts, ir.IntLit(count), ir.StringLit(unit)})
+	switch n.Args[1].(type) {
+	case *ast.StringLit, *ast.IntervalLit:
+		count, unit, err := parseBucketInterval(n.Args[1])
+		if err != nil {
+			return nil, err
+		}
+		return b.checkedCall(n, "time_bucket", []ir.Expr{val, ir.IntLit(count), ir.StringLit(unit)})
+	default:
+		w, err := b.expr(n.Args[1])
+		if err != nil {
+			return nil, err
+		}
+		return b.checkedCall(n, "num_bucket", []ir.Expr{val, w})
+	}
+}
+
+func (b *exprBinder) lowerTypedJSONExtract(n *ast.CallExpr, target ir.Type) (ir.Expr, error) {
+	args, err := b.bindArgs(n, n.Args, 2, -1)
+	if err != nil {
+		return nil, err
+	}
+	call, err := b.checkedCall(n, "json_extract", args)
+	if err != nil {
+		return nil, err
+	}
+	return &ir.Cast{X: call, To: target}, nil
+}
+
+func (b *exprBinder) lowerRegexpExtract(n *ast.CallExpr, all bool) (ir.Expr, error) {
+	args, err := b.bindArgs(n, n.Args, 2, 3)
+	if err != nil {
+		return nil, err
+	}
+	pat, ok := constString(args[1])
+	if !ok {
+		return nil, semanticErr(n.Args[1], "%s: pattern must be a string literal", n.Name)
+	}
+	pat = normalizeNamedGroups(pat)
+	re, err := regexp.Compile(pat)
+	if err != nil {
+		return nil, semanticErr(n.Args[1], "invalid regular expression: %v", err)
+	}
+	irName := "regexp_extract"
+	if all {
+		irName = "regexp_extract_all"
+	}
+	if len(args) == 2 {
+		return b.checkedCall(n, irName, []ir.Expr{args[0], ir.StringLit(pat)})
+	}
+	// Third argument may be either an integer group index or a string group name.
+	if name, isStr := constString(args[2]); isStr {
+		idx := re.SubexpIndex(name)
+		if idx < 0 {
+			return nil, semanticErr(n.Args[2], "%s: capture group %q not found in pattern", n.Name, name)
+		}
+		return b.checkedCall(n, irName, []ir.Expr{args[0], ir.StringLit(pat), ir.IntLit(int64(idx))})
+	}
+	return b.checkedCall(n, irName, []ir.Expr{args[0], ir.StringLit(pat), args[2]})
+}
+
+func (b *exprBinder) lowerGrok(n *ast.CallExpr, forceObject bool) (ir.Expr, error) {
+	maxArgs := 3
+	if forceObject {
+		maxArgs = 2
+	}
+	args, err := b.bindArgs(n, n.Args, 2, maxArgs)
+	if err != nil {
+		return nil, err
+	}
+	pat, ok := constString(args[1])
+	if !ok {
+		return nil, semanticErr(n.Args[1], "%s: pattern must be a string literal", n.Name)
+	}
+	compiled, err := grok.Compile(pat)
+	if err != nil {
+		return nil, semanticErr(n.Args[1], "%v", err)
+	}
+	if len(args) == 3 {
+		field, ok := constString(args[2])
+		if !ok {
+			return nil, semanticErr(n.Args[2], "%s: field name must be a string literal", n.Name)
+		}
+		re, err := regexp.Compile(compiled.Regex)
+		if err != nil {
+			return nil, semanticErr(n.Args[1], "%v", err)
+		}
+		idx := re.SubexpIndex(field)
+		if idx < 0 {
+			return nil, semanticErr(n.Args[2], "%s: field %q is not captured by grok pattern (available: %s)",
+				n.Name, field, strings.Join(compiled.Fields, ", "))
+		}
+		return b.checkedCall(n, "regexp_extract", []ir.Expr{args[0], ir.StringLit(compiled.Regex), ir.IntLit(int64(idx))})
+	}
+	if !forceObject && len(compiled.Fields) == 1 {
+		return b.checkedCall(n, "regexp_extract", []ir.Expr{args[0], ir.StringLit(compiled.Regex), ir.IntLit(1)})
+	}
+	if len(compiled.Fields) == 0 {
+		return nil, semanticErr(n.Args[1], "%s: pattern does not capture any named fields", n.Name)
+	}
+	return b.checkedCall(n, "regexp_extract_groups", []ir.Expr{args[0], ir.StringLit(compiled.Regex)})
 }
 
 func (b *exprBinder) lowerDateAddSub(n *ast.CallExpr, sub bool) (ir.Expr, error) {
@@ -794,6 +1286,83 @@ func (b *exprBinder) lowerAggCall(n *ast.CallExpr) (*ir.AggCall, error) {
 		}
 		call.Filter = filterExpr
 		return call, nil
+
+	case "list", "array_agg":
+		if n.Distinct {
+			args, err := b.bindArgs(n, n.Args, 1, 1)
+			if err != nil {
+				return nil, err
+			}
+			call, err := b.checkedAgg(n, "values", args)
+			if err != nil {
+				return nil, err
+			}
+			call.Filter = filterExpr
+			return call, nil
+		}
+
+	case "countif", "count_if":
+		args, err := b.bindArgs(n, n.Args, 1, 1)
+		if err != nil {
+			return nil, err
+		}
+		if err := requireBool(n.Args[0], args[0]); err != nil {
+			return nil, err
+		}
+		call, err := b.checkedAgg(n, "count", nil)
+		if err != nil {
+			return nil, err
+		}
+		call.Filter = combineFilters(filterExpr, args[0])
+		return call, nil
+	}
+
+	// Splunk-style pNN shorthands (p50, p75, p90, p95, p99, p995, p999, p99_99).
+	if pct, ok := percentileShorthands[lname]; ok {
+		if n.Distinct {
+			return nil, unsupportedFeature(n, "%s(DISTINCT ...) is not supported", n.Name)
+		}
+		args, err := b.bindArgs(n, n.Args, 1, 1)
+		if err != nil {
+			return nil, err
+		}
+		call, err := b.checkedAgg(n, "percentile", []ir.Expr{args[0], ir.FloatLit(pct)})
+		if err != nil {
+			return nil, err
+		}
+		call.Filter = filterExpr
+		return call, nil
+	}
+
+	// ClickHouse-style *If conditional aggregates (sumIf(x, cond), avgIf(x, cond), p95If(x, cond), ...).
+	if strings.HasSuffix(lname, "if") && lname != "if" {
+		if irAgg, ok := aggregateFuncs[lname]; ok {
+			if n.Distinct {
+				return nil, unsupportedFeature(n, "%s(DISTINCT ...) is not supported", n.Name)
+			}
+			args, err := b.bindArgs(n, n.Args, 2, 2)
+			if err != nil {
+				return nil, err
+			}
+			if err := requireBool(n.Args[1], args[1]); err != nil {
+				return nil, err
+			}
+			aggArgs := []ir.Expr{args[0]}
+			if irAgg == "percentile" {
+				base := strings.TrimSuffix(lname, "if")
+				pct := 50.0
+				if p, isShort := percentileShorthands[base]; isShort {
+					pct = p
+				}
+				aggArgs = append(aggArgs, ir.FloatLit(pct))
+			}
+			call, err := b.checkedAgg(n, irAgg, aggArgs)
+			if err != nil {
+				return nil, err
+			}
+			call.Filter = combineFilters(filterExpr, args[1])
+			return call, nil
+		}
 	}
 
 	irName, ok := aggregateFuncs[lname]
@@ -801,7 +1370,7 @@ func (b *exprBinder) lowerAggCall(n *ast.CallExpr) (*ir.AggCall, error) {
 		return nil, unsupportedFunction(n, "unknown aggregate function %s", n.Name)
 	}
 	if n.Distinct {
-		return nil, unsupportedFeature(n, "%s(DISTINCT ...) is not supported; use COUNT(DISTINCT ...)", n.Name)
+		return nil, unsupportedFeature(n, "%s(DISTINCT ...) is not supported; use COUNT(DISTINCT ...) or ARRAY_AGG(DISTINCT ...)", n.Name)
 	}
 	args, err := b.bindArgs(n, n.Args, 0, -1)
 	if err != nil {
@@ -818,17 +1387,34 @@ func (b *exprBinder) lowerAggCall(n *ast.CallExpr) (*ir.AggCall, error) {
 	return call, nil
 }
 
+func combineFilters(a, b ir.Expr) ir.Expr {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	return &ir.Binary{Op: ir.OpAnd, L: a, R: b, T: ir.Bool}
+}
+
 // lowerParamAggCall lowers ClickHouse-style parametric aggregates such as
-// quantile(0.99)(x). quantiles(q1, q2)(x) is expanded by the expression binder.
+// quantile(0.99)(x) and quantileIf(0.99)(x, cond). quantiles(q1, q2)(x) is
+// expanded by the expression binder.
 func (b *exprBinder) lowerParamAggCall(n *ast.ParamCallExpr) (*ir.AggCall, error) {
 	lname := strings.ToLower(n.Name)
 	switch lname {
-	case "quantile", "quantileexact", "quantiletdigest":
+	case "quantile", "quantileexact", "quantiletdigest",
+		"quantileif", "quantileexactif", "quantiletdigestif":
+		isIf := strings.HasSuffix(lname, "if")
 		if len(n.Params) != 1 {
 			return nil, typeErr(n, "%s expects 1 quantile parameter, got %d", n.Name, len(n.Params))
 		}
-		if len(n.Args) != 1 {
-			return nil, typeErr(n, "%s expects 1 value argument, got %d", n.Name, len(n.Args))
+		wantArgs := 1
+		if isIf {
+			wantArgs = 2
+		}
+		if len(n.Args) != wantArgs {
+			return nil, typeErr(n, "%s expects %d argument(s), got %d", n.Name, wantArgs, len(n.Args))
 		}
 		q, err := b.constQuantile(n.Params[0])
 		if err != nil {
@@ -842,6 +1428,16 @@ func (b *exprBinder) lowerParamAggCall(n *ast.ParamCallExpr) (*ir.AggCall, error
 		if err != nil {
 			return nil, err
 		}
+		if isIf {
+			cond, err := b.expr(n.Args[1])
+			if err != nil {
+				return nil, err
+			}
+			if err := requireBool(n.Args[1], cond); err != nil {
+				return nil, err
+			}
+			call.Filter = cond
+		}
 		if n.Filter != nil {
 			f, err := b.expr(n.Filter)
 			if err != nil {
@@ -850,7 +1446,7 @@ func (b *exprBinder) lowerParamAggCall(n *ast.ParamCallExpr) (*ir.AggCall, error
 			if err := requireBool(n.Filter, f); err != nil {
 				return nil, err
 			}
-			call.Filter = f
+			call.Filter = combineFilters(call.Filter, f)
 		}
 		return call, nil
 	default:
@@ -1029,6 +1625,47 @@ func Functions() []FuncCatalogEntry {
 		{"date_sub", "timestampadd", "Subtract an interval from a date or timestamp."},
 		{"not_null", "is_null", "Report whether an expression is non-null."},
 		{"isnotnull", "is_null", "Report whether an expression is non-null."},
+		{"notempty", "is_empty", "Report whether a string is non-null and non-empty."},
+		{"zeroifnull", "coalesce", "Return 0 when the argument is null, otherwise the argument."},
+		{"nullifzero", "", "Return null when the argument equals 0, otherwise the argument."},
+		{"clamp", "least", "Clamp a value between lower and upper bounds."},
+		{"multiif", "", "Evaluate condition-value pairs in order and return the matching value or trailing default."},
+		{"regexp_extract", "regexp_extract", "Extract a numbered or named capture group from the first regex match."},
+		{"regexp_extract_all", "regexp_extract_all", "Extract all non-overlapping regex matches (or a capture group) into an array."},
+		{"extractall", "regexp_extract_all", "Extract all non-overlapping regex matches into an array."},
+		{"regexp_extract_groups", "regexp_extract_groups", "Extract all named regex capture groups into an object."},
+		{"grok", "regexp_extract", "Extract one field or an object of fields using a Grok pattern."},
+		{"grok_extract", "regexp_extract", "Extract one field or an object of fields using a Grok pattern."},
+		{"grok_parse", "regexp_extract_groups", "Parse a string into an object of all fields captured by a Grok pattern."},
+		{"grok_match", "regexp_match", "Report whether a string matches a Grok pattern."},
+		{"log_pattern", "regexp_replace", "Replace variable tokens (UUIDs, IPs, hex, numbers) with <*> for log template clustering."},
+		{"bin", "time_bucket", "Bucket a timestamp by duration/interval or a number by fixed width."},
+		{"bucket", "time_bucket", "Bucket a timestamp by duration/interval or a number by fixed width."},
+		{"tostartofsecond", "time_bucket", "Truncate a timestamp to the start of its second."},
+		{"tostartofminute", "time_bucket", "Truncate a timestamp to the start of its minute."},
+		{"tostartoffiveminutes", "time_bucket", "Truncate a timestamp to the start of its 5-minute interval."},
+		{"tostartoftenminutes", "time_bucket", "Truncate a timestamp to the start of its 10-minute interval."},
+		{"tostartoffifteenminutes", "time_bucket", "Truncate a timestamp to the start of its 15-minute interval."},
+		{"tostartofhour", "time_bucket", "Truncate a timestamp to the start of its hour."},
+		{"tostartofday", "time_bucket", "Truncate a timestamp to the start of its day."},
+		{"tostartofweek", "time_bucket", "Truncate a timestamp to the start of its week."},
+		{"tostartofmonth", "time_bucket", "Truncate a timestamp to the start of its month."},
+		{"tostartofquarter", "time_bucket", "Truncate a timestamp to the start of its quarter."},
+		{"tostartofyear", "time_bucket", "Truncate a timestamp to the start of its year."},
+		{"tostartofinterval", "time_bucket", "Truncate a timestamp to a fixed-width interval."},
+		{"datediff", "datediff", "Whole days between two dates, or whole units with (unit, start, end)."},
+		{"date_diff", "timestampdiff", "Whole units from start to end timestamp."},
+		{"epoch_ms", "unix_timestamp", "Milliseconds since the Unix epoch."},
+		{"format_duration", "tostring", "Format seconds as a human-readable duration."},
+		{"formatreadabletimedelta", "tostring", "Format seconds as a human-readable duration."},
+		{"splitbychar", "split", "Split a string by delimiter (ClickHouse argument order: sep, str)."},
+		{"splitbystring", "split", "Split a string by delimiter (ClickHouse argument order: sep, str)."},
+		{"json_extract_int", "json_extract", "Extract a JSON path value as an integer."},
+		{"json_extract_float", "json_extract", "Extract a JSON path value as a float."},
+		{"json_extract_bool", "json_extract", "Extract a JSON path value as a boolean."},
+		{"json_exists", "json_extract", "Report whether a JSON path exists and is non-null."},
+		{"jsonhas", "json_extract", "Report whether a JSON path exists and is non-null."},
+		{"json_type", "typeof", "Return the JSON value type at the root or a JSON path."},
 	}
 	for _, ls := range loweredScalars {
 		desc := ls.desc
