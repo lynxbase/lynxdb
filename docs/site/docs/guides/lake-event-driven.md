@@ -20,11 +20,36 @@ Routing S3 object-creation events through Amazon EventBridge lets AWS filter for
 
 ### 1. Enable EventBridge on the source S3 bucket
 
+In the S3 console, open the source bucket, select **Properties**, and under
+**Event notifications** enable **Amazon EventBridge**. See the [AWS instructions](https://docs.aws.amazon.com/AmazonS3/latest/userguide/enable-event-notifications-eventbridge.html).
+Allow about five minutes for the change to take effect.
+
+If you prefer the AWS CLI, read and save the current configuration first, then
+add EventBridge without dropping any existing destinations (`jq` is required):
+
+```bash
+aws s3api get-bucket-notification-configuration \
+  --bucket my-lake > notifications-before.json
+jq '.EventBridgeConfiguration = {}' notifications-before.json > notifications-with-eventbridge.json
+```
+
+Review `notifications-with-eventbridge.json` before applying it. It must still
+contain any existing SQS, SNS, and Lambda notification configurations. Re-read
+and merge the current configuration if it has changed since you saved it.
+Then apply the reviewed configuration:
+
 ```bash
 aws s3api put-bucket-notification-configuration \
   --bucket my-lake \
-  --notification-configuration '{"EventBridgeConfiguration": {}}'
+  --notification-configuration file://notifications-with-eventbridge.json
 ```
+
+:::warning Existing bucket notifications
+The [S3 API replaces the entire notification configuration](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketNotificationConfiguration.html).
+Sending only `EventBridgeConfiguration` to an existing bucket can remove other
+notification destinations. Coordinate with anyone else managing the bucket; if
+it is managed by Terraform or CloudFormation, make the change there instead.
+:::
 
 ### 2. Create the EventBridge rule targeting SQS
 
@@ -37,11 +62,17 @@ Set the SQS queue `VisibilityTimeout` to at least `300` seconds and attach an SQ
   "detail": {
     "bucket": { "name": ["my-lake"] },
     "object": {
-      "key": [{ "prefix": "otel/" }, { "suffix": ".parquet" }]
+      "key": [{ "wildcard": "otel/*.parquet" }]
     }
   }
 }
 ```
+
+Use a single [EventBridge wildcard](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-create-pattern-operators.html)
+so both the prefix and suffix are required. Separate prefix and suffix entries
+in the same array match either condition, not both. For example,
+`otel/day/part.parquet` matches, but `otel/day/part.json` and
+`other/day/part.parquet` do not.
 
 :::note Direct S3 Event Notifications
 LynxDB also decodes direct S3-to-SQS `Records[]` envelopes (including SNS-wrapped S3 notifications and URL-encoded object keys such as `dt%3D2026-12-24/part.parquet`) automatically when `format` is `auto` or `aws_s3_notification`. Multi-record envelopes are deleted from SQS only after every record in the message settles, and `s3:TestEvent` probes are acknowledged and ignored automatically.
