@@ -1914,8 +1914,8 @@ func convertToLegacyInlinePart(t *testing.T, raw []byte, keepCompatIndexDirLen b
 			totals = binary.AppendUvarint(totals, newDirsOff)
 			totals = binary.AppendUvarint(totals, uint64(len(newDirs)))
 			fb.addRaw(secTotals, secRequired, totals)
-		case secTimeSlices, secBM25Stats:
-			// Legacy parts precede SEC_TIME_SLICES and BM25 suffixes.
+		case secTimeSlices, secBM25Stats, secPartWordCounts:
+			// Legacy parts precede SEC_TIME_SLICES, BM25 suffixes, and SEC_PART_WORD_COUNTS.
 			continue
 		default:
 			payload := oldFooter[d.off : d.off+d.storedLen]

@@ -980,53 +980,63 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 		}
 	} else if q.agg == nil || !q.agg.chartDrop {
 		counted = x.countParts(snap)
-		var rp *reusePlan
-		if len(q.scores) == 0 && opts.ResultCache.Enabled() && !opts.NoResultReuse && !opts.Forgetful && !opts.ScanText {
-			if sig, ok := buildResultSig(q, findScanNode(plan), opts.ResultScope); ok {
-				rp = planResultReuse(snap, sig, counted, opts.ResultCache)
-			}
-		}
-		sliced, err = x.countByTimeSlices(ctx, snap, counted, rp, n)
-		if err != nil {
-			return nil, budget.Check(err)
-		}
-		if rp != nil && (len(rp.hits) > 0 || len(rp.missed) > 0) {
-			q.twoInt = false
-			reusedBlocks = rp.reusedBlocks
-			stats, err = x.runWithResultReuse(ctx, snap, scan, counted, sliced, rp, opts.ResultCache, n)
-			if err != nil && !errors.Is(err, errEnough) {
+		if counted == nil {
+			counted, err = x.countPartWords(snap)
+			if err != nil {
 				return nil, budget.Check(err)
 			}
-			if err := budget.Err(); err != nil {
-				return nil, err
-			}
-		} else if sliced != nil && sliced.allDone {
-			stats.SkippedByTime += sliced.skippedByTime
+		}
+		if counted != nil && counted.allDone {
+			stats.SkippedByTime += counted.skippedByTime
 		} else {
-			if sliced != nil {
-				stats.SkippedByTime += sliced.skippedByTime
-			}
-			switch {
-			case counted != nil && sliced != nil:
-				scan.Skip = func(p *part.Part, blk int) bool {
-					return counted.skip(p, blk) || sliced.skip(p, blk)
+			var rp *reusePlan
+			if len(q.scores) == 0 && opts.ResultCache.Enabled() && !opts.NoResultReuse && !opts.Forgetful && !opts.ScanText {
+				if sig, ok := buildResultSig(q, findScanNode(plan), opts.ResultScope); ok {
+					rp = planResultReuse(snap, sig, counted, opts.ResultCache)
 				}
-			case counted != nil:
-				scan.Skip = counted.skip
-			case sliced != nil:
-				scan.Skip = sliced.skip
-			case (q.firstRowSkip != nil || (q.dedup != nil && q.dedup.skipBySortKey)) &&
-				slices.ContainsFunc(snap.Parts(), func(h *colstore.Handle) bool { return h.Ordered() }):
-				scan.Skip = x.skipKeyBoundary
 			}
-			var scanStats colstore.ScanStats
-			scanStats, err = snap.Scan(ctx, scan, x.block)
-			addScanStats(&stats, scanStats)
-			if err != nil && !errors.Is(err, errEnough) {
+			sliced, err = x.countByTimeSlices(ctx, snap, counted, rp, n)
+			if err != nil {
 				return nil, budget.Check(err)
 			}
-			if err := budget.Err(); err != nil {
-				return nil, err
+			if rp != nil && (len(rp.hits) > 0 || len(rp.missed) > 0) {
+				q.twoInt = false
+				reusedBlocks = rp.reusedBlocks
+				stats, err = x.runWithResultReuse(ctx, snap, scan, counted, sliced, rp, opts.ResultCache, n)
+				if err != nil && !errors.Is(err, errEnough) {
+					return nil, budget.Check(err)
+				}
+				if err := budget.Err(); err != nil {
+					return nil, err
+				}
+			} else if sliced != nil && sliced.allDone {
+				stats.SkippedByTime += sliced.skippedByTime
+			} else {
+				if sliced != nil {
+					stats.SkippedByTime += sliced.skippedByTime
+				}
+				switch {
+				case counted != nil && sliced != nil:
+					scan.Skip = func(p *part.Part, blk int) bool {
+						return counted.skip(p, blk) || sliced.skip(p, blk)
+					}
+				case counted != nil:
+					scan.Skip = counted.skip
+				case sliced != nil:
+					scan.Skip = sliced.skip
+				case (q.firstRowSkip != nil || (q.dedup != nil && q.dedup.skipBySortKey)) &&
+					slices.ContainsFunc(snap.Parts(), func(h *colstore.Handle) bool { return h.Ordered() }):
+					scan.Skip = x.skipKeyBoundary
+				}
+				var scanStats colstore.ScanStats
+				scanStats, err = snap.Scan(ctx, scan, x.block)
+				addScanStats(&stats, scanStats)
+				if err != nil && !errors.Is(err, errEnough) {
+					return nil, budget.Check(err)
+				}
+				if err := budget.Err(); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}

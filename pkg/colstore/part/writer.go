@@ -424,6 +424,9 @@ type writerBuffers struct {
 	// ts accumulates per-block minute time slices for the time-major directory.
 	ts timeSliceWriter
 
+	// pwc accumulates part-wide exact word counts for covered KindString columns.
+	pwc pwcBuffers
+
 	// Cold blob tier encoding scratch reused across columns and blocks.
 	blobTable  BlobFrameTable
 	blobRawBuf []byte
@@ -500,6 +503,7 @@ func resetWriterBuffers(b *writerBuffers, limit int) bool {
 	b.small.clearRefs()
 	b.wordRows.reset()
 	b.ts.clearRefs()
+	b.pwc.reset()
 	b.dictw.w, b.dictw.l = nil, nil
 
 	e := &b.e
@@ -516,6 +520,7 @@ func resetWriterBuffers(b *writerBuffers, limit int) bool {
 		80*(cap(b.blockWordEntries)+cap(b.groupWordEntries))+
 		b.wordRows.retained()+
 		b.ts.capBytes()+
+		b.pwc.held()+
 		cap(b.blobRawBuf)+cap(b.blobParBuf)+
 		b.ix.held()+b.small.held() <= limit
 }
@@ -604,6 +609,7 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	w.index, w.dirs, w.keys, w.lastKey, w.keyStats = w.index[:0], w.dirs[:0], w.keys[:0], w.lastKey[:0], w.keyStats[:0]
 	w.timeCounts = w.timeCounts[:0]
 	w.ts.reset()
+	w.pwc.reset()
 	w.numRanges = w.numRanges[:0]
 	w.rows, w.raw, w.minT, w.maxT = 0, 0, 0, 0
 	clear(w.sums)
@@ -727,6 +733,7 @@ func (w *Writer) WriteBatch(b *shred.Batch) error {
 		// The budget of the indexes is a share of the whole block.
 		w.buildIndexes()
 	}
+	w.reconcileBatchWordCounts(cols)
 	// The row times stay ahead of a member at the time path, which lookups
 	// of the path would otherwise find instead.
 	sort.SliceStable(w.ents, func(i, j int) bool {
@@ -1299,6 +1306,7 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 		}
 		w.blockWordEntries[k].pathID = pathMap[srcID]
 	}
+	w.observeCopiedBlockWordCounts(src, ents, stats, true, true)
 	if !w.opts.NoTokenFilter && src.HasSharedWords(i) {
 		if err := w.copySharedWordIndex(src, i); err != nil {
 			return err
@@ -2759,6 +2767,11 @@ func (w *Writer) Close() error {
 
 	if len(w.bm25) > 0 {
 		fb.addCompressible(secBM25Stats, 0, w.bm25Footer(), footerCountsZstdMin, w.opts.Level)
+	}
+
+	// SEC_PART_WORD_COUNTS (optional; Zstd-compressed and lazily decoded on read)
+	if pwc := w.partWordCountsFooter(); len(pwc) > 0 {
+		fb.addCompressible(secPartWordCounts, 0, pwc, footerWordCountsZstdMin, w.opts.Level)
 	}
 
 	// SEC_COUNTS (optional, present iff at least one path is counted)

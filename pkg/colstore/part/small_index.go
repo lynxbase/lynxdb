@@ -247,6 +247,11 @@ func (s *UnlistedSummary) orFrom(other *UnlistedSummary) {
 	if s.saturated {
 		return
 	}
+	// If either side holds non-hex words without v2 bitmaps (e.g., from a
+	// legacy 80B/120B summary), drop v2 so merged queries fall back safely to
+	// the complete v1 summary without false negatives.
+	sLostV2 := !s.hasV2 && s.anyChar&^hexCharMask != 0
+	oLostV2 := !other.hasV2 && other.anyChar&^hexCharMask != 0
 	s.lenMask |= other.lenMask
 	s.pos0 |= other.pos0
 	s.pos1 |= other.pos1
@@ -262,6 +267,11 @@ func (s *UnlistedSummary) orFrom(other *UnlistedSummary) {
 	s.trigram3[1] |= other.trigram3[1]
 	s.trigram3[2] |= other.trigram3[2]
 	s.trigram3[3] |= other.trigram3[3]
+	if sLostV2 || oLostV2 {
+		s.hasV2 = false
+
+		return
+	}
 	if other.hasV2 {
 		s.hasV2 = true
 		s.nhLenMask |= other.nhLenMask

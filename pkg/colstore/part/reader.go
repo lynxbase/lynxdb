@@ -167,6 +167,13 @@ type Part struct {
 	timeSlicesZstd   bool
 	timeSlices       atomic.Pointer[timeSlicesDir]
 	timeSlicesErr    error
+	// SEC_PART_WORD_COUNTS stays compressed until the first part-wide word count lookup.
+	wordCountsOnce   sync.Once
+	wordCountsRaw    []byte
+	wordCountsRawLen uint32
+	wordCountsZstd   bool
+	wordCounts       map[uint32]*PartWordCounts
+	wordCountsErr    error
 
 	// Cold blob tier metadata (SEC_BLOB_TIER) and lazy sidecar/verification state.
 	// Remains nil on non-blob parts (0 bytes allocated).
@@ -407,10 +414,10 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 	if err != nil {
 		return nil, err
 	}
-	var sec [secBM25Stats + 1]sectionDesc
-	var has [secBM25Stats + 1]bool
+	var sec [secPartWordCounts + 1]sectionDesc
+	var has [secPartWordCounts + 1]bool
 	for _, d := range descs {
-		if d.id >= secPaths && d.id <= secBM25Stats {
+		if d.id >= secPaths && d.id <= secPartWordCounts {
 			sec[d.id] = d
 			has[d.id] = true
 		}
@@ -789,6 +796,14 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 		p.timeSlicesRaw = footer[ts.off : ts.off+ts.storedLen]
 		p.timeSlicesRawLen = ts.rawLen
 		p.timeSlicesZstd = ts.flags&secZstd != 0
+	}
+
+	// 7c. SEC_PART_WORD_COUNTS (optional; stays Zstd-compressed until first use).
+	if has[secPartWordCounts] {
+		wc := sec[secPartWordCounts]
+		p.wordCountsRaw = footer[wc.off : wc.off+wc.storedLen]
+		p.wordCountsRawLen = wc.rawLen
+		p.wordCountsZstd = wc.flags&secZstd != 0
 	}
 
 	// 8. SEC_DICTIONARIES (required if IncompatPartDict, optional for tried).
@@ -1221,6 +1236,9 @@ func (p *Part) Detach() {
 	}
 	if p.timeSlicesRaw != nil {
 		p.timeSlicesRaw = bytes.Clone(p.timeSlicesRaw)
+	}
+	if p.wordCountsRaw != nil {
+		p.wordCountsRaw = bytes.Clone(p.wordCountsRaw)
 	}
 	size := len(p.lastKey)
 	for _, k := range p.firstKeys {

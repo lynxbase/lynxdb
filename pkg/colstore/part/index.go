@@ -1613,6 +1613,9 @@ func (w *Writer) resetIndexes() {
 func (w *Writer) columnIndex(c *indexColumn, budget int) (out, pf []byte) {
 	ix := &w.ix
 	w.countTokens(c)
+	if ent := &w.ents[c.ent]; ent.kind == vec.KindString {
+		w.observeFreshWordCounts(ent.pathID, c)
+	}
 	universe := c.values
 	if !c.dict {
 		universe = w.blockRows
