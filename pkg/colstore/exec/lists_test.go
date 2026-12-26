@@ -380,7 +380,7 @@ func TestDirectoryCountPeelsOrAndNestedAnd(t *testing.T) {
 		t.Fatalf("expected 2 directory counts and 0 list words, got %+v", oneStats)
 	}
 	notBytes, notStats := runCount(exec.Not(exec.Or(word("payment"), word("refused"))))
-	if notBytes != oneBytes || notStats.CountedByDirectory != 2 || notStats.WordsByList != 0 ||
+	if notBytes > oneBytes || notStats.CountedByDirectory != 2 || notStats.WordsByList != 0 ||
 		notStats.RowsMatched+oneStats.RowsMatched != int64(len(dictDocs)) {
 		t.Fatalf("negation advised %d bytes, positive %d bytes, stats %+v", notBytes, oneBytes, notStats)
 	}

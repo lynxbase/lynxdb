@@ -999,6 +999,19 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 			if err != nil {
 				return nil, budget.Check(err)
 			}
+			var grouped *groupWordParts
+			if sliced == nil || !sliced.allDone {
+				grouped, err = x.countGroupWords(ctx, snap, counted, rp, n)
+				if err != nil {
+					return nil, budget.Check(err)
+				}
+				if grouped != nil {
+					stats.Blocks += grouped.blocks
+					stats.SkippedByTime += grouped.skippedByTime
+					stats.SkippedByToken += grouped.skippedByToken
+					stats.SkippedAsEmpty += grouped.skippedAsEmpty
+				}
+			}
 			if rp != nil && (len(rp.hits) > 0 || len(rp.missed) > 0) {
 				q.twoInt = false
 				reusedBlocks = rp.reusedBlocks
@@ -1009,6 +1022,8 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 				if err := budget.Err(); err != nil {
 					return nil, err
 				}
+			} else if grouped != nil && grouped.allDone {
+				// All remaining blocks settled directly from GroupWordDirs / GroupWordLists.
 			} else if sliced != nil && sliced.allDone {
 				stats.SkippedByTime += sliced.skippedByTime
 			} else {
@@ -1016,14 +1031,12 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 					stats.SkippedByTime += sliced.skippedByTime
 				}
 				switch {
-				case counted != nil && sliced != nil:
+				case counted != nil || sliced != nil || grouped != nil:
 					scan.Skip = func(p *part.Part, blk int) bool {
-						return counted.skip(p, blk) || sliced.skip(p, blk)
+						return (counted != nil && counted.skip(p, blk)) ||
+							(sliced != nil && sliced.skip(p, blk)) ||
+							(grouped != nil && grouped.skip(p, blk))
 					}
-				case counted != nil:
-					scan.Skip = counted.skip
-				case sliced != nil:
-					scan.Skip = sliced.skip
 				case (q.firstRowSkip != nil || (q.dedup != nil && q.dedup.skipBySortKey)) &&
 					slices.ContainsFunc(snap.Parts(), func(h *colstore.Handle) bool { return h.Ordered() }):
 					scan.Skip = x.skipKeyBoundary
