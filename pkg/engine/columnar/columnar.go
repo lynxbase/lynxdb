@@ -94,6 +94,8 @@ type Options struct {
 	// AllowIndex optionally filters which indexes wildcard scans may expand to.
 	// Nil leaves all non-system indexes eligible with zero hot-path overhead.
 	AllowIndex func(name string) bool
+	// OnStreamSchema receives projected footer kinds before direct scan batches.
+	OnStreamSchema func(exec.StreamSchema)
 	// OnIdleFlush, when non-nil, is invoked by Stream during direct exec.Each
 	// execution when waiting for the next batch exceeds the idle flush delay.
 	OnIdleFlush func() error

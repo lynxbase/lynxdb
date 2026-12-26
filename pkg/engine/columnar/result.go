@@ -47,6 +47,16 @@ func (r *Result) Table() (*exec.Result, ir.Schema) {
 	return r.table, r.schema
 }
 
+// PageBatch returns a columnar view of a page, transposing only the requested
+// rows when the plan used the row pipeline.
+func (r *Result) PageBatch(start, end int) (*exec.Result, ir.Schema) {
+	if r.table != nil {
+		return r.table.Slice(start, end), r.schema
+	}
+	var scratch []byte
+	return pipelineBatchToResult(pipeline.BatchFromRows(r.rows[start:end]), r.schema, &scratch)
+}
+
 // RowsSlice returns the row-pipeline slice without triggering lazy row-map
 // materialization from a columnar table.
 func (r *Result) RowsSlice() []map[string]event.Value {

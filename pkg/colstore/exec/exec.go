@@ -57,6 +57,8 @@ type Options struct {
 	// RestResolved, when non-nil, receives sorted _rest overflow field names
 	// resolved during Each.
 	RestResolved *[]string
+	// OnStreamSchema receives projected footer kinds before direct scan batches.
+	OnStreamSchema func(StreamSchema)
 	// OnIdleFlush, when non-nil, is invoked by Each or EachExternal on the
 	// consumer goroutine when waiting for the next batch exceeds IdleFlushDelay
 	// after at least one batch was delivered to fn.
@@ -480,6 +482,9 @@ func Each(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options,
 	}
 	if q.agg != nil || len(q.order) != 0 || q.dedup != nil || q.stream != nil {
 		return unsupported("rows are handed over as they are scanned: without an aggregate, streamstats, dedup or a sort")
+	}
+	if opts.OnStreamSchema != nil {
+		opts.OnStreamSchema(q.streamSchema(snap))
 	}
 	n, tracked := resolveWorkers(opts.Workers, opts.MaxWorkers)
 	if tracked {
