@@ -128,6 +128,7 @@ func BenchmarkSortCutBluesky(b *testing.B) {
 	batch, block := NewBatch(Options{TargetBytes: 128 << 20, TimeField: "time_us"}), NewBatch(Options{})
 	b.SetBytes(int64(len(data)))
 	b.ReportAllocs()
+	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		b.StopTimer()
 		batch.Reset()

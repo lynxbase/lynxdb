@@ -730,23 +730,58 @@ func gatherPayloads[T uint32 | uint64](c *Column, scratch []byte, ends, offsets 
 // Only the page transitions need to check where a whole value fits.
 func gatherChunks[T uint32 | uint64](c *Column, scratch []byte, ends, offsets []T, order []uint32) {
 	src := c.appendRange(scratch[:0], 0, c.base+len(c.Data))
+	// Fixed-width values keep both their offsets and their page boundaries.
+	if width := fixedWidth(ends, len(src)); width > 0 {
+		for _, p := range c.chunks {
+			gatherFixed(p.data, src, order[p.base/width:], width)
+		}
+		gatherFixed(c.Data, src, order[c.base/width:], width)
+		return
+	}
 	offsets = offsets[:len(order)]
 	pages := append(c.chunks, chunk{c.base, c.Data})
 	c.chunks, c.base, c.Data = pages[:0], 0, nil
+	var dst []byte
+	at := 0
 	for i, row := range order {
 		var lo T
 		if row > 0 {
 			lo = ends[row-1]
 		}
 		v := src[lo:ends[row]]
-		if len(v) > cap(c.Data)-len(c.Data) {
+		if len(v) > len(dst) {
+			c.Data = c.Data[:at-c.base]
 			pages = c.reuse(pages, len(v))
+			dst = c.Data[:cap(c.Data)]
 		}
-		c.Data = append(c.Data, v...)
-		offsets[i] = T(c.base + len(c.Data))
+		at += copy(dst, v)
+		dst = dst[len(v):]
+		offsets[i] = T(at)
 	}
+	c.Data = c.Data[:at-c.base]
 	clear(pages)
 	copy(ends, offsets)
+}
+
+func fixedWidth[T uint32 | uint64](ends []T, size int) int {
+	width := int(ends[0])
+	if width == 0 || size != width*len(ends) {
+		return 0
+	}
+	for i, end := range ends {
+		if int(end) != (i+1)*width {
+			return 0
+		}
+	}
+	return width
+}
+
+func gatherFixed(dst, src []byte, order []uint32, width int) {
+	for _, row := range order[:len(dst)/width] {
+		from := int(row) * width
+		copy(dst, src[from:from+width])
+		dst = dst[width:]
+	}
 }
 
 // reuse consumes old chunks in order. The output list never overtakes

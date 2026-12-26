@@ -127,6 +127,36 @@ func TestSlabRows(t *testing.T) {
 	}
 }
 
+func TestSlabSortFixedWidth(t *testing.T) {
+	const n = 1024
+	for _, limit := range []uint64{128, defaultEnds64Threshold} {
+		setEnds64ThresholdForTest(t, limit)
+		a, b := NewBatch(Options{}), NewBatch(Options{TargetBytes: 1 << 20})
+		times := make([]int64, n)
+		for i := range times {
+			times[i] = int64(i * 53 % n)
+			v := bytes.Repeat([]byte{byte(i)}, 514)
+			// Same total and first width as the fixed column.
+			width := 513
+			if i == 42 {
+				width--
+			} else if i == 43 {
+				width++
+			}
+			for _, batch := range []*Batch{a, b} {
+				batch.Col("fixed", vec.KindString).AppendBytes(i, v[:513])
+				batch.Col("varying", vec.KindString).AppendBytes(i, v[:width])
+			}
+		}
+		for _, batch := range []*Batch{a, b} {
+			batch.AppendRows(times, 2*n*513)
+			batch.SortBy(nil)
+		}
+		comparePayloads(t, a, b)
+		b.Reset()
+	}
+}
+
 func comparePayloads(t *testing.T, a, b *Batch) {
 	t.Helper()
 	if !slices.Equal(a.Times, b.Times) || !slices.Equal(a.Sizes(nil), b.Sizes(nil)) {

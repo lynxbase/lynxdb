@@ -260,8 +260,8 @@ type splitCol struct {
 	data   []byte
 }
 
-// SplitHead presents the first n rows of b to fn without copying column data,
-// then drops those n rows from b in place so b holds the remaining rows
+// SplitHead flattens multi-page columns and presents the first n rows of b
+// to fn as a view, then drops those rows in place so b holds the remaining rows
 // [n, b.Rows) shifted down to [0, b.Rows-n).
 func (b *Batch) SplitHead(n int, fn func(*Batch) error) error {
 	if n <= 0 {
