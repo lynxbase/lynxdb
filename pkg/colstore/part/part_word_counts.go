@@ -820,13 +820,14 @@ func (c *PartWordCounts) NumWords() int { return len(c.rows) }
 
 func (c *PartWordCounts) view(curBuf *[maxWordBytes]byte) WordIndex {
 	return WordIndex{
-		words:      c.words,
-		buckets:    c.buckets,
-		n:          len(c.rows),
-		complete:   c.complete,
-		hasSummary: !c.complete,
-		summary:    c.summary,
-		cur:        curBuf[:0],
+		words:         c.words,
+		buckets:       c.buckets,
+		n:             len(c.rows),
+		complete:      c.complete,
+		hasSummary:    !c.complete,
+		summaryParsed: true,
+		summary:       c.summary,
+		cur:           curBuf[:0],
 	}
 }
 

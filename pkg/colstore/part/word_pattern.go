@@ -645,7 +645,15 @@ func (s *UnlistedSummary) MayMatch(pat *tokenfilter.Pattern) bool {
 // every word is listed, or the unlisted-word summary rules out pat among
 // omitted words.
 func (x *WordIndex) CanSettlePattern(pat *tokenfilter.Pattern) bool {
-	return x.complete || (x.hasSummary && !x.summary.MayMatch(pat))
+	if x.complete {
+		return true
+	}
+	if !x.hasSummary {
+		return false
+	}
+	x.ensureSummary()
+
+	return !x.summary.MayMatch(pat)
 }
 
 // ListBytesIDs returns the sum of decoded list byte sizes for the given word IDs.

@@ -2593,15 +2593,19 @@ func (c *ColumnRef) indexShape(chunk []byte) (words, lists, wordBytes int, ok bo
 // WordIndex is the index of the words of one column of a block.
 type WordIndex struct {
 	b        *Block
+	p        *Part
+	ctx      context.Context
 	slot     uint32
 	listsCRC uint32
 	entries  bool
 	// complete is set when every distinct word of the column has a list.
 	// When complete is false and hasSummary is true, summary covers all
-	// omitted words.
-	complete   bool
-	hasSummary bool
-	summary    UnlistedSummary
+	// omitted words (parsed lazily from summaryBuf when verified == true).
+	complete      bool
+	hasSummary    bool
+	summaryParsed bool
+	summaryBuf    []byte
+	summary       UnlistedSummary
 	// groups, when not 0, is the number of groups of rows that the lists
 	// range over; codes holds the group of each row once read, and member
 	// marks the groups of a list.
@@ -2647,6 +2651,14 @@ type WordIndex struct {
 // universe/groups bounds, and monotonic bucket offsets, and resets list decode
 // state while preserving x's reusable scratch buffers.
 func bindWordDir(dirBuf []byte, words, lists, wordBytes, stride, universe int, entries bool, x *WordIndex) error {
+	return bindWordDirChecked(dirBuf, words, lists, wordBytes, stride, universe, entries, false, x)
+}
+
+// bindWordDirChecked populates x's directory metadata. When verified is true
+// (soundIndex already confirmed dirBuf's CRC and structural invariants on an
+// earlier read), it skips redundant secTable CRC, bucket monotonicity checks,
+// and eager UnlistedSummary unpacking.
+func bindWordDirChecked(dirBuf []byte, words, lists, wordBytes, stride, universe int, entries, verified bool, x *WordIndex) error {
 	tr := dirBuf[len(dirBuf)-indexTrailer:]
 	rawGroups := binary.LittleEndian.Uint32(tr[16:])
 	flags := rawGroups &^ indexGroupsMask
@@ -2654,11 +2666,17 @@ func bindWordDir(dirBuf []byte, words, lists, wordBytes, stride, universe int, e
 	x.complete = flags&flagIndexComplete != 0
 	x.hasSummary = flags&flagIndexSummary != 0
 	if x.hasSummary {
-		x.summary.readFrom(dirBuf[len(dirBuf)-indexTrailer-summaryBytes : len(dirBuf)-indexTrailer])
+		x.summaryBuf = dirBuf[len(dirBuf)-indexTrailer-summaryBytes : len(dirBuf)-indexTrailer]
+		if verified {
+			x.summaryParsed = false
+		} else {
+			x.summary.readFrom(x.summaryBuf)
+			x.summaryParsed = true
+		}
 	} else {
-		x.summary.lenMask = 0
-		x.summary.hasV2 = false
-		x.summary.saturated = false
+		x.summaryBuf = nil
+		x.summaryParsed = true
+		x.summary = UnlistedSummary{}
 	}
 	x.listsCRC = binary.LittleEndian.Uint32(tr[20:])
 	x.entries = entries
@@ -2675,7 +2693,7 @@ func bindWordDir(dirBuf []byte, words, lists, wordBytes, stride, universe int, e
 		x.wordSec = dirBuf[entriesEnd:wordSecEnd]
 		x.buckets = dirBuf[wordSecEnd:bucketsEnd]
 		secTable := dirBuf[bucketsEnd : len(dirBuf)-indexTrailer-summaryBytes]
-		if crc32.Checksum(secTable, castagnoli) != x.listsCRC {
+		if !verified && crc32.Checksum(secTable, castagnoli) != x.listsCRC {
 			return ErrCorrupt
 		}
 		nListSecs := int(secTable[0])
@@ -2707,27 +2725,38 @@ func bindWordDir(dirBuf []byte, words, lists, wordBytes, stride, universe int, e
 		x.hasCodesSec = false
 		x.buckets = dirBuf[entriesEnd : len(dirBuf)-indexTrailer-summaryBytes]
 	}
-	// The lists range over the rows of the block, or over the entries of a
-	// dictionary, which are no more than its values.
-	if x.entries && (x.universe < 1 || x.universe > universe) || !x.entries && x.universe != universe {
-		return ErrCorrupt
-	}
-	if x.groups != 0 && (x.entries || x.groups > x.universe+1) {
-		return ErrCorrupt
-	}
-	// A bucket starts with a whole word, the first at 0; the rest ascend.
-	last := -1
-	for k := 0; k < len(x.buckets); k += 4 {
-		at := int(binary.LittleEndian.Uint32(x.buckets[k:]))
-		if at <= last || at >= len(x.words) || k == 0 && at != 0 {
+	if !verified {
+		// The lists range over the rows of the block, or over the entries of a
+		// dictionary, which are no more than its values.
+		if x.entries && (x.universe < 1 || x.universe > universe) || !x.entries && x.universe != universe {
 			return ErrCorrupt
 		}
-		last = at
+		if x.groups != 0 && (x.entries || x.groups > x.universe+1) {
+			return ErrCorrupt
+		}
+		// A bucket starts with a whole word, the first at 0; the rest ascend.
+		last := -1
+		for k := 0; k < len(x.buckets); k += 4 {
+			at := int(binary.LittleEndian.Uint32(x.buckets[k:]))
+			if at <= last || at >= len(x.words) || k == 0 && at != 0 {
+				return ErrCorrupt
+			}
+			last = at
+		}
 	}
 	x.read, x.listsVerified, x.offsReady, x.codesLoaded, x.secLoaded, x.offs = false, false, false, false, 0, x.offs[:0]
 	x.secRaw = [maxListSections + 1][]byte{}
 
 	return nil
+}
+
+func (x *WordIndex) ensureSummary() {
+	if !x.summaryParsed {
+		if len(x.summaryBuf) > 0 {
+			x.summary.readFrom(x.summaryBuf)
+		}
+		x.summaryParsed = true
+	}
 }
 
 // WordIndex points x at the index of the words of the column of ref, and
@@ -2748,6 +2777,8 @@ func (b *Block) WordIndex(ref *ColumnRef, x *WordIndex) (bool, error) {
 	var ok bool
 	var listsOff uint32
 	var groupListsOff uint64
+	soundWord, soundBitMask := soundBit(b.part.soundIndex, ref.slot)
+	wasVerified := groupWI && b.data != nil && soundWord.Load()&soundBitMask != 0
 	if groupWI {
 		g := &b.part.groups[b.part.groupOf(b.index)]
 		dirAbsOff := g.wordDirsOff + uint64(ref.wordDirOff)
@@ -2756,16 +2787,21 @@ func (b *Block) WordIndex(ref *ColumnRef, x *WordIndex) (bool, error) {
 		if b.data != nil {
 			b.aheadGroupWordDirs(ref)
 			dirBuf = b.part.blocks[dirAbsOff : dirAbsOff+uint64(ref.indexDir)]
-			words, lists, wordBytes, ok = ref.indexDirShape(dirBuf, true, g.wordListsLen)
-			if !ok {
-				return false, ErrCorrupt
-			}
-			tr := dirBuf[len(dirBuf)-indexTrailer:]
-			if word, bit := soundBit(b.part.soundIndex, ref.slot); word.Load()&bit == 0 {
+			if wasVerified {
+				tr := dirBuf[len(dirBuf)-indexTrailer:]
+				words = int(binary.LittleEndian.Uint32(tr[0:]))
+				lists = int(binary.LittleEndian.Uint32(tr[4:]))
+				wordBytes = int(binary.LittleEndian.Uint32(tr[8:]))
+				ok = true
+			} else {
+				words, lists, wordBytes, ok = ref.indexDirShape(dirBuf, true, g.wordListsLen)
+				if !ok {
+					return false, ErrCorrupt
+				}
+				tr := dirBuf[len(dirBuf)-indexTrailer:]
 				if crc32.Checksum(dirBuf[:len(dirBuf)-4], castagnoli) != binary.LittleEndian.Uint32(tr[24:]) {
 					return false, ErrCorrupt
 				}
-				word.Or(bit)
 			}
 		} else {
 			for attempt := range 2 {
@@ -2902,10 +2938,13 @@ func (b *Block) WordIndex(ref *ColumnRef, x *WordIndex) (bool, error) {
 	if ref.enc == encDict {
 		universe = ref.Count
 	}
-	if err := bindWordDir(dirBuf, words, lists, wordBytes, stride, universe, ref.enc == encDict, x); err != nil {
+	if err := bindWordDirChecked(dirBuf, words, lists, wordBytes, stride, universe, ref.enc == encDict, wasVerified, x); err != nil {
 		return false, err
 	}
-	x.b, x.slot = b, ref.slot
+	if !wasVerified && b.data != nil && groupWI {
+		soundWord.Or(soundBitMask)
+	}
+	x.b, x.p, x.ctx, x.slot = b, nil, nil, ref.slot
 	x.groupLists, x.groupListsOff = groupWI, groupListsOff
 	x.lists, x.listsOff = listsBuf, listsOff
 	if x.secCount == 0 && groupWI && b.data != nil {
@@ -3028,7 +3067,15 @@ func (x *WordIndex) Complete() bool { return x.complete }
 // search for the folded bytes of prefix: either every word is listed, or the
 // unlisted-word summary rules out prefix among omitted words.
 func (x *WordIndex) CanSettlePrefix(prefix []byte) bool {
-	return x.complete || (x.hasSummary && !x.summary.MayMatchPrefix(prefix))
+	if x.complete {
+		return true
+	}
+	if !x.hasSummary {
+		return false
+	}
+	x.ensureSummary()
+
+	return !x.summary.MayMatchPrefix(prefix)
 }
 
 // ListsSize returns the encoded byte size of the lists section.
@@ -3302,7 +3349,12 @@ func (x *WordIndex) Sections() int {
 
 // Release releases any memory-budget reservations held by x's decompressed
 // scratch buffers.
-func (x *WordIndex) Release() { x.releaseMem() }
+func (x *WordIndex) Release() {
+	x.releaseMem()
+	x.b, x.p, x.ctx = nil, nil, nil
+	x.words, x.meta, x.wordSec, x.buckets, x.lists, x.summaryBuf = nil, nil, nil, nil, nil, nil
+	x.secRaw = [maxListSections + 1][]byte{}
+}
 
 func (x *WordIndex) releaseMem() {
 	if x.secBudget != nil {
@@ -3312,14 +3364,21 @@ func (x *WordIndex) releaseMem() {
 }
 
 func (x *WordIndex) activeBudget() *mem.Budget {
-	if x.b == nil {
+	if x.b != nil {
+		if b := mem.BudgetFrom(x.b.ctx); b != nil {
+			return b
+		}
+		if x.b.part != nil {
+			return x.b.part.memBudget
+		}
+
 		return nil
 	}
-	if b := mem.BudgetFrom(x.b.ctx); b != nil {
+	if b := mem.BudgetFrom(x.ctx); b != nil {
 		return b
 	}
-	if x.b.part != nil {
-		return x.b.part.memBudget
+	if x.p != nil {
+		return x.p.memBudget
 	}
 
 	return nil
@@ -3464,7 +3523,8 @@ func (x *WordIndex) adviseSections(needMask uint16, needCodes bool) {
 func (x *WordIndex) readSectionBlob(k, wantRaw int, dst *[]byte) error {
 	d := &x.secDescs[k]
 	var secRaw []byte
-	if x.b == nil {
+	var releaseView func()
+	if x.b == nil && x.p == nil {
 		if raw := x.secRaw[k]; raw != nil {
 			secRaw = raw
 		} else if x.lists != nil && uint64(d.off) <= uint64(len(x.lists)) && uint64(d.storedLen) <= uint64(len(x.lists))-uint64(d.off) {
@@ -3474,6 +3534,43 @@ func (x *WordIndex) readSectionBlob(k, wantRaw int, dst *[]byte) error {
 		}
 		if crc32.Checksum(secRaw, castagnoli) != d.crc {
 			return ErrCorrupt
+		}
+	} else if x.b == nil {
+		word := &x.p.soundListSecs[x.slot]
+		bit := uint32(1) << uint(k)
+		absOff := x.groupListsOff + uint64(d.off)
+		if x.p.blocks != nil {
+			secRaw = x.p.blocks[absOff : absOff+uint64(d.storedLen)]
+			if word.Load()&bit == 0 {
+				if crc32.Checksum(secRaw, castagnoli) != d.crc {
+					return ErrCorrupt
+				}
+				word.Or(bit)
+			}
+		} else {
+			ctx := x.ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			view, err := x.p.source.PinRange(ctx, int64(absOff), int64(d.storedLen))
+			if err != nil {
+				return err
+			}
+			if len(view.Data) != int(d.storedLen) {
+				view.Release()
+
+				return ErrCorrupt
+			}
+			if word.Load()&bit == 0 {
+				if crc32.Checksum(view.Data, castagnoli) != d.crc {
+					view.Release()
+
+					return ErrCorrupt
+				}
+				word.Or(bit)
+			}
+			secRaw = view.Data
+			releaseView = view.Release
 		}
 	} else {
 		word := &x.b.part.soundListSecs[x.slot]
@@ -3516,16 +3613,31 @@ func (x *WordIndex) readSectionBlob(k, wantRaw int, dst *[]byte) error {
 	}
 	_, blobLen, declaredRaw, ok := blobSpan(secRaw)
 	if !ok || blobLen != len(secRaw) || declaredRaw != uint64(wantRaw) {
+		if releaseView != nil {
+			releaseView()
+		}
+
 		return ErrCorrupt
 	}
 	if cap(*dst) < wantRaw {
 		if budget := x.activeBudget(); budget != nil {
 			if err := x.reserveScratchGrowth(budget, wantRaw-cap(*dst)); err != nil {
+				if releaseView != nil {
+					releaseView()
+				}
+
 				return err
 			}
 		}
 	}
 	payload, rest, stored, err := readBlob(secRaw, dst)
+	if releaseView != nil {
+		if err == nil && stored {
+			*dst = append((*dst)[:0], payload...)
+			stored = false
+		}
+		releaseView()
+	}
 	if err != nil || len(rest) != 0 || len(payload) != wantRaw {
 		return ErrCorrupt
 	}
@@ -3589,7 +3701,8 @@ func (x *WordIndex) loadLists() error {
 		return nil
 	}
 	lists := x.lists
-	if x.b == nil {
+	var releaseView func()
+	if x.b == nil && x.p == nil {
 		if lists == nil || uint64(len(lists)) != uint64(x.listsLen) {
 			return ErrCorrupt
 		}
@@ -3598,6 +3711,45 @@ func (x *WordIndex) loadLists() error {
 				return ErrCorrupt
 			}
 			x.listsVerified = true
+		}
+	} else if x.b == nil {
+		word, bit := soundBit(x.p.soundLists, x.slot)
+		absOff := x.groupListsOff + uint64(x.listsOff)
+		if x.p.blocks != nil {
+			if lists == nil && x.listsLen > 0 {
+				lists = x.p.blocks[absOff : absOff+uint64(x.listsLen)]
+				x.lists = lists
+			}
+			if word.Load()&bit == 0 {
+				if crc32.Checksum(lists, castagnoli) != x.listsCRC {
+					return ErrCorrupt
+				}
+				word.Or(bit)
+			}
+		} else {
+			ctx := x.ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			view, err := x.p.source.PinRange(ctx, int64(absOff), int64(x.listsLen))
+			if err != nil {
+				return err
+			}
+			if len(view.Data) != int(x.listsLen) {
+				view.Release()
+
+				return ErrCorrupt
+			}
+			if word.Load()&bit == 0 {
+				if crc32.Checksum(view.Data, castagnoli) != x.listsCRC {
+					view.Release()
+
+					return ErrCorrupt
+				}
+				word.Or(bit)
+			}
+			lists = view.Data
+			releaseView = view.Release
 		}
 	} else {
 		word, bit := soundBit(x.b.part.soundLists, x.slot)
@@ -3650,6 +3802,13 @@ func (x *WordIndex) loadLists() error {
 		}
 	}
 	payload, _, stored, err := readBlob(lists, &x.decoded)
+	if releaseView != nil {
+		if err == nil && stored {
+			x.decoded = append(x.decoded[:0], payload...)
+			stored = false
+		}
+		releaseView()
+	}
 	if err != nil {
 		return err
 	}

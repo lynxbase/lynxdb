@@ -1,0 +1,523 @@
+package part
+
+import (
+	"context"
+	"encoding/binary"
+	"hash/crc32"
+	"math/bits"
+
+	"github.com/lynxbase/lynxdb/pkg/vec"
+)
+
+// GroupBlockStatus describes how a single string column presents in a block
+// visited by GroupWordCursor without opening a full Block.
+type GroupBlockStatus uint8
+
+const (
+	// GroupBlockFallback indicates the block lacks a WordIndex for the target
+	// string column (or cannot be bound in group-batch mode) and should fall
+	// back to normal block scanning.
+	GroupBlockFallback GroupBlockStatus = iota
+	// GroupBlockIndexed indicates x has been bound to the block's WordIndex.
+	GroupBlockIndexed
+	// GroupBlockAbsent indicates the target string column is absent in the block.
+	GroupBlockAbsent
+	// GroupBlockConst indicates the target string column is encConst; ref holds
+	// its constant bytes and non-null count.
+	GroupBlockConst
+)
+
+// HasGroupWordIndex reports whether p stores WordIndex directories and lists
+// co-located behind each filter group (IncompatGroupWordIndex).
+func (p *Part) HasGroupWordIndex() bool {
+	return p.hasGroupWordIndex() && len(p.groups) > 0
+}
+
+// NumGroups returns the number of filter groups in p.
+func (p *Part) NumGroups() int { return len(p.groups) }
+
+// GroupWordColExists reports whether filter group g has a co-located
+// GroupWordDirs run for (pathID, vec.KindString).
+func (p *Part) GroupWordColExists(g int, pathID uint32) bool {
+	if g < 0 || g >= len(p.groups) {
+		return false
+	}
+	_, col := p.groups[g].findWordCol(pathID, vec.KindString)
+
+	return col != nil
+}
+
+// GroupBlockRange returns the half-open block index range [start, end)
+// belonging to filter group g in O(log NumBlocks).
+func (p *Part) GroupBlockRange(g int) (start, end int) {
+	n := p.NumBlocks()
+	if g < 0 || g >= len(p.groups) || n == 0 {
+		return 0, 0
+	}
+	lo, hi := 0, n
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if p.groupOf(mid) < g {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	start = lo
+	lo, hi = start, n
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if p.groupOf(mid) <= g {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+
+	return start, lo
+}
+
+// GroupWordCursor binds WordIndex instances across blocks of a single filter
+// group for one (pathID, vec.KindString) column without calling OpenBlock or
+// allocating per-block column tables.
+type GroupWordCursor struct {
+	ctx        context.Context
+	p          *Part
+	g          *filterGroup
+	col        *groupWordCol
+	pathID     uint32
+	hasDirLen  bool
+	colDirs    []byte
+	colDirsOff uint64
+	pinned     bool
+	pinView    SectionView
+	blkView    SectionView
+	blkPinned  bool
+}
+
+// Init binds c to filter group groupIdx of p for (pathID, vec.KindString),
+// advising or pinning the group's contiguous GroupWordDirs run once.
+// Returns (false, nil) if the group has no WordIndex run for pathID.
+func (c *GroupWordCursor) Init(ctx context.Context, p *Part, groupIdx int, pathID uint32) (bool, error) {
+	c.releaseBlkPin()
+	c.releaseGroupPin()
+	if !p.hasGroupWordIndex() || groupIdx < 0 || groupIdx >= len(p.groups) {
+		return false, nil
+	}
+	g := &p.groups[groupIdx]
+	ci, col := g.findWordCol(pathID, vec.KindString)
+	if col == nil || col.dirsLen == 0 {
+		return false, nil
+	}
+	c.ctx = ctx
+	c.p = p
+	c.g = g
+	c.col = col
+	c.pathID = pathID
+	c.hasDirLen = p.compatFlags&CompatIndexDirLen != 0
+	c.colDirsOff = col.dirsOff
+
+	absOff := g.wordDirsOff + col.dirsOff
+	if p.blocks != nil {
+		word, bit := &g.wordDirsAdvised[ci>>6], uint64(1)<<(uint(ci)&63)
+		if p.readAhead != nil && word.Load()&bit == 0 {
+			word.Or(bit)
+			p.readAhead(int(absOff), int(col.dirsLen))
+		}
+		c.colDirs = p.blocks[absOff : absOff+col.dirsLen]
+
+		return true, nil
+	}
+	if p.source == nil {
+		return false, ErrCorrupt
+	}
+	if col.dirsLen <= maxGroupWordDirsPin {
+		view, err := p.source.PinRange(ctx, int64(absOff), int64(col.dirsLen))
+		if err != nil {
+			return false, err
+		}
+		if uint64(len(view.Data)) != col.dirsLen {
+			view.Release()
+
+			return false, ErrCorrupt
+		}
+		c.pinView = view
+		c.pinned = true
+		c.colDirs = view.Data
+	} else {
+		c.colDirs = nil
+	}
+
+	return true, nil
+}
+
+// Close releases any remote range pins held by c.
+func (c *GroupWordCursor) Close() {
+	c.releaseBlkPin()
+	c.releaseGroupPin()
+	c.p = nil
+	c.g = nil
+	c.col = nil
+	c.colDirs = nil
+}
+
+func (c *GroupWordCursor) releaseGroupPin() {
+	if c.pinned {
+		c.pinView.Release()
+		c.pinView = SectionView{}
+		c.pinned = false
+	}
+}
+
+func (c *GroupWordCursor) releaseBlkPin() {
+	if c.blkPinned {
+		c.blkView.Release()
+		c.blkView = SectionView{}
+		c.blkPinned = false
+	}
+}
+
+// BindBlock resolves (c.pathID, vec.KindString) in block blk and, when indexed,
+// binds x directly to its GroupWordDirs entry without opening a full Block.
+func (c *GroupWordCursor) BindBlock(blk int, x *WordIndex) (GroupBlockStatus, int, ColumnRef, error) {
+	c.releaseBlkPin()
+	p := c.p
+	e := p.index[blk*indexEntrySize:]
+	rows := int(binary.LittleEndian.Uint32(e[0:]))
+	if rows == 0 || rows > 1<<16 {
+		return GroupBlockFallback, 0, ColumnRef{}, ErrCorrupt
+	}
+	dir, err := p.directoryCtx(c.ctx, blk, e)
+	if err != nil {
+		return GroupBlockFallback, 0, ColumnRef{}, err
+	}
+	n, size := binary.Uvarint(dir)
+	if size <= 0 || n > uint64(len(dir)-size)/dirEntrySize {
+		return GroupBlockFallback, 0, ColumnRef{}, ErrCorrupt
+	}
+	ents := dir[size : size+int(n)*dirEntrySize]
+	stats := dir[size+int(n)*dirEntrySize:]
+
+	targetKey := uint64(c.pathID)<<8 | uint64(vec.KindString)
+	lo, hi := 0, int(n)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		me := ents[mid*dirEntrySize:]
+		mk := uint64(binary.LittleEndian.Uint32(me))<<8 | uint64(me[4])
+		if mk < targetKey {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo >= int(n) {
+		return GroupBlockAbsent, rows, ColumnRef{}, nil
+	}
+	ent := ents[lo*dirEntrySize:]
+	if binary.LittleEndian.Uint32(ent) != c.pathID || vec.Kind(ent[4]) != vec.KindString {
+		return GroupBlockAbsent, rows, ColumnRef{}, nil
+	}
+
+	slotBase := (binary.LittleEndian.Uint32(e[40:]) + uint32(size)) / dirEntrySize
+	ref := ColumnRef{
+		PathID:   c.pathID,
+		Kind:     vec.KindString,
+		Count:    int(binary.LittleEndian.Uint32(ent[8:])),
+		enc:      ent[5],
+		flags:    ent[6],
+		extFlags: ent[7],
+		off:      binary.LittleEndian.Uint32(ent[12:]),
+		length:   binary.LittleEndian.Uint32(ent[16:]),
+		crc:      binary.LittleEndian.Uint32(ent[20:]),
+		slot:     slotBase + uint32(lo),
+	}
+	readStats(stats, binary.LittleEndian.Uint32(ent[24:]), &ref, c.hasDirLen, true)
+	if ref.bad {
+		return GroupBlockFallback, 0, ColumnRef{}, ErrCorrupt
+	}
+	if ref.enc == encConst {
+		return GroupBlockConst, rows, ref, nil
+	}
+	if ref.flags&flagIndexed == 0 || ref.index == 0 {
+		return GroupBlockFallback, rows, ref, nil
+	}
+
+	g := c.g
+	var dirBuf []byte
+	if c.colDirs != nil {
+		relOff := uint64(ref.wordDirOff) - c.colDirsOff
+		if uint64(ref.wordDirOff) < c.colDirsOff || relOff+uint64(ref.indexDir) > uint64(len(c.colDirs)) {
+			return GroupBlockFallback, 0, ColumnRef{}, ErrCorrupt
+		}
+		dirBuf = c.colDirs[relOff : relOff+uint64(ref.indexDir)]
+	} else {
+		dirAbsOff := g.wordDirsOff + uint64(ref.wordDirOff)
+		view, perr := p.source.PinRange(c.ctx, int64(dirAbsOff), int64(ref.indexDir))
+		if perr != nil {
+			return GroupBlockFallback, 0, ColumnRef{}, perr
+		}
+		if len(view.Data) != int(ref.indexDir) {
+			view.Release()
+
+			return GroupBlockFallback, 0, ColumnRef{}, ErrCorrupt
+		}
+		c.blkView = view
+		c.blkPinned = true
+		dirBuf = view.Data
+	}
+
+	soundWord, soundBitMask := soundBit(p.soundIndex, ref.slot)
+	wasVerified := p.blocks != nil && soundWord.Load()&soundBitMask != 0
+	var words, lists, wordBytes int
+	if wasVerified {
+		tr := dirBuf[len(dirBuf)-indexTrailer:]
+		words = int(binary.LittleEndian.Uint32(tr[0:]))
+		lists = int(binary.LittleEndian.Uint32(tr[4:]))
+		wordBytes = int(binary.LittleEndian.Uint32(tr[8:]))
+	} else {
+		var ok bool
+		words, lists, wordBytes, ok = ref.indexDirShape(dirBuf, true, g.wordListsLen)
+		if !ok {
+			return GroupBlockFallback, 0, ColumnRef{}, ErrCorrupt
+		}
+		tr := dirBuf[len(dirBuf)-indexTrailer:]
+		if soundWord.Load()&soundBitMask == 0 {
+			if crc32.Checksum(dirBuf[:len(dirBuf)-4], castagnoli) != binary.LittleEndian.Uint32(tr[24:]) {
+				return GroupBlockFallback, 0, ColumnRef{}, ErrCorrupt
+			}
+		}
+	}
+
+	universe := rows
+	if ref.enc == encDict {
+		universe = ref.Count
+	}
+	if err := bindWordDirChecked(dirBuf, words, lists, wordBytes, 12, universe, ref.enc == encDict, wasVerified, x); err != nil {
+		return GroupBlockFallback, 0, ColumnRef{}, err
+	}
+	if !wasVerified {
+		soundWord.Or(soundBitMask)
+	}
+	x.b = nil
+	x.p = p
+	x.ctx = c.ctx
+	x.slot = ref.slot
+	x.groupLists = true
+	x.groupListsOff = g.wordListsOff
+	x.listsOff = ref.wordListsOff
+	x.lists = nil
+	if x.secCount == 0 && p.blocks != nil {
+		x.lists = p.blocks[g.wordListsOff+uint64(ref.wordListsOff) : g.wordListsOff+uint64(ref.wordListsOff)+uint64(lists)]
+	}
+
+	return GroupBlockIndexed, rows, ref, nil
+}
+
+// IsGrouped reports whether x stores posting lists over row groups (groups > 0).
+func (x *WordIndex) IsGrouped() bool { return x.groups != 0 }
+
+// OrWordsToGroups sets in dst (sized for vec.BitmapWords(x.Groups())) every
+// group ID holding any word in ids, without loading or decoding group codes.
+func (x *WordIndex) OrWordsToGroups(ids []int, dst vec.Bitmap) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if x.groups == 0 {
+		return ErrCorrupt
+	}
+	if err := x.ensureListSections(ids, false); err != nil {
+		return err
+	}
+	for _, i := range ids {
+		meta := binary.LittleEndian.Uint16(x.meta[i*wordEntry+2:])
+		if meta>>14 == listSingle {
+			id := uint32(meta & maxListBytes)
+			if int(id) >= x.groups {
+				return ErrCorrupt
+			}
+			dst[id>>6] |= 1 << (id & 63)
+
+			continue
+		}
+		var list []byte
+		if x.secCount == 0 {
+			list = x.decoded[x.offs[i] : x.offs[i]+uint32(meta&maxListBytes)]
+		} else {
+			list = x.secDecoded[x.wordSection(i)][x.offs[i] : x.offs[i]+uint32(meta&maxListBytes)]
+		}
+		if err := orListBitmap(dst, list, uint16(meta>>14), x.groups); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// OrRangeToGroups sets in dst (sized for vec.BitmapWords(x.Groups())) every
+// group ID holding any word in [lo, hi), without loading or decoding group codes.
+func (x *WordIndex) OrRangeToGroups(lo, hi int, dst vec.Bitmap) error {
+	if lo >= hi {
+		return nil
+	}
+	if x.groups == 0 {
+		return ErrCorrupt
+	}
+	if err := x.ensureRangeSections(lo, hi, false); err != nil {
+		return err
+	}
+	for i := lo; i < hi; i++ {
+		meta := binary.LittleEndian.Uint16(x.meta[i*wordEntry+2:])
+		if meta>>14 == listSingle {
+			id := uint32(meta & maxListBytes)
+			if int(id) >= x.groups {
+				return ErrCorrupt
+			}
+			dst[id>>6] |= 1 << (id & 63)
+
+			continue
+		}
+		var list []byte
+		if x.secCount == 0 {
+			list = x.decoded[x.offs[i] : x.offs[i]+uint32(meta&maxListBytes)]
+		} else {
+			list = x.secDecoded[x.wordSection(i)][x.offs[i] : x.offs[i]+uint32(meta&maxListBytes)]
+		}
+		if err := orListBitmap(dst, list, uint16(meta>>14), x.groups); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// CountGroupBitmap returns the number of rows whose group ID is set in member.
+// When member is all-zero, it returns 0 without loading or decoding group codes.
+func (x *WordIndex) CountGroupBitmap(member vec.Bitmap) (int, error) {
+	if x.groups == 0 {
+		return 0, ErrCorrupt
+	}
+	anySet := false
+	for _, w := range member {
+		if w != 0 {
+			anySet = true
+
+			break
+		}
+	}
+	if !anySet {
+		return 0, nil
+	}
+	if x.secCount == 0 {
+		if err := x.loadLists(); err != nil {
+			return 0, err
+		}
+	} else if !x.codesLoaded {
+		if err := x.loadGroupCodes(); err != nil {
+			return 0, err
+		}
+	}
+	n := 0
+	for _, k := range x.codes {
+		n += int((member[k>>6] >> (k & 63)) & 1)
+	}
+
+	return n, nil
+}
+
+func (x *WordIndex) ensureListSections(ids []int, needCodes bool) error {
+	needLists := false
+	for _, i := range ids {
+		if binary.LittleEndian.Uint16(x.meta[i*wordEntry+2:])>>14 != listSingle {
+			needLists = true
+
+			break
+		}
+	}
+	if x.secCount == 0 {
+		if needLists || (needCodes && x.groups != 0) {
+			return x.loadLists()
+		}
+
+		return nil
+	}
+	if needLists {
+		if err := x.buildSectionOffs(); err != nil {
+			return err
+		}
+	}
+	var needMask uint16
+	for _, i := range ids {
+		k := x.wordSection(i)
+		if k >= int(x.secCount) {
+			return ErrCorrupt
+		}
+		if binary.LittleEndian.Uint16(x.meta[i*wordEntry+2:])>>14 == listSingle {
+			continue
+		}
+		bit := uint16(1) << uint(k)
+		if x.secLoaded&bit == 0 {
+			needMask |= bit
+		}
+	}
+	wantCodes := needCodes && x.groups != 0 && !x.codesLoaded
+	x.adviseSections(needMask, wantCodes)
+	for m := needMask; m != 0; m &= m - 1 {
+		if err := x.loadListSection(bits.TrailingZeros16(m)); err != nil {
+			return err
+		}
+	}
+	if wantCodes {
+		return x.loadGroupCodes()
+	}
+
+	return nil
+}
+
+func (x *WordIndex) ensureRangeSections(lo, hi int, needCodes bool) error {
+	needLists := false
+	for i := lo; i < hi; i++ {
+		if binary.LittleEndian.Uint16(x.meta[i*wordEntry+2:])>>14 != listSingle {
+			needLists = true
+
+			break
+		}
+	}
+	if x.secCount == 0 {
+		if needLists || (needCodes && x.groups != 0) {
+			return x.loadLists()
+		}
+
+		return nil
+	}
+	if needLists {
+		if err := x.buildSectionOffs(); err != nil {
+			return err
+		}
+	}
+	var needMask uint16
+	for i := lo; i < hi; i++ {
+		k := x.wordSection(i)
+		if k >= int(x.secCount) {
+			return ErrCorrupt
+		}
+		if binary.LittleEndian.Uint16(x.meta[i*wordEntry+2:])>>14 == listSingle {
+			continue
+		}
+		bit := uint16(1) << uint(k)
+		if x.secLoaded&bit == 0 {
+			needMask |= bit
+		}
+	}
+	wantCodes := needCodes && x.groups != 0 && !x.codesLoaded
+	x.adviseSections(needMask, wantCodes)
+	for m := needMask; m != 0; m &= m - 1 {
+		if err := x.loadListSection(bits.TrailingZeros16(m)); err != nil {
+			return err
+		}
+	}
+	if wantCodes {
+		return x.loadGroupCodes()
+	}
+
+	return nil
+}
