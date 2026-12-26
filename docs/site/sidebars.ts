@@ -8,11 +8,23 @@ const sidebars: SidebarsConfig = {
       label: 'Getting started',
       collapsed: false,
       items: [
-        'getting-started/quickstart',
         'getting-started/install',
+        'getting-started/quickstart',
         'getting-started/pipe-mode',
         'getting-started/server-mode',
         'getting-started/first-query',
+      ],
+    },
+    {
+      type: 'category',
+      label: 'SQL',
+      link: {type: 'doc', id: 'sql/overview'},
+      items: [
+        'sql/getting-started',
+        'sql/syntax-and-schema',
+        'sql/queries-and-joins',
+        'sql/search-and-functions',
+        'sql/http-and-system-tables',
       ],
     },
     {
