@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/lake/indexer/kafkaproto"
@@ -671,14 +672,17 @@ func makeSQSObjectBatch(startIdx, count int) []SQSMessage {
 	return out
 }
 
-func TestSQSWorkQueueCascadesWakeupsAndBoundedConcurrentPolling(t *testing.T) {
+func TestSQSWorkQueueCascadesWakeups(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	synctest.Test(t, testSQSWorkQueueCascadesWakeups)
+}
+
+func testSQSWorkQueueCascadesWakeups(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// 1. Deterministic 8-worker wakeup test: all 8 workers block on NextEvent
-	// before a 10-message SQS batch arrives, and each worker holds its task for
-	// 300ms. Every worker must wake and receive a task within < 50ms.
+	// All eight workers must park before the first full batch arrives, then
+	// take distinct tasks without any worker settling and waking another.
 	client := &gatedBatchSQSClient{
 		firstPollEntered: make(chan struct{}),
 		releaseBatch:     make(chan struct{}),
@@ -700,55 +704,72 @@ func TestSQSWorkQueueCascadesWakeupsAndBoundedConcurrentPolling(t *testing.T) {
 	defer wq.Close()
 
 	const numWorkers = 8
-	gotCh := make(chan time.Time, numWorkers)
+	gotCh := make(chan string, numWorkers)
 	errCh := make(chan error, numWorkers)
-	var workersReady sync.WaitGroup
-	workersReady.Add(numWorkers)
+	settle := make(chan struct{})
 	var workersDone sync.WaitGroup
 	workersDone.Add(numWorkers)
+	defer func() {
+		cancel()
+		close(settle)
+		workersDone.Wait()
+	}()
 
 	for range numWorkers {
 		go func() {
 			defer workersDone.Done()
-			workersReady.Done()
 			qt, nerr := wq.NextEvent(ctx)
 			if nerr != nil {
 				errCh <- nerr
 
 				return
 			}
-			gotCh <- time.Now()
-			time.Sleep(300 * time.Millisecond)
-			_ = qt.Settle(ctx, AckSuccess, nil)
+			gotCh <- qt.Task.SourceURI
+			<-settle
+			_ = qt.Settle(context.Background(), AckSuccess, nil)
 		}()
 	}
 
-	workersReady.Wait()
-	<-client.firstPollEntered
-	// Give remaining 7 workers a moment to park on wakeCh; verify idle poll count stays 1.
-	time.Sleep(15 * time.Millisecond)
+	synctest.Wait()
+	select {
+	case <-client.firstPollEntered:
+	default:
+		t.Fatal("no worker entered the first poll")
+	}
 	if calls := client.receiveCalls.Load(); calls != 1 {
 		t.Fatalf("idle ReceiveMessages calls = %d, want 1", calls)
 	}
 
-	releasedAt := time.Now()
 	close(client.releaseBatch)
-
-	for idx := range numWorkers {
-		select {
-		case nerr := <-errCh:
-			t.Fatalf("worker %d NextEvent failed: %v", idx, nerr)
-		case ts := <-gotCh:
-			if lag := ts.Sub(releasedAt); lag >= 50*time.Millisecond {
-				t.Fatalf("worker %d starved for %v after 10-msg batch arrived (want < 50ms)", idx, lag)
-			}
-		case <-time.After(200 * time.Millisecond):
-			t.Fatalf("timed out waiting for worker %d wakeup (starvation regression)", idx)
-		}
+	// Let every runnable worker finish without advancing a wall clock or
+	// allowing settlement to release a slot. Missing cascade signals leave
+	// workers durably blocked here and make the count fail immediately.
+	synctest.Wait()
+	if len(errCh) > 0 {
+		t.Fatalf("NextEvent failed: %v", <-errCh)
 	}
-	workersDone.Wait()
+	if got := len(gotCh); got != numWorkers {
+		t.Fatalf("workers receiving a task before settlement = %d, want %d", got, numWorkers)
+	}
+	seen := make(map[string]bool, numWorkers)
+	for range numWorkers {
+		uri := <-gotCh
+		if uri == "" || seen[uri] {
+			t.Fatalf("empty or duplicate task URI %q", uri)
+		}
+		seen[uri] = true
+	}
+	if calls := client.receiveCalls.Load(); calls != 1 {
+		t.Fatalf("ReceiveMessages calls = %d, want 1 while the batch still has pending tasks", calls)
+	}
+}
 
-	// 2. Deep backlog drain: after an initial full 10-message batch, concurrent
+func TestSQSWorkQueueBoundedConcurrentPolling(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Deep backlog drain: after an initial full 10-message batch, concurrent
 	// pollers scale above 1 and remain bounded by <= 4.
 	backlogClient := &gatedBatchSQSClient{
 		pollDelay: 25 * time.Millisecond,
