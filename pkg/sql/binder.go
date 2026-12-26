@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -130,6 +131,9 @@ type exprBinder struct {
 	lateralExprs map[string]ir.Expr
 	// aliasStack guards against recursive SELECT alias expansion (e.g. SELECT a + 1 AS a GROUP BY a).
 	aliasStack map[string]bool
+	// lambdaParams holds bound parameters of enclosing higher-order array
+	// function lambdas from outermost to innermost.
+	lambdaParams []*ir.LambdaParam
 	// outerOnly restricts resolution to outer columns only (used when extracting
 	// correlated EXISTS equalities).
 	outerOnly bool
@@ -267,6 +271,8 @@ func (b *exprBinder) expr(e ast.Expr) (ir.Expr, error) {
 		return b.lowerExists(n)
 	case *ast.SubqueryExpr:
 		return b.lowerScalarSubquery(n)
+	case *ast.LambdaExpr:
+		return nil, semanticErr(n, "lambda expressions are only supported in higher-order array functions")
 	default:
 		return nil, unsupportedFeature(e, "unsupported SQL expression %T", e)
 	}
@@ -274,9 +280,19 @@ func (b *exprBinder) expr(e ast.Expr) (ir.Expr, error) {
 
 func (b *exprBinder) fromScopeBinder() *exprBinder {
 	return &exprBinder{
-		c:     b.c,
-		scope: b.scope,
+		c:            b.c,
+		scope:        b.scope,
+		lambdaParams: b.lambdaParams,
 	}
+}
+
+func (b *exprBinder) lookupLambdaParam(name string) *ir.LambdaParam {
+	for i := len(b.lambdaParams) - 1; i >= 0; i-- {
+		if b.lambdaParams[i].Name == name {
+			return b.lambdaParams[i]
+		}
+	}
+	return nil
 }
 
 func (b *exprBinder) bindInFromScope(e ast.Expr) (ir.Expr, error) {
@@ -317,6 +333,11 @@ func (b *exprBinder) resolveIdent(n *ast.IdentRef) (ir.Expr, error) {
 	}
 
 	// Multi-segment identifier s_0.s_1...s_k (k >= 1).
+	if !parts[0].Quoted {
+		if lp := b.lookupLambdaParam(parts[0].Name); lp != nil {
+			return b.checkedCall(n, "json_extract", []ir.Expr{lp, ir.StringLit(formatMemberJSONPath(parts[1:]))})
+		}
+	}
 	s0 := parts[0].Name
 	rest := canonicalField(joinIdentParts(parts[1:]))
 	full := canonicalField(joinIdentParts(parts))
@@ -429,6 +450,13 @@ func (b *exprBinder) resolveIdent(n *ast.IdentRef) (ir.Expr, error) {
 }
 
 func (b *exprBinder) resolveUnqualifiedName(n *ast.IdentRef, name string, allowAlias bool) (ir.Expr, error) {
+	// Bound lambda parameters shadow lateral aliases, SELECT aliases, and columns.
+	if allowAlias {
+		if lp := b.lookupLambdaParam(name); lp != nil {
+			return lp, nil
+		}
+	}
+
 	// Check lateral column aliases defined by earlier targets in the same SELECT list.
 	if allowAlias && b.lateralAliases != nil {
 		if ref, ok := b.lateralAliases[name]; ok {
@@ -579,6 +607,10 @@ func canonicalField(name string) string {
 // directly to ir.FieldRef{Name: "base.k1.k2", T: ir.Any} so shredded columns
 // hit the zero-parse columnar fast path.
 func (b *exprBinder) lowerJSONAccess(n *ast.JSONAccessExpr) (ir.Expr, error) {
+	if looksLikeStrayLambda(n) {
+		return nil, semanticErr(n, "lambda expressions are only supported in higher-order array functions")
+	}
+
 	// Fast path: fold grok(_raw, '%{...}')->>'field' or lateral alias g->>'field'
 	// directly onto columnar regexp_extract(src, re, groupIdx) without allocating
 	// an intermediate object when the field is a named capture group.
@@ -592,13 +624,13 @@ func (b *exprBinder) lowerJSONAccess(n *ast.JSONAccessExpr) (ir.Expr, error) {
 		}
 	}
 
-	if ref, ok, err := b.tryFoldJSONFieldRef(n); err != nil {
+	if folded, ok, err := b.tryFoldJSONChain(n); err != nil {
 		return nil, err
 	} else if ok {
 		if n.AsText {
-			return &ir.Cast{X: ref, To: ir.String}, nil
+			return &ir.Cast{X: folded, To: ir.String}, nil
 		}
-		return ref, nil
+		return folded, nil
 	}
 
 	base, err := b.expr(n.Base)
@@ -612,11 +644,7 @@ func (b *exprBinder) lowerJSONAccess(n *ast.JSONAccessExpr) (ir.Expr, error) {
 	// Normalize simple key string literals ('status' -> '$.status') for json_extract.
 	if s, ok := constString(pathExpr); ok {
 		if !strings.HasPrefix(s, "$") {
-			if isSimpleJSONKey(s) {
-				pathExpr = ir.StringLit("$." + s)
-			} else {
-				pathExpr = ir.StringLit("$." + s)
-			}
+			pathExpr = ir.StringLit("$." + s)
 		}
 	} else if lit, ok := pathExpr.(*ir.Literal); ok {
 		if idx, isInt := lit.V.(int64); isInt {
@@ -677,7 +705,7 @@ func (b *exprBinder) tryFoldGrokAccess(n *ast.JSONAccessExpr, field string) (ir.
 	return ext, true, nil
 }
 
-func (b *exprBinder) tryFoldJSONFieldRef(n *ast.JSONAccessExpr) (*ir.FieldRef, bool, error) {
+func (b *exprBinder) tryFoldJSONChain(n *ast.JSONAccessExpr) (ir.Expr, bool, error) {
 	var segs []string
 	cur := n
 	for {
@@ -698,9 +726,24 @@ func (b *exprBinder) tryFoldJSONFieldRef(n *ast.JSONAccessExpr) (*ir.FieldRef, b
 			}
 			cur = inner
 		case *ast.IdentRef:
+			if len(inner.Parts) >= 2 && !inner.Parts[0].Quoted {
+				if lp := b.lookupLambdaParam(inner.Parts[0].Name); lp != nil {
+					allParts := make([]ast.IdentPart, 0, len(inner.Parts)-1+len(segs))
+					allParts = append(allParts, inner.Parts[1:]...)
+					for _, s := range segs {
+						allParts = append(allParts, ast.IdentPart{Name: s})
+					}
+					call, err := b.checkedCall(n, "json_extract", []ir.Expr{lp, ir.StringLit(formatMemberJSONPath(allParts))})
+					return call, err == nil, err
+				}
+			}
 			baseExpr, err := b.resolveIdent(inner)
 			if err != nil {
 				return nil, false, err
+			}
+			if lp, isParam := baseExpr.(*ir.LambdaParam); isParam {
+				call, err := b.checkedCall(n, "json_extract", []ir.Expr{lp, ir.StringLit("$." + strings.Join(segs, "."))})
+				return call, err == nil, err
 			}
 			fr, ok := baseExpr.(*ir.FieldRef)
 			if !ok {
@@ -718,6 +761,53 @@ func (b *exprBinder) tryFoldJSONFieldRef(n *ast.JSONAccessExpr) (*ir.FieldRef, b
 			return nil, false, nil
 		}
 	}
+}
+
+func formatMemberJSONPath(parts []ast.IdentPart) string {
+	var sb strings.Builder
+	sb.Grow(2 + len(parts)*8)
+	sb.WriteByte('$')
+	for _, p := range parts {
+		if isSimpleJSONKey(p.Name) {
+			sb.WriteByte('.')
+			sb.WriteString(p.Name)
+		} else if !strings.ContainsRune(p.Name, '\'') {
+			sb.WriteString("['")
+			sb.WriteString(p.Name)
+			sb.WriteString("']")
+		} else {
+			sb.WriteString(`["`)
+			sb.WriteString(strings.ReplaceAll(p.Name, `"`, ""))
+			sb.WriteString(`"]`)
+		}
+	}
+	return sb.String()
+}
+
+// looksLikeStrayLambda detects arrow lambda syntax written outside a
+// higher-order function argument slot (such as SELECT x -> x + 1 or
+// SELECT (x, y) -> x + y) that parsed as JSONAccessExpr at operator precedence.
+func looksLikeStrayLambda(n *ast.JSONAccessExpr) bool {
+	if n.AsText {
+		return false
+	}
+	if _, isTuple := n.Base.(*ast.TupleExpr); isTuple {
+		return true
+	}
+	id, ok := n.Base.(*ast.IdentRef)
+	if !ok || len(id.Parts) != 1 || id.Parts[0].Quoted {
+		return false
+	}
+	param := id.Parts[0].Name
+	found := false
+	walkFreeIdents(n.Path, func(ref *ast.IdentRef) bool {
+		if len(ref.Parts) > 0 && !ref.Parts[0].Quoted && ref.Parts[0].Name == param {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 // parseSimpleJSONPath extracts dot-separated simple keys from a constant path
@@ -1357,14 +1447,51 @@ func requireBool(n spannable, e ir.Expr) error {
 
 func identMentionsName(e ast.Expr, name string) bool {
 	found := false
-	walkASTExpr(e, func(x ast.Expr) bool {
-		if id, ok := x.(*ast.IdentRef); ok && len(id.Parts) == 1 && id.Parts[0].Name == name {
+	walkFreeIdents(e, func(id *ast.IdentRef) bool {
+		if len(id.Parts) == 1 && id.Parts[0].Name == name {
 			found = true
 			return false
 		}
-		return !found
+		return true
 	})
 	return found
+}
+
+// walkFreeIdents visits every *ast.IdentRef in e (stopping at subqueries) whose
+// leading unquoted segment is not bound by an enclosing *ast.LambdaExpr.
+func walkFreeIdents(e ast.Expr, visit func(*ast.IdentRef) bool) {
+	var stack [4]string
+	bound := stack[:0]
+	stop := false
+	var rec func(ast.Expr)
+	rec = func(cur ast.Expr) {
+		if cur == nil || stop {
+			return
+		}
+		switch x := cur.(type) {
+		case *ast.IdentRef:
+			if len(x.Parts) > 0 && !x.Parts[0].Quoted && slices.Contains(bound, x.Parts[0].Name) {
+				return
+			}
+			if !visit(x) {
+				stop = true
+			}
+		case *ast.LambdaExpr:
+			mark := len(bound)
+			bound = append(bound, x.Params...)
+			rec(x.Body)
+			bound = bound[:mark]
+		default:
+			walkASTExpr(cur, func(child ast.Expr) bool {
+				if child == cur {
+					return true
+				}
+				rec(child)
+				return false
+			})
+		}
+	}
+	rec(e)
 }
 
 // walkASTExpr visits e and its direct expression descendants (stopping at subqueries).
@@ -1458,5 +1585,7 @@ func walkASTExpr(e ast.Expr, visit func(ast.Expr) bool) {
 		for _, a := range x.Args {
 			walkASTExpr(a, visit)
 		}
+	case *ast.LambdaExpr:
+		walkASTExpr(x.Body, visit)
 	}
 }

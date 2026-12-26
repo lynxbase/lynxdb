@@ -126,7 +126,7 @@ var directScalarFuncs = map[string]string{
 	"mvfind": "mvfind", "mvindex": "mvindex", "mvzip": "mvzip",
 	"array_contains": "array_contains", "has": "array_contains",
 	"array_position": "array_position", "indexof": "array_position",
-	"array_sort": "array_sort", "array_slice": "array_slice",
+	"array_slice": "array_slice",
 
 	// System
 	"typeof": "typeof", "pg_typeof": "typeof",
@@ -664,6 +664,10 @@ func (b *exprBinder) lowerScalarCall(n *ast.CallExpr) (ir.Expr, error) {
 
 	case "unnest":
 		return nil, semanticErr(n, "unnest() is only supported as a top-level SELECT item or in FROM / CROSS JOIN")
+	}
+
+	if hof, ok, err := b.lowerHOFCall(lname, n); ok || err != nil {
+		return hof, err
 	}
 
 	if irName, ok := directScalarFuncs[lname]; ok {
@@ -1586,6 +1590,324 @@ func (b *exprBinder) checkedWindow(n spannable, name string, args []ir.Expr) (*i
 	return b.checkedAgg(n, name, args)
 }
 
+func normLambdaParamType(t ir.Type) ir.Type {
+	if t.Kind == ir.KindNull {
+		return ir.Any
+	}
+	return t
+}
+
+func (b *exprBinder) bindLambda(fnName string, arg ast.Expr, paramTypes []ir.Type, minParams, maxParams int) (*ir.Lambda, error) {
+	l, ok := arg.(*ast.LambdaExpr)
+	if !ok {
+		return nil, semanticErr(arg, "%s: expected a lambda expression", fnName)
+	}
+	if len(l.Params) < minParams || len(l.Params) > maxParams {
+		if minParams == maxParams {
+			return nil, semanticErr(l, "%s: lambda expects %d parameter(s), got %d", fnName, minParams, len(l.Params))
+		}
+		return nil, semanticErr(l, "%s: lambda expects %d..%d parameters, got %d", fnName, minParams, maxParams, len(l.Params))
+	}
+	for i, name := range l.Params {
+		for j := 0; j < i; j++ {
+			if l.Params[j] == name {
+				return nil, semanticErr(l, "duplicate lambda parameter %q", name)
+			}
+		}
+	}
+	if exprHasAgg(l.Body) {
+		return nil, semanticErr(l, "aggregate functions are not allowed inside lambda expressions")
+	}
+	if exprHasWindow(l.Body) {
+		return nil, semanticErr(l, "window functions are not allowed inside lambda expressions")
+	}
+
+	params := make([]*ir.LambdaParam, len(l.Params))
+	nextParams := make([]*ir.LambdaParam, 0, len(b.lambdaParams)+len(l.Params))
+	nextParams = append(nextParams, b.lambdaParams...)
+	for i, name := range l.Params {
+		pt := ir.Any
+		if i < len(paramTypes) {
+			pt = normLambdaParamType(paramTypes[i])
+		}
+		lp := &ir.LambdaParam{Name: name, T: pt}
+		params[i] = lp
+		nextParams = append(nextParams, lp)
+	}
+
+	inner := *b
+	inner.lambdaParams = nextParams
+	body, err := inner.expr(l.Body)
+	if err != nil {
+		return nil, err
+	}
+	return &ir.Lambda{Params: params, Body: body}, nil
+}
+
+// lowerHOFCall lowers higher-order array functions (supporting both SQL/DuckDB
+// (array, lambda) order and ClickHouse (lambda, array) order), plus 1-arg
+// array_sort / arraySort / arrayReverseSort overloads.
+func (b *exprBinder) lowerHOFCall(lname string, n *ast.CallExpr) (ir.Expr, bool, error) {
+	bindArrAndPred := func(swapped bool, irName string) (ir.Expr, error) {
+		if len(n.Args) != 2 {
+			return nil, typeErr(n, "%s expects 2 arguments, got %d", n.Name, len(n.Args))
+		}
+		arrAST, lamAST := n.Args[0], n.Args[1]
+		if swapped {
+			lamAST, arrAST = n.Args[0], n.Args[1]
+		}
+		if _, ok := lamAST.(*ast.LambdaExpr); !ok {
+			return nil, semanticErr(lamAST, "%s: expected a lambda expression", n.Name)
+		}
+		arr, err := b.expr(arrAST)
+		if err != nil {
+			return nil, err
+		}
+		lam, err := b.bindLambda(n.Name, lamAST, []ir.Type{arr.Type().ElemType()}, 1, 1)
+		if err != nil {
+			return nil, err
+		}
+		if err := requireBool(lamAST.(*ast.LambdaExpr).Body, lam.Body); err != nil {
+			return nil, err
+		}
+		return b.checkedCall(n, irName, []ir.Expr{arr, lam})
+	}
+
+	switch lname {
+	// 1. Filter
+	case "array_filter", "list_filter":
+		e, err := bindArrAndPred(false, "filter")
+		return e, true, err
+	case "arrayfilter":
+		e, err := bindArrAndPred(true, "filter")
+		return e, true, err
+
+	// 2. Transform / Map
+	case "array_transform", "array_map", "list_transform", "list_apply", "transform", "arraymap":
+		if len(n.Args) != 2 {
+			return nil, true, typeErr(n, "%s expects 2 arguments, got %d", n.Name, len(n.Args))
+		}
+		arrAST, lamAST := n.Args[0], n.Args[1]
+		if lname == "arraymap" {
+			lamAST, arrAST = n.Args[0], n.Args[1]
+		}
+		if _, ok := lamAST.(*ast.LambdaExpr); !ok {
+			return nil, true, semanticErr(lamAST, "%s: expected a lambda expression", n.Name)
+		}
+		arr, err := b.expr(arrAST)
+		if err != nil {
+			return nil, true, err
+		}
+		lam, err := b.bindLambda(n.Name, lamAST, []ir.Type{arr.Type().ElemType(), ir.Int}, 1, 2)
+		if err != nil {
+			return nil, true, err
+		}
+		e, err := b.checkedCall(n, "transform", []ir.Expr{arr, lam})
+		if err != nil {
+			return nil, true, err
+		}
+		elemOut := normLambdaParamType(lam.Body.Type())
+		e.(*ir.Call).T = ir.ArrayOf(elemOut)
+		return e, true, nil
+
+	// 3. Existential quantifier
+	case "array_exists", "list_any", "any_match":
+		e, err := bindArrAndPred(false, "exists")
+		return e, true, err
+	case "arrayexists":
+		e, err := bindArrAndPred(true, "exists")
+		return e, true, err
+
+	// 4. Universal quantifier
+	case "array_all", "forall", "list_all", "all_match":
+		e, err := bindArrAndPred(false, "forall")
+		return e, true, err
+	case "arrayall":
+		e, err := bindArrAndPred(true, "forall")
+		return e, true, err
+
+	// 5. Negated existential
+	case "array_none", "none_match":
+		ex, err := bindArrAndPred(false, "exists")
+		if err != nil {
+			return nil, true, err
+		}
+		return &ir.Unary{Op: ir.OpNot, X: ex, T: ir.Bool}, true, nil
+
+	// 6. Fold / Reduce
+	case "array_reduce", "list_reduce", "reduce":
+		if len(n.Args) < 3 || len(n.Args) > 4 {
+			return nil, true, typeErr(n, "%s expects 3 or 4 arguments (array, init, combine [, finish]), got %d", n.Name, len(n.Args))
+		}
+		arr, err := b.expr(n.Args[0])
+		if err != nil {
+			return nil, true, err
+		}
+		initExpr, err := b.expr(n.Args[1])
+		if err != nil {
+			return nil, true, err
+		}
+		combine, err := b.bindLambda(n.Name, n.Args[2], []ir.Type{initExpr.Type(), arr.Type().ElemType()}, 2, 2)
+		if err != nil {
+			return nil, true, err
+		}
+		accType := ir.Unify(initExpr.Type(), combine.Body.Type())
+		args := []ir.Expr{arr, initExpr, combine}
+		resType := accType
+		if len(n.Args) == 4 {
+			finish, err := b.bindLambda(n.Name, n.Args[3], []ir.Type{accType}, 1, 1)
+			if err != nil {
+				return nil, true, err
+			}
+			args = append(args, finish)
+			resType = finish.Body.Type()
+		}
+		e, err := b.checkedCall(n, "reduce", args)
+		if err != nil {
+			return nil, true, err
+		}
+		e.(*ir.Call).T = normLambdaParamType(resType)
+		return e, true, nil
+
+	// 7. Conditional count
+	case "array_count":
+		e, err := bindArrAndPred(false, "array_count")
+		return e, true, err
+	case "arraycount":
+		e, err := bindArrAndPred(true, "array_count")
+		return e, true, err
+
+	// 8. First matching element
+	case "array_first":
+		e, err := bindArrAndPred(false, "array_first")
+		return e, true, err
+	case "arrayfirst":
+		e, err := bindArrAndPred(true, "array_first")
+		return e, true, err
+
+	// 9. First matching 1-based index
+	case "array_first_index":
+		e, err := bindArrAndPred(false, "array_first_index")
+		return e, true, err
+	case "arrayfirstindex":
+		e, err := bindArrAndPred(true, "array_first_index")
+		return e, true, err
+
+	// 10. Sort by key & overloaded 1-arg / 2-arg array_sort, arraySort, arrayReverseSort
+	case "array_sort_by":
+		if len(n.Args) < 2 || len(n.Args) > 3 {
+			return nil, true, typeErr(n, "array_sort_by expects 2 or 3 arguments (array, key_lambda [, desc]), got %d", len(n.Args))
+		}
+		arr, err := b.expr(n.Args[0])
+		if err != nil {
+			return nil, true, err
+		}
+		lam, err := b.bindLambda(n.Name, n.Args[1], []ir.Type{arr.Type().ElemType()}, 1, 1)
+		if err != nil {
+			return nil, true, err
+		}
+		args := []ir.Expr{arr, lam}
+		if len(n.Args) == 3 {
+			descExpr, err := b.expr(n.Args[2])
+			if err != nil {
+				return nil, true, err
+			}
+			lit, isLit := descExpr.(*ir.Literal)
+			if !isLit {
+				return nil, true, semanticErr(n.Args[2], "array_sort_by: argument 3 (desc) must be a boolean constant")
+			}
+			if _, isBool := lit.V.(bool); !isBool {
+				return nil, true, typeErr(n.Args[2], "array_sort_by: argument 3 (desc) must be a boolean constant, got %s", descExpr.Type())
+			}
+			args = append(args, descExpr)
+		}
+		e, err := b.checkedCall(n, "array_sort_by", args)
+		return e, true, err
+
+	case "array_sort":
+		switch len(n.Args) {
+		case 1:
+			arr, err := b.expr(n.Args[0])
+			if err != nil {
+				return nil, true, err
+			}
+			e, err := b.checkedCall(n, "array_sort", []ir.Expr{arr})
+			return e, true, err
+		case 2:
+			arr, err := b.expr(n.Args[0])
+			if err != nil {
+				return nil, true, err
+			}
+			lam, err := b.bindLambda(n.Name, n.Args[1], []ir.Type{arr.Type().ElemType()}, 1, 1)
+			if err != nil {
+				return nil, true, err
+			}
+			e, err := b.checkedCall(n, "array_sort_by", []ir.Expr{arr, lam})
+			return e, true, err
+		default:
+			return nil, true, typeErr(n, "array_sort expects 1 or 2 arguments, got %d", len(n.Args))
+		}
+
+	case "arraysort":
+		switch len(n.Args) {
+		case 1:
+			arr, err := b.expr(n.Args[0])
+			if err != nil {
+				return nil, true, err
+			}
+			e, err := b.checkedCall(n, "array_sort", []ir.Expr{arr})
+			return e, true, err
+		case 2:
+			if _, ok := n.Args[0].(*ast.LambdaExpr); !ok {
+				return nil, true, semanticErr(n.Args[0], "%s: expected a lambda expression", n.Name)
+			}
+			arr, err := b.expr(n.Args[1])
+			if err != nil {
+				return nil, true, err
+			}
+			lam, err := b.bindLambda(n.Name, n.Args[0], []ir.Type{arr.Type().ElemType()}, 1, 1)
+			if err != nil {
+				return nil, true, err
+			}
+			e, err := b.checkedCall(n, "array_sort_by", []ir.Expr{arr, lam})
+			return e, true, err
+		default:
+			return nil, true, typeErr(n, "arraySort expects 1 or 2 arguments, got %d", len(n.Args))
+		}
+
+	case "arrayreversesort":
+		switch len(n.Args) {
+		case 1:
+			arr, err := b.expr(n.Args[0])
+			if err != nil {
+				return nil, true, err
+			}
+			p := &ir.LambdaParam{Name: "x", T: normLambdaParamType(arr.Type().ElemType())}
+			idLam := &ir.Lambda{Params: []*ir.LambdaParam{p}, Body: p}
+			e, err := b.checkedCall(n, "array_sort_by", []ir.Expr{arr, idLam, ir.BoolLit(true)})
+			return e, true, err
+		case 2:
+			if _, ok := n.Args[0].(*ast.LambdaExpr); !ok {
+				return nil, true, semanticErr(n.Args[0], "%s: expected a lambda expression", n.Name)
+			}
+			arr, err := b.expr(n.Args[1])
+			if err != nil {
+				return nil, true, err
+			}
+			lam, err := b.bindLambda(n.Name, n.Args[0], []ir.Type{arr.Type().ElemType()}, 1, 1)
+			if err != nil {
+				return nil, true, err
+			}
+			e, err := b.checkedCall(n, "array_sort_by", []ir.Expr{arr, lam, ir.BoolLit(true)})
+			return e, true, err
+		default:
+			return nil, true, typeErr(n, "arrayReverseSort expects 1 or 2 arguments, got %d", len(n.Args))
+		}
+	}
+
+	return nil, false, nil
+}
+
 // FuncCatalogEntry describes a function supported by the SQL frontend for
 // catalog introspection (system.functions).
 type FuncCatalogEntry struct {
@@ -1673,6 +1995,40 @@ func Functions() []FuncCatalogEntry {
 		{"json_exists", "json_extract", "Report whether a JSON path exists and is non-null."},
 		{"jsonhas", "json_extract", "Report whether a JSON path exists and is non-null."},
 		{"json_type", "typeof", "Return the JSON value type at the root or a JSON path."},
+		// Higher-order array functions & overloaded array sort functions
+		{"array_filter", "filter", "Return elements of an array for which the predicate lambda evaluates to true."},
+		{"list_filter", "filter", "Return elements of an array for which the predicate lambda evaluates to true."},
+		{"arrayfilter", "filter", "Return elements of an array matching the predicate lambda (ClickHouse argument order: lambda, array)."},
+		{"array_transform", "transform", "Apply a 1-arg (elem) or 2-arg (elem, 0-based index) lambda to every element of an array."},
+		{"array_map", "transform", "Apply a 1-arg (elem) or 2-arg (elem, 0-based index) lambda to every element of an array."},
+		{"list_transform", "transform", "Apply a 1-arg (elem) or 2-arg (elem, 0-based index) lambda to every element of an array."},
+		{"list_apply", "transform", "Apply a 1-arg (elem) or 2-arg (elem, 0-based index) lambda to every element of an array."},
+		{"transform", "transform", "Apply a 1-arg (elem) or 2-arg (elem, 0-based index) lambda to every element of an array."},
+		{"arraymap", "transform", "Apply a 1-arg or 2-arg lambda to every element of an array (ClickHouse argument order: lambda, array)."},
+		{"array_exists", "exists", "Report whether any element of an array satisfies the predicate lambda (Kleene 3-valued logic)."},
+		{"list_any", "exists", "Report whether any element of an array satisfies the predicate lambda (Kleene 3-valued logic)."},
+		{"any_match", "exists", "Report whether any element of an array satisfies the predicate lambda (Kleene 3-valued logic)."},
+		{"arrayexists", "exists", "Report whether any element of an array satisfies the predicate lambda (ClickHouse argument order: lambda, array)."},
+		{"array_all", "forall", "Report whether every element of an array satisfies the predicate lambda (Kleene 3-valued logic)."},
+		{"forall", "forall", "Report whether every element of an array satisfies the predicate lambda (Kleene 3-valued logic)."},
+		{"list_all", "forall", "Report whether every element of an array satisfies the predicate lambda (Kleene 3-valued logic)."},
+		{"all_match", "forall", "Report whether every element of an array satisfies the predicate lambda (Kleene 3-valued logic)."},
+		{"arrayall", "forall", "Report whether every element of an array satisfies the predicate lambda (ClickHouse argument order: lambda, array)."},
+		{"array_none", "exists", "Report whether no element of an array satisfies the predicate lambda (Kleene 3-valued logic)."},
+		{"none_match", "exists", "Report whether no element of an array satisfies the predicate lambda (Kleene 3-valued logic)."},
+		{"array_reduce", "reduce", "Left-fold an array from init using (acc, elem) -> combine and an optional acc -> finish lambda."},
+		{"list_reduce", "reduce", "Left-fold an array from init using (acc, elem) -> combine and an optional acc -> finish lambda."},
+		{"reduce", "reduce", "Left-fold an array from init using (acc, elem) -> combine and an optional acc -> finish lambda."},
+		{"array_count", "array_count", "Count elements of an array for which the predicate lambda evaluates to true."},
+		{"arraycount", "array_count", "Count elements of an array matching the predicate lambda (ClickHouse argument order: lambda, array)."},
+		{"array_first", "array_first", "Return the first element of an array for which the predicate lambda evaluates to true, or null."},
+		{"arrayfirst", "array_first", "Return the first element matching the predicate lambda (ClickHouse argument order: lambda, array)."},
+		{"array_first_index", "array_first_index", "Return the 1-based index of the first element matching the predicate lambda, or 0."},
+		{"arrayfirstindex", "array_first_index", "Return the 1-based index of the first element matching the predicate lambda (ClickHouse argument order: lambda, array)."},
+		{"array_sort_by", "array_sort_by", "Stably sort an array by a key-extractor lambda (ascending by default, or descending when desc is true), with null keys last."},
+		{"array_sort", "array_sort", "Sort an array in ascending order, or stably sort by a key-extractor lambda."},
+		{"arraysort", "array_sort_by", "Sort an array ascending, or stably sort by a key lambda (ClickHouse argument order: [lambda,] array)."},
+		{"arrayreversesort", "array_sort_by", "Sort an array descending, or stably sort descending by a key lambda (ClickHouse argument order: [lambda,] array)."},
 	}
 	for _, ls := range loweredScalars {
 		desc := ls.desc
