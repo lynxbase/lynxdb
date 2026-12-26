@@ -265,12 +265,18 @@ func isWindowOnlyName(name string) bool {
 
 // lowerScalarCall lowers a non-aggregate, non-window SQL function call.
 func (b *exprBinder) lowerScalarCall(n *ast.CallExpr) (ir.Expr, error) {
-	// ParadeDB / SereneDB score helper: pdb.score(id) -> float placeholder until #202.
+	// ParadeDB identifies the scored document by its primary key.
 	if qual := n.Qualifier(); len(qual) > 0 {
 		qname := strings.ToLower(joinIdentParts(qual))
 		lname := strings.ToLower(n.Name)
 		if (qname == "pdb" || qname == "paradedb") && lname == "score" {
-			return ir.FloatLit(0.0), nil
+			if len(n.Args) != 1 {
+				return nil, typeErr(n, "pdb.score expects a document key")
+			}
+			if _, err := b.resolveMatchField(n.Args[0]); err != nil {
+				return nil, err
+			}
+			return b.implicitScore(n)
 		}
 		return nil, unsupportedFunction(n, "unknown qualified function %s.%s", joinIdentParts(qual), n.Name)
 	}

@@ -123,7 +123,10 @@ func (c *compiler) noteSource(name string) {
 
 // pipe is the state of a pipeline being compiled.
 type pipe struct {
-	node ir.Node
+	node           ir.Node
+	scoreRequested bool
+	weights        map[*ir.Search]scoreWeight
+	optional       map[ir.Expr][]ir.Expr
 	// origin is the operator the pipeline's source command produced; it is
 	// the input appendcol subsearches read.
 	origin ir.Node
@@ -259,7 +262,7 @@ func (c *compiler) resolveField(f *ast.Field, s ir.Schema) (*ir.FieldRef, error)
 	if len(f.Parts) > 1 {
 		name = c.stripSelfQualifier(name, s)
 	}
-	return resolveName(f, name, s)
+	return c.resolveRef(f, name, s)
 }
 
 // EventSchema is the schema of events read from a source: the time and raw

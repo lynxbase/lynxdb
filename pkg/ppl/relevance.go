@@ -13,9 +13,8 @@ import (
 )
 
 // The relevance functions filter on the tokens of columns,
-// case-insensitively, as the search command does on the raw text. LynxDB
-// computes no scores, so they are plain filters, and the options that only
-// order results are accepted and ignored.
+// case-insensitively, as the search command does on the raw text. Only a
+// reference to _score adds a scoring expression to the pipeline.
 //
 // A function of one field gives NULL where the field holds no text, as
 // its Search predicates do. A function over a list of fields gives TRUE or
@@ -91,7 +90,8 @@ func init() {
 			text = escapeQuery(text)
 		}
 		l := &queryLowering{x: x, call: n, at: query, fields: fields, o: o}
-		tree, err := querystring.Parse(text, o.and)
+		tree, boosts, err := querystring.ParseWithBoosts(text, o.and)
+		l.boosts = boosts
 		if err != nil {
 			return nil, l.fail(err)
 		}
@@ -124,14 +124,20 @@ func phraseSearch(field string, tokens []string, slop int, prefix bool) ir.Expr 
 }
 
 func relevance(name, construct string, f func(x *ectx, n *ast.Call) (ir.Expr, error)) {
-	scalarCatalog[name] = &FuncSupport{Name: name, Lowering: construct, lower: f, namedArgs: true}
+	lower := func(x *ectx, n *ast.Call) (ir.Expr, error) {
+		e, err := f(x, n)
+		if err == nil && x.c.st != nil {
+			err = x.c.st.recordWeights(n, e)
+		}
+		return e, err
+	}
+	scalarCatalog[name] = &FuncSupport{Name: name, Lowering: construct, lower: lower, namedArgs: true}
 }
 
 // The options each function takes. An option of OpenSearch that is not
 // listed for a function fails by its name.
 var (
-	// scoreOptions change how OpenSearch orders or builds a query and not
-	// what it matches in LynxDB, which has one analysis and no scores.
+	// scoreOptions affect ordering or analysis, not the boolean predicate.
 	scoreOptions = []string{"boost", "tie_breaker", "lenient", "auto_generate_synonyms_phrase_query",
 		"enable_position_increments", "max_determinized_states", "analyze_wildcard", "fuzzy_rewrite", "rewrite"}
 
