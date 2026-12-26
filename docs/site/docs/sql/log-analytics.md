@@ -208,6 +208,51 @@ QUALIFY rn <= 3
 ORDER BY service, rn;
 ```
 
+## Inline array analytics with lambda expressions
+
+When analyzing OpenTelemetry traces (`events`, `spans`, `links`), Kubernetes
+pod specs (`containers`), or arrays produced by `split(...)` and
+`regexp_extract_all(...)`, higher-order array functions let you filter, project,
+count, sort, and fold elements per row without multiplying row counts via
+`UNNEST`:
+
+```sql
+-- Find traces containing an exception event and summarize their spans inline
+SELECT
+  trace_id,
+  service,
+  array_count(spans, s -> (s->>'status')::INT >= 500) AS error_spans,
+  array_first(events, e -> e.name = 'exception')->>'message' AS first_exception,
+  array_transform(
+    array_filter(spans, s -> (s->>'duration_ms')::FLOAT > sla_ms),
+    s -> s.name
+  ) AS slow_span_names,
+  array_sort_by(spans, s -> (s->>'duration_ms')::FLOAT, true)[0]->>'name' AS slowest_span,
+  array_reduce(spans, 0.0, (acc, s) -> acc + coalesce((s->>'duration_ms')::FLOAT, 0.0)) AS total_span_ms
+FROM main
+WHERE array_exists(events, e -> e.name = 'exception')
+LIMIT 20;
+```
+
+ClickHouse argument order (`arrayFilter(x -> ..., arr)`, `arrayMap(x -> ..., arr)`,
+`arrayExists`, `arrayAll`, `arrayCount`, `arrayFirst`, `arrayFirstIndex`,
+`arraySort`, `arrayReverseSort`) works interchangeably with DuckDB/SQL
+`(arr, lambda)` functions:
+
+```sql
+-- Normalize URL path segments and extracted key=value tokens on raw logs
+SELECT
+  service,
+  array_filter(split(path, '/'), seg -> seg != '' AND seg !~ '^v[0-9]+$') AS route_parts,
+  arrayFirst(kv -> kv ~ '^user=', regexp_extract_all(_raw, '[a-z_]+=\S+')) AS user_kv
+FROM main
+WHERE array_none(tags, t -> t = 'healthcheck')
+LIMIT 20;
+```
+
+See [Lambda expressions and higher-order array functions](search-and-functions.md#lambda-expressions-and-higher-order-array-functions)
+for the full signature catalog and Kleene 3-valued `NULL` rules.
+
 ## Expand arrays and URL segments (`UNNEST`)
 
 Expand array columns or `split(...)` / `regexp_extract_all(...)` results into
@@ -248,6 +293,11 @@ unnested column in `WHERE`.
 | `patterns msg mode=aggregation` | `SELECT log_pattern(msg) AS pattern, count(*), any_value(msg) FROM main GROUP BY pattern` |
 | `dedup 3 service` | `ORDER BY _time DESC LIMIT 3 BY service` (or `DISTINCT ON (service)` for 1) |
 | `top 10 host` / `rare 10 host` | `SELECT host, count(*) AS n FROM main GROUP BY host ORDER BY n DESC\|ASC LIMIT 10` |
+| `eval filter(a, x -> ...)` | `array_filter(a, x -> ...)` or `arrayFilter(x -> ..., a)` |
+| `eval transform(a, (x, i) -> ...)` | `array_transform(a, (x, i) -> ...)` or `arrayMap((x, i) -> ..., a)` |
+| `where exists(a, x -> ...)` | `WHERE array_exists(a, x -> ...)` or `WHERE arrayExists(x -> ..., a)` |
+| `where forall(a, x -> ...)` | `WHERE array_all(a, x -> ...)` or `WHERE forall(a, x -> ...)` |
+| `eval reduce(a, 0, (acc, x) -> ...)` | `array_reduce(a, 0, (acc, x) -> ...)` |
 | `mvexpand tags` / `expand tags` | `FROM main CROSS JOIN UNNEST(tags) AS t(tag)` |
 | `fields - _raw` | `SELECT * EXCLUDE (_raw)` |
 | `fillnull value=0 col` | `coalesce(col, 0)` or `zeroIfNull(col)` |

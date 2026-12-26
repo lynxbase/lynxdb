@@ -153,6 +153,66 @@ Window-only functions require an `OVER` clause and do not accept `FILTER`:
   and `ROWS` / `RANGE` frames
 - Plus any aggregate function above with `OVER (...)`.
 
+## Lambda expressions and higher-order array functions
+
+Higher-order array functions evaluate arrow lambda expressions inline over array
+columns, JSON arrays, and `split(...)` or `regexp_extract_all(...)` outputs
+without exploding rows via `UNNEST`.
+
+### Lambda syntax
+
+Lambda expressions appear inside higher-order array function arguments:
+
+- Single parameter: `x -> expr` or `(x) -> expr`
+- Two parameters: `(x, i) -> expr` (0-based index in `array_transform`) or
+  `(acc, x) -> expr` (accumulator and element in `array_reduce`)
+- Nested lambdas: `array_transform(matrix, row -> array_filter(row, x -> x > 0))`
+- Object element access: both dotted member paths (`e.name`, `e.meta.tier`) and
+  JSON operators (`e->'status'`, `e->>'name'`) work on object elements
+- Outer column capture: lambda bodies can reference columns from the enclosing
+  row (for example `array_filter(durations, d -> d > sla_ms)`), while inner
+  lambda parameter names shadow outer columns and outer lambda parameters
+
+Aggregate functions and window functions are not permitted inside a lambda body,
+and standalone lambdas outside higher-order array functions are rejected.
+
+### Argument order and function catalog
+
+LynxDB accepts both DuckDB / SQL `(array, lambda)` functions and ClickHouse
+camelCase `(lambda, array)` functions (case-insensitive):
+
+| Operation | SQL / DuckDB `(array, lambda)` | Aliases | ClickHouse `(lambda, array)` | Return type & semantics |
+| --- | --- | --- | --- | --- |
+| Filter elements | `array_filter(arr, x -> pred)` | `list_filter` | `arrayFilter(x -> pred, arr)` | `Array<T>` keeping elements where `pred` is `TRUE` (`FALSE` and `NULL` excluded) |
+| Transform / map | `array_transform(arr, x -> expr)` or `array_transform(arr, (x, i) -> expr)` | `array_map`, `list_transform`, `list_apply`, `transform` | `arrayMap(x -> expr, arr)` or `arrayMap((x, i) -> expr, arr)` | `Array<R>` of equal length (`i` is 0-based `Int`) |
+| Any match | `array_exists(arr, x -> pred)` | `list_any`, `any_match` | `arrayExists(x -> pred, arr)` | `Bool` using Kleene 3-valued logic (`FALSE` on `[]`; short-circuits on first `TRUE`) |
+| All match | `array_all(arr, x -> pred)` | `forall`, `list_all`, `all_match` | `arrayAll(x -> pred, arr)` | `Bool` using Kleene 3-valued logic (`TRUE` on `[]`; short-circuits on first `FALSE`) |
+| No match | `array_none(arr, x -> pred)` | `none_match` | | `Bool` (`NOT array_exists(...)`; `TRUE` on `[]`) |
+| Left fold | `array_reduce(arr, init, (acc, x) -> combine [, acc -> finish])` | `list_reduce`, `reduce` | | Fold `arr` left-to-right from `init`, optionally applying `finish` (`init` / `finish(init)` on `[]`) |
+| Conditional count | `array_count(arr, x -> pred)` | | `arrayCount(x -> pred, arr)` | `Int` count of elements where `pred` is `TRUE` (`0` on `[]`) |
+| First matching element | `array_first(arr, x -> pred)` | | `arrayFirst(x -> pred, arr)` | First element where `pred` is `TRUE`, or `NULL` |
+| First matching index | `array_first_index(arr, x -> pred)` | | `arrayFirstIndex(x -> pred, arr)` | 1-based `Int` index of first `TRUE` element, or `0` when none match |
+| Sort by key | `array_sort_by(arr, x -> key [, desc])` | `array_sort(arr, x -> key)` | `arraySort(x -> key, arr)`, `arrayReverseSort(x -> key, arr)` | `Array<T>` stably sorted by `key` (`desc` is a `Bool` constant, default `FALSE`), with `NULL` keys last |
+
+1-argument `array_sort(arr)` / `arraySort(arr)` sorts elements ascending, and
+1-argument `arrayReverseSort(arr)` sorts elements descending with `NULL`
+elements last. All higher-order array functions return `NULL` when `arr` is
+`NULL` or not an array. Bare `exists(...)` and `filter(...)` are reserved in SQL
+for `EXISTS (SELECT ...)` and aggregate `FILTER (WHERE ...)`.
+
+```sql
+-- Filter, project, count, and rank nested span objects inline
+SELECT
+  trace_id,
+  array_count(spans, s -> (s->>'status')::INT >= 500) AS failed_spans,
+  array_first(events, e -> e.name = 'exception')->>'message' AS first_error,
+  array_sort_by(spans, s -> (s->>'duration_ms')::FLOAT, true)[0]->>'name' AS slowest_span,
+  array_reduce(spans, 0.0, (acc, s) -> acc + coalesce((s->>'duration_ms')::FLOAT, 0.0)) AS total_span_ms
+FROM main
+WHERE array_exists(events, e -> e.name = 'exception')
+LIMIT 20;
+```
+
 ## Scalar functions
 
 Query the live server catalog at any time with:
@@ -228,11 +288,18 @@ ORDER BY category, name;
   `json_exists` (`JSONHas`), `json_type`, `json_delete`, `json_set`,
   `json_append`, `json_extend`, `json_keys`, `parse_json`
 - **Arrays / multi-value**: `array`, `array_length` (`cardinality`, `mvcount`),
-  `array_contains` (`has`), `array_position` (`indexOf`), `array_sort`,
+  `array_contains` (`has`), `array_position` (`indexOf`), `array_sort`
+  (`arraySort`), `arrayReverseSort`, `array_sort_by`,
   `array_slice(a, start [, len])`, `split` (`string_to_array`, `string_split`),
   `splitByChar(sep, s)`, `splitByString(sep, s)`, `mvjoin` (`array_to_string`,
   `array_join`), `mvappend`, `mvdedup` (`array_distinct`), `mvfind`, `mvindex`,
-  `mvzip`
+  `mvzip`, plus higher-order functions `array_filter` (`list_filter`,
+  `arrayFilter`), `array_transform` (`array_map`, `list_transform`,
+  `list_apply`, `transform`, `arrayMap`), `array_exists` (`list_any`,
+  `any_match`, `arrayExists`), `array_all` (`forall`, `list_all`, `all_match`,
+  `arrayAll`), `array_none` (`none_match`), `array_reduce` (`list_reduce`,
+  `reduce`), `array_count` (`arrayCount`), `array_first` (`arrayFirst`), and
+  `array_first_index` (`arrayFirstIndex`)
 - **IP / network**: `cidrmatch(ip, cidr)` (`isIPAddressInRange`),
   `is_ipv4` (`isIPv4String`), `is_ipv6` (`isIPv6String`), `is_private_ip`,
   `ipv4_to_int` (`IPv4StringToNum`), `int_to_ipv4` (`IPv4NumToString`)
