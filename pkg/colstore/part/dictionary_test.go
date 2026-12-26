@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -1048,6 +1049,28 @@ func TestDictionaryLowerBound(t *testing.T) {
 		}
 		if gets, _, _, _, _ := src.stats(); gets != 0 {
 			t.Fatalf("fenceBefore issued %d remote GETs, want 0", gets)
+		}
+	}
+}
+
+func TestDictBuildAdjacentValues(t *testing.T) {
+	var d dictBuilder
+	for _, promoted := range []bool{false, true} {
+		c := shred.Column{Kind: vec.KindString}
+		if promoted {
+			c.Ends64 = []uint64{}
+		}
+		for i, v := range []string{"", "", "ba", "ba", "aa", "aa", "ba", "ba", "", ""} {
+			c.AppendBytes(2*i, []byte(v))
+		}
+		for _, wide := range []bool{false, true} {
+			if n, ok := d.build(&c, wide); !ok || n != 3 {
+				t.Fatalf("build = (%d, %t), want (3, true)", n, ok)
+			}
+			if !slices.Equal(d.codes, []uint32{0, 0, 1, 1, 2, 2, 1, 1, 0, 0}) ||
+				!slices.Equal(d.first, []uint32{0, 2, 4}) || !slices.Equal(d.rank, []uint32{0, 2, 1}) {
+				t.Fatalf("codes %v, first %v, rank %v", d.codes, d.first, d.rank)
+			}
 		}
 	}
 }

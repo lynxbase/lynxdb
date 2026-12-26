@@ -68,7 +68,7 @@ func (s *sortScratch) reserve(b *Batch) {
 				strs64 = max(strs64, c.Count)
 			}
 		}
-		if c.Count < b.Rows {
+		if c.Sparse || c.Count < b.Rows {
 			sparse = max(sparse, c.Count)
 		}
 	}
@@ -93,7 +93,7 @@ func (s *sortScratch) reserve(b *Batch) {
 	if cap(s.rows) < sparse {
 		s.rows = make([]uint32, 0, sparse)
 	}
-	if cap(s.order) < b.Rows {
+	if sparse > 0 && cap(s.order) < b.Rows {
 		s.order = make([]uint32, 0, b.Rows)
 	}
 	if cap(s.times) < b.Rows {
@@ -608,110 +608,104 @@ func (b *Batch) permute() {
 	}
 	s := b.sort
 	n := b.Rows
-	if cap(s.inv) < n {
-		s.inv = make([]uint32, n)
-	}
-	s.inv = s.inv[:n]
-	for at, row := range s.perm {
-		s.inv[row] = uint32(at)
-	}
-	s.times = append(s.times[:0], b.Times...)
-	for at, row := range s.perm {
-		b.Times[at] = s.times[row]
-	}
-	if cap(s.slot) < n {
-		s.slot = make([]uint32, n)
-	}
+	var inv []uint32
+	gatherValues(b.Times, s.times, s.perm)
 	for _, c := range b.cols {
 		if c.Count == 0 {
 			continue
 		}
-		// order lists the column's values by their row after the move.
-		s.order = s.order[:0]
-		if !c.Sparse && c.Count == n {
-			s.order = append(s.order, s.perm...)
-		} else if c.Count < n/fewValues {
-			// Few values are sorted by the row they move to, which costs
-			// less than a pass over all the rows.
-			s.moved = s.moved[:0]
-			for i := 0; i < c.Count; i++ {
-				s.moved = append(s.moved, uint64(s.inv[c.Row(i)])<<32|uint64(i))
-			}
-			slices.Sort(s.moved)
-			s.rows = s.rows[:0]
-			for _, m := range s.moved {
-				s.order = append(s.order, uint32(m))
-				s.rows = append(s.rows, uint32(m>>32))
-			}
-			c.Sparse = true
-			c.RowIDs = append(c.RowIDs[:0], s.rows...)
-		} else {
-			slot := s.slot[:n]
-			clear(slot)
-			for i := 0; i < c.Count; i++ {
-				slot[s.inv[c.Row(i)]] = uint32(i) + 1
-			}
-			s.rows = s.rows[:0]
-			for at, v := range slot {
-				if v != 0 {
-					s.order = append(s.order, v-1)
-					s.rows = append(s.rows, uint32(at))
+		order := s.perm
+		if c.Sparse || c.Count != n {
+			// Only partial columns need the inverse permutation.
+			if inv == nil {
+				if cap(s.inv) < n {
+					s.inv = make([]uint32, n)
+				}
+				inv = s.inv[:n]
+				for at, row := range s.perm {
+					inv[row] = uint32(at)
 				}
 			}
-			c.Sparse = true
-			c.RowIDs = append(c.RowIDs[:0], s.rows...)
+			order = s.sparseOrder(c, inv)
 		}
 		c.lastRow = -1
 		// The values are gathered in scratch and copied back, so that every
 		// column keeps a buffer of its own size from batch to batch.
 		switch c.Kind {
 		case vec.KindBool:
-			s.bools = s.bools[:0]
-			for _, i := range s.order {
-				s.bools = append(s.bools, c.Bools[i])
-			}
-			copy(c.Bools, s.bools)
+			gatherValues(c.Bools, s.bools, order)
 		case vec.KindInt:
-			s.ints = s.ints[:0]
-			for _, i := range s.order {
-				s.ints = append(s.ints, c.Ints[i])
-			}
-			copy(c.Ints, s.ints)
+			gatherValues(c.Ints, s.ints, order)
 		case vec.KindFloat:
-			s.floats = s.floats[:0]
-			for _, i := range s.order {
-				s.floats = append(s.floats, c.Floats[i])
-			}
-			copy(c.Floats, s.floats)
+			gatherValues(c.Floats, s.floats, order)
 		case vec.KindString, vec.KindVariant:
-			s.data = s.data[:0]
 			if c.Ends64 == nil {
-				ends, data := c.Ends, c.Data
-				s.ends = s.ends[:0]
-				for _, i := range s.order {
-					var lo uint32
-					if i > 0 {
-						lo = ends[i-1]
-					}
-					s.data = append(s.data, data[lo:ends[i]]...)
-					s.ends = append(s.ends, uint32(len(s.data)))
-				}
-				copy(c.Data, s.data)
-				copy(c.Ends, s.ends)
+				gatherPayloads(c.Data, s.data, c.Ends, s.ends, order)
 			} else {
-				ends64, data := c.Ends64, c.Data
-				s.ends64 = s.ends64[:0]
-				for _, i := range s.order {
-					var lo uint64
-					if i > 0 {
-						lo = ends64[i-1]
-					}
-					s.data = append(s.data, data[lo:ends64[i]]...)
-					s.ends64 = append(s.ends64, uint64(len(s.data)))
-				}
-				copy(c.Data, s.data)
-				copy(c.Ends64, s.ends64)
+				gatherPayloads(c.Data, s.data, c.Ends64, s.ends64, order)
 			}
 		}
 	}
+}
+
+// sparseOrder remaps the row IDs and lists the values in their new order.
+func (s *sortScratch) sparseOrder(c *Column, inv []uint32) []uint32 {
+	n := len(inv)
+	s.order, s.rows = s.order[:0], s.rows[:0]
+	if c.Count < n/fewValues {
+		// Few values are sorted by the row they move to, which costs
+		// less than a pass over all the rows.
+		s.moved = s.moved[:0]
+		for i := 0; i < c.Count; i++ {
+			s.moved = append(s.moved, uint64(inv[c.Row(i)])<<32|uint64(i))
+		}
+		slices.Sort(s.moved)
+		for _, m := range s.moved {
+			s.order = append(s.order, uint32(m))
+			s.rows = append(s.rows, uint32(m>>32))
+		}
+	} else {
+		if cap(s.slot) < n {
+			s.slot = make([]uint32, n)
+		}
+		slot := s.slot[:n]
+		clear(slot)
+		for i := 0; i < c.Count; i++ {
+			slot[inv[c.Row(i)]] = uint32(i) + 1
+		}
+		for at, v := range slot {
+			if v != 0 {
+				s.order = append(s.order, v-1)
+				s.rows = append(s.rows, uint32(at))
+			}
+		}
+	}
+	c.Sparse = true
+	c.RowIDs = append(c.RowIDs[:0], s.rows...)
+
+	return s.order
+}
+
+func gatherValues[T any](values, scratch []T, order []uint32) {
+	dst := scratch[:len(order)]
+	for i, row := range order {
+		dst[i] = values[row]
+	}
+	copy(values, dst)
+}
+
+func gatherPayloads[T uint32 | uint64](data, scratch []byte, ends, offsets []T, order []uint32) {
+	dst := scratch[:len(data)]
+	offsets = offsets[:len(order)]
+	at := 0
+	for i, row := range order {
+		var lo T
+		if row > 0 {
+			lo = ends[row-1]
+		}
+		at += copy(dst[at:], data[lo:ends[row]])
+		offsets[i] = T(at)
+	}
+	copy(data, dst)
+	copy(ends, offsets)
 }
