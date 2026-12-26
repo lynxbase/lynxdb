@@ -587,6 +587,15 @@ func evalWithSideNull(e ir.Expr, nullSide joinSide, classifyCol func(string) (jo
 			}
 		}
 		return outcomeUnknown
+	case *ir.Subquery:
+		if !x.Not && (x.Mode == ir.SubqueryIn || x.Mode == ir.SubqueryExists) && len(x.Args) > 0 {
+			for _, arg := range x.Args {
+				if evalWithSideNull(arg, nullSide, classifyCol) == outcomeNull {
+					return outcomeNotTrue
+				}
+			}
+		}
+		return outcomeUnknown
 	case *ir.Call:
 		if x.Func == nil {
 			return outcomeUnknown
