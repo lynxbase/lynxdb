@@ -17,7 +17,7 @@ import (
 
 func ranking(t testing.TB, score *ir.BM25, k int, filtered bool) *exec.Sort {
 	t.Helper()
-	v, err := exec.BM25Expr(score, nil)
+	v, err := exec.BM25Expr(score)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,4 +157,57 @@ func TestBM25Variant(t *testing.T) {
 			t.Fatalf("rows %d want [1 2], got %v", got.Rows, got.Columns[0].Ints())
 		}
 	}
+}
+
+func FuzzBM25TopK(f *testing.F) {
+	f.Add(int64(202), uint8(3), uint8(10), true)
+	f.Add(int64(1), uint8(1), uint8(2), false)
+	f.Add(int64(55), uint8(9), uint8(17), true)
+	f.Fuzz(func(t *testing.T, seed int64, width, limit uint8, filtered bool) {
+		words := strings.Fields("a b c d e f g h café 東京")
+		rng := rand.New(rand.NewSource(seed))
+		z := rand.NewZipf(rng, 1.25, 1, uint64(len(words)-1))
+		docs := make([][]byte, 1024)
+		for i := range docs {
+			if rng.Intn(10) == 0 {
+				docs[i] = fmt.Appendf(nil, `{"id":%d}`, i)
+				continue
+			}
+			var text strings.Builder
+			for range rng.Intn(16) {
+				text.WriteString(words[z.Uint64()])
+				text.WriteByte(' ')
+			}
+			if i%59 == 0 {
+				text.WriteString(strings.Repeat(words[z.Uint64()]+" ", 1+rng.Intn(500)))
+			}
+			docs[i] = fmt.Appendf(nil, `{"id":%d,"body":"%s"}`, i, text.String())
+		}
+		snap := buildTable(t, docs, "", layout{blockRows: 512, parts: 2}).Snapshot()
+		defer snap.Release()
+		n := 1 + int(width)%len(words)
+		s := wordsScore(words[:n]...)
+		switch rng.Intn(4) {
+		case 0:
+			s.Op = ir.BM25And
+		case 1:
+			s.MinShouldMatch = 1 + rng.Intn(n)
+		case 2:
+			s = wordsScore(strings.Join(words[:n], " "))
+			s.Clauses[0].Search.Mode = ir.SearchPhrase
+			s.Clauses[0].Search.Slop = rng.Intn(4)
+		}
+		plan := ranking(t, s, 1+int(limit), filtered)
+		want, err := exec.Run(t.Context(), snap, plan, exec.Options{ScanText: true, Workers: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := exec.Run(t.Context(), snap, plan, exec.Options{Workers: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Rows != want.Rows || !slices.Equal(got.Columns[0].Ints(), want.Columns[0].Ints()) || !slices.Equal(got.Columns[1].Floats(), want.Columns[1].Floats()) {
+			t.Fatalf("%v got %v %v, want %v %v", s, got.Columns[0].Ints(), got.Columns[1].Floats(), want.Columns[0].Ints(), want.Columns[1].Floats())
+		}
+	})
 }

@@ -279,6 +279,11 @@ func scanTimeBounds(plan Node) (minT, maxT int64) {
 		lo, hi := timeBound(op, lit.Int)
 		minT, maxT = max(minT, lo), min(maxT, hi)
 	}
+	// A time filter limits candidate rows, but global BM25 document
+	// frequencies must include even the lazy parts outside that range.
+	if (minT != math.MinInt64 || maxT != math.MaxInt64) && scoresCorpus(plan) {
+		return math.MinInt64, math.MaxInt64
+	}
 	return minT, maxT
 }
 

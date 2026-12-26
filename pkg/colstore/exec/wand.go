@@ -171,12 +171,20 @@ func (s *bm25TopState) merge(h hitHeap) {
 
 func (x *execution) runWand(snap *colstore.Snapshot, stats *colstore.ScanStats) error {
 	w := x.q.wand
+	need := w.p.requiredTerms()
 	for j := range w.blocks {
 		b := &w.blocks[j]
+		active := 0
 		for i := range w.p.scorers {
 			s := &w.p.scorers[i]
 			v := w.bounds[b.at+i]
-			b.bound += s.upperBound(v.tf, v.norm)
+			if v.tf != 0 {
+				active++
+				b.bound += s.upperBound(v.tf, v.norm)
+			}
+		}
+		if active < need {
+			b.bound = 0
 		}
 	}
 	slices.SortFunc(w.blocks, func(a, b scoredBlock) int {
@@ -558,16 +566,20 @@ func (c *posting) advance(row uint32) {
 	}
 }
 
+func (p *scorePlan) requiredTerms() int {
+	if p.clauses[0].must || len(p.clauses) == 1 {
+		return len(p.terms)
+	}
+	return max(1, p.expr.MinShouldMatch)
+}
+
 func (a *wandWorker) rank(norms []byte, ref *part.ColumnRef, entries []float64) error {
 	cs := a.cursors
 	var order [64]int
 	for i := range cs {
 		order[i] = i
 	}
-	need := max(1, a.p.expr.MinShouldMatch)
-	if a.p.clauses[0].must || len(a.p.clauses) == 1 {
-		need = len(cs)
-	}
+	need := a.p.requiredTerms()
 	maxScore := len(cs) >= 4 && need == 1
 	if maxScore {
 		slices.SortFunc(order[:len(cs)], func(i, j int) int { return cmp.Compare(cs[i].bound, cs[j].bound) })

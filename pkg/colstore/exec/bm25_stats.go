@@ -2,6 +2,7 @@ package exec
 
 import (
 	"context"
+	"slices"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
@@ -14,6 +15,30 @@ var scoreBlocks = mem.Pool[part.Block]{Reset: func(b *part.Block) bool {
 	b.SetContext(context.Background())
 	return true
 }}
+
+func hasScore(e *Expr) bool {
+	return e != nil && (e.Op == opBM25 || slices.ContainsFunc(e.Args, hasScore))
+}
+
+func scoresCorpus(n Node) bool {
+	named := func(a Named) bool { return hasScore(a.Expr) }
+	agg := func(a Agg) bool { return hasScore(a.Arg) || hasScore(a.By) }
+	switch x := n.(type) {
+	case *Scan:
+		return hasScore(x.Filter)
+	case *Project:
+		return slices.ContainsFunc(x.Exprs, named) || scoresCorpus(x.Input)
+	case *Sort:
+		return x.Dedup != nil && slices.ContainsFunc(x.Dedup.Keys, hasScore) || scoresCorpus(x.Input)
+	case *Filter:
+		return hasScore(x.Cond) || scoresCorpus(x.Input)
+	case *Aggregate:
+		return slices.ContainsFunc(x.Keys, named) || slices.ContainsFunc(x.Aggs, agg) || scoresCorpus(x.Input)
+	case *StreamStats:
+		return slices.ContainsFunc(x.Keys, named) || slices.ContainsFunc(x.Aggs, agg) || hasScore(x.PostFilter) || scoresCorpus(x.Input)
+	}
+	return false
+}
 
 type termImpact struct{ tf, norm byte }
 

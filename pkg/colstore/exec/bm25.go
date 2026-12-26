@@ -92,6 +92,9 @@ type scorePlan struct {
 }
 
 func newScorePlan(e *ir.BM25) (*scorePlan, error) {
+	if e == nil || len(e.Clauses) == 0 {
+		return nil, unsupported("empty BM25 expression")
+	}
 	p := &scorePlan{expr: e}
 	for _, cl := range e.Clauses {
 		s := cl.Search
@@ -177,9 +180,8 @@ func (p *scorePlan) freeze(stats *CorpusStats) error {
 	return nil
 }
 
-// BM25Expr creates a snapshot-bound scalar. Row operators pass the frozen
-// statistics explicitly because they have no snapshot at evaluation time.
-func BM25Expr(e *ir.BM25, stats *CorpusStats) (*Expr, error) {
+// BM25Expr creates a scalar that binds to the snapshot at query execution.
+func BM25Expr(e *ir.BM25) (*Expr, error) {
 	p, err := newScorePlan(e)
 	if err != nil {
 		return nil, err
@@ -188,13 +190,41 @@ func BM25Expr(e *ir.BM25, stats *CorpusStats) (*Expr, error) {
 	for _, f := range p.fields {
 		x.Args = append(x.Args, Col(f, KindAny))
 	}
-	if stats != nil {
-		if err = p.freeze(stats); err != nil {
-			return nil, err
-		}
-		x.Op, x.NewFunc = OpFunc, p.function
-	}
 	return x, nil
+}
+
+// RowBM25 freezes statistics from the same snapshot as the input iterator.
+// A row operator may see just a filtered subset of the original corpus.
+func RowBM25(ctx context.Context, snap *colstore.Snapshot, e *ir.BM25, acct *mem.Account) (*Expr, error) {
+	if snap == nil {
+		return nil, unsupported("BM25 needs a single source snapshot")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if acct == nil {
+		acct = &mem.Account{}
+	}
+	x, err := BM25Expr(e)
+	if err != nil {
+		return nil, err
+	}
+	prepared, owned, err := snap.PrepareTimeRange(ctx, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	if owned {
+		defer prepared.Release()
+	}
+	q := query{snap: prepared}
+	bound, err := q.bindScore(x)
+	if err != nil {
+		return nil, err
+	}
+	if err := q.prepareScores(ctx, prepared, Options{}, acct); err != nil {
+		return nil, err
+	}
+	return bound, nil
 }
 
 type scoreScratch struct {
@@ -213,8 +243,18 @@ func (p *scorePlan) count(field int, text []byte, tf []uint32) uint32 {
 	var dl uint32
 	start := -1
 	for i := 0; i <= len(text); {
-		r, n := utf8.DecodeRune(text[i:])
-		if n != 0 && tokenfilter.IsTokenRune(r) {
+		var token bool
+		n := 1
+		if i < len(text) {
+			if b := text[i]; b < utf8.RuneSelf {
+				token = b-'0' <= 9 || (b|32)-'a' <= 'z'-'a'
+			} else {
+				var r rune
+				r, n = utf8.DecodeRune(text[i:])
+				token = tokenfilter.IsTokenRune(r)
+			}
+		}
+		if token {
 			if start < 0 {
 				start = i
 			}
@@ -228,9 +268,6 @@ func (p *scorePlan) count(field int, text []byte, tf []uint32) uint32 {
 				}
 			}
 			start = -1
-		}
-		if n == 0 {
-			break
 		}
 		i += n
 	}
@@ -347,7 +384,7 @@ func (q *query) bindScore(e *Expr) (*Expr, error) {
 			return Float(0), nil
 		}
 		var err error
-		e, err = BM25Expr(&expanded, nil)
+		e, err = BM25Expr(&expanded)
 		if err != nil {
 			return nil, err
 		}
