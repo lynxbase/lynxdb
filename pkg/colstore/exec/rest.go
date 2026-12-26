@@ -119,6 +119,7 @@ func (r *resolver) fields(x *execution, parts []*colstore.Handle, names *fieldNa
 	r.b.Ahead(r.wants)
 	r.held = r.held[:0]
 	r.wants = r.wants[:0]
+	dense := 0
 	for i := range refs {
 		if i&63 == 0 {
 			if err := x.check(); err != nil {
@@ -149,12 +150,20 @@ func (r *resolver) fields(x *execution, parts []*colstore.Handle, names *fieldNa
 			continue
 		}
 		r.held = append(r.held, heldField{ref: int32(i), field: id})
+		if ref.Count == r.b.Rows {
+			dense++
+		}
 		if ref.Count < r.b.Rows && ref.Kind != vec.KindNull &&
 			(len(r.wants) == 0 || r.wants[len(r.wants)-1].ID != ref.PathID) {
 			r.wants = append(r.wants, part.Want{ID: ref.PathID, Use: part.UseValues})
 		}
 	}
 	r.b.Ahead(r.wants)
+	// Every pick contributes one cell per dense field. Reserve those once
+	// instead of repeatedly copying wide pages. Sparse fields stay demand-driven.
+	if dense > 0 && dense <= keptCells/len(picks) {
+		r.cells = slices.Grow(r.cells, dense*len(picks))
+	}
 	for _, h := range r.held {
 		if err := x.check(); err != nil {
 			return err

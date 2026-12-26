@@ -7,19 +7,18 @@ import (
 
 const (
 	QueryResponseFormatJSON                = "json"
-	QueryFormatSuggestion                  = "Use the default JSON response, or POST /api/v1/query/stream for NDJSON exports."
-	QueryStreamUnsupportedFieldsSuggestion = "Use only q/query, from/to, earliest/latest, timeout and restrict with /query/stream."
+	QueryFormatSuggestion                  = "Use json, ndjson, csv, tsv, arrow or parquet."
+	QueryStreamUnsupportedFieldsSuggestion = "Use only q/query, from/to, earliest/latest, lang, no_cache, timeout, restrict, format and arrow_compression with /query/stream."
 )
 
 var QueryStreamUnsupportedFields = []string{
 	"limit",
 	"offset",
 	"wait",
-	"format",
 }
 
 func UnsupportedQueryFormatMessage(format string) string {
-	return fmt.Sprintf("unsupported format %q; only %q is supported", format, QueryResponseFormatJSON)
+	return fmt.Sprintf("unsupported format %q", format)
 }
 
 func UnsupportedQueryStreamFieldsMessage(fields []string) string {

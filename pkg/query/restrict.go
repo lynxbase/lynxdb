@@ -31,6 +31,16 @@ func (p Policy) ID() [32]byte { return p.id }
 // Active reports whether any layer is present.
 func (p Policy) Active() bool { return len(p.layers) > 0 }
 
+// Hides reports whether a field is excluded from output by any policy layer.
+func (p Policy) Hides(name string) bool {
+	for _, l := range p.layers {
+		if l.hide.Hides(name) {
+			return true
+		}
+	}
+	return false
+}
+
 // Narrow adds a filter evaluated on the previous layer's visible fields,
 // then removes fields from the surviving events.
 func (p Policy) Narrow(filter string, hide []string) (Policy, error) {

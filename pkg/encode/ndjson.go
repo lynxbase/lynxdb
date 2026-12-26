@@ -45,7 +45,7 @@ func putNDJSONBuffer(b *Buffer) {
 	ndjsonBufPool.Put(b)
 }
 
-// StreamEncoderConfig configures an incremental NDJSON StreamEncoder.
+// StreamEncoderConfig supplies the transport and format options for one export.
 type StreamEncoderConfig struct {
 	Writer        io.Writer
 	Flush         func() error
@@ -53,6 +53,8 @@ type StreamEncoderConfig struct {
 	FlushBytes    int
 	FlushInterval time.Duration
 	FixedColumns  []string
+	Resolver      *SchemaResolver
+	ArrowZstd     bool
 }
 
 // StreamEncoder incrementally encodes columnar *exec.Result batches as NDJSON
@@ -70,6 +72,7 @@ type StreamEncoder struct {
 	buf       *Buffer
 	lastFlush time.Time
 	wroteAny  bool
+	array     bool
 	writeErr  error
 	rows      int64
 
@@ -120,7 +123,8 @@ func (e *StreamEncoder) Rows() int64 { return e.rows }
 // WriteErr returns the first transport write or flush error encountered, if any.
 func (e *StreamEncoder) WriteErr() error { return e.writeErr }
 
-// WroteAny reports whether at least one byte has been written to the underlying writer.
+// WroteAny lets transport adapters check whether a stream has started
+// before choosing between an HTTP error and a terminal error frame.
 func (e *StreamEncoder) WroteAny() bool { return e.wroteAny }
 
 // WriteBatch encodes all rows in table as NDJSON lines, flushing whenever the
@@ -180,6 +184,9 @@ func (e *StreamEncoder) WriteBatch(ctx context.Context, table *exec.Result, sche
 					buf = e.buf.B
 				}
 			}
+			if e.array && e.rows > 0 {
+				buf = append(buf, ',')
+			}
 			if len(specs) == 0 {
 				buf = append(buf, '{', '}', '\n')
 			} else {
@@ -238,6 +245,9 @@ func (e *StreamEncoder) WriteBatch(ctx context.Context, table *exec.Result, sche
 				}
 				buf = e.buf.B
 			}
+		}
+		if e.array && e.rows > 0 {
+			buf = append(buf, ',')
 		}
 		buf = append(buf, '{')
 		wrote := false
@@ -306,9 +316,13 @@ func (e *StreamEncoder) WriteFinalLine(line []byte, onWritten func()) error {
 	if e.writeErr != nil {
 		return e.writeErr
 	}
-	e.buf.B = append(e.buf.B, line...)
-	if len(line) == 0 || line[len(line)-1] != '\n' {
-		e.buf.B = append(e.buf.B, '\n')
+	if e.array {
+		e.buf.B = append(e.buf.B, ']', '\n')
+	} else {
+		e.buf.B = append(e.buf.B, line...)
+		if len(line) == 0 || line[len(line)-1] != '\n' {
+			e.buf.B = append(e.buf.B, '\n')
+		}
 	}
 	if !e.wroteAny {
 		e.wroteAny = true

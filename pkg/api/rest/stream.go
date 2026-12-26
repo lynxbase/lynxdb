@@ -20,39 +20,42 @@ import (
 )
 
 type queryStreamRequest struct {
-	Restrict json.RawMessage `json:"restrict"`
-	Q        string          `json:"q"`
-	Query    string          `json:"query"`
-	Lang     string          `json:"lang,omitempty"`
-	From     string          `json:"from"`
-	To       string          `json:"to"`
-	Earliest string          `json:"earliest"`
-	Latest   string          `json:"latest"`
-	NoCache  bool            `json:"no_cache,omitempty"`
-	Limit    *int            `json:"limit"`
-	Offset   *int            `json:"offset"`
-	Format   *string         `json:"format"`
-	Timeout  queryTimeout    `json:"timeout"`
-	Wait     *float64        `json:"wait"`
+	Restrict         json.RawMessage `json:"restrict"`
+	Q                string          `json:"q"`
+	Query            string          `json:"query"`
+	Lang             string          `json:"lang,omitempty"`
+	From             string          `json:"from"`
+	To               string          `json:"to"`
+	Earliest         string          `json:"earliest"`
+	Latest           string          `json:"latest"`
+	NoCache          bool            `json:"no_cache,omitempty"`
+	Limit            *int            `json:"limit"`
+	Offset           *int            `json:"offset"`
+	Format           string          `json:"format"`
+	ArrowCompression string          `json:"arrow_compression"`
+	Timeout          queryTimeout    `json:"timeout"`
+	Wait             *float64        `json:"wait"`
 }
 
 func (r queryStreamRequest) toQueryRequest() QueryRequest {
 	return QueryRequest{
-		Restrict: r.Restrict,
-		Q:        r.Q,
-		Query:    r.Query,
-		Lang:     r.Lang,
-		From:     r.From,
-		To:       r.To,
-		Earliest: r.Earliest,
-		Latest:   r.Latest,
-		NoCache:  r.NoCache,
-		Timeout:  r.Timeout,
+		Restrict:         r.Restrict,
+		Format:           r.Format,
+		ArrowCompression: r.ArrowCompression,
+		Q:                r.Q,
+		Query:            r.Query,
+		Lang:             r.Lang,
+		From:             r.From,
+		To:               r.To,
+		Earliest:         r.Earliest,
+		Latest:           r.Latest,
+		NoCache:          r.NoCache,
+		Timeout:          r.Timeout,
 	}
 }
 
 func (r queryStreamRequest) unsupportedFields() []string {
-	fields := make([]string, 0, len(apicontracts.QueryStreamUnsupportedFields))
+	var fields []string
 	for _, field := range apicontracts.QueryStreamUnsupportedFields {
 		switch field {
 		case "wait":
@@ -67,18 +70,13 @@ func (r queryStreamRequest) unsupportedFields() []string {
 			if r.Offset != nil {
 				fields = append(fields, field)
 			}
-		case "format":
-			if r.Format != nil {
-				fields = append(fields, field)
-			}
 		}
 	}
 
 	return fields
 }
 
-// handleQueryStream runs a query incrementally and writes its rows as NDJSON,
-// one object per line, followed by a terminal __meta line.
+// handleQueryStream runs a query incrementally and defaults to NDJSON with a terminal __meta line.
 func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 	defer s.recoverQuery(w)
 	if !s.requireScope(w, r, auth.ScopeQuery, auth.ScopeAdmin) {
@@ -101,6 +99,10 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req := rawReq.toQueryRequest()
+	if !negotiateQuery(w, r, &req, "ndjson") {
+		return
+	}
+	format := queryFormats[req.Format]
 	if req.Lang == "" {
 		req.Lang = r.URL.Query().Get("lang")
 	}
@@ -124,11 +126,7 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if cq.c.Explain {
-		row, _ := json.Marshal(map[string]string{"plan": query.Explain(cq.c)})
-		startStream(w)
-		if _, err := w.Write(append(row, "\n{\"__meta\":{\"total\":1,\"took_ms\":0}}\n"...)); err != nil {
-			slog.Warn("rest: stream write failed", "error", err)
-		}
+		writeExplainPage(w, r, req, cq)
 		return
 	}
 	quota, releaseQuota, admitted := s.admitQueryQuota(w, r)
@@ -150,19 +148,29 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 		s.beforeSubmit(cq)
 	}
 
-	var fixedCols []string
-	if schema := cq.c.Plan.Root.Schema(); !schema.Open {
-		fixedCols = schema.Names()
-	}
-
+	schema := cq.c.Plan.Root.Schema()
 	sw := &statusWriter{ResponseWriter: w}
 	controller := http.NewResponseController(sw)
-	enc := encode.NewStreamEncoder(encode.StreamEncoderConfig{
+	cfg := encode.StreamEncoderConfig{
 		Writer:       sw,
 		Flush:        controller.Flush,
-		OnFirstWrite: func() { startStream(sw) },
-		FixedColumns: fixedCols,
-	})
+		OnFirstWrite: func() { startOutput(sw, format) },
+		ArrowZstd:    req.ArrowCompression != "",
+	}
+	if req.Format == "ndjson" || req.Format == "json" {
+		if !schema.Open {
+			cfg.FixedColumns = schema.Names()
+		}
+	} else {
+		resolver := &encode.SchemaResolver{Plan: schema, Hidden: cq.policy.Hides}
+		cfg.Resolver = resolver
+		cq.opts.OnStreamSchema = func(kinds exec.StreamSchema) { resolver.Kinds = kinds }
+		sw.Header().Add("Trailer", "X-LynxDB-Rows")
+	}
+	if req.Format != "ndjson" {
+		sw.Header().Add("Trailer", "X-LynxDB-Error")
+	}
+	enc := format.New(cfg)
 	defer enc.Release()
 
 	ctx := r.Context()
@@ -184,6 +192,13 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 		}
 		took = time.Since(start)
 		rowsReturned = enc.Rows()
+		if req.Format != "ndjson" {
+			err := enc.WriteFinalLine(nil, func() { metaSent = true })
+			if req.Format != "json" {
+				sw.Header().Set("X-LynxDB-Rows", strconv.FormatInt(rowsReturned, 10))
+			}
+			return err
+		}
 		var ioSnap *objstore.IOStatsSnapshot
 		if cq.opts.IOStats != nil && !cq.opts.IOStats.Empty() {
 			snap := cq.opts.IOStats.Snapshot()
@@ -243,6 +258,11 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 
 	// A panic flushing the terminal line cannot add a second one.
 	if err == nil || metaSent {
+		return
+	}
+	if sw.code != 0 && req.Format != "ndjson" {
+		code, _ := queryErrorCode(err)
+		sw.Header().Set("X-LynxDB-Error", string(code))
 		return
 	}
 	if writeErr != nil {
@@ -316,10 +336,4 @@ func appendStreamMetaLine(
 		}
 	}
 	return append(dst, "}}\n"...)
-}
-
-func startStream(w http.ResponseWriter) {
-	w.Header().Set("Content-Type", "application/x-ndjson")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(http.StatusOK)
 }

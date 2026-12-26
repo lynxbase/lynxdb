@@ -1,7 +1,6 @@
 package rest
 
 import (
-	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -53,35 +52,21 @@ func DetectResultType(plan *ir.Plan) ResultType {
 // no default.
 const defaultResultLimit = 1000
 
-func validateQueryFormat(format string) error {
-	if format == "" || format == apicontracts.QueryResponseFormatJSON {
-		return nil
-	}
-
-	return errors.New(apicontracts.UnsupportedQueryFormatMessage(format))
-}
-
 // handleQueryGet is the GET variant for simple queries (query params: q, from, to, limit, format, timeout).
 func (s *Server) handleQueryGet(w http.ResponseWriter, r *http.Request) {
 	if !s.requireScope(w, r, auth.ScopeQuery, auth.ScopeAdmin) {
 		return
 	}
 
-	q := r.URL.Query().Get("q")
+	params := r.URL.Query()
+	q := params.Get("q")
 	if q == "" {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, "query parameter 'q' is required")
 
 		return
 	}
-	format := r.URL.Query().Get("format")
-	if err := validateQueryFormat(format); err != nil {
-		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error(),
-			WithSuggestion(apicontracts.QueryFormatSuggestion))
-
-		return
-	}
 	var exact bool
-	if value := r.URL.Query().Get("exact_total"); value != "" {
+	if value := params.Get("exact_total"); value != "" {
 		var err error
 		exact, err = strconv.ParseBool(value)
 		if err != nil {
@@ -90,7 +75,7 @@ func (s *Server) handleQueryGet(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var noCache bool
-	if value := r.URL.Query().Get("no_cache"); value != "" {
+	if value := params.Get("no_cache"); value != "" {
 		var err error
 		noCache, err = strconv.ParseBool(value)
 		if err != nil {
@@ -101,22 +86,24 @@ func (s *Server) handleQueryGet(w http.ResponseWriter, r *http.Request) {
 	req := QueryRequest{ExactTotal: exact,
 		NoCache: noCache,
 		Q:       q,
-		Lang:    r.URL.Query().Get("lang"),
-		From:    r.URL.Query().Get("from"),
-		To:      r.URL.Query().Get("to"),
-		Format:  format,
+		Lang:    params.Get("lang"),
+		From:    params.Get("from"),
+		To:      params.Get("to"),
+	}
+	if !negotiateQuery(w, r, &req, apicontracts.QueryResponseFormatJSON) {
+		return
 	}
 	dialect, err := parseDialect(req.Lang, query.DialectPPL)
 	if err != nil {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := req.Timeout.fromURL(r.URL.Query()); err != nil {
+	if err := req.Timeout.fromURL(params); err != nil {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
 		return
 	}
 	for name, dst := range map[string]*int{"offset": &req.Offset, "limit": &req.Limit} {
-		if value := r.URL.Query().Get(name); value != "" {
+		if value := params.Get(name); value != "" {
 			n, err := strconv.Atoi(value)
 			if err != nil {
 				respondError(w, ErrCodeValidationError, http.StatusBadRequest, name+" must be a supported integer")
@@ -140,10 +127,7 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 	if req.Lang == "" {
 		req.Lang = r.URL.Query().Get("lang")
 	}
-	if err := validateQueryFormat(req.Format); err != nil {
-		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error(),
-			WithSuggestion(apicontracts.QueryFormatSuggestion))
-
+	if !negotiateQuery(w, r, &req, apicontracts.QueryResponseFormatJSON) {
 		return
 	}
 	dialect, err := parseDialect(req.Lang, query.DialectPPL)
@@ -174,6 +158,10 @@ func (s *Server) executeQueryWithDialect(w http.ResponseWriter, r *http.Request,
 	queryCfg := s.currentQueryConfig()
 	limit := clampLimit(req.Limit, queryCfg)
 	if cq.c.Explain {
+		if req.Format != "" && req.Format != "json" {
+			writeExplainPage(w, r, req, cq)
+			return
+		}
 		respondExplainCommand(w, cq.c)
 		return
 	}
@@ -250,7 +238,12 @@ func (s *Server) executeQueryWithDialect(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	st := job.Status()
-	meta := []MetaOpt{WithTook(st.Elapsed), WithQueryID(job.ID), WithRowCount(st.Rows, st.RowsPartial), WithWarnings(res.Warnings)}
+	if req.Format != "" && req.Format != "json" {
+		writePage(w, r, req, cq, res, limit, st.Elapsed)
+		return
+	}
+	meta := make([]MetaOpt, 0, 6)
+	meta = append(meta, WithTook(st.Elapsed), WithQueryID(job.ID), WithRowCount(st.Rows, st.RowsPartial), WithWarnings(res.Warnings))
 	if stats, ok := res.Stats(); ok && cq.c.PolicyID == [32]byte{} {
 		meta = append(meta, WithStats(stats))
 	}
@@ -347,11 +340,15 @@ func appendEventsData(dst []byte, res *columnar.Result, limit, offset int) []byt
 	start, end, _ := pageRange(res.Len(), limit, offset)
 	hasMore := end < total
 	dst = append(dst, `{"type":"events","events":[`...)
-	for i := start; i < end; i++ {
-		if i > start {
-			dst = append(dst, ',')
+	if table, schema := res.Table(); table != nil {
+		dst = encode.AppendEventRows(dst, table, schema, start, end)
+	} else {
+		for i := start; i < end; i++ {
+			if i > start {
+				dst = append(dst, ',')
+			}
+			dst = res.AppendJSON(dst, i)
 		}
-		dst = res.AppendJSON(dst, i)
 	}
 	dst = append(dst, `],"total":`...)
 	dst = strconv.AppendInt(dst, int64(total), 10)

@@ -155,15 +155,16 @@ func (db *DB) queryStream(
 	}
 
 	colOpts := columnar.Options{
-		DefaultSource: DefaultSource,
-		Now:           opts.Now,
-		MaxWorkers:    maxWorkers,
-		ResultCache:   db.resultCache,
-		ResultScope:   c.PolicyID,
-		NoCache:       opts.NoCache,
-		OnUnavailable: db.cfg.OnUnavailable,
-		AllowIndex:    opts.AllowIndex,
-		OnIdleFlush:   opts.OnIdleFlush,
+		DefaultSource:  DefaultSource,
+		Now:            opts.Now,
+		MaxWorkers:     maxWorkers,
+		ResultCache:    db.resultCache,
+		ResultScope:    c.PolicyID,
+		NoCache:        opts.NoCache,
+		OnUnavailable:  db.cfg.OnUnavailable,
+		AllowIndex:     opts.AllowIndex,
+		OnStreamSchema: opts.OnStreamSchema,
+		OnIdleFlush:    opts.OnIdleFlush,
 	}
 	if parallel != nil {
 		meta, err = db.core.QueryStreamParallel(execCtx, plan, colOpts, parallel)

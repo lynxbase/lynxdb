@@ -224,7 +224,7 @@ func TestQueryStream_RejectsUnsupportedFields(t *testing.T) {
 	}
 	errObj := result["error"].(map[string]interface{})
 	msg := errObj["message"].(string)
-	for _, field := range []string{"limit", "offset", "wait", "format"} {
+	for _, field := range []string{"limit", "offset", "wait"} {
 		if !strings.Contains(msg, field) {
 			t.Fatalf("message %q missing field %q", msg, field)
 		}

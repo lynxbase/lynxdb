@@ -24,7 +24,7 @@ func TestQueryContractsStayInDocsAndOpenAPI(t *testing.T) {
 				"### Execution timeout",
 				"`QUERY_TIMEOUT` | 422",
 				"`timeout` and `restrict`",
-				"`json` or empty. Any other value is a `400 VALIDATION_ERROR`",
+				"`json`, `ndjson`, `csv`, `tsv`, `arrow`, or `parquet`",
 				fieldList + " are rejected with `400 VALIDATION_ERROR`.",
 			},
 		},
@@ -42,7 +42,7 @@ func TestQueryContractsStayInDocsAndOpenAPI(t *testing.T) {
 		{
 			path: "docs/site/static/api/swagger.yaml",
 			snippets: []string{
-				"enum: [json]",
+				"enum: [json, ndjson, csv, tsv, arrow, parquet]",
 				"name: restrict",
 				"name: timeout",
 				"$ref: '#/components/schemas/QueryTimeout'",

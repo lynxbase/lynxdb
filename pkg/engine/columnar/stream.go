@@ -185,13 +185,14 @@ func runStream(
 					totalRows    atomic.Int64
 				)
 				execOpts := exec.Options{
-					ScanText:     r.opts.scanText,
-					Workers:      r.opts.Workers,
-					MaxWorkers:   r.opts.MaxWorkers,
-					Budget:       r.budget,
-					Stats:        &st,
-					RestResolved: &restResolved,
-					OnIdleFlush:  r.opts.OnIdleFlush,
+					ScanText:       r.opts.scanText,
+					Workers:        r.opts.Workers,
+					MaxWorkers:     r.opts.MaxWorkers,
+					Budget:         r.budget,
+					Stats:          &st,
+					RestResolved:   &restResolved,
+					OnStreamSchema: r.opts.OnStreamSchema,
+					OnIdleFlush:    r.opts.OnIdleFlush,
 				}
 				if parallel != nil {
 					emitParallel := func(workerID int, batch *exec.Result) error {

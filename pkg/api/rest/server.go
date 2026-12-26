@@ -659,16 +659,16 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 	}
 
 	// Query endpoint (three-mode: sync/hybrid/async).
-	mux.HandleFunc("POST /api/v1/query", s.handleQuery)
-	mux.HandleFunc("GET /api/v1/query", s.handleQueryGet)
-	mux.HandleFunc("POST /api/v1/query/stream", s.handleQueryStream)
-	mux.HandleFunc("GET /api/v1/query/explain", s.handleQueryExplain)
+	mux.HandleFunc("POST /api/v1/query", compressMiddleware(s.handleQuery))
+	mux.HandleFunc("GET /api/v1/query", compressMiddleware(s.handleQueryGet))
+	mux.HandleFunc("POST /api/v1/query/stream", compressMiddleware(s.handleQueryStream))
+	mux.HandleFunc("GET /api/v1/query/explain", compressMiddleware(s.handleQueryExplain))
 
 	// SQL REST endpoints.
-	mux.HandleFunc("POST /api/v1/sql", s.handleSQL)
-	mux.HandleFunc("GET /api/v1/sql", s.handleSQLGet)
-	mux.HandleFunc("POST /api/v1/sql/explain", s.handleSQLExplain)
-	mux.HandleFunc("GET /api/v1/sql/explain", s.handleSQLExplain)
+	mux.HandleFunc("POST /api/v1/sql", compressMiddleware(s.handleSQL))
+	mux.HandleFunc("GET /api/v1/sql", compressMiddleware(s.handleSQLGet))
+	mux.HandleFunc("POST /api/v1/sql/explain", compressMiddleware(s.handleSQLExplain))
+	mux.HandleFunc("GET /api/v1/sql/explain", compressMiddleware(s.handleSQLExplain))
 
 	// ClickHouse HTTP protocol adapter.
 	chHandler := chhttp.NewHandler(chhttp.Config{
@@ -686,9 +686,9 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 	mux.Handle("POST /ch/{$}", chHandler)
 
 	// Job management (for async/hybrid jobs).
-	mux.HandleFunc("GET /api/v1/query/jobs/{id}", s.handleGetJob)
+	mux.HandleFunc("GET /api/v1/query/jobs/{id}", compressMiddleware(s.handleGetJob))
 	mux.HandleFunc("DELETE /api/v1/query/jobs/{id}", s.handleCancelJob)
-	mux.HandleFunc("GET /api/v1/query/jobs", s.handleListJobs)
+	mux.HandleFunc("GET /api/v1/query/jobs", compressMiddleware(s.handleListJobs))
 
 	// Streaming columnar export jobs.
 	mux.HandleFunc("POST /api/v1/export", s.handleCreateExport)
@@ -748,16 +748,16 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 	// PPL command and function catalog.
 	mux.HandleFunc("GET /api/v1/catalog", s.handleCatalog)
 
-	mux.HandleFunc("GET /api/v1/fields", s.handleListFields)
-	mux.HandleFunc("GET /api/v1/fields/{name}/values", s.handleFieldValues)
+	mux.HandleFunc("GET /api/v1/fields", compressMiddleware(s.handleListFields))
+	mux.HandleFunc("GET /api/v1/fields/{name}/values", compressMiddleware(s.handleFieldValues))
 
-	mux.HandleFunc("GET /api/v1/stats", s.handleStats)
+	mux.HandleFunc("GET /api/v1/stats", compressMiddleware(s.handleStats))
 
 	mux.HandleFunc("GET /api/v1/config", s.handleGetConfig)
 	mux.HandleFunc("PATCH /api/v1/config", s.handlePatchConfig)
 	mux.HandleFunc("POST /api/v1/system/flush-logs", s.handleFlushSystemLogs)
 
-	mux.HandleFunc("GET /api/v1/histogram", s.handleHistogram)
+	mux.HandleFunc("GET /api/v1/histogram", compressMiddleware(s.handleHistogram))
 
 	// Elasticsearch compatibility.
 	mux.Handle("GET /{$}", s.esCompatibilityHandler("root", esHandshake))

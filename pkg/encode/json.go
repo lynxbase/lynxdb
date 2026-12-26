@@ -860,3 +860,52 @@ func appendTime(dst []byte, nanos int64) []byte {
 func appendJSONStr(dst []byte, s string) []byte {
 	return variant.AppendJSONString(dst, unsafe.Slice(unsafe.StringData(s), len(s)))
 }
+
+// AppendEventRows appends comma-separated event objects in physical column
+// order, matching columnar.Result.AppendJSON. Cache escaped names and typed
+// slices once per page instead of resolving them again for every cell.
+func AppendEventRows(dst []byte, table *exec.Result, schema ir.Schema, start, end int) []byte {
+	if start >= end {
+		return dst
+	}
+	var local [stackColLimit]colSpec
+	specs := local[:0]
+	var localKeys [512]byte
+	keys := localKeys[:0]
+	var localEnds [stackColLimit + 1]int
+	ends := localEnds[:1]
+	for i := range table.Columns {
+		specs = append(specs, colSpec{tableCol: i})
+		name := table.Columns[i].Name
+		initColSpec(&specs[i], name, table, schema, end)
+		keys = append(appendJSONStr(keys, name), ':')
+		ends = append(ends, len(keys))
+	}
+	// Bound the reservation for wide, sparse schemas whose keys rarely occur.
+	if end-start > 1024 {
+		size := estimateAggregateBytes(nil, specs, start, end) + len(keys)*(end-start)
+		if size > 0 {
+			dst = slices.Grow(dst, min(size, 8<<20))
+		}
+	}
+	for row := start; row < end; row++ {
+		if row > start {
+			dst = append(dst, ',')
+		}
+		dst = append(dst, '{')
+		first := len(dst)
+		for j := range specs {
+			spec := &specs[j]
+			if isMissingFieldCell(spec, row) {
+				continue
+			}
+			if len(dst) > first {
+				dst = append(dst, ',')
+			}
+			dst = append(dst, keys[ends[j]:ends[j+1]]...)
+			dst = appendCell(dst, spec, row)
+		}
+		dst = append(dst, '}')
+	}
+	return dst
+}

@@ -26,6 +26,7 @@ type Meta struct {
 type QueryResultType string
 
 const (
+	ResultTypeParquet   QueryResultType = "parquet" // QueryParquet delivered a native response.
 	ResultTypeEvents    QueryResultType = "events"
 	ResultTypeAggregate QueryResultType = "aggregate"
 	ResultTypeJob       QueryResultType = "job"
@@ -53,7 +54,8 @@ type QueryRequest struct {
 }
 
 // QueryResult is the polymorphic response from Query().
-// Exactly one of Events, Aggregate, or Job is non-nil based on Type.
+// Events, Aggregate and Job correspond to Type. QueryParquet returns only
+// metadata when the native payload has already been consumed.
 type QueryResult struct {
 	Type      QueryResultType
 	Events    *EventsResult

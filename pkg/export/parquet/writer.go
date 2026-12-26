@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
 	"github.com/lynxbase/lynxdb/pkg/export"
+	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/timestamp"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -121,6 +123,7 @@ type ShardWriter struct {
 	cw        countingWriter
 	pw        *pq.Writer //nolint:staticcheck // GenericWriter builds unused row converters. ColumnWriters use the base Writer directly.
 	cws       []*pq.ColumnWriter
+	stream    *streamBuffers
 	open      bool
 	rgRows    int64
 	shardRows int64
@@ -135,6 +138,36 @@ type ShardWriter struct {
 	colMap     []int
 	dictValBuf []pq.Value
 	bloomSet   map[string]struct{}
+}
+
+// One opportunistic pool, never a cache keyed by arbitrary query text.
+// Only identical ordered schemas (including dictionary choices) can share
+// parquet-go page buffers. Reset detaches the previous response writer.
+var streamPool sync.Pool
+
+type streamBuffers struct {
+	schema *LockedSchema
+	writer *pq.Writer //nolint:staticcheck // Reused through ColumnWriters, like ShardWriter.pw.
+}
+
+// NewStreamWriter writes one Zstd Parquet file with a resolved output schema.
+func NewStreamWriter(dst io.Writer, schema ir.Schema, batch *exec.Result) (*ShardWriter, error) {
+	const name = "results.parquet"
+	cols := streamColumns(schema, batch)
+	var buffers *streamBuffers
+	if len(cols) <= 8 {
+		buffers, _ = streamPool.Get().(*streamBuffers)
+	}
+	if buffers == nil || !slices.Equal(buffers.schema.Columns, cols) {
+		buffers = &streamBuffers{schema: buildLockedSchema(cols)}
+	}
+	w, err := NewShardWriter(export.NewWriterSink(dst, name), buffers.schema, ShardConfig{SingleFile: true}, func(int) string { return name })
+	if err != nil {
+		return nil, err
+	}
+	w.stream = buffers
+	w.pw = buffers.writer
+	return w, nil
 }
 
 // NewShardWriter creates a streaming columnar Parquet shard writer.
@@ -499,6 +532,14 @@ func (w *ShardWriter) Close(ctx context.Context) ([]export.CommittedPart, error)
 		if err := w.rollCurrentShard(ctx); err != nil {
 			return w.committed, err
 		}
+	}
+	if w.stream != nil && w.pw != nil && len(w.schema.Columns) <= 8 && w.totalRows <= export.DefaultRowGroupRows && w.cw.bytes <= 4<<20 {
+		w.pw.Reset(io.Discard)
+		w.stream.writer = w.pw
+		streamPool.Put(w.stream)
+		w.stream = nil
+		w.pw = nil
+		w.cws = nil
 	}
 	return w.committed, nil
 }

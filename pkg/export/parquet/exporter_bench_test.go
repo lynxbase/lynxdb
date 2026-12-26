@@ -12,6 +12,7 @@ import (
 	pq "github.com/lynxbase/parquet-go"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
+	"github.com/lynxbase/lynxdb/pkg/encode"
 	"github.com/lynxbase/lynxdb/pkg/export"
 	pqexport "github.com/lynxbase/lynxdb/pkg/export/parquet"
 	"github.com/lynxbase/lynxdb/pkg/ir"
@@ -130,6 +131,29 @@ func BenchmarkParquetExport_LegacyRowMap(b *testing.B) {
 	}
 	b.ReportMetric(float64(totalOutBytes)/b.Elapsed().Seconds()/(1<<20), "MB_out/s")
 	b.ReportMetric(float64(totalOutBytes)/float64(b.N), "out_bytes/op")
+}
+
+// BenchmarkParquetExport_Native uses the same batch and fresh output buffer
+// as LegacyRowMap, including schema selection and file finalization.
+func BenchmarkParquetExport_Native(b *testing.B) {
+	batch, schema := makeBenchBatch(65536)
+	registry := encode.NewRegistry()
+	b.ReportAllocs()
+	var written int64
+	for b.Loop() {
+		var out bytes.Buffer
+		e := registry["parquet"].New(encode.StreamEncoderConfig{Writer: &out})
+		if err := e.WriteBatch(b.Context(), batch, schema); err != nil {
+			b.Fatal(err)
+		}
+		if err := e.WriteFinalLine(nil, nil); err != nil {
+			b.Fatal(err)
+		}
+		e.Release()
+		written += int64(out.Len())
+	}
+	b.ReportMetric(float64(written)/b.Elapsed().Seconds()/(1<<20), "MB_out/s")
+	b.ReportMetric(float64(written)/float64(b.N), "out_bytes/op")
 }
 
 // BenchmarkParquetExport_ColumnarSingle measures the new zero-boxed columnar

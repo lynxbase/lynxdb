@@ -305,7 +305,7 @@ func finishRawResponse(w http.ResponseWriter, httpStatus int, b *encode.Buffer, 
 		}
 	}
 	b.B = append(b.B, '}', '\n')
-	if meta.QueryID != "" {
+	if meta.QueryID != "" && w.Header().Get("X-Query-ID") != meta.QueryID {
 		w.Header().Set("X-Query-ID", meta.QueryID)
 	}
 	w.Header().Set("Content-Type", "application/json")

@@ -155,14 +155,15 @@ If the CLI timed out first, increase `--timeout` (default `6m` for remote querie
 
 ### `/api/v1/query/stream` returns VALIDATION_ERROR
 
-`POST /api/v1/query/stream` is an NDJSON export path, not a drop-in replacement for `POST /api/v1/query`. It accepts only:
+`POST /api/v1/query/stream` streams results. It accepts the following fields.
 
 - `q` or `query`
 - `from` or `earliest`
 - `to` or `latest`
 - `timeout` and `restrict`
+- `lang`, `no_cache`, `format` and `arrow_compression`
 
-A request that also sends `limit`, `offset`, `wait`, or `format` is rejected.
+A request that also sends `limit`, `offset`, or `wait` is rejected.
 
 ```bash
 # Wrong for /query/stream
@@ -172,7 +173,7 @@ curl -X POST localhost:3100/api/v1/query/stream \
 ```
 
 ```json
-{"error":{"code":"VALIDATION_ERROR","message":"unsupported fields for /query/stream: limit","suggestion":"Use only q/query, from/to, earliest/latest, timeout and restrict with /query/stream."}}
+{"error":{"code":"VALIDATION_ERROR","message":"unsupported fields for /query/stream: limit","suggestion":"Use only q/query, from/to, earliest/latest, lang, no_cache, timeout, restrict, format and arrow_compression with /query/stream."}}
 ```
 
 ```bash

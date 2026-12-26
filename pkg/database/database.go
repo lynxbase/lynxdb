@@ -897,6 +897,8 @@ type QueryOptions struct {
 	// AllowIndex optionally filters which indexes wildcard scans may expand to
 	// for index-scoped API keys (#175). Nil leaves all non-system indexes eligible.
 	AllowIndex func(name string) bool
+	// OnStreamSchema receives projected footer kinds before direct scan batches.
+	OnStreamSchema func(exec.StreamSchema)
 	// OnIdleFlush, when set, is invoked by QueryStream when waiting for the
 	// next columnar batch exceeds the idle flush delay.
 	OnIdleFlush func() error
