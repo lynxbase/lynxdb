@@ -147,6 +147,7 @@ const (
 	// directly from its stored subcolumn, falling back to any prefix column
 	// or _rest variant overflow present in the block.
 	opShredJSON
+	opBM25
 )
 
 // RegexSpec holds a compiled regular expression shared by OpExtract nodes.
@@ -202,6 +203,7 @@ func NewReplaceSpec(pattern, replacement string, firstOnly bool) (*ReplaceSpec, 
 
 // Expr is a node of an expression tree; which fields it uses depends on Op.
 type Expr struct {
+	score *scorePlan
 	// Path and Kind name the column of an OpColumn node. On an OpFunc
 	// node, Kind narrows the result kind when non-zero (KindAny leaves it
 	// unconstrained).

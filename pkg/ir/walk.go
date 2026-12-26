@@ -16,6 +16,11 @@ func ExprChildren(e Expr) []Expr {
 // order ExprChildren returns them.
 func AppendExprChildren(dst []Expr, e Expr) []Expr {
 	switch x := e.(type) {
+	case *BM25:
+		for _, c := range x.Clauses {
+			dst = append(dst, c.Search)
+		}
+		return dst
 	case *Unary:
 		return append(dst, x.X)
 	case *Binary:
@@ -96,6 +101,21 @@ func mapExprs(es []Expr, f func(Expr) Expr) ([]Expr, bool) {
 
 func withChildren(e Expr, f func(Expr) Expr) Expr {
 	switch x := e.(type) {
+	case *BM25:
+		var cp *BM25
+		for i, c := range x.Clauses {
+			if s, ok := f(c.Search).(*Search); ok && s != c.Search {
+				if cp == nil {
+					b := *x
+					b.Clauses = append([]BM25Clause(nil), x.Clauses...)
+					cp = &b
+				}
+				cp.Clauses[i].Search = s
+			}
+		}
+		if cp != nil {
+			return cp
+		}
 	case *Unary:
 		if nx := f(x.X); nx != x.X {
 			c := *x

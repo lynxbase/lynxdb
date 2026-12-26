@@ -30,6 +30,8 @@ var ErrUnsupported = errors.New("irplan: not supported")
 
 // Options sets how a plan is translated.
 type Options struct {
+	// Corpus supplies frozen BM25 statistics to row expressions.
+	Corpus *exec.CorpusStats
 	// Now is the time that relative times count from; the zero time means
 	// the time of the call.
 	Now time.Time
@@ -48,6 +50,7 @@ func unsupported(format string, args ...any) error {
 func newTranslator(opts Options) *translator {
 	t := &translator{
 		now:    opts.Now,
+		corpus: opts.Corpus,
 		ctx:    opts.Ctx,
 		acct:   opts.Account,
 		env:    map[string]*exec.Expr{},
@@ -140,6 +143,7 @@ func Rows(scan *ir.Scan, opts Options) (exec.Node, error) {
 // translator builds a plan from the operators of a query from its scan
 // upwards.
 type translator struct {
+	corpus     *exec.CorpusStats
 	hidden     ir.HiddenFields
 	restricted bool
 	anySearch  bool
@@ -570,10 +574,10 @@ func (t *translator) order(keys []ir.SortKey, limit int64) error {
 			continue
 		}
 		cast, ok := k.Expr.(*ir.Cast)
-		if !ok || !cast.To.IsNumeric() {
+		if _, score := k.Expr.(*ir.BM25); !score && (!ok || !cast.To.IsNumeric()) {
 			return unsupported("a sort by %s; compute it as a column first", k.Expr)
 		}
-		e, err := t.expr(cast)
+		e, err := t.expr(k.Expr)
 		if err != nil {
 			return err
 		}
@@ -1430,6 +1434,32 @@ func (t *translator) operations(e ir.Expr) (*exec.Expr, error) {
 		}
 
 		return t.native(newFunc, "cast to "+e.To.String(), []ir.Expr{e.X}, true, vecKind(e.To))
+	case *ir.BM25:
+		if t.rows && t.corpus == nil {
+			return nil, unsupported("BM25 row expression requires frozen corpus statistics")
+		}
+		score := *e
+		score.Clauses = slices.Clone(e.Clauses)
+		for i, c := range score.Clauses {
+			s := *c.Search
+			if s.Field == "" {
+				if t.rows || t.named || t.restricted || t.agg != nil {
+					return nil, unsupported("unqualified BM25 needs a visible snapshot")
+				}
+				t.anySearch = true
+				continue
+			}
+			col, err := t.field(s.Field)
+			if err != nil {
+				return nil, err
+			}
+			if col.Op != exec.OpColumn {
+				return nil, unsupported("BM25 over computed field %s", s.Field)
+			}
+			s.Field = col.Path
+			score.Clauses[i].Search = &s
+		}
+		return exec.BM25Expr(&score, t.corpus)
 	case *ir.InList, *ir.InSet, *ir.Search:
 		return t.pred(e, false, false)
 	case *ir.Lookup:

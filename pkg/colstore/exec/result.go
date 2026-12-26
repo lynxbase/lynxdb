@@ -8,6 +8,8 @@ import (
 
 // Stats describes what a query read and held.
 type Stats struct {
+	// BM25 blocks and 128-row ranges eliminated by score bounds.
+	BM25SkippedBlocks, BM25SkippedMini int64
 	// Blocks is the number of blocks opened; the skipped ones were ruled out
 	// before that by sort key, token filter or time range.
 	Blocks         int64
