@@ -84,3 +84,32 @@ func TestQueryLimitFlagValidation(t *testing.T) {
 		}
 	}
 }
+
+// A server or proxy can close a successful HTTP response cleanly after only
+// part of the stream. Bytes already printed cannot be retracted, but the CLI
+// must not report a successful export without the completion frame.
+func TestQueryLimitAll_RejectsIncompleteStream(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/query/stream" {
+			t.Errorf("unexpected path %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		fmt.Fprintln(w, `{"id":1}`)
+		w.(http.Flusher).Flush()
+		// Return with a clean HTTP EOF but no terminal __meta.
+	}))
+	defer srv.Close()
+	for _, format := range []string{"ndjson", "csv", "tsv", "raw", "json", "table"} {
+		t.Run(format, func(t *testing.T) {
+			stdout, _, err := runCmd(t, "--server", srv.URL, "--format", format, "--no-stats", "query", "--limit", "all", "source=main")
+			if err == nil || !strings.Contains(err.Error(), "missing terminal __meta") {
+				t.Errorf("error = %v, want incomplete stream failure; stdout = %q", err, stdout)
+			}
+			if format == "table" && stdout != "" {
+				t.Errorf("buffered table wrote partial output: %q", stdout)
+			}
+		})
+	}
+}
