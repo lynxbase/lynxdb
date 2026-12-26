@@ -224,3 +224,24 @@ func TestIndexBuffersCountWhatTheyHold(t *testing.T) {
 		t.Fatalf("the index buffers count %d bytes and reach %d", held, reached)
 	}
 }
+
+// A dictionary column can keep a slice of the old entryRows allocation
+// after appending the rows of another column grows the backing array.
+// Returning the writer to the pool must drop those old references even
+// when the column is beyond the current length of ix.cols.
+func TestPooledIndexBuffersReleaseOldEntryRows(t *testing.T) {
+	t.Parallel()
+	b := new(writerBuffers)
+	b.ix.entryRows = make([]uint32, 256)
+	b.ix.cols = append(b.ix.cols, indexColumn{entryRows: b.ix.entryRows})
+	b.ix.entryRows = append(b.ix.entryRows, 0)
+	b.ix.cols = b.ix.cols[:0]
+
+	if !writerPool.Reset(b) {
+		t.Fatal("the pool keeps no such buffers")
+	}
+	held, reached := b.ix.held(), heldMemory(reflect.ValueOf(&b.ix).Elem())
+	if held != reached {
+		t.Fatalf("the index buffers count %d bytes and reach %d", held, reached)
+	}
+}
