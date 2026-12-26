@@ -1738,6 +1738,9 @@ func convertToLegacyInlinePart(t *testing.T, raw []byte, keepCompatIndexDirLen b
 		e := p.index[bi*indexEntrySize:]
 		bStart := binary.LittleEndian.Uint64(e[20:])
 		bLen := binary.LittleEndian.Uint32(e[28:])
+		if scores := p.bm25Block(bi); len(scores) > 0 {
+			bLen = scores[0].off
+		}
 		oldBlock := raw[bStart : bStart+uint64(bLen)]
 		var b Block
 		if err := p.OpenBlock(bi, &b); err != nil {
@@ -1903,8 +1906,8 @@ func convertToLegacyInlinePart(t *testing.T, raw []byte, keepCompatIndexDirLen b
 			totals = binary.AppendUvarint(totals, newDirsOff)
 			totals = binary.AppendUvarint(totals, uint64(len(newDirs)))
 			fb.addRaw(secTotals, secRequired, totals)
-		case secTimeSlices:
-			// Legacy parts precede SEC_TIME_SLICES.
+		case secTimeSlices, secBM25Stats:
+			// Legacy parts precede SEC_TIME_SLICES and BM25 suffixes.
 			continue
 		default:
 			payload := oldFooter[d.off : d.off+d.storedLen]

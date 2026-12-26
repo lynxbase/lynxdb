@@ -22,6 +22,10 @@ import (
 // Part is an opened, immutable part that reads only the bytes it was opened
 // on, which must stay valid and unchanged while it is in use.
 type Part struct {
+	bm25       []bm25Loc
+	bm25Totals map[uint32]BM25Stats
+	soundBM25  []atomic.Uint32
+
 	recent *recentFields
 	data   []byte
 	// blocks holds the bytes of data; the column chunks are read from it.
@@ -401,10 +405,10 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 	if err != nil {
 		return nil, err
 	}
-	var sec [secBlobTier + 1]sectionDesc
-	var has [secBlobTier + 1]bool
+	var sec [secBM25Stats + 1]sectionDesc
+	var has [secBM25Stats + 1]bool
 	for _, d := range descs {
-		if d.id >= secPaths && d.id <= secBlobTier {
+		if d.id >= secPaths && d.id <= secBM25Stats {
 			sec[d.id] = d
 			has[d.id] = true
 		}
@@ -927,6 +931,20 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 		g := &p.groups[p.groupOf(i)]
 		g.first = int32(i)
 		g.blocks++
+	}
+
+	if has[secBM25Stats] {
+		payload, release, err := decodeSectionPayload(footer, sec[secBM25Stats], acctPtr, true)
+		if err != nil {
+			return nil, err
+		}
+		ok := p.readBM25(payload)
+		if release != nil {
+			release()
+		}
+		if !ok {
+			return nil, ErrCorrupt
+		}
 	}
 
 	// 12. SEC_SHARED_WORDS (required when IncompatSharedWordIndex is set).
@@ -3576,6 +3594,9 @@ func (p *Part) Recheck() {
 	}
 	for i := range p.soundPages {
 		p.soundPages[i].Store(0)
+	}
+	for i := range p.soundBM25 {
+		p.soundBM25[i].Store(0)
 	}
 	for i := range p.soundListSecs {
 		p.soundListSecs[i].Store(0)
