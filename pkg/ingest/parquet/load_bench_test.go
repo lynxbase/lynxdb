@@ -245,7 +245,7 @@ type discardSink struct {
 
 func newDiscardSink() *discardSink {
 	s := &discardSink{}
-	s.pool.New = func() any { return shred.NewBatch(shred.Options{}) }
+	s.pool.New = func() any { return shred.NewBatch(shred.Options{TargetBytes: 128 << 20}) }
 
 	return s
 }

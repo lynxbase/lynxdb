@@ -101,7 +101,7 @@ func blueskyLines(n int) []byte {
 // pieces of 4 MiB, as the buffers of a store take a request.
 func BenchmarkShredBluesky(b *testing.B) {
 	data := blueskyLines(150000)
-	batch := NewBatch(Options{TimeField: "time_us"})
+	batch := NewBatch(Options{TargetBytes: 128 << 20, TimeField: "time_us"})
 	b.SetBytes(int64(len(data)))
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -125,7 +125,7 @@ func BenchmarkShredBluesky(b *testing.B) {
 func BenchmarkSortCutBluesky(b *testing.B) {
 	data := blueskyLines(300000)
 	key := []string{"kind", "commit.operation", "commit.collection", "did"}
-	batch, block := NewBatch(Options{TimeField: "time_us"}), NewBatch(Options{})
+	batch, block := NewBatch(Options{TargetBytes: 128 << 20, TimeField: "time_us"}), NewBatch(Options{})
 	b.SetBytes(int64(len(data)))
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
