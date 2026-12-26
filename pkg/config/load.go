@@ -354,6 +354,22 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return strconv.FormatBool(c.Storage.PartDictionary) }},
+	{LYNXDB_STORAGE_ZSTD_DICT, "storage.zstd_dict",
+		func(c *Config, v string) error {
+			b, err := strconv.ParseBool(v)
+			if err == nil {
+				c.Storage.ZstdDict = &b
+			}
+			return err
+		}, func(c *Config) string { return strconv.FormatBool(c.Storage.ZstdDictOn()) }},
+	{LYNXDB_STORAGE_ZSTD_DICT_SIZE, "storage.zstd_dict_size",
+		func(c *Config, v string) error {
+			size, err := ParseByteSize(v)
+			if err == nil {
+				c.Storage.ZstdDictSize = size
+			}
+			return err
+		}, func(c *Config) string { return c.Storage.ZstdDictSize.String() }},
 	{LYNXDB_STORAGE_WORD_INDEX, "storage.word_index",
 		func(c *Config, v string) error {
 			b, err := strconv.ParseBool(v)

@@ -64,7 +64,10 @@ const (
 	// described by SEC_BLOB_TIER.
 	IncompatBlobTier uint64 = 1 << 10
 
-	supportedIncompatFlags = IncompatPartDict | IncompatZstdFooter | IncompatGroupWordIndex | IncompatPageFilter | IncompatSharedResidual | IncompatCompactDictExceptions | IncompatPackedExceptions | IncompatSharedWordIndex | IncompatWordSummaryExt | IncompatBlobTier
+	// IncompatZstdDicts requires dictionary-aware decoding of cold frames.
+	IncompatZstdDicts uint64 = 1 << 11
+
+	supportedIncompatFlags = IncompatZstdDicts | IncompatPartDict | IncompatZstdFooter | IncompatGroupWordIndex | IncompatPageFilter | IncompatSharedResidual | IncompatCompactDictExceptions | IncompatPackedExceptions | IncompatSharedWordIndex | IncompatWordSummaryExt | IncompatBlobTier
 )
 
 // Compatible feature flags stored in trailer bytes [24..32). Older v1 readers
@@ -143,7 +146,8 @@ const (
 	secTimeSlices   uint16 = 0x000D
 	secBlobTier     uint16 = 0x000E
 	secTimeFolds    uint16 = 0x000F
-	secBM25Stats    uint16 = 0x0010
+	secZstdDicts    uint16 = 0x0010
+	secBM25Stats    uint16 = 0x0011
 
 	// hotTailMaxBytes caps EOF - dirsOff for which hotTailOff starts at dirsOff
 	// so a single ranged GET brings dirs and footer together.
@@ -655,6 +659,8 @@ func footerRegionName(id uint16) string {
 		return "footer.time_slices"
 	case secTimeFolds:
 		return "footer.time_folds"
+	case secZstdDicts:
+		return "footer.zstd_dicts"
 	case secBlobTier:
 		return "footer.blob_tier"
 	case secBM25Stats:

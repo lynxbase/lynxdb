@@ -95,6 +95,10 @@ type Options struct {
 	// string and variant columns, storing compressed payload frames in
 	// [COLD REGION] (or an immutable .lxblob sidecar).
 	BlobTier bool
+	// ZstdDict enables trained cold-frame dictionaries on merges only.
+	ZstdDict bool
+	// ZstdDictSize is the target dictionary size in bytes (32-112 KiB, default 64 KiB).
+	ZstdDictSize int
 	// BlobMinAvgBytes overrides DefaultBlobMinAvgBytes (4 KiB) for automatic
 	// column promotion to flagBlob. Zero uses the default.
 	BlobMinAvgBytes int
@@ -182,6 +186,7 @@ type Writer struct {
 	hasWordRows            bool
 	hasPackedExceptions    bool
 	hasBlobTier            bool
+	zdicts                 *zdictPlans
 	passthroughSidecarUsed bool
 	blockBlobBytes         uint64
 	blobStage              blobStager
@@ -1144,8 +1149,8 @@ func (w *Writer) copies(src *Part, i int) bool {
 		(!w.opts.NoWordIndex && (!src.NoWordIndex() || !src.HasStringColumns()))
 	return wordIndexMatch &&
 		(w.opts.NoTokenFilter || src.hasNgrams == !w.opts.NoNgramFilter) &&
-		(!src.HasBlobTier() || w.opts.BlobTier) &&
-		w.opts.Level != LevelCompact && w.opts.Codec == CodecZstd &&
+		(!src.HasBlobTier() || w.opts.BlobTier || w.opts.ZstdDict) &&
+		w.copyZstdCompatible(src) && w.opts.Codec == CodecZstd &&
 		(w.opts.NoTokenFilter || len(src.groups) > 0) && (w.opts.Stored == nil || w.opts.Stored(src)) &&
 		((w.planned == 0 && src.dicts == nil) || w.sharesAlike(src, i))
 }
@@ -1818,6 +1823,26 @@ func (w *Writer) tokenize(kind vec.Kind, val []byte) {
 	w.ix.id++
 }
 
+func (w *Writer) encodePromotedBlob(ent *dirEntry, c *shred.Column) {
+	w.noSum(ent.pathID)
+	ent.enc = encFlat
+	w.ix.id, w.ix.idKind = 0, 1
+	if c.Kind == vec.KindString {
+		var acc strBoundsAcc
+		for i := 0; i < c.Count; i++ {
+			val := c.Bytes(i)
+			acc.add(val)
+			w.tokenize(c.Kind, val)
+		}
+		acc.apply(ent)
+	} else {
+		for i := 0; i < c.Count; i++ {
+			w.tokenize(c.Kind, c.Bytes(i))
+		}
+	}
+	w.encodeBlobColumn(ent, c)
+}
+
 func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 	w.valuesPaged, w.entriesPaged = false, false
 	w.wordRows.reset()
@@ -1868,28 +1893,15 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 					w.asDict(ent, c)
 				} else {
 					w.hasPackedExceptions = prevExc
-					ent.enc, w.block = encFlat, w.block[:start+copy(w.block[start:], w.block[dict:])]
 					if w.promotesToBlob(c) {
-						w.noSum(ent.pathID)
-						ent.enc = encFlat
-						w.ix.id, w.ix.idKind = 0, 1
-						if c.Kind == vec.KindString {
-							var acc strBoundsAcc
-							for i := 0; i < c.Count; i++ {
-								val := c.Bytes(i)
-								acc.add(val)
-								w.tokenize(c.Kind, val)
-							}
-							acc.apply(ent)
-						} else {
-							for i := 0; i < c.Count; i++ {
-								w.tokenize(c.Kind, c.Bytes(i))
-							}
-						}
-						w.encodeBlobColumn(ent, c)
+						// Discard both trial encodings before writing the HOT header.
+						w.block = w.block[:start]
+						w.valuesPaged, w.entriesPaged = false, false
+						w.encodePromotedBlob(ent, c)
 
 						return
 					}
+					ent.enc, w.block = encFlat, w.block[:start+copy(w.block[start:], w.block[dict:])]
 					w.sumEach(ent.pathID, c)
 				}
 				w.setDictStringBounds(ent, c)
@@ -1910,23 +1922,7 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 		}
 	}
 	if w.promotesToBlob(c) {
-		w.noSum(ent.pathID)
-		ent.enc = encFlat
-		w.ix.id, w.ix.idKind = 0, 1
-		if c.Kind == vec.KindString {
-			var acc strBoundsAcc
-			for i := 0; i < c.Count; i++ {
-				val := c.Bytes(i)
-				acc.add(val)
-				w.tokenize(c.Kind, val)
-			}
-			acc.apply(ent)
-		} else {
-			for i := 0; i < c.Count; i++ {
-				w.tokenize(c.Kind, c.Bytes(i))
-			}
-		}
-		w.encodeBlobColumn(ent, c)
+		w.encodePromotedBlob(ent, c)
 
 		return
 	}
@@ -2660,6 +2656,7 @@ func (w *Writer) Close() error {
 		w.blobStage.close()
 	}
 
+	zsection := w.writeZstdDicts()
 	var dicts []byte
 	var hasDicts, hasCompactExc bool
 	if w.opts.Dictionary {
@@ -2781,6 +2778,13 @@ func (w *Writer) Close() error {
 		fb.addRaw(secBlobTier, secRequired, encodeBlobTierSection(blobMeta))
 	}
 
+	if len(zsection) > 0 {
+		var flags uint16
+		if len(w.zdicts.used) > 0 {
+			flags = secRequired
+		}
+		fb.addRaw(secZstdDicts, flags, zsection)
+	}
 	// SEC_DICTIONARIES (required iff IncompatPartDict; optional if only tried is present)
 	if len(dicts) > 0 {
 		flags := uint16(0)
@@ -2899,6 +2903,9 @@ func (w *Writer) Close() error {
 	}
 	if w.hasBlobTier {
 		incompatFlags |= IncompatBlobTier
+		if w.zdicts != nil && len(w.zdicts.used) > 0 {
+			incompatFlags |= IncompatZstdDicts
+		}
 	}
 
 	eof := footerOff + footerLen + trailerSize

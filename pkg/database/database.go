@@ -146,6 +146,8 @@ type Config struct {
 	// PartDictionary gives the parts of an index a dictionary of their own
 	// for the string columns whose values repeat across their blocks.
 	PartDictionary bool
+	ZstdDict       bool
+	ZstdDictSize   int
 	// NoWordIndex leaves the large text columns of the parts of an index
 	// without lists of their frequent words.
 	NoWordIndex bool
@@ -408,7 +410,7 @@ func Open(cfg Config) (*DB, error) {
 			Logger:                 db.log,
 			// Merges rewrite flushed runs soon, at the level of merged parts.
 			FlushLevel: part.LevelFastest,
-			Part:       part.Options{Dictionary: cfg.PartDictionary, NoWordIndex: cfg.NoWordIndex, NoNgramFilter: cfg.NoNgramFilter},
+			Part:       part.Options{Dictionary: cfg.PartDictionary, ZstdDict: cfg.ZstdDict, ZstdDictSize: cfg.ZstdDictSize, NoWordIndex: cfg.NoWordIndex, NoNgramFilter: cfg.NoNgramFilter},
 		},
 	})
 	if err != nil {

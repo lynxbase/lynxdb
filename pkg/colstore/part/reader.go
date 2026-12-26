@@ -170,7 +170,8 @@ type Part struct {
 
 	// Cold blob tier metadata (SEC_BLOB_TIER) and lazy sidecar/verification state.
 	// Remains nil on non-blob parts (0 bytes allocated).
-	blob *partBlobState
+	blob   *partBlobState
+	zdicts *zdictState
 
 	// cacheID uniquely identifies this immutable part within the process for
 	// result reuse; assigned monotonically on open.
@@ -1004,6 +1005,16 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 		}
 	}
 
+	required := tr.incompatFlags&IncompatZstdDicts != 0
+	if has[secZstdDicts] {
+		d := sec[secZstdDicts]
+		if d.flags&secZstd != 0 || (d.flags&secRequired != 0) != required ||
+			p.readZstdDicts(footer[d.off:uint64(d.off)+uint64(d.storedLen)], required) != nil {
+			return nil, ErrCorrupt
+		}
+	} else if required {
+		return nil, ErrCorrupt
+	}
 	return p, nil
 }
 
@@ -1484,6 +1495,9 @@ func (p *Part) collectKinds() {
 // Close releases any cached remote SectionViews and metadata memory held by
 // the part (such as pinned dictionary DictMetaTail views). It is idempotent.
 func (p *Part) Close() error {
+	if p.zdicts != nil {
+		p.closeZstdDicts()
+	}
 	for _, d := range p.dicts {
 		if d != nil {
 			d.close()
@@ -3579,6 +3593,9 @@ func (p *Part) ForgetReadAhead() {
 // change, and what a device returns for them later is checked by calling
 // this from time to time.
 func (p *Part) Recheck() {
+	if p.zdicts != nil {
+		p.zdicts.recheck.Store(true)
+	}
 	if p.recent != nil {
 		if small := p.recent.part.Load(); small != nil {
 			small.Recheck()

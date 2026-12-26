@@ -179,6 +179,12 @@ func EntriesForRuntime(runtimeCfg *Config, configPath string, cli []CLIOverride)
 	add("storage.time_fields", strings.Join(cfg.Storage.TimeFields, ","), strings.Join(dflt.Storage.TimeFields, ","), strings.Join(fileCfg.Storage.TimeFields, ","), LYNXDB_STORAGE_TIME_FIELDS)
 	add("storage.sort_key", strings.Join(cfg.Storage.SortKey, ","), strings.Join(dflt.Storage.SortKey, ","), strings.Join(fileCfg.Storage.SortKey, ","), LYNXDB_STORAGE_SORT_KEY)
 	add("storage.part_dictionary", strconv.FormatBool(cfg.Storage.PartDictionary), strconv.FormatBool(dflt.Storage.PartDictionary), strconv.FormatBool(fileCfg.Storage.PartDictionary), LYNXDB_STORAGE_PART_DICTIONARY)
+	fileZstdDict := ""
+	if fileCfg.Storage.ZstdDict != nil {
+		fileZstdDict = strconv.FormatBool(*fileCfg.Storage.ZstdDict)
+	}
+	add("storage.zstd_dict", strconv.FormatBool(cfg.Storage.ZstdDictOn()), strconv.FormatBool(dflt.Storage.ZstdDictOn()), fileZstdDict, LYNXDB_STORAGE_ZSTD_DICT)
+	add("storage.zstd_dict_size", cfg.Storage.ZstdDictSize.String(), dflt.Storage.ZstdDictSize.String(), fileCfg.Storage.ZstdDictSize.String(), LYNXDB_STORAGE_ZSTD_DICT_SIZE)
 	fileWordIndex := ""
 	if fileCfg.Storage.WordIndex != nil {
 		fileWordIndex = strconv.FormatBool(*fileCfg.Storage.WordIndex)

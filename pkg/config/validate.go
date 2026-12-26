@@ -228,6 +228,9 @@ func (s *StorageConfig) validate(dataDir string, queryTimeout time.Duration) err
 	if s.FlushInterval < 0 {
 		return validationErr("storage", "flush_interval", s.FlushInterval.String(), "must not be negative")
 	}
+	if s.ZstdDictSize != 0 && (s.ZstdDictSize < 32<<10 || s.ZstdDictSize > 112<<10) {
+		return validationErr("storage", "zstd_dict_size", s.ZstdDictSize.String(), "must be 32 to 112 KiB (or 0 for default 64 KiB)")
+	}
 	if s.MaxColumns != 0 && (s.MaxColumns < 256 || s.MaxColumns > 65536) {
 		return validationErr("storage", "max_columns", fmt.Sprintf("%d", s.MaxColumns), "must be between 256 and 65536 (or 0 for default 8192)")
 	}

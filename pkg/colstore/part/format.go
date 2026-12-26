@@ -18,6 +18,7 @@ import (
 //	blobs    [COLD REGION] contiguous sequence of independently compressed
 //	         blob frames for flagBlob columns (optional, IncompatBlobTier; may
 //	         alternatively live in an immutable .lxblob sidecar object)
+//	zdicts   optional RFC 8878 frame dictionaries, each followed by CRC32C
 //	dicts    the dictionaries of the string columns that blocks store as
 //	         codes of them (optional, IncompatPartDict)
 //	dirs     the column directory of every block
@@ -26,7 +27,7 @@ import (
 //	         block index, filters, totals, counted values, Zstd time counts,
 //	         dictionaries, numeric fallback ranges, recent block, column kinds,
 //	         shared small-column word index descriptors, time slices, blob tier,
-//	         time folds)
+//	         time folds, Zstd frame dictionaries)
 //	trailer  fixed 64-byte trailer (footerOff, footerLen, hotTailOff,
 //	         compatFlags, incompatFlags, footerCRC, trailerCRC, trailerLen,
 //	         tokenUnicodeVer, dirsCRC, version, magic)

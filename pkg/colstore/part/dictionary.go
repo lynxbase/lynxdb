@@ -339,12 +339,13 @@ func (d *Dictionary) adviseMetaTail() {
 	}
 }
 
-func (d *Dictionary) metaContext(ctx context.Context) (context.Context, func()) {
+// partMetaContext keeps pinned dictionary metadata off the transient query budget.
+func partMetaContext(ctx context.Context, budget *mem.Budget) (context.Context, func()) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if d.partBudget != nil {
-		return mem.WithBudget(ctx, d.partBudget), func() {}
+	if budget != nil {
+		return mem.WithBudget(ctx, budget), func() {}
 	}
 	if mem.BudgetFrom(ctx) == nil {
 		return ctx, func() {}
@@ -396,7 +397,7 @@ func (d *Dictionary) loadMeta(ctx context.Context) error {
 	if d.source == nil {
 		return ErrCorrupt
 	}
-	mctx, done := d.metaContext(ctx)
+	mctx, done := partMetaContext(ctx, d.partBudget)
 	defer done()
 	for attempt := range 2 {
 		view, err := d.source.PinRange(mctx, int64(d.metaTailOff), int64(d.metaTailLen))
