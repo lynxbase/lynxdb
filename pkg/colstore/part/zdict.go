@@ -190,7 +190,9 @@ func (p *Part) loadZstdDicts(ctx context.Context) (*zdictDecoder, error) {
 		if p.source == nil {
 			return nil, ErrCorrupt
 		}
-		v, err := pinRangeWithRetry(ctx, p.source, int64(off), int64(size), s.valid)
+		mctx, done := partMetaContext(ctx, p.memBudget)
+		defer done()
+		v, err := pinRangeWithRetry(mctx, p.source, int64(off), int64(size), s.valid)
 		if err != nil {
 			return nil, err
 		}

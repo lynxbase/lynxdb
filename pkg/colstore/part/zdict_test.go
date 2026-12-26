@@ -243,6 +243,18 @@ func TestZstdDictNegativeCache(t *testing.T) {
 	}
 }
 
+type zdictSource struct {
+	*countingBlobSource
+	budget *mem.Budget
+}
+
+func (s *zdictSource) PinRange(ctx context.Context, off, length int64) (SectionView, error) {
+	if s.overlapsCold(off, length) && mem.BudgetFrom(ctx) != s.budget {
+		return SectionView{}, errors.New("dictionary pin charged to query")
+	}
+	return s.countingBlobSource.PinRange(ctx, off, length)
+}
+
 func TestZstdDictConcurrentLazyRead(t *testing.T) {
 	batch := spanBatch(512, 30<<10, 4<<10)
 	tools := batch.Col("tools", vec.KindVariant)
@@ -261,7 +273,7 @@ func TestZstdDictConcurrentLazyRead(t *testing.T) {
 	e := local.zdicts.entries[0]
 	remote := newCountingBlobSource("test", local.blocks, e.Off, local.zdicts.size())
 	budget := mem.NewBudget(128<<20, nil)
-	p, err := OpenSource(mem.WithBudget(context.Background(), budget), remote, local.TailHint())
+	p, err := OpenSource(mem.WithBudget(context.Background(), budget), &zdictSource{remote, budget}, local.TailHint())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,6 +294,7 @@ func TestZstdDictConcurrentLazyRead(t *testing.T) {
 				t.Error(err)
 				return
 			}
+			b.SetContext(mem.WithBudget(context.Background(), mem.NewBudget(16<<20, nil)))
 			col := prompt
 			if i%2 != 0 {
 				col = tools
