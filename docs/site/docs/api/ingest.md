@@ -214,6 +214,7 @@ curl -s localhost:3100/api/v1/indexes
 | `filter_bytes` | Part of `bytes` used by all token-filter pages |
 | `ngram_bytes` | Part of `filter_bytes` used by 4-gram and character-fallback filters |
 | `parts` | Columnar files the index holds |
+| `folded_into_time` | Sorted names of timestamp columns whose values all equal `_time` rounded down to one unit per column, including buffered events. Absent when none qualify. |
 | `merges_running` | Merges of the index's files under way |
 | `runs_to_merge` | Sorted runs that background merging is still to merge, those of a past partition that waits for events to stop arriving included; the index is quiet when this and `merges_running` are both 0 |
 | `writes_by_tier` | What the parts written since the index was opened held, by tier: `tier` 0 for the runs that flushes write and higher for merges, with every tier above 7 counted as 7; `parts`, `rows` and `blocks`; `blocks_copied`, the blocks a merge took over as their source stored them; `blocks_listed`, those whose lists of words were built. Absent before the first write |
@@ -222,6 +223,8 @@ curl -s localhost:3100/api/v1/indexes
 | `retention_override` | Explicit age limit, including `0s`. Absent when the index follows the server default. |
 | `max_time_range_override` | Explicit query time range limit, including `0s`. Absent when the index follows `query.max_time_range`. |
 | `sort_key`, `time_fields`, `partition`, `retention_size`, `part_dictionary`, `word_index`, `ngram_filter` | The settings of the index, see [`PUT /indexes/{index}`](#put-indexesindex) |
+
+For example, `"folded_into_time": ["Timestamp", "TimestampTime"]` can mean that `Timestamp` equals the event time and `TimestampTime` gives it in whole seconds. The rule covers Parquet timestamps and dates and RFC 3339 strings from any ingest route. Missing and null values do not count. A conflicting value removes the column while that event remains in the index. Older parts without this metadata cannot confirm a column they contain until rewritten.
 
 Query an index with `source=<name>`:
 

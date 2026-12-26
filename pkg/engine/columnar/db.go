@@ -1915,6 +1915,9 @@ func (db *DB) querySourcesAllowed(ctx context.Context, plan *ir.Plan, defaultSou
 
 // IndexStats describes what an index holds.
 type IndexStats struct {
+	// FoldedIntoTime lists the paths whose non-null timestamps all
+	// equal their event time truncated to one common unit per path.
+	FoldedIntoTime []string
 	// Retention is the effective age limit, zero if disabled.
 	Retention      time.Duration
 	Name           string
@@ -2000,10 +2003,10 @@ func (db *DB) Index(name string) (IndexStats, bool) {
 		db.mu.RUnlock()
 		return IndexStats{}, false
 	}
-	snap, buffered := s.StatsSnapshot()
+	snap, buffered, folded := s.IndexSnapshot()
 	db.mu.RUnlock()
 	defer snap.Release()
-	st := IndexStats{Name: name, Rows: buffered.Rows, BufferedBytes: buffered.Bytes, Settings: settings.clone(),
+	st := IndexStats{Name: name, FoldedIntoTime: folded, Rows: buffered.Rows, BufferedBytes: buffered.Bytes, Settings: settings.clone(),
 		Retention: settings.EffectiveRetention(db.cfg.Retention)}
 	st.Merges, st.RunsToMerge = s.MergeState()
 	st.Writes = s.Writes()
