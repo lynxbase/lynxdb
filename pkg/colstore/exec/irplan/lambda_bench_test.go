@@ -15,6 +15,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/ppl"
+	"github.com/lynxbase/lynxdb/pkg/sql"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -237,4 +238,50 @@ func BenchmarkLambdaColumnar(b *testing.B) {
 			}
 		})
 	}
+}
+
+func compileSQLComputedExpr(b *testing.B, exprText string) *exec.RowExpr {
+	b.Helper()
+	res, err := sql.Compile("SELECT " + exprText + " AS out FROM logs")
+	if err != nil {
+		b.Fatalf("sql.Compile(%q): %v", exprText, err)
+	}
+	proj, ok := res.Plan.Root.(*ir.Project)
+	if !ok {
+		b.Fatalf("unexpected SQL root %T for %q", res.Plan.Root, exprText)
+	}
+	comp, ok := proj.Input.(*ir.Compute)
+	if !ok || len(comp.Assigns) == 0 {
+		b.Fatalf("no Compute node in SQL plan for %q", exprText)
+	}
+	ee, err := irplan.Expr(comp.Assigns[0].Expr, irplan.Options{Now: time.Unix(1_700_000_000, 0)})
+	if err != nil {
+		b.Fatalf("irplan.Expr(%q): %v", exprText, err)
+	}
+	return exec.NewRowExpr(ee)
+}
+
+func BenchmarkLambdaSQLNative(b *testing.B) {
+	row := buildBenchLambdaRow()
+	cases := []struct {
+		name string
+		expr string
+	}{
+		{"CountObjects", `array_count(events, e -> (e->>'status')::INT >= 500)`},
+		{"FirstObjects", `array_first(events, e -> e.name = 'exception')`},
+		{"FirstIndexObjects", `array_first_index(events, e -> e.name = 'exception')`},
+		{"SortByObjectsDesc", `array_sort_by(events, e -> (e->>'duration_ms')::FLOAT, true)`},
+	}
+
+	var sink exec.Value
+	for _, tc := range cases {
+		re := compileSQLComputedExpr(b, tc.expr)
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				sink = re.Value(row)
+			}
+		})
+	}
+	_ = sink
 }
