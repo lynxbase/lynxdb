@@ -52,11 +52,11 @@ var directScalarFuncs = map[string]string{
 	"regexp_match": "regexp_match", "regexp_matches": "regexp_match", "regexp_like": "regexp_match",
 	"regexp_replace": "regexp_replace", "regexp_replace_first": "regexp_replace_first",
 	"wildcard_replace": "wildcard_replace",
-	"contains": "contains",
-	"starts_with": "starts_with", "startswith": "starts_with",
+	"contains":         "contains",
+	"starts_with":      "starts_with", "startswith": "starts_with",
 	"ends_with": "ends_with", "endswith": "ends_with",
 	"split_part": "split_part",
-	"lpad": "lpad", "rpad": "rpad", "repeat": "repeat",
+	"lpad":       "lpad", "rpad": "rpad", "repeat": "repeat",
 	"url_protocol": "url_protocol", "protocol": "url_protocol",
 	"url_host": "url_host", "domain": "url_host",
 	"url_path": "url_path", "path": "url_path",
@@ -85,7 +85,7 @@ var directScalarFuncs = map[string]string{
 	"addtime": "addtime", "subtime": "subtime", "convert_tz": "convert_tz",
 	"date_format": "date_format", "time_format": "time_format",
 	"strftime": "strftime", "str_to_date": "str_to_date", "get_format": "get_format",
-	"timediff": "timediff",
+	"timediff":     "timediff",
 	"timestampadd": "timestampadd", "timestampdiff": "timestampdiff",
 	"year": "year", "quarter": "quarter", "month": "month", "day": "day",
 	"dayofmonth": "day", "dayofweek": "dayofweek", "weekday": "weekday",
@@ -97,7 +97,7 @@ var directScalarFuncs = map[string]string{
 	"from_unixtime": "from_unixtime", "to_timestamp": "from_unixtime",
 	"makedate": "makedate", "maketime": "maketime",
 	"period_add": "period_add", "period_diff": "period_diff",
-	"sec_to_time": "sec_to_time",
+	"sec_to_time":    "sec_to_time",
 	"unix_timestamp": "unix_timestamp", "epoch": "unix_timestamp", "tounixtimestamp": "unix_timestamp",
 
 	// Bucketing
@@ -108,7 +108,7 @@ var directScalarFuncs = map[string]string{
 	"is_ipv4": "is_ipv4", "isipv4string": "is_ipv4",
 	"is_ipv6": "is_ipv6", "isipv6string": "is_ipv6",
 	"is_private_ip": "is_private_ip",
-	"ipv4_to_int": "ipv4_to_int", "ipv4stringtonum": "ipv4_to_int",
+	"ipv4_to_int":   "ipv4_to_int", "ipv4stringtonum": "ipv4_to_int",
 	"int_to_ipv4": "int_to_ipv4", "ipv4numtostring": "int_to_ipv4",
 
 	// JSON

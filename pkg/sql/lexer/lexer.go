@@ -19,37 +19,37 @@ type Kind uint8
 const (
 	EOF Kind = iota
 	Illegal
-	Ident       // unquoted identifier/keyword, or quoted "..." / `...` with Quoted=true
-	String      // '...' or E'...' string literal
-	Int         // integer or hex literal (0x...)
-	Float       // decimal or scientific notation literal
-	Param       // $1 or $name parameter
-	LParen      // (
-	RParen      // )
-	LBracket    // [
-	RBracket    // ]
-	Comma       // ,
-	Dot         // .
-	Semicolon   // ;
-	Colon       // :
-	DoubleColon // ::
-	Question    // ?
-	Plus        // +
-	Minus       // -
-	Star        // *
-	Slash       // /
-	Percent     // %
-	Eq          // =
-	NotEq       // != or <>
-	Lt          // <
-	Le          // <=
-	Gt          // >
-	Ge          // >=
-	NullSafeEq  // <=>
-	Concat      // ||
-	Arrow       // ->
-	ArrowText   // ->>
-	FatArrow    // =>
+	Ident        // unquoted identifier/keyword, or quoted "..." / `...` with Quoted=true
+	String       // '...' or E'...' string literal
+	Int          // integer or hex literal (0x...)
+	Float        // decimal or scientific notation literal
+	Param        // $1 or $name parameter
+	LParen       // (
+	RParen       // )
+	LBracket     // [
+	RBracket     // ]
+	Comma        // ,
+	Dot          // .
+	Semicolon    // ;
+	Colon        // :
+	DoubleColon  // ::
+	Question     // ?
+	Plus         // +
+	Minus        // -
+	Star         // *
+	Slash        // /
+	Percent      // %
+	Eq           // =
+	NotEq        // != or <>
+	Lt           // <
+	Le           // <=
+	Gt           // >
+	Ge           // >=
+	NullSafeEq   // <=>
+	Concat       // ||
+	Arrow        // ->
+	ArrowText    // ->>
+	FatArrow     // =>
 	MatchOp      // @@@
 	AtAt         // @@
 	HashHash     // ##
@@ -60,39 +60,39 @@ const (
 )
 
 var kindNames = [...]string{
-	EOF:         "end of query",
-	Illegal:     "illegal token",
-	Ident:       "identifier",
-	String:      "string",
-	Int:         "integer",
-	Float:       "number",
-	Param:       "parameter",
-	LParen:      "'('",
-	RParen:      "')'",
-	LBracket:    "'['",
-	RBracket:    "']'",
-	Comma:       "','",
-	Dot:         "'.'",
-	Semicolon:   "';'",
-	Colon:       "':'",
-	DoubleColon: "'::'",
-	Question:    "'?'",
-	Plus:        "'+'",
-	Minus:       "'-'",
-	Star:        "'*'",
-	Slash:       "'/'",
-	Percent:     "'%'",
-	Eq:          "'='",
-	NotEq:       "'!='",
-	Lt:          "'<'",
-	Le:          "'<='",
-	Gt:          "'>'",
-	Ge:          "'>='",
-	NullSafeEq:  "'<=>'",
-	Concat:      "'||'",
-	Arrow:       "'->'",
-	ArrowText:   "'->>'",
-	FatArrow:    "'=>'",
+	EOF:          "end of query",
+	Illegal:      "illegal token",
+	Ident:        "identifier",
+	String:       "string",
+	Int:          "integer",
+	Float:        "number",
+	Param:        "parameter",
+	LParen:       "'('",
+	RParen:       "')'",
+	LBracket:     "'['",
+	RBracket:     "']'",
+	Comma:        "','",
+	Dot:          "'.'",
+	Semicolon:    "';'",
+	Colon:        "':'",
+	DoubleColon:  "'::'",
+	Question:     "'?'",
+	Plus:         "'+'",
+	Minus:        "'-'",
+	Star:         "'*'",
+	Slash:        "'/'",
+	Percent:      "'%'",
+	Eq:           "'='",
+	NotEq:        "'!='",
+	Lt:           "'<'",
+	Le:           "'<='",
+	Gt:           "'>'",
+	Ge:           "'>='",
+	NullSafeEq:   "'<=>'",
+	Concat:       "'||'",
+	Arrow:        "'->'",
+	ArrowText:    "'->>'",
+	FatArrow:     "'=>'",
 	MatchOp:      "'@@@'",
 	AtAt:         "'@@'",
 	HashHash:     "'##'",
