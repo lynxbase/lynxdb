@@ -12,6 +12,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/mem"
+	"github.com/lynxbase/lynxdb/pkg/timestamp"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -76,6 +77,7 @@ type sharedPlan struct {
 	// holds only repeated heavy hitters (count >= 2) and blocks store
 	// singleton residuals in encSharedResidual sub-chunks.
 	merged, tentative, residual bool
+	fold                        timestamp.Fold
 	codes                       int
 	used                        vec.Bitmap
 	stats                       entryStats

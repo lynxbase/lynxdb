@@ -15,6 +15,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/panicerr"
+	"github.com/lynxbase/lynxdb/pkg/timestamp"
 )
 
 const (
@@ -316,7 +317,7 @@ func ReadRemote(ctx context.Context, rf *RemoteFile, opts Options, sink Sink) (s
 		panics        panicerr.Group
 		filePanics    []error
 		gathered      = map[string]bool{}
-		folds         = make([]fold, len(f.schema.columns))
+		folds         = make([]timestamp.Fold, len(f.schema.columns))
 	)
 	stop := func(error) { cancel() }
 	fail := func(g int, err error) {
@@ -415,7 +416,7 @@ func ReadRemote(ctx context.Context, rf *RemoteFile, opts Options, sink Sink) (s
 				gathered[p] = true
 			}
 			for i := range w.folds {
-				folds[i].merge(&w.folds[i])
+				folds[i] = folds[i].Intersect(w.folds[i])
 			}
 		}()
 	}
@@ -429,7 +430,7 @@ func ReadRemote(ctx context.Context, rf *RemoteFile, opts Options, sink Sink) (s
 	}
 	sort.Strings(sum.Gathered)
 	for _, leaf := range f.leaves {
-		if unit, ok := leaf.conv.timeUnit(); ok && folds[leaf.column].folds(unit) {
+		if unit, ok := leaf.conv.timeUnit(); ok && folds[leaf.column].Supports(unit) {
 			sum.Folded = append(sum.Folded, leaf.path)
 		}
 	}

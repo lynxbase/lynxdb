@@ -243,8 +243,10 @@ func (h *Handle) unref() {
 // version is one immutable state of the part set, kept alive by the table's
 // own pointer and by every snapshot taken from it.
 type version struct {
-	refs  atomic.Int64
-	parts []*Handle
+	foldOnce sync.Once
+	folded   []string
+	refs     atomic.Int64
+	parts    []*Handle
 }
 
 // tryRef takes a reference unless the version has already been released.

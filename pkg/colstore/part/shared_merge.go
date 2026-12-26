@@ -238,7 +238,7 @@ func (m *merger) planPath(sh *pathShare) error {
 			sp.release()
 		}
 	}()
-	sp.path, sp.merged = sh.path, true
+	sp.path, sp.merged, sp.fold = sh.path, true, 0
 	sp.memory.budget = m.w.needMemory.budget
 	if !sp.memory.take(int64(sp.pooled) + int64(unsafe.Sizeof(*sp))) {
 		return nil
@@ -247,7 +247,14 @@ func (m *merger) planPath(sh *pathShare) error {
 		if c.done {
 			continue
 		}
-		if id, ok := c.part.PathID(sh.path); ok && c.sharedVals[id] > 0 {
+		id, ok := c.part.PathID(sh.path)
+		if !ok {
+			continue
+		}
+		// Merged shared columns carry codes instead of string payloads.
+		// Keep the source summaries alongside the code translations.
+		sp.fold = sp.fold.Intersect(c.part.TimeFold(id))
+		if c.sharedVals[id] > 0 {
 			d, ok := c.part.Dictionary(id)
 			if !ok {
 				return ErrCorrupt

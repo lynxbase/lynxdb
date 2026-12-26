@@ -76,9 +76,11 @@ type BlobSidecarRef struct {
 
 // PartEntry stores self-describing metadata for one live immutable part so
 // cold nodes populate colstore.Table with 0 .part GETs.
-// Pointer-bearing fields (Key, ETag, KeyBounds, BlobSidecar) are grouped at
+// Pointer-bearing fields (TimeFolds, Key, ETag, KeyBounds, BlobSidecar) are grouped at
 // the start of the struct to minimize GC pointer-scan prefix (ptrdata).
 type PartEntry struct {
+	// TimeFolds is the binary column summary for unopened S3 parts.
+	TimeFolds   string
 	Key         string
 	ETag        string
 	KeyBounds   *PartKeyBounds
@@ -138,6 +140,8 @@ const (
 	// descriptors (Name, Size, SHA256Prefix) for ref-counted manifest GC.
 	// Even tag (bit0 == 0) keeps LXMF v1 forward-compatible with older readers.
 	ExtTagPartBlobSidecars uint64 = 10
+	// ExtTagPartTimeFolds stores one length-prefixed summary per added part.
+	ExtTagPartTimeFolds uint64 = 12
 )
 
 // EncodeWALCommittedSeqs encodes seqs as delta-uvarints in an optional LXMF v1

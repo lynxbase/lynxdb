@@ -20,6 +20,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
 	"github.com/lynxbase/lynxdb/pkg/panicerr"
+	"github.com/lynxbase/lynxdb/pkg/timestamp"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -309,7 +310,7 @@ func (f *file) read(ctx context.Context, sink Sink) (Summary, error) {
 	stop := func(error) { cancel() }
 	var sum Summary
 	gathered := map[string]bool{}
-	folds := make([]fold, len(f.schema.columns))
+	folds := make([]timestamp.Fold, len(f.schema.columns))
 	metaRGs := f.pf.Metadata().RowGroups
 	fail := func(g int, err error) {
 		cancel()
@@ -366,7 +367,7 @@ func (f *file) read(ctx context.Context, sink Sink) (Summary, error) {
 				gathered[p] = true
 			}
 			for i := range w.folds {
-				folds[i].merge(&w.folds[i])
+				folds[i] = folds[i].Intersect(w.folds[i])
 			}
 		}()
 	}
@@ -379,7 +380,7 @@ func (f *file) read(ctx context.Context, sink Sink) (Summary, error) {
 	}
 	sort.Strings(sum.Gathered)
 	for _, leaf := range f.leaves {
-		if unit, ok := leaf.conv.timeUnit(); ok && folds[leaf.column].folds(unit) {
+		if unit, ok := leaf.conv.timeUnit(); ok && folds[leaf.column].Supports(unit) {
 			sum.Folded = append(sum.Folded, leaf.path)
 		}
 	}
@@ -425,7 +426,7 @@ type worker struct {
 	gathered map[string]bool
 	// folds tells, by column, whether the values of a time column outside
 	// lists repeat the row times.
-	folds []fold
+	folds []timestamp.Fold
 }
 
 // keyCache holds the field of each key of a map's dictionary, for a map of
@@ -444,7 +445,7 @@ func newWorker(f *file, sink Sink) *worker {
 		cursors:  make([]*cursor, len(f.schema.columns)),
 		caches:   make([]keyCache, f.schema.maps),
 		gathered: map[string]bool{},
-		folds:    make([]fold, len(f.schema.columns)),
+		folds:    make([]timestamp.Fold, len(f.schema.columns)),
 	}
 }
 
@@ -676,8 +677,8 @@ func (lc *leafCols) col(kind vec.Kind) *shred.Column {
 // rows, a page's run of values at a time where every row has one.
 func (w *worker) fillSimple(c *cursor, n int, dense bool) error {
 	lc := leafCols{b: w.batch, path: c.leaf.path}
-	var fd *fold
-	if _, ok := c.conv.timeUnit(); ok && !w.folds[c.leaf.column].off {
+	var fd *timestamp.Fold
+	if _, ok := c.conv.timeUnit(); ok && w.folds[c.leaf.column] != timestamp.NotFolded {
 		fd = &w.folds[c.leaf.column]
 	}
 	for r := 0; r < n; {
@@ -691,8 +692,8 @@ func (w *worker) fillSimple(c *cursor, n int, dense bool) error {
 		}
 		k := min(n-r, c.n-c.pos)
 		if dense && c.full && c.idx == nil {
-			for j := 0; fd != nil && j < k && !fd.off; j++ {
-				fd.add(c.vals, c.vpos+j, w.times[r+j])
+			for j := 0; fd != nil && j < k && *fd != timestamp.NotFolded; j++ {
+				addFold(fd, c.vals, c.vpos+j, w.times[r+j])
 			}
 			w.appendRun(&lc, w.base+r, c.vals, c.vpos, k)
 			c.vpos += k
@@ -704,8 +705,8 @@ func (w *worker) fillSimple(c *cursor, n int, dense bool) error {
 				vi := c.value(c.vpos)
 				c.vpos++
 				if row := w.rowOf[r+j]; row >= 0 {
-					if fd != nil && !fd.off {
-						fd.add(c.vals, vi, w.times[r+j])
+					if fd != nil && *fd != timestamp.NotFolded {
+						addFold(fd, c.vals, vi, w.times[r+j])
 					}
 					w.appendOne(&lc, w.base+int(row), c.vals, vi)
 				}

@@ -86,6 +86,7 @@ type Part struct {
 	dirCurIdx     uint32
 	dirCurOff     int
 	dirSlabCount  uint32
+	folds         []timeFold
 	footerKinds   []uint8 // union of column kinds per path from SEC_COLUMN_KINDS
 	kindsOnce     sync.Once
 	dirKinds      []uint8 // fallback union of column kinds from cached directories
@@ -401,10 +402,10 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 	if err != nil {
 		return nil, err
 	}
-	var sec [secBlobTier + 1]sectionDesc
-	var has [secBlobTier + 1]bool
+	var sec [secTimeFolds + 1]sectionDesc
+	var has [secTimeFolds + 1]bool
 	for _, d := range descs {
-		if d.id >= secPaths && d.id <= secBlobTier {
+		if d.id >= secPaths && d.id <= secTimeFolds {
 			sec[d.id] = d
 			has[d.id] = true
 		}
@@ -841,6 +842,13 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 			releaseKinds()
 		}
 		if !valid {
+			return nil, ErrCorrupt
+		}
+	}
+
+	if has[secTimeFolds] {
+		d := sec[secTimeFolds]
+		if d.flags != 0 || !p.readTimeFolds(footer[d.off:][:d.storedLen]) {
 			return nil, ErrCorrupt
 		}
 	}

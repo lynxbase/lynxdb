@@ -142,6 +142,7 @@ const (
 	secSharedWords  uint16 = 0x000C
 	secTimeSlices   uint16 = 0x000D
 	secBlobTier     uint16 = 0x000E
+	secTimeFolds    uint16 = 0x000F
 
 	// hotTailMaxBytes caps EOF - dirsOff for which hotTailOff starts at dirsOff
 	// so a single ranged GET brings dirs and footer together.
@@ -408,7 +409,7 @@ func parseSectionTable(footer []byte, dst []sectionDesc) ([]sectionDesc, error) 
 		} else if uint64(d.rawLen) > maxFooterSectionBytes {
 			return nil, ErrCorrupt
 		}
-		if d.id >= secPaths && d.id <= secBlobTier {
+		if d.id >= secPaths && d.id <= secTimeFolds {
 			bit := uint32(1) << d.id
 			if seenKnown&bit != 0 {
 				return nil, ErrCorrupt
@@ -651,6 +652,8 @@ func footerRegionName(id uint16) string {
 		return "footer.shared_words"
 	case secTimeSlices:
 		return "footer.time_slices"
+	case secTimeFolds:
+		return "footer.time_folds"
 	case secBlobTier:
 		return "footer.blob_tier"
 	default:

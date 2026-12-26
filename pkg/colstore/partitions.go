@@ -565,6 +565,7 @@ func (s *Store) offloadPartitionToS3(
 		entry.ETag = meta.ETag
 		entry.SHA256 = shaSum
 		entry.Location = manifest.LocationS3
+		entry.TimeFolds = remoteTimeFolds(h.Part)
 		entry.Size = uint64(expectedSize)
 		s3Entries[i] = entry
 		srcPaths[i] = srcPath

@@ -42,6 +42,10 @@ func (r *EventRange) addTimes(times []int64) {
 
 // StatsSnapshot pins the disk parts and counts the rows that have yet to reach them.
 func (s *Store) StatsSnapshot() (*Snapshot, EventRange) {
+	return s.statsSnapshot(nil)
+}
+
+func (s *Store) statsSnapshot(folds *timeFolds) (*Snapshot, EventRange) {
 	if disk := s.committedSnapshot(); disk != nil {
 		return disk, EventRange{}
 	}
@@ -50,11 +54,19 @@ func (s *Store) StatsSnapshot() (*Snapshot, EventRange) {
 	var events EventRange
 	for _, rec := range s.reading {
 		events.add(rec.events)
+		if folds != nil {
+			for _, b := range rec.batches {
+				folds.addBatch(b)
+			}
+		}
 	}
 	shards := s.loadShards()
 	disk := s.pinShards(shards)
 	for _, sh := range shards {
 		events.add(sh.events)
+		if folds != nil && sh.batch != nil {
+			folds.addBatch(sh.batch)
+		}
 		sh.mu.Unlock()
 	}
 	return disk, events

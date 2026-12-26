@@ -2,7 +2,10 @@
 // builders keyed by flattened path and value kind.
 package shred
 
-import "github.com/lynxbase/lynxdb/pkg/vec"
+import (
+	"github.com/lynxbase/lynxdb/pkg/timestamp"
+	"github.com/lynxbase/lynxdb/pkg/vec"
+)
 
 const defaultEnds64Threshold = uint64(1 << 31)
 
@@ -19,6 +22,9 @@ type Column struct {
 	Kind   vec.Kind
 	Count  int
 	Sparse bool
+	// Buffered appends advance this summary only over newly accepted values.
+	fold   timestamp.Fold
+	folded int32
 	RowIDs []uint32
 
 	Ints   []int64
@@ -190,6 +196,7 @@ func (c *Column) Row(i int) int {
 
 func (c *Column) reset() {
 	c.Count = 0
+	c.fold, c.folded = 0, 0
 	c.Sparse = false
 	c.RowIDs = c.RowIDs[:0]
 	c.Ints = c.Ints[:0]
