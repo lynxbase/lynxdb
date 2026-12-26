@@ -976,7 +976,8 @@ func runQueryServer(parent context.Context, queryText string, dialect query.Dial
 	if isS3Output(outputFile) {
 		return runQueryServerExport(parent, queryText, dialect, langStr, tr, timeout, outputFile, failEmpty, analyze)
 	}
-	if limitAll {
+	nativeParquet := output.Format(globalFormat) == output.FormatParquet && !copyFlag && !analyze
+	if limitAll && !nativeParquet {
 		return runQueryServerStream(parent, queryText, dialect, langStr, tr, timeout, outputFile, failEmpty, analyze, copyFlag)
 	}
 	var requestTimeout string
@@ -998,7 +999,24 @@ func runQueryServer(parent context.Context, queryText string, dialect query.Dial
 		result *client.QueryResult
 		err    error
 	)
-	if dialect == query.DialectSQL {
+	if nativeParquet {
+		req.Lang = langStr
+		if req.Lang == "" && dialect == query.DialectSQL {
+			req.Lang = "sql"
+		}
+		result, err = c.QueryParquet(request, req, limitAll, func(src io.Reader) error {
+			if outputFile == "" {
+				_, err := io.Copy(os.Stdout, src)
+				return err
+			}
+			f, err := os.Create(outputFile)
+			if err != nil {
+				return err
+			}
+			_, err = io.Copy(f, src)
+			return errors.Join(err, f.Close())
+		})
+	} else if dialect == query.DialectSQL {
 		result, err = c.QuerySQL(request, req)
 	} else {
 		req.Lang = langStr
@@ -1020,7 +1038,11 @@ func runQueryServer(parent context.Context, queryText string, dialect query.Dial
 	}
 	since := tr.since
 	rows := queryResultToRows(result)
-	if len(rows) == 0 {
+	n := len(rows)
+	if result.Type == client.ResultTypeParquet {
+		n = result.Meta.Rows
+	}
+	if n == 0 {
 		printQueryWarnings(result.Meta.Warnings)
 		printEmptyResultGuidance(queryText, since)
 
@@ -1031,14 +1053,15 @@ func runQueryServer(parent context.Context, queryText string, dialect query.Dial
 		return nil
 	}
 
-	setClipboardRows(rows)
-
-	if err := printFormattedRows(rows, outputFile); err != nil {
-		return err
+	if result.Type != client.ResultTypeParquet {
+		setClipboardRows(rows)
+		if err := printFormattedRows(rows, outputFile); err != nil {
+			return err
+		}
 	}
 	printQueryWarnings(result.Meta.Warnings)
 
-	st := buildQueryStatsFromMeta(result.Meta, int64(len(rows)), time.Since(start))
+	st := buildQueryStatsFromMeta(result.Meta, int64(n), time.Since(start))
 
 	if analyze {
 		if isJSONFormat() {

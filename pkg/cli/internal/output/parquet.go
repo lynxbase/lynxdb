@@ -26,7 +26,9 @@ const (
 // sends it as RFC 3339 text.
 const timeField = "_time"
 
-// ParquetFormatter writes rows as one Parquet file compressed with zstd, a
+// ParquetFormatter handles legacy JSON responses, job results and clipboard
+// output. Native exports use the shared columnar writer in pkg/export/parquet.
+// It writes rows as one Parquet file compressed with zstd, a
 // column for each field in the order of the CSV header.
 //
 // A field whose values share one type gets an optional column of that type:

@@ -354,3 +354,30 @@ func TestQueryFileIntoHivePartitionedParquet(t *testing.T) {
 		t.Fatalf("total exported rows = %d, want 3", totalRows)
 	}
 }
+
+func TestQueryServerNativeParquet(t *testing.T) {
+	const payload = "PAR1-native-PAR1"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Accept") != "application/vnd.apache.parquet" {
+			t.Errorf("Accept: %s", r.Header.Get("Accept"))
+		}
+		w.Header().Set("Content-Type", "application/vnd.apache.parquet")
+		if r.URL.Path == "/api/v1/query/stream" {
+			w.Header().Add("Trailer", "X-LynxDB-Rows")
+		} else {
+			w.Header().Set("X-LynxDB-Rows", "1")
+		}
+		_, _ = io.WriteString(w, payload)
+		w.Header().Set("X-LynxDB-Rows", "1")
+	}))
+	defer srv.Close()
+	for _, limit := range []string{"10", "all"} {
+		out := filepath.Join(t.TempDir(), "results.parquet")
+		if _, _, err := runCmd(t, "--server", srv.URL, "--quiet", "query", "--limit", limit, "-o", out, "source=main"); err != nil {
+			t.Fatal(err)
+		}
+		if data, err := os.ReadFile(out); err != nil || string(data) != payload {
+			t.Fatalf("native payload %q %v", data, err)
+		}
+	}
+}
