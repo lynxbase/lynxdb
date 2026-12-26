@@ -812,11 +812,8 @@ func (w *ShardWriter) encodeStringFast(
 
 	if ok && indices == nil {
 		if valid == nil {
-			var prev uint32
-			if offset > 0 {
-				prev = ends[offset-1]
-			}
-			endSlice := ends[offset : offset+n]
+			prev := ends[offset]
+			endSlice := ends[offset+1 : offset+n+1]
 			_ = endSlice[n-1]
 			for i, e := range endSlice {
 				buf[i] = pq.ByteArrayValue(data[prev:e])
@@ -824,13 +821,10 @@ func (w *ShardWriter) encodeStringFast(
 				prev = e
 			}
 		} else {
-			var prev uint32
-			if offset > 0 {
-				prev = ends[offset-1]
-			}
+			prev := ends[offset]
 			for i := range n {
 				row := offset + i
-				e := ends[row]
+				e := ends[row+1]
 				if valid.Get(row) {
 					buf[i] = pq.ByteArrayValue(data[prev:e])
 					buf[i].SetDefinitionLevel(defValue)
@@ -851,11 +845,7 @@ func (w *ShardWriter) encodeStringFast(
 				buf[i] = pq.Value{}
 				continue
 			}
-			var prev uint32
-			if r > 0 {
-				prev = ends[r-1]
-			}
-			buf[i] = pq.ByteArrayValue(data[prev:ends[r]])
+			buf[i] = pq.ByteArrayValue(data[ends[r]:ends[r+1]])
 			buf[i].SetDefinitionLevel(defValue)
 		}
 		_, err := cw.WriteRowValues(buf)
