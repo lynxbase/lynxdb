@@ -102,19 +102,50 @@ func Index(e *ir.Index) func() exec.Func {
 	})
 }
 
-// Elements returns the elements of an array, with their bytes of their own,
+// Elements returns the elements of a variant array, each owning its byte slice,
 // and false for a value that is not an array.
 func Elements(v exec.Value) ([]exec.Value, bool) {
-	x := in(v, argPlain)
-	if x.k != kArray {
+	if v.Kind != vec.KindVariant {
 		return nil, false
 	}
-	arr := elements(x)
-	out := make([]exec.Value, len(arr))
-	c := &ctx{}
-	for i, e := range arr {
-		c.out = c.out[:0]
-		out[i], _ = outValue(c.elem(e), nil)
+	body, ok := variant.ArrayBody(v.Bytes)
+	if !ok {
+		return nil, false
+	}
+	var out []exec.Value
+	for len(body) > 0 {
+		tag := body[0]
+		kind, b, n, f, s, rest := variant.DecodeNext(body)
+		if kind == variant.ElemInvalid {
+			return nil, false
+		}
+		body = rest
+		switch kind {
+		case variant.ElemNull:
+			out = append(out, exec.Value{Kind: vec.KindNull})
+		case variant.ElemBool:
+			out = append(out, exec.Value{Kind: vec.KindBool, Bool: b})
+		case variant.ElemInt:
+			out = append(out, exec.Value{Kind: vec.KindInt, Int: n})
+		case variant.ElemFloat:
+			out = append(out, exec.Value{Kind: vec.KindFloat, Float: f})
+		case variant.ElemString:
+			out = append(out, exec.Value{Kind: vec.KindString, Bytes: append([]byte(nil), s...)})
+		default:
+			if tag == 0x08 {
+				if num, ok := parseNumber(bytesString(s)); ok {
+					if num.k == kInt {
+						out = append(out, exec.Value{Kind: vec.KindInt, Int: num.n})
+					} else {
+						out = append(out, exec.Value{Kind: vec.KindFloat, Float: num.f})
+					}
+					continue
+				}
+				out = append(out, exec.Value{Kind: vec.KindString, Bytes: append([]byte(nil), s...)})
+				continue
+			}
+			out = append(out, exec.Value{Kind: vec.KindVariant, Bytes: append([]byte(nil), s...)})
+		}
 	}
 
 	return out, true
@@ -143,14 +174,4 @@ func Array(elems []exec.Value, buf []byte) (exec.Value, []byte) {
 	buf = variant.End(buf, mark)
 
 	return exec.Value{Kind: vec.KindVariant, Bytes: buf[start:]}, buf
-}
-
-// outValue is out with bytes of their own.
-func outValue(v val, buf []byte) (exec.Value, []byte) {
-	x, buf := out(v, buf)
-	if x.Bytes != nil {
-		x.Bytes = append([]byte(nil), x.Bytes...)
-	}
-
-	return x, buf
 }

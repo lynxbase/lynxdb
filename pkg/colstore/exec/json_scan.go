@@ -237,6 +237,19 @@ func (s *JSONSpec) AppendLiteralKeys(keys []string) *JSONSpec {
 	return out
 }
 
+// WithVariant returns a copy of a single non-wildcard path JSONSpec configured
+// to keep extracted arrays and objects in binary variant encoding.
+func (s *JSONSpec) WithVariant() *JSONSpec {
+	if s == nil || s.AsVariant || s.Invalid || len(s.Paths) != 1 || s.Paths[0].Wildcard {
+		return s
+	}
+	out := *s
+	out.AsVariant = true
+	out.Key = buildJSONSpecKey(&out)
+
+	return &out
+}
+
 // resultKinds returns the bitmask of value kinds that s can produce.
 func (s *JSONSpec) resultKinds() uint8 {
 	if s == nil || s.Invalid {

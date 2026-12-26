@@ -1,6 +1,7 @@
 package exec
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
 
@@ -442,6 +443,134 @@ func (n *rowNode) value(row Row, gen uint64) Value {
 		} else {
 			arg := n.args[0].value(row, gen)
 			v, n.buf = n.jsonEv.EvalSpec(e.JSON, arg, n.buf[:0])
+		}
+	case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
+		a := n.args[0].value(row, gen)
+		b := n.args[1].value(row, gen)
+		if a.Kind == vec.KindInt && b.Kind == vec.KindInt {
+			v = boolValue(holds(e.Op, order(a.Int, b.Int)))
+		} else if a.Kind == vec.KindString && b.Kind == vec.KindString {
+			v = boolValue(holds(e.Op, bytes.Compare(a.Bytes, b.Bytes)))
+		} else if c, ok := compareScalar(a, b); ok {
+			v = boolValue(holds(e.Op, c))
+		} else {
+			v = Value{Kind: vec.KindNull}
+		}
+	case OpAdd, OpSub, OpMul:
+		a := n.args[0].value(row, gen)
+		b := n.args[1].value(row, gen)
+		if a.Kind == vec.KindInt && b.Kind == vec.KindInt {
+			switch e.Op {
+			case OpAdd:
+				v = Value{Kind: vec.KindInt, Int: a.Int + b.Int}
+			case OpSub:
+				v = Value{Kind: vec.KindInt, Int: a.Int - b.Int}
+			default:
+				v = Value{Kind: vec.KindInt, Int: a.Int * b.Int}
+			}
+		} else if a.Kind == vec.KindFloat && b.Kind == vec.KindFloat {
+			switch e.Op {
+			case OpAdd:
+				v = Value{Kind: vec.KindFloat, Float: a.Float + b.Float}
+			case OpSub:
+				v = Value{Kind: vec.KindFloat, Float: a.Float - b.Float}
+			default:
+				v = Value{Kind: vec.KindFloat, Float: a.Float * b.Float}
+			}
+		} else if e.Op == OpAdd && a.Kind == vec.KindString && b.Kind == vec.KindString {
+			n.buf = append(append(n.buf[:0], a.Bytes...), b.Bytes...)
+			v = Value{Kind: vec.KindString, Bytes: n.buf}
+		} else {
+			v = arith(e.Op, a, b)
+			if v.Kind == KindAny {
+				v.Kind = vec.KindNull
+			}
+		}
+	case OpDiv, OpMod:
+		a := n.args[0].value(row, gen)
+		b := n.args[1].value(row, gen)
+		v = arith(e.Op, a, b)
+		if v.Kind == KindAny {
+			v.Kind = vec.KindNull
+		}
+	case OpAnd, OpOr:
+		settles, unknown := e.Op == OpOr, false
+		settled := false
+		for _, a := range n.args {
+			switch is, known := truth(a.value(row, gen)); {
+			case !known:
+				unknown = true
+			case is == settles:
+				v = boolValue(settles)
+				settled = true
+			}
+			if settled {
+				break
+			}
+		}
+		if !settled {
+			if unknown {
+				v = Value{Kind: vec.KindNull}
+			} else {
+				v = boolValue(!settles)
+			}
+		}
+	case OpNot:
+		if is, known := truth(n.args[0].value(row, gen)); known {
+			v = boolValue(!is)
+		} else {
+			v = Value{Kind: vec.KindNull}
+		}
+	case OpIsNull:
+		v = boolValue(n.args[0].value(row, gen).Kind == vec.KindNull)
+	case OpIsMissing:
+		v = boolValue(n.args[0].value(row, gen).Kind == KindAny)
+	case OpIf:
+		switch is, known := truth(n.args[0].value(row, gen)); {
+		case !known:
+			v = Value{Kind: vec.KindNull}
+		case is:
+			v = n.args[1].value(row, gen)
+			if v.Kind == KindAny {
+				v.Kind = vec.KindNull
+			}
+		default:
+			v = n.args[2].value(row, gen)
+			if v.Kind == KindAny {
+				v.Kind = vec.KindNull
+			}
+		}
+	case OpCase:
+		matched := false
+		for i := 0; i+1 < len(n.args); i += 2 {
+			if is, known := truth(n.args[i].value(row, gen)); known && is {
+				v = n.args[i+1].value(row, gen)
+				matched = true
+				break
+			}
+		}
+		if !matched && len(n.args)%2 == 1 {
+			v = n.args[len(n.args)-1].value(row, gen)
+			matched = true
+		}
+		if !matched || v.Kind == KindAny {
+			v = Value{Kind: vec.KindNull}
+		}
+	case OpCoalesce:
+		v = Value{Kind: vec.KindNull}
+		for _, a := range n.args {
+			cand := a.value(row, gen)
+			if !cand.IsNull() {
+				v = cand
+				break
+			}
+		}
+	case OpMatch:
+		a := n.args[0].value(row, gen)
+		if a.Kind == vec.KindString {
+			v = boolValue(e.Pattern.Match(a.Bytes))
+		} else {
+			v = Value{Kind: vec.KindNull}
 		}
 	default:
 		for i, a := range n.args {
