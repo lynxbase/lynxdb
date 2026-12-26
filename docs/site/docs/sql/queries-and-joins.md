@@ -10,16 +10,17 @@ description: SELECT clauses, joins, CTEs, subqueries, set operations, and window
 
 LynxDB evaluates `SELECT` clauses in standard logical order:
 
-1. `FROM` (indexes, quoted external S3/Iceberg URIs, CTEs, derived tables, `JOIN`)
+1. `FROM` (indexes, quoted external S3/Iceberg URIs, CTEs, derived tables, `JOIN`, `UNNEST`)
 2. `WHERE` (boolean filter; aggregates and window functions are disallowed)
 3. `GROUP BY` (`GROUP BY expr`, positional `GROUP BY 1`, `SELECT` aliases, or `GROUP BY ALL`)
 4. `HAVING` (post-aggregate filter)
 5. `WINDOW` / `OVER` (window functions)
-6. `QUALIFY` (post-window filter)
-7. `SELECT` projection and `DISTINCT` / `DISTINCT ON`
+6. `QUALIFY` (post-window filter; supports `SELECT` window aliases)
+7. `SELECT` projection (including lateral column aliases) and `DISTINCT` / `DISTINCT ON`
 8. Set operations (`UNION`, `INTERSECT`, `EXCEPT`)
 9. `ORDER BY` (expressions, positional `ORDER BY 1`, `SELECT` aliases, `ORDER BY ALL`, `NULLS FIRST` / `NULLS LAST`)
-10. `LIMIT` / `OFFSET`
+10. `LIMIT n [OFFSET m] BY ...` (ClickHouse per-group row limit)
+11. `LIMIT` / `OFFSET`
 
 `FROM`-less queries such as `SELECT 1 + 2` or `SELECT version()` evaluate over
 a single empty row.
@@ -28,27 +29,29 @@ a single empty row.
 
 `WHERE`, `HAVING`, and `QUALIFY` support:
 
-- Comparison: `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`
+- Comparison: `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `<=>`, `IS [NOT] DISTINCT FROM`
 - Boolean logic: `AND`, `OR`, `NOT`
 - Null and boolean checks: `IS NULL`, `IS NOT NULL`, `IS TRUE`, `IS FALSE`,
   `IS NOT TRUE`, `IS NOT FALSE`
 - Ranges: `[NOT] BETWEEN a AND b`
 - Membership: `[NOT] IN (v1, v2, ...)` and `[NOT] IN (SELECT ...)` (including
   tuple membership `(a, b) IN (...)`)
-- Pattern matching: `[NOT] LIKE`, `[NOT] ILIKE`, `regexp_match(...)`
+- Pattern matching: `[NOT] LIKE`, `[NOT] ILIKE`, `~`, `!~`, `~*`, `!~*`,
+  `[NOT] REGEXP`, `[NOT] RLIKE`, `regexp_match(...)`, `grok_match(...)`
 - Conditionals: `CASE WHEN ... THEN ... ELSE ... END`, `IF(cond, a, b)`,
-  `COALESCE(...)`, `NULLIF(a, b)`
+  `multiIf(c1, v1, ..., else_v)`, `COALESCE(...)`, `NULLIF(a, b)`
 - Full-text search: `MATCH`, `MATCH_PHRASE`, `@@@`, `@@` (see [Search and functions](./search-and-functions.md))
 
 ## Grouping and aggregation
 
 ```sql
 SELECT
-  date_trunc('5m', _time) AS bucket,
+  time_bucket('5m', _time) AS bucket,
   service,
   count(*) AS total,
-  count(*) FILTER (WHERE status >= 500) AS errors,
-  quantile(0.95)(response_time) AS p95_ms
+  countIf(status >= 500) AS errors,
+  p95(response_time) AS p95_ms,
+  argMax(path, response_time) AS slowest_path
 FROM main
 WHERE _time >= now() - INTERVAL '1 hour'
 GROUP BY 1, 2
@@ -59,10 +62,13 @@ ORDER BY bucket DESC, errors DESC
 - **Positional references**: `GROUP BY 1, 2` and `ORDER BY 1 DESC` refer to
   1-based `SELECT` targets.
 - **`SELECT` aliases**: aliases declared in `SELECT` can be referenced in
-  `GROUP BY`, `HAVING`, `QUALIFY`, and `ORDER BY`.
-- **Filtered aggregates**: any aggregate accepts `FILTER (WHERE <condition>)`.
-- **`COUNT(DISTINCT expr)`**: computes exact distinct counts. `DISTINCT` on
-  other aggregate functions is not supported.
+  later `SELECT` expressions (lateral aliases), `GROUP BY`, `HAVING`, `QUALIFY`,
+  `ORDER BY`, and `LIMIT BY`.
+- **Filtered aggregates**: any aggregate accepts `FILTER (WHERE <condition>)`,
+  and common aggregates also accept ClickHouse `*If` shorthands (`countIf`,
+  `sumIf`, `avgIf`, `p95If`, `quantileIf(0.99)(x, cond)`, and more).
+- **`DISTINCT` aggregates**: `COUNT(DISTINCT expr)`, `ARRAY_AGG(DISTINCT expr)`
+  / `LIST(DISTINCT expr)`, and `STRING_AGG(DISTINCT expr, sep)` are supported.
 
 ## Joins
 
@@ -159,16 +165,18 @@ rather than `SELECT *` on open-schema tables.
 ## Window functions
 
 Window functions evaluate across partitions without collapsing rows. Both
-window-only functions (`row_number`, `rank`, `dense_rank`, `ntile`, `lag`,
-`lead`, `first_value`, `last_value`) and aggregate functions (`sum`, `avg`,
-`count`, `min`, `max`, etc.) work with `OVER (...)`:
+window-only functions (`row_number`, `rank`, `dense_rank`, `percent_rank`,
+`cume_dist`, `ntile`, `lag`, `lead`, `first_value`, `last_value`, `nth_value`,
+`moving_avg` / `sma`, `weighted_moving_avg` / `wma`) and aggregate functions
+(`sum`, `avg`, `count`, `min`, `max`, etc.) work with `OVER (...)`:
 
 ```sql
 SELECT
   service,
   _time,
   response_time,
-  avg(response_time) OVER w AS rolling_avg,
+  sma(response_time) OVER w AS rolling_sma,
+  wma(response_time) OVER w AS rolling_wma,
   lag(response_time, 1) OVER w AS prev_ms,
   row_number() OVER (PARTITION BY service ORDER BY response_time DESC) AS rn
 FROM main

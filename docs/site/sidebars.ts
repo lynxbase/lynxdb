@@ -21,6 +21,7 @@ const sidebars: SidebarsConfig = {
       link: {type: 'doc', id: 'sql/overview'},
       items: [
         'sql/getting-started',
+        'sql/log-analytics',
         'sql/syntax-and-schema',
         'sql/queries-and-joins',
         'sql/search-and-functions',

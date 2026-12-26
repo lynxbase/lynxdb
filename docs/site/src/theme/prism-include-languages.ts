@@ -95,7 +95,7 @@ function registerSQL(Prism: typeof PrismNamespace): void {
     // 5. Numbers.
     number: /(?<![\w.-])(?:0x[\da-f]+|\d+(?:\.\d+)?(?:e[+-]?\d+)?)(?![\w.-])/i,
     // 6. Operators.
-    operator: /@@@|@@|->>|->|=>|::|##|>=|<=|!=|<>|==|\|\||&&|[=<>+\-*/%~^]/,
+    operator: /@@@|@@|->>|->|=>|::|##|<=>|!~\*|!~|~\*|>=|<=|!=|<>|==|\|\||&&|[=<>+\-*/%~^]/,
     punctuation: /[;[\](),.]/,
   };
 }
