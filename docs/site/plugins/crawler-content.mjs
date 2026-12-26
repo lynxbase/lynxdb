@@ -238,7 +238,7 @@ export default function crawlerContent() {
 
       const introduction = [
         '# LynxDB',
-        '> LynxDB is an open-source log analytics database. Run OpenSearch Piped Processing Language (PPL) queries on local files and standard input, or ingest and query logs on a persistent server.',
+        '> LynxDB is an open-source, S3-native search and analytics database for logs, security events, and AI telemetry. Run SQL or OpenSearch PPL on local files, standard input, S3 Parquet files, Apache Iceberg tables, or a persistent server from a single binary.',
       ];
       const groups = groupDocs(versions, pages);
       const index = [...introduction];

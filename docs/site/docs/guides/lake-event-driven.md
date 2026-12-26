@@ -6,11 +6,11 @@ description: Set up continuous Parquet and Iceberg sidecar indexing from Amazon 
 
 # Event-Driven Lake Indexing
 
-Event-driven Lake Indexer workers subscribe to Amazon SQS queues or Apache Kafka topics and build `.lxidx` (or Iceberg `.puffin`) sidecars within seconds of new Parquet files landing in S3.
+Event-driven Lake Indexer workers subscribe to Amazon SQS queues or Apache Kafka topics and build `.lxidx` (or ![Apache Iceberg](pathname:///img/logos/iceberg-color.svg) Iceberg `.puffin`) sidecars within seconds of new ![Apache Parquet](pathname:///img/logos/parquet-color.svg) Parquet files landing in S3.
 
 ## Prerequisites
 
-- Read-only S3 access (`s3:GetObject`, `s3:ListBucket`) to the source Parquet bucket and prefix.
+- ![AWS](pathname:///img/logos/aws-mono.svg) Read-only S3 access (`s3:GetObject`, `s3:ListBucket`) to the source Parquet bucket and prefix.
 - Either a local directory on attached NVMe disk (`sidecar_store.type: local`) or write access (`s3:GetObject`, `s3:PutObject`, `s3:ListBucket`) to a dedicated shadow S3 bucket/prefix (`sidecar_store.type: s3`).
 - An Amazon SQS standard queue (with an optional SQS Redrive Policy DLQ) or an Apache Kafka topic (`0.11+` RecordBatch v2).
 

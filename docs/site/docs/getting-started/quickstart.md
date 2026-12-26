@@ -1,27 +1,21 @@
 ---
-sidebar_position: 1
+sidebar_position: 2
 title: LynxDB quick start
 sidebar_label: Quick start
-description: Count HTTP errors in a local file, then run the same PPL query against a LynxDB server.
+description: Count HTTP errors in a local file with SQL or OpenSearch PPL, then run the same query against a LynxDB server.
 ---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
 
 # Quick start
 
-Count HTTP 5xx responses by service in a sample log file. Then store the
-same events on a server and query them again.
+Count HTTP 5xx responses by service in a sample log file using SQL or
+OpenSearch PPL, then store the same events on a server and query them again.
 
-## Install
-
-These examples use the PPL syntax in the current source tree. Build from
-the [LynxDB repository](https://github.com/lynxbase/lynxdb) with Go 1.27 or later.
-
-```bash
-go build -o lynxdb ./cmd/lynxdb
-./lynxdb version
-```
-
-See [Installation](./install.md) for release binaries, Homebrew, and Docker.
-Use `lynxdb` in the examples if you installed it on your `PATH`.
+Before you start, make sure `lynxdb` is installed. See
+[Installation](./install.md) for pre-built binaries, Homebrew, Docker, or
+building from source.
 
 ## Query a local file
 
@@ -35,15 +29,34 @@ cat > access.ndjson <<'NDJSON'
 NDJSON
 ```
 
-Run this query in the same directory.
+Run this query in the same directory (switch between **SQL** and **PPL** — your
+selection syncs across the docs):
+
+<Tabs groupId="query-lang">
+<TabItem value="sql" label="SQL" default>
 
 ```bash
-./lynxdb query --file access.ndjson '
+lynxdb sql --file access.ndjson '
+  SELECT count(*) AS errors, service
+  FROM main
+  WHERE status >= 500
+  GROUP BY service' \
+  --format csv --no-stats
+```
+
+</TabItem>
+<TabItem value="ppl" label="PPL">
+
+```bash
+lynxdb query --file access.ndjson '
   source=main
   | where status >= 500
   | stats count() as errors by service' \
   --format csv --no-stats
 ```
+
+</TabItem>
+</Tabs>
 
 ```csv
 errors,service
@@ -59,7 +72,7 @@ Start LynxDB in one terminal. `--data-dir` keeps the tutorial's data in a
 separate directory. The default HTTP address is `localhost:3100`.
 
 ```bash
-./lynxdb server --data-dir ./quickstart-data
+lynxdb server --data-dir ./quickstart-data
 ```
 
 In a second terminal, send the sample file to the `web` index.
@@ -73,25 +86,47 @@ curl -fsS 'http://localhost:3100/api/v1/ingest?index=web' \
 Run the same aggregation against `web`. With no file or pipe input, the
 CLI sends the query to the server.
 
+<Tabs groupId="query-lang">
+<TabItem value="sql" label="SQL" default>
+
 ```bash
-./lynxdb query '
+lynxdb sql '
+  SELECT count(*) AS errors, service
+  FROM web
+  WHERE status >= 500
+  GROUP BY service' \
+  --format csv --no-stats
+```
+
+</TabItem>
+<TabItem value="ppl" label="PPL">
+
+```bash
+lynxdb query '
   source=web
   | where status >= 500
   | stats count() as errors by service' \
   --format csv --no-stats
 ```
 
+</TabItem>
+</Tabs>
+
 The result is again `2,api` after a single upload. Stop the server with
 `Ctrl+C` when you're done. The events stay in `quickstart-data`.
 
 ## Read a query
 
-`source=web` selects an index. `where status >= 500` keeps matching events.
-`stats count() as errors by service` groups them by service and names the
-count column `errors`.
+Both dialects compile to the same relational plan:
+
+- **SQL**: `FROM web` selects the index, `WHERE status >= 500` filters rows,
+  and `GROUP BY service` with `count(*) AS errors` aggregates by service.
+- **PPL**: `source=web` selects the index, `where status >= 500` keeps matching
+  events, and `stats count() as errors by service` groups and counts them.
 
 ## Next steps
 
-- [Your first query](./first-query.md) covers search, sorting, and field extraction.
+- [Your first query](./first-query.md) covers filtering, aggregation, sorting, and field extraction in SQL and PPL.
+- [SQL guide](../sql/overview.md) and [PPL guide](../ppl/overview.md) cover full language references.
 - [Server mode](./server-mode.md) covers storage and service setup.
 - [Ingest data](../guides/ingest-data.md) lists protocols and shipper settings.

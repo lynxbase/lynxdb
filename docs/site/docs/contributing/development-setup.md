@@ -10,10 +10,10 @@ description: Clone, build, test, and run LynxDB from source. Toolchain, mise tas
 
 | Requirement | Version | Check |
 |------------|---------|-------|
-| **Go** | 1.27 (the exact release is in `mise.lock`) | `go version` |
+| ![Go](pathname:///img/logos/go-color.svg) **Go** | 1.27 (the exact release is in `mise.lock`) | `go version` |
 | **Git** | 2.x | `git --version` |
 | **mise** | 2026.11 or later | `mise --version` |
-| **Docker** | Optional: shipper, conformance, installer and image tests | `docker version` |
+| ![Docker](pathname:///img/logos/docker-color.svg) **Docker** | Optional: shipper, conformance, installer and image tests | `docker version` |
 
 `mise.toml` names every tool the project uses (Go, golangci-lint, shellcheck, the workflow linters, Node for the docs site) and `mise.lock` records their exact versions and checksums. With [mise](https://mise.jdx.dev) installed, `mise install` sets them up, `mise tasks` lists the project's commands, and `mise x -- <command>` runs any command with the pinned tools.
 

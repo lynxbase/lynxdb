@@ -1,8 +1,8 @@
 ---
-sidebar_position: 2
+sidebar_position: 1
 title: Install LynxDB
 sidebar_label: Installation
-description: Install LynxDB on Linux, macOS, Windows, or Docker.
+description: Install LynxDB on Linux, macOS, Windows, Docker, or build from source.
 ---
 
 # Installation
@@ -22,40 +22,124 @@ import TabItem from '@theme/TabItem';
 curl -fsSL https://lynxdb.org/install.sh | sh
 ```
 
-The script detects the architecture (amd64, arm64, armv7), downloads the
-matching release archive, checks it against the release's `SHA256SUMS` with
-`sha256sum` or `shasum`, and installs to `/usr/local/bin`, or to
-`~/.local/bin` when `/usr/local/bin` is not writable. The binary is static,
-so the same archive runs on glibc and musl systems.
+The script detects the architecture (`amd64`, `arm64`, `armv7`), downloads the
+matching release archive, verifies it against `SHA256SUMS` with `sha256sum` or
+`shasum`, and installs to `/usr/local/bin` (or `~/.local/bin` when
+`/usr/local/bin` is not writable). The binary is statically linked and runs on
+both glibc and musl systems.
 
 </TabItem>
 <TabItem value="macos" label="macOS">
 
 ```bash
-# Install script (Intel and Apple Silicon)
-curl -fsSL https://lynxdb.org/install.sh | sh
-
-# Or Homebrew
+# Homebrew (Intel and Apple Silicon)
 brew install lynxbase/tap/lynxdb
+
+# Or install script
+curl -fsSL https://lynxdb.org/install.sh | sh
 ```
+
+Requires macOS 13 Ventura or later.
 
 </TabItem>
 <TabItem value="windows" label="Windows">
 
 Download the `windows-amd64` zip archive from
-[GitHub Releases](https://github.com/lynxbase/lynxdb/releases), or build the
-tip of `main` with Go:
+[GitHub Releases](https://github.com/lynxbase/lynxdb/releases), or install
+directly with Go:
 
 ```powershell
 go install github.com/lynxbase/lynxdb/cmd/lynxdb@main
 ```
 
-The install script also runs under Git Bash and MSYS2.
+The install script (`https://lynxdb.org/install.sh`) also runs under Git Bash
+and MSYS2.
 
 </TabItem>
 </Tabs>
 
-### Install script options
+## Build from source
+
+Requires ![Go](pathname:///img/logos/go-color.svg) Go 1.27 or later.
+
+<Tabs>
+<TabItem value="go" label="go install" default>
+
+```bash
+go install github.com/lynxbase/lynxdb/cmd/lynxdb@main
+```
+
+Release tags are not Go module versions, so `@latest` does not select the newest
+release; use `@main` for the tip of the repository.
+
+</TabItem>
+<TabItem value="github" label="Clone from GitHub">
+
+```bash
+git clone https://github.com/lynxbase/lynxdb.git
+cd lynxdb
+go build -o lynxdb ./cmd/lynxdb/
+```
+
+A binary built with `go build` reports version `dev`. Running `mise run build`
+inside a clone stamps the binary with the git tag version.
+
+</TabItem>
+</Tabs>
+
+## Docker
+
+Images are published to `ghcr.io/lynxbase/lynxdb` for `linux/amd64` and
+`linux/arm64`. The image runs `lynxdb server` by default. Inside a container,
+listen on `0.0.0.0` and keep the data directory on a volume:
+
+<Tabs>
+<TabItem value="docker" label="docker run" default>
+
+```bash
+docker run -d --name lynxdb \
+  -p 3100:3100 \
+  -v lynxdb-data:/data \
+  ghcr.io/lynxbase/lynxdb server --addr 0.0.0.0:3100 --data-dir /data
+```
+
+Run a one-off query over standard input:
+
+```bash
+echo '{"level":"error","msg":"test"}' | \
+  docker run -i --rm ghcr.io/lynxbase/lynxdb query 'source=main | stats count() by level'
+```
+
+`latest` follows the newest release. A version tag such as `26.11.1.80` names
+one release, and a line tag such as `26.11` follows patches on that line:
+
+```bash
+docker pull ghcr.io/lynxbase/lynxdb:26.11
+```
+
+</TabItem>
+<TabItem value="docker-compose" label="Docker Compose">
+
+```yaml
+services:
+  lynxdb:
+    image: ghcr.io/lynxbase/lynxdb:latest
+    command: server --addr 0.0.0.0:3100 --data-dir /data
+    ports:
+      - "3100:3100"
+    volumes:
+      - lynxdb-data:/data
+
+volumes:
+  lynxdb-data:
+```
+
+</TabItem>
+</Tabs>
+
+See [Docker deployment](../deployment/docker.md) for more examples.
+
+## Install script options
 
 Pass options after `sh -s --`, or set the matching environment variable:
 
@@ -76,7 +160,7 @@ curl -fsSL https://lynxdb.org/install.sh | sh -s -- --version 26.11.1.80
 curl -fsSL https://lynxdb.org/install.sh | LYNXDB_INSTALL_DIR=~/bin sh
 ```
 
-### Versions and channels
+## Versions and channels
 
 A version reads `year.month.patch.build`: `26.11.1.80` is the first release
 of the line cut in November 2026. The `stable` channel follows the newest
@@ -98,70 +182,6 @@ Homebrew also keeps one formula per line, for staying on it:
 ```bash
 brew install lynxbase/tap/lynxdb@26.11
 ```
-
-## Docker
-
-Images are published to `ghcr.io/lynxbase/lynxdb` for `linux/amd64` and
-`linux/arm64`. The image runs `lynxdb server` by default. Inside a container,
-listen on `0.0.0.0` and keep the data directory on a volume:
-
-```bash
-docker run -d --name lynxdb \
-  -p 3100:3100 \
-  -v lynxdb-data:/data \
-  ghcr.io/lynxbase/lynxdb server --addr 0.0.0.0:3100 --data-dir /data
-```
-
-Run a one-off query over standard input:
-
-```bash
-echo '{"level":"error","msg":"test"}' | \
-  docker run -i --rm ghcr.io/lynxbase/lynxdb query 'source=main | stats count() by level'
-```
-
-`latest` follows the newest release. A version tag such as `26.11.1.80`
-names one release, and a line tag such as `26.11` follows the patches of that
-line:
-
-```bash
-docker pull ghcr.io/lynxbase/lynxdb:26.11
-```
-
-### Docker Compose
-
-```yaml
-services:
-  lynxdb:
-    image: ghcr.io/lynxbase/lynxdb:latest
-    command: server --addr 0.0.0.0:3100 --data-dir /data
-    ports:
-      - "3100:3100"
-    volumes:
-      - lynxdb-data:/data
-
-volumes:
-  lynxdb-data:
-```
-
-See [Docker deployment](../deployment/docker.md) for more examples.
-
-## From source
-
-Requires Go 1.27 or later:
-
-```bash
-# The tip of main
-go install github.com/lynxbase/lynxdb/cmd/lynxdb@main
-
-# Or clone and build
-git clone https://github.com/lynxbase/lynxdb.git
-cd lynxdb
-go build -o lynxdb ./cmd/lynxdb/
-```
-
-Release tags are not Go module versions, so `@latest` does not name the
-newest release. A binary built this way reports the version `dev`;
-`mise run build` in a clone stamps it with the version the tags give.
 
 ## Verify the installation
 

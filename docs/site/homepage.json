@@ -1,41 +1,55 @@
 {
   "title": "LynxDB documentation",
-  "description": "Query log files and standard input with OpenSearch PPL, or run a LynxDB server that stores logs on disk.",
-  "lead": "Query log files and standard input with OpenSearch PPL, or run a server to ingest and search logs from your services.",
+  "description": "S3-native search and analytics database for logs, security events, and AI telemetry. Query local files, S3 Parquet, Apache Iceberg tables, or a server with SQL or OpenSearch PPL.",
+  "lead": "S3-native search and analytics for logs, security events, and AI telemetry. Run SQL or OpenSearch PPL on local files, stdin, S3 Parquet, Apache Iceberg tables, or a persistent server from one binary.",
   "example": {
     "title": "Count HTTP 5xx responses by service",
-    "command": "lynxdb query --file access.ndjson \\\n  --format csv --no-stats '\n  source=main\n  | where status >= 500\n  | stats count() as errors by service'",
+    "command": "lynxdb sql --file access.ndjson --format csv --no-stats '\n  SELECT count(*) AS errors, service\n  FROM main\n  WHERE status >= 500\n  GROUP BY service'",
+    "variants": {
+      "sql": "lynxdb sql --file access.ndjson --format csv --no-stats '\n  SELECT count(*) AS errors, service\n  FROM main\n  WHERE status >= 500\n  GROUP BY service'",
+      "ppl": "lynxdb query --file access.ndjson --format csv --no-stats '\n  source=main\n  | where status >= 500\n  | stats count() as errors by service'"
+    },
     "output": "errors,service\n2,api"
   },
   "actions": [
     {
-      "title": "Quick start",
-      "to": "/docs/getting-started/quickstart"
-    },
-    {
       "title": "Install LynxDB",
       "to": "/docs/getting-started/install"
+    },
+    {
+      "title": "Quick start",
+      "to": "/docs/getting-started/quickstart"
     }
   ],
   "guides": [
     {
       "title": "Getting started",
-      "description": "Install LynxDB and run your first query on a local file or a server.",
-      "to": "/docs/getting-started/quickstart"
+      "description": "Install LynxDB and run your first query on local files, S3 lakes, or a server.",
+      "to": "/docs/getting-started/install"
+    },
+    {
+      "title": "SQL guide",
+      "description": "Query indexes, S3 Parquet, Iceberg tables, and system tables with SQL, full-text search, and ClickHouse HTTP.",
+      "to": "/docs/sql/overview"
     },
     {
       "title": "PPL guide",
-      "description": "Search events, extract fields, and look up PPL commands and functions.",
+      "description": "Write piped OpenSearch PPL queries, extract fields, and look up commands and functions.",
       "to": "/docs/ppl/overview"
     },
     {
       "title": "Ingest data",
-      "description": "Send logs over HTTP, OpenTelemetry, Splunk HEC, or syslog.",
+      "description": "Send logs and OpenTelemetry traces over HTTP, OTLP, Splunk HEC, or syslog.",
       "to": "/docs/guides/ingest-data"
     },
     {
+      "title": "Event-driven lake indexing",
+      "description": "Build .lxidx and Puffin sidecars continuously from SQS or Kafka for S3 Parquet and Iceberg.",
+      "to": "/docs/guides/lake-event-driven"
+    },
+    {
       "title": "Deploy and operate",
-      "description": "Configure storage, retention, authentication, and backups.",
+      "description": "Configure local, tiered, or S3-primary storage, retention, authentication, and backups.",
       "to": "/docs/deployment/single-node"
     }
   ],
@@ -47,6 +61,10 @@
     {
       "title": "REST API",
       "to": "/docs/api/overview"
+    },
+    {
+      "title": "Lake indexing",
+      "to": "/docs/cli/index-lake"
     },
     {
       "title": "Architecture",
