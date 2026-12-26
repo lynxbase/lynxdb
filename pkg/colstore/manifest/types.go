@@ -13,6 +13,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"strings"
 
 	"github.com/google/uuid"
 )
@@ -74,15 +75,26 @@ type BlobSidecarRef struct {
 	SHA256Prefix [16]byte
 }
 
+// ImpactRef identifies the optional immutable BM25 directory for one part.
+// The key shares the unique part ID, so no reference counting is needed.
+type ImpactRef struct {
+	ETag       string
+	Size, Tail uint64
+}
+
+// ImpactKey derives the LXIX sibling key of an S3 part.
+func ImpactKey(partKey string) string { return strings.TrimSuffix(partKey, ".part") + ".lxidx" }
+
 // PartEntry stores self-describing metadata for one live immutable part so
 // cold nodes populate colstore.Table with 0 .part GETs.
-// Pointer-bearing fields (Key, ETag, KeyBounds, BlobSidecar) are grouped at
+// Pointer-bearing fields (Key, ETag, KeyBounds, BlobSidecar, Impacts) are grouped at
 // the start of the struct to minimize GC pointer-scan prefix (ptrdata).
 type PartEntry struct {
 	Key         string
 	ETag        string
 	KeyBounds   *PartKeyBounds
 	BlobSidecar *BlobSidecarRef
+	Impacts     *ImpactRef
 	PartID      uint64
 	SHA256      [32]byte
 	Size        uint64
@@ -138,6 +150,8 @@ const (
 	// descriptors (Name, Size, SHA256Prefix) for ref-counted manifest GC.
 	// Even tag (bit0 == 0) keeps LXMF v1 forward-compatible with older readers.
 	ExtTagPartBlobSidecars uint64 = 10
+	// ExtTagPartImpacts carries the optional .lxidx size, tail length and ETag.
+	ExtTagPartImpacts uint64 = 12
 )
 
 // EncodeWALCommittedSeqs encodes seqs as delta-uvarints in an optional LXMF v1

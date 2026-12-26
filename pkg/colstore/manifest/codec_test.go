@@ -61,6 +61,7 @@ func TestLXMFCodecRoundTripRawAndZstd(t *testing.T) {
 			for i := range parts {
 				parts[i] = makeTestPartEntry(i)
 			}
+			parts[2].Impacts = &ImpactRef{ETag: "impact-tag", Size: 32768, Tail: 4096}
 			want := DeltaRecord{
 				Seq:             512,
 				ParentSeq:       511,

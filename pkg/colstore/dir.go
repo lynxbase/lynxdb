@@ -737,7 +737,23 @@ func (d *Dir) uploadFile(ctx context.Context, key, srcPath string, size int64) (
 // Dir.openRemoteSource on the first cold blob read.
 type remoteSidecarSource struct {
 	part.PartSource
-	open func(entry manifest.PartEntry) part.PartSource
+	open      func(entry manifest.PartEntry) part.PartSource
+	impactKey string
+	impacts   *manifest.ImpactRef
+}
+
+// OpenImpactSource constructs a lazy tiered reader with the companion's own
+// cache identity. Only ranked queries call this method.
+func (s *remoteSidecarSource) OpenImpactSource() (part.PartSource, int64, error) {
+	ref := s.impacts
+	if ref == nil {
+		return nil, 0, nil
+	}
+	src := s.open(manifest.PartEntry{Key: s.impactKey, Size: ref.Size, ETag: ref.ETag, Location: manifest.LocationS3})
+	if src == nil {
+		return nil, 0, ErrS3Unavailable
+	}
+	return src, int64(ref.Tail), nil
 }
 
 func (s *remoteSidecarSource) PinSectionClass(ctx context.Context, off, length int64, class objstore.PriorityClass) (part.SectionView, error) {
@@ -763,7 +779,10 @@ func (s *remoteSidecarSource) InvalidateRange(off, length int64) {
 	}
 }
 
-func (s *remoteSidecarSource) OpenBlobSidecar(_ context.Context, ref part.BlobSidecarRef) (part.PartSource, error) {
+func (s *remoteSidecarSource) OpenBlobSidecar(ctx context.Context, ref part.BlobSidecarRef) (part.PartSource, error) {
+	if opener, ok := s.PartSource.(part.BlobSidecarOpener); ok {
+		return opener.OpenBlobSidecar(ctx, ref)
+	}
 	if s.open == nil {
 		return nil, ErrS3Unavailable
 	}
@@ -793,10 +812,12 @@ func (d *Dir) newRemoteHandle(entry manifest.PartEntry) (*Handle, *partFileRef) 
 			return nil, ErrS3Unavailable
 		}
 		openSrc := src
-		if entry.BlobSidecar != nil && entry.BlobSidecar.Name != "" {
-			if _, ok := src.(part.BlobSidecarOpener); !ok {
-				openSrc = &remoteSidecarSource{PartSource: src, open: d.openRemoteSource}
+		if entry.Impacts != nil || entry.BlobSidecar != nil && entry.BlobSidecar.Name != "" {
+			wrapped := &remoteSidecarSource{PartSource: src, open: d.openRemoteSource, impacts: entry.Impacts}
+			if entry.Impacts != nil {
+				wrapped.impactKey = manifest.ImpactKey(entry.Key)
 			}
+			openSrc = wrapped
 		}
 		p, err := part.OpenSource(ctx, openSrc, ManifestTailHint(entry))
 		if err != nil {

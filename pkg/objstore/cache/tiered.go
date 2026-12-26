@@ -748,7 +748,7 @@ func (r *TieredReader) fillMultiBlockSpan(
 // range into its PriorityClass, filtering out blocks already resident in L1 or
 // L2, and coalescing only genuine cold misses through Store.GetRangesCoalesced.
 func (r *TieredReader) PrefetchRanges(ctx context.Context, ranges []part.ByteRange) {
-	if len(ranges) == 0 || r.closed.Load() {
+	if len(ranges) == 0 || r.closed.Load() || (r.l1 == nil && r.l2 == nil) {
 		return
 	}
 	if ctx == nil {
@@ -774,7 +774,7 @@ func (r *TieredReader) PrefetchRanges(ctx context.Context, ranges []part.ByteRan
 // prefetching part.ByteRange spans under an explicit objstore.PriorityClass
 // without heap-allocating the range slice for common batch sizes.
 func (r *TieredReader) PrefetchSectionClass(ctx context.Context, ranges []part.ByteRange, class objstore.PriorityClass) {
-	if len(ranges) == 0 || r.closed.Load() {
+	if len(ranges) == 0 || r.closed.Load() || (r.l1 == nil && r.l2 == nil) {
 		return
 	}
 	var stack [64]objstore.ByteRange
@@ -808,7 +808,7 @@ func (r *TieredReader) PrefetchRangesClass(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if len(ranges) == 0 || r.closed.Load() {
+	if len(ranges) == 0 || r.closed.Load() || (r.l1 == nil && r.l2 == nil) {
 		return nil
 	}
 	if class > objstore.ClassMetadata {

@@ -141,6 +141,9 @@ func Run(
 				}
 			}
 
+			// Backups copy the authoritative part. Its derived ranking directory
+			// belongs to the source key and is not part of the backup object pool.
+			pe.Impacts = nil
 			if pe.Location == manifest.LocationS3 {
 				base := path.Base(pe.Key)
 				poolName := base

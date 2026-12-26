@@ -553,14 +553,21 @@ func (s *Store) offloadPartitionToS3(
 		srcPath := s.dir.partPath(h.Entry.Key, h.Entry.Location)
 		expectedSize := int64(h.MetaSize())
 		s3Key := manifest.FormatPartKey(s.dir.partsPrefix())
+		entry := h.Entry
 		meta, shaSum, uerr := uploadFn(ctx, s.dir.objStore, s3Key, srcPath, expectedSize)
+		if uerr == nil {
+			raw, tail, err := h.Part.BuildImpacts(ctx)
+			if err != nil {
+				return PartitionStats{}, err
+			}
+			entry.Impacts, uerr = s.dir.uploadImpacts(ctx, s3Key, raw, tail)
+		}
 		if uerr != nil {
 			if objstore.IsUnavailable(uerr) {
 				return PartitionStats{}, fmt.Errorf("%w: %w", ErrS3Unavailable, uerr)
 			}
 			return PartitionStats{}, uerr
 		}
-		entry := h.Entry
 		entry.Key = s3Key
 		entry.ETag = meta.ETag
 		entry.SHA256 = shaSum

@@ -686,12 +686,18 @@ func (s *S3Store) applyCommittedLocked(rec *DeltaRecord) {
 			s.sidecarRefs[p.BlobSidecar.Name]++
 			delete(s.pendingGC, p.BlobSidecar.Name)
 		}
+		if p.Impacts != nil {
+			delete(s.pendingGC, ImpactKey(p.Key))
+		}
 	}
 	for _, r := range rec.Remove {
 		old, existed := s.live[r.Key]
 		delete(s.live, r.Key)
 		if r.Location == LocationS3 {
 			s.pendingGC[r.Key] = r
+			if existed {
+				retireImpacts(s.pendingGC, r, old.entry.Impacts)
+			}
 		}
 		if existed && old.entry.BlobSidecar != nil && old.entry.BlobSidecar.Name != "" {
 			name := old.entry.BlobSidecar.Name
@@ -1101,14 +1107,19 @@ func (m *manifestState) applyDelta(rec *DeltaRecord) error {
 			m.sidecarRefs[p.BlobSidecar.Name]++
 			delete(m.pendingGC, p.BlobSidecar.Name)
 		}
+		if p.Impacts != nil {
+			delete(m.pendingGC, ImpactKey(p.Key))
+		}
 		if p.Run >= m.nextRunID {
 			m.nextRunID = p.Run + 1
 		}
 	}
 	for _, r := range rec.Remove {
 		var oldBS *BlobSidecarRef
+		var impacts *ImpactRef
 		if idx, ok := m.liveIdx[r.Key]; ok {
 			oldBS = m.parts[idx].BlobSidecar
+			impacts = m.parts[idx].Impacts
 			m.parts[idx].Key = ""
 			delete(m.liveIdx, r.Key)
 			m.hasDead = true
@@ -1118,6 +1129,7 @@ func (m *manifestState) applyDelta(rec *DeltaRecord) error {
 				m.pendingGC = make(map[string]RetiredEntry)
 			}
 			m.pendingGC[r.Key] = r
+			retireImpacts(m.pendingGC, r, impacts)
 		}
 		if oldBS != nil && oldBS.Name != "" {
 			if m.sidecarRefs[oldBS.Name] <= 1 {
@@ -1218,4 +1230,14 @@ func (s *S3Store) CurrentMeta() (seq, walSeq, nextRunID uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.localSeq, s.walSeq, s.nextRunID
+}
+
+// The .lxidx object has the same lifetime and reader grace period as the
+// part. Record its own key so retries and GC checkpoints are independent.
+func retireImpacts(pending map[string]RetiredEntry, r RetiredEntry, ref *ImpactRef) {
+	if ref != nil {
+		r.Key = ImpactKey(r.Key)
+		r.Size = ref.Size
+		pending[r.Key] = r
+	}
 }
