@@ -1102,7 +1102,12 @@ func buildPartEntry(name string, loc manifest.Location, meta PartMeta, p *part.P
 		}
 	}
 
+	var folds string
+	if loc == manifest.LocationS3 {
+		folds = remoteTimeFolds(p)
+	}
 	return manifest.PartEntry{
+		TimeFolds: folds,
 		PartID:    id,
 		Key:       name,
 		Location:  loc,

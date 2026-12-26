@@ -142,7 +142,8 @@ const (
 	secSharedWords  uint16 = 0x000C
 	secTimeSlices   uint16 = 0x000D
 	secBlobTier     uint16 = 0x000E
-	secBM25Stats    uint16 = 0x000F
+	secTimeFolds    uint16 = 0x000F
+	secBM25Stats    uint16 = 0x0010
 
 	// hotTailMaxBytes caps EOF - dirsOff for which hotTailOff starts at dirsOff
 	// so a single ranged GET brings dirs and footer together.
@@ -652,6 +653,8 @@ func footerRegionName(id uint16) string {
 		return "footer.shared_words"
 	case secTimeSlices:
 		return "footer.time_slices"
+	case secTimeFolds:
+		return "footer.time_folds"
 	case secBlobTier:
 		return "footer.blob_tier"
 	case secBM25Stats:

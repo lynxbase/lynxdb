@@ -73,3 +73,31 @@ func BenchmarkParseTime(b *testing.B) {
 		}
 	}
 }
+
+func TestTimeFoldPreservesSpelling(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		stamp            string
+		valid, canonical bool
+	}{
+		{"2025-01-01T00:00:00.001Z", true, true},
+		{"2025-01-01T00:00:00.0010Z", true, false},
+		{"2025-01-01T01:00:00+01:00", true, false},
+		{"1969-12-31T23:59:59Z", true, false},
+		{"2025-01-01T00:00:00.1234567891Z", false, false},
+		{"1677-01-01T00:00:00Z", false, false},
+		{"2262-12-31T00:00:00Z", false, false},
+		{"2500-01-01T00:00:00Z", false, false},
+	} {
+		var c Column
+		c.AppendBytes(1, []byte(tc.stamp))
+		ns, ok := ParseTime([]byte(tc.stamp))
+		if !ok {
+			t.Fatal(tc.stamp)
+		}
+		f, canonical := c.TimeFold([]int64{0, ns})
+		if f.Valid() != tc.valid || canonical != tc.canonical {
+			t.Errorf("%s: fold %x canonical %v", tc.stamp, f, canonical)
+		}
+	}
+}

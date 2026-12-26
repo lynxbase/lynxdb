@@ -115,3 +115,60 @@ func TestIngestRefusesAParquetBodyThatDoesNotLoad(t *testing.T) {
 		t.Fatalf("%d rows stored", rows)
 	}
 }
+
+func TestIndexFoldedIntoTime(t *testing.T) {
+	t.Parallel()
+	cfg := config.DefaultConfig().Ingest
+	cfg.OTLP.HTTPListen = "127.0.0.1:0"
+	srv, stop := startTestServerWithConfig(t, Config{Ingest: cfg})
+	defer stop()
+	status, answer := postParquet(t, srv, "index=main", "application/vnd.apache.parquet", parquetFixture(t, "duckdb.parquet"))
+	if status != http.StatusOK {
+		t.Fatal(answer)
+	}
+	base := "http://" + srv.Addr() + "/api/v1/indexes"
+	check := func(want ...any) {
+		t.Helper()
+		for _, suffix := range []string{"/main", ""} {
+			code, reply := call(t, http.MethodGet, base+suffix, "")
+			if code != http.StatusOK {
+				t.Fatal(reply)
+			}
+			entry := reply["data"].(map[string]any)
+			if suffix == "" {
+				entry = entry["indexes"].([]any)[0].(map[string]any)
+			}
+			got, has := entry["folded_into_time"]
+			if has != (len(want) > 0) || has && !reflect.DeepEqual(got, want) {
+				t.Fatalf("GET %s: %v, want %v", suffix, entry, want)
+			}
+		}
+	}
+	check("ts")
+	ingestNDJSON(t, srv.Addr(), "main", `{"_time":"2025-01-02T03:04:05Z","ts":"2025-01-02T03:04:06Z"}`)
+	check()
+	if err := srv.db.SyncIndex("main"); err != nil {
+		t.Fatal(err)
+	}
+	check()
+
+	// Each receiver contributes to the same index, including before flush.
+	ingestNDJSON(t, srv.Addr(), "main", `{"_time":"2025-01-02T03:04:05Z","bulk":"2025-01-02T03:04:05Z","hec":"2025-01-02T03:04:05Z","otel":"2025-01-02T03:04:05Z"}`)
+	check("bulk", "hec", "otel")
+	bulk := postESBulk(t, srv.Addr(), `{"index":{"_index":"main"}}
+{"bulk":"bad"}
+`)
+	if result := decodeESBulkResponse(t, bulk); result.Errors {
+		t.Fatal(result)
+	}
+	check("hec", "otel")
+	if code, reply := postHEC(t, srv, "/services/collector/event", `{"event":"message","fields":{"hec":42}}`); code != http.StatusOK {
+		t.Fatal(reply)
+	}
+	check("otel")
+	body := `{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"attributes":[{"key":"otel","value":{"stringValue":"bad"}}]}]}]}]}`
+	if code, _, reply := postOTLPReqHeaders(t, "http://"+srv.OTLPHTTPAddr()+"/v1/logs", "application/json", map[string]string{"X-Lynx-Index": "main"}, []byte(body)); code != http.StatusOK {
+		t.Fatal(string(reply))
+	}
+	check()
+}

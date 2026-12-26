@@ -87,9 +87,10 @@ func ImpactKey(partKey string) string { return strings.TrimSuffix(partKey, ".par
 
 // PartEntry stores self-describing metadata for one live immutable part so
 // cold nodes populate colstore.Table with 0 .part GETs.
-// Pointer-bearing fields (Key, ETag, KeyBounds, BlobSidecar, Impacts) are grouped at
-// the start of the struct to minimize GC pointer-scan prefix (ptrdata).
+// Group pointer-bearing fields at the start to minimize the GC scan prefix.
 type PartEntry struct {
+	// TimeFolds is the binary column summary for unopened S3 parts.
+	TimeFolds   string
 	Key         string
 	ETag        string
 	KeyBounds   *PartKeyBounds
@@ -150,8 +151,10 @@ const (
 	// descriptors (Name, Size, SHA256Prefix) for ref-counted manifest GC.
 	// Even tag (bit0 == 0) keeps LXMF v1 forward-compatible with older readers.
 	ExtTagPartBlobSidecars uint64 = 10
+	// ExtTagPartTimeFolds stores one length-prefixed summary per added part.
+	ExtTagPartTimeFolds uint64 = 12
 	// ExtTagPartImpacts carries the optional .lxidx size, tail length and ETag.
-	ExtTagPartImpacts uint64 = 12
+	ExtTagPartImpacts uint64 = 14
 )
 
 // EncodeWALCommittedSeqs encodes seqs as delta-uvarints in an optional LXMF v1
