@@ -5,6 +5,8 @@ import (
 	"math/rand"
 	"reflect"
 	"testing"
+
+	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
 // randomBatch returns a batch of rows of sparse and mixed columns.
@@ -76,6 +78,56 @@ func TestInterleaveTakesTheRowsOfRunsInTheOrderPicked(t *testing.T) {
 	for i := range runs {
 		if runs[i].From != next[i] {
 			t.Fatalf("run %d is left at row %d, want %d", i, runs[i].From, next[i])
+		}
+	}
+}
+
+func TestInterleaveDenseSlices(t *testing.T) {
+	setEnds64ThresholdForTest(t, 6)
+	makeBatch := func(values ...string) *Batch {
+		b := NewBatch(Options{})
+		for i, v := range values {
+			b.Col("name", vec.KindString).AppendBytes(i, []byte(v))
+			b.Col("payload", vec.KindVariant).AppendBytes(i, []byte(v))
+			b.Col("length", vec.KindInt).AppendInt(i, int64(len(v)))
+			b.Col("size", vec.KindFloat).AppendFloat(i, float64(len(v)))
+			b.Col("empty", vec.KindBool).AppendBool(i, v == "")
+			b.Col("null", vec.KindNull).AppendNull(i)
+		}
+		b.AppendRows(make([]int64, len(values)), 0)
+
+		return b
+	}
+	// The second run is never picked. Only the last has promoted offsets.
+	runs := []Run{{makeBatch("x", "", "ab"), 1, 3}, {}, {makeBatch("ignore", "c", "defg"), 1, 3}}
+	out := makeBatch("z")
+	out.Interleave(runs, []uint32{2, 0})
+	out.Interleave(runs, []uint32{0, 2})
+	want := makeBatch("z", "c", "", "ab", "defg")
+	for _, c := range want.cols {
+		if got := out.Lookup(c.Path, c.Kind); !reflect.DeepEqual(got, c) {
+			t.Fatalf("%s: got %+v, want %+v", c.Path, got, c)
+		}
+	}
+	if out.interleave.present != nil || out.interleave.before != nil {
+		t.Fatal("dense interleave allocated rank scratch")
+	}
+}
+
+func TestInterleavePartialColumns(t *testing.T) {
+	src := NewBatch(Options{})
+	src.Col("partial", vec.KindInt).AppendInt(0, 1)
+	src.Col("late", vec.KindInt).AppendInts(0, []int64{2, 3})
+	src.AppendRows([]int64{1, 2}, 0)
+	out := NewBatch(Options{})
+	out.AppendRows([]int64{0}, 0)
+	runs := []Run{{src, 0, 2}, {src, 0, 2}}
+	out.Interleave(runs, []uint32{0, 0, 1})
+	out.Interleave(runs, []uint32{1})
+	for path, want := range map[string][]uint32{"partial": {1, 3}, "late": {1, 2, 3, 4}} {
+		c := out.Lookup(path, vec.KindInt)
+		if !c.Sparse || !reflect.DeepEqual(c.RowIDs, want) {
+			t.Fatalf("%s: rows %v, want %v", path, c.RowIDs, want)
 		}
 	}
 }

@@ -116,6 +116,12 @@ func (b *Batch) Interleave(runs []Run, picks []uint32) {
 // rows that the call takes.
 func (b *Batch) interleaveColumn(out *Column, cols []*Column, runs []Run, base, n, words int) {
 	g := b.interleave
+	if !out.Sparse && out.Count == base && g.dense(cols, runs) {
+		g.interleaveDense(out, cols, runs, n)
+		out.placeRun(base, n)
+
+		return
+	}
 	g.present = append(g.present[:0], make([]uint64, words)...)
 	total := 0
 	// The values of the rows taken from a run lie side by side in its
@@ -148,16 +154,7 @@ func (b *Batch) interleaveColumn(out *Column, cols []*Column, runs []Run, base, 
 		return int(g.before[pos>>6]) + bits.OnesCount64(word&(1<<(pos&63)-1))
 	}
 	start := out.Count
-	switch out.Kind {
-	case vec.KindBool:
-		out.Bools = slices.Grow(out.Bools, total)[:start+total]
-	case vec.KindInt:
-		out.Ints = slices.Grow(out.Ints, total)[:start+total]
-	case vec.KindFloat:
-		out.Floats = slices.Grow(out.Floats, total)[:start+total]
-	case vec.KindString, vec.KindVariant:
-		g.lens = append(g.lens[:0], make([]uint64, total)...)
-	}
+	g.growColumn(out, total)
 	for ri, c := range cols {
 		if c == nil || g.taken[ri] == 0 {
 			continue
@@ -180,29 +177,7 @@ func (b *Batch) interleaveColumn(out *Column, cols []*Column, runs []Run, base, 
 		}
 	}
 	if out.Kind == vec.KindString || out.Kind == vec.KindVariant {
-		end := uint64(len(out.Data))
-		var addBytes uint64
-		for _, l := range g.lens {
-			addBytes += l
-		}
-		if out.Ends64 == nil && end+addBytes <= ends64Threshold {
-			out.Ends = slices.Grow(out.Ends, total)
-			for _, l := range g.lens {
-				end += l
-				out.Ends = append(out.Ends, uint32(end))
-			}
-		} else {
-			if out.Ends64 == nil {
-				out.promoteEnds()
-			}
-			out.Ends64 = slices.Grow(out.Ends64, total)
-			for _, l := range g.lens {
-				end += l
-				out.Ends64 = append(out.Ends64, end)
-			}
-		}
-		data := len(out.Data)
-		out.Data = slices.Grow(out.Data, int(end)-data)[:end]
+		out.growPayloads(g.lens)
 		for ri, c := range cols {
 			if c == nil || g.taken[ri] == 0 {
 				continue
@@ -218,6 +193,114 @@ func (b *Batch) interleaveColumn(out *Column, cols []*Column, runs []Run, base, 
 	}
 	out.Count = start + total
 	out.placeMarked(base, n, total, g.present)
+}
+
+// A missing column matters only in a run that contributes rows.
+func (g *interleaveScratch) dense(cols []*Column, runs []Run) bool {
+	for ri, c := range cols {
+		if g.taken[ri] != 0 && (c == nil || c.Sparse || c.Count != runs[ri].Batch.Rows) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// Every destination is written once, including zero-length payloads.
+func (g *interleaveScratch) growColumn(out *Column, total int) {
+	start := out.Count
+	switch out.Kind {
+	case vec.KindBool:
+		out.Bools = slices.Grow(out.Bools, total)[:start+total]
+	case vec.KindInt:
+		out.Ints = slices.Grow(out.Ints, total)[:start+total]
+	case vec.KindFloat:
+		out.Floats = slices.Grow(out.Floats, total)[:start+total]
+	case vec.KindString, vec.KindVariant:
+		g.lens = slices.Grow(g.lens[:0], total)[:total]
+	}
+}
+
+// interleaveDense uses the row positions themselves as value indices.
+func (g *interleaveScratch) interleaveDense(out *Column, cols []*Column, runs []Run, n int) {
+	g.growColumn(out, n)
+	start := out.Count
+	for ri, c := range cols {
+		k := g.taken[ri]
+		if k == 0 {
+			continue
+		}
+		from := runs[ri].From
+		at := g.at[g.starts[ri]:][:k]
+		switch out.Kind {
+		case vec.KindBool:
+			scatterDense(out.Bools[start:], c.Bools[from:], at)
+		case vec.KindInt:
+			scatterDense(out.Ints[start:], c.Ints[from:], at)
+		case vec.KindFloat:
+			scatterDense(out.Floats[start:], c.Floats[from:], at)
+		case vec.KindString, vec.KindVariant:
+			prev := c.start(from)
+			for i, pos := range at {
+				end := c.End(from + i)
+				g.lens[pos] = end - prev
+				prev = end
+			}
+		}
+	}
+	if out.Kind != vec.KindString && out.Kind != vec.KindVariant {
+		return
+	}
+	out.growPayloads(g.lens)
+	for ri, c := range cols {
+		k := g.taken[ri]
+		if k == 0 {
+			continue
+		}
+		from := runs[ri].From
+		prev := c.start(from)
+		for i, pos := range g.at[g.starts[ri]:][:k] {
+			end := c.End(from + i)
+			dst := out.End(start + int(pos))
+			copy(out.Data[dst-(end-prev):dst], c.Data[prev:end])
+			prev = end
+		}
+	}
+}
+
+func scatterDense[T any](dst, src []T, at []uint32) {
+	src = src[:len(at)]
+	for i, pos := range at {
+		dst[pos] = src[i]
+	}
+}
+
+// growPayloads appends the end offsets and reserves the bytes they span.
+func (out *Column) growPayloads(lens []uint64) {
+	total := len(lens)
+	end := uint64(len(out.Data))
+	var addBytes uint64
+	for _, l := range lens {
+		addBytes += l
+	}
+	if out.Ends64 == nil && end+addBytes <= ends64Threshold {
+		out.Ends = slices.Grow(out.Ends, total)
+		for _, l := range lens {
+			end += l
+			out.Ends = append(out.Ends, uint32(end))
+		}
+	} else {
+		if out.Ends64 == nil {
+			out.promoteEnds()
+		}
+		out.Ends64 = slices.Grow(out.Ends64, total)
+		for _, l := range lens {
+			end += l
+			out.Ends64 = append(out.Ends64, end)
+		}
+	}
+	data := len(out.Data)
+	out.Data = slices.Grow(out.Data, int(end)-data)[:end]
 }
 
 // valueRange returns the values of the column whose rows are from to to-1.
