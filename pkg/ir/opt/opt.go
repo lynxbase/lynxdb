@@ -54,6 +54,7 @@ var rules = [...]rule{
 // most a fixed number of passes.
 func Optimize(p *ir.Plan, opts Options) (*ir.Plan, []Applied) {
 	var counts [len(rules)]int
+	affineCount := 0
 	root := p.Root
 	for pass := 0; pass < 8; pass++ {
 		changed := false
@@ -68,6 +69,13 @@ func Optimize(p *ir.Plan, opts Options) (*ir.Plan, []Applied) {
 				}
 				return n
 			})
+			if rules[i].name == "fold-constants" {
+				if out, c := foldAffineAggregatesTree(root, false); c > 0 {
+					root = out
+					affineCount += c
+					changed = true
+				}
+			}
 		}
 		if !changed {
 			break
@@ -78,6 +86,9 @@ func Optimize(p *ir.Plan, opts Options) (*ir.Plan, []Applied) {
 	for i, r := range rules {
 		if c := counts[i]; c > 0 {
 			applied = append(applied, Applied{Rule: r.name, Count: c})
+		}
+		if r.name == "fold-constants" && affineCount > 0 {
+			applied = append(applied, Applied{Rule: "fold-affine-aggregates", Count: affineCount})
 		}
 	}
 	return &ir.Plan{Root: root}, applied
