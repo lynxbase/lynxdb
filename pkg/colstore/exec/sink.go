@@ -562,6 +562,13 @@ func (t *topK) beforeFrom(batch []colVec, i int, row []Value, from int) bool {
 func (t *topK) offer(batch []colVec, n int, publishRowTop, leadNonNumStr bool) {
 	first := t.order[0]
 	lead := &batch[first.col]
+	hasSecondInt := len(t.order) > 1 && batch[t.order[1].col].kind == vec.KindInt
+	var second orderSpec
+	var secondLead *colVec
+	if hasSecondInt {
+		second = t.order[1]
+		secondLead = &batch[second.col]
+	}
 	leadFastStr := (leadNonNumStr || first.lexical) && lead.kind == vec.KindString
 	bounded, worst := t.bound != nil && lead.kind == vec.KindInt, int64(0)
 	if bounded {
@@ -689,13 +696,27 @@ func (t *topK) offer(batch []colVec, n int, publishRowTop, leadNonNumStr bool) {
 			continue
 		}
 		root := t.rows[0]
-		// Most rows lose against the root on the first sort column alone.
+		// Most rows lose against the root on the first sort column (or tie on
+		// the first and lose on the second int tie-breaker).
 		if lead.kind == vec.KindInt && root[first.col].Kind == vec.KindInt {
-			if v, r := lead.ints[i], root[first.col].Int; v != r && (v > r) != first.desc {
+			v, r := lead.ints[i], root[first.col].Int
+			if v != r {
+				if (v > r) != first.desc {
+					continue
+				}
+			} else if hasSecondInt && root[second.col].Kind == vec.KindInt {
+				v2, r2 := secondLead.ints[i], root[second.col].Int
+				if v2 != r2 {
+					if (v2 > r2) != second.desc {
+						continue
+					}
+				} else if !t.beforeFrom(batch, i, root, 2) {
+					continue
+				}
+			} else if !t.beforeFrom(batch, i, root, 1) {
 				continue
 			}
-		}
-		if rootNonNumStr {
+		} else if rootNonNumStr {
 			if c := bytes.Compare(lead.bytes(i), rootBytes); c != 0 {
 				if (c > 0) != first.desc {
 					continue

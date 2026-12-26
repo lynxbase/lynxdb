@@ -131,6 +131,7 @@ type query struct {
 	// countsWords is set when a row-count query can reduce its filter to a
 	// single WordIndex directory count on some or all blocks.
 	countsWords    bool
+	twoInt         bool
 	hasExtract     bool
 	hasJSONExtract bool
 	// places is set when a plan without an aggregate records where its rows
@@ -481,6 +482,7 @@ func compilePlanWithExt(ctx context.Context, snap *colstore.Snapshot, plan Node,
 	q.optimizeScalars()
 	q.markScanAhead()
 	q.countsWords = countsWords(q)
+	q.twoInt = twoIntEligible(q)
 
 	return q, nil
 }

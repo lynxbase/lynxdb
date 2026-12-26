@@ -156,6 +156,10 @@ type aggScratch struct {
 	seededIdx2     []uint32
 	seededMatchIdx []uint32
 	seededGid      []uint32
+
+	twoIntK0 []int64
+	twoIntK1 []int64
+	twoIntH  []uint64
 }
 
 // empty truncates every buffer, so that held counts the ones a query fills.
@@ -167,6 +171,7 @@ func (s *aggScratch) empty() {
 	s.lkeys, s.lends, s.lrows, s.lhash, s.lwords, s.lglobal = s.lkeys[:0], s.lends[:0], s.lrows[:0], s.lhash[:0], s.lwords[:0], s.lglobal[:0]
 	s.picked, s.ckeys, s.value = s.picked[:0], s.ckeys[:0], s.value[:0]
 	s.seededIdx, s.seededIdx2, s.seededMatchIdx, s.seededGid = s.seededIdx[:0], s.seededIdx2[:0], s.seededMatchIdx[:0], s.seededGid[:0]
+	s.twoIntK0, s.twoIntK1, s.twoIntH = s.twoIntK0[:0], s.twoIntK1[:0], s.twoIntH[:0]
 	for i := range s.parts {
 		s.parts[i].buf, s.parts[i].vbuf = s.parts[i].buf[:0], s.parts[i].vbuf[:0]
 	}
@@ -180,7 +185,8 @@ func (s *aggScratch) held() int {
 		2*(used(s.codes)+used(s.tmp)) + used(s.key) + used(s.rec) + used(s.lkeys) +
 		8*(used(s.dense)+used(s.lhash)+used(s.lwords)+used(s.hashes)) + s.lookup.held() + 4*cap(s.busy) +
 		4*used(s.picked) + 8*used(s.ckeys) + used(s.value) +
-		4*(used(s.seededIdx)+used(s.seededIdx2)+used(s.seededMatchIdx)+used(s.seededGid))
+		4*(used(s.seededIdx)+used(s.seededIdx2)+used(s.seededMatchIdx)+used(s.seededGid)) +
+		8*(used(s.twoIntK0)+used(s.twoIntK1)+used(s.twoIntH))
 	for i := range s.parts {
 		n += 8*used(s.parts[i].buf) + used(s.parts[i].vbuf)
 	}
@@ -251,6 +257,13 @@ type aggWorker struct {
 	// keys in two-phase seeded-key LIMIT execution.
 	seededWords []int64
 	seeded      bool
+	// twoIntTable/twoIntWords/twoIntStaged hold flat [2]int64 groups when
+	// q.twoInt is active. usedGeneric marks that a block fell back to the
+	// generic ByteTable/KeyPartitions path.
+	twoIntTable  *vec.Int2Table
+	twoIntWords  []int64
+	twoIntStaged *vec.Int2Partitions
+	usedGeneric  bool
 	// err is what kept a string of a dictionary from being read where
 	// nothing returns an error.
 	err  error
@@ -383,6 +396,9 @@ func (a *aggWorker) charge() error {
 	if a.table != nil {
 		n += int64(a.table.Retained()) + 8*int64(cap(a.words))
 	}
+	if a.twoIntTable != nil {
+		n += int64(a.twoIntTable.Retained()) + 8*int64(cap(a.twoIntWords))
+	}
 	for _, u := range a.users {
 		n += 8 * int64(cap(u))
 	}
@@ -424,6 +440,11 @@ func (a *aggWorker) block(n int, idx []uint32) error {
 	}
 	if cs := a.plan.chart; cs != nil && !cs.UseNull && a.s.parts[cs.SeriesKey].mode == partNull {
 		return nil
+	}
+	if a.w.x.q.twoInt && a.w.ext == nil && !a.streaming {
+		if handled, err := a.tryTwoIntBlock(n, idx); handled || err != nil {
+			return err
+		}
 	}
 	if a.s.wide >= 0 && codes {
 		if done, err := a.codedBlock(n, idx, domain); done || err != nil {

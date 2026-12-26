@@ -194,6 +194,10 @@ type execution struct {
 	parts     []groupPartition
 	partBits  int
 	partsOnce sync.Once
+	// twoIntParts holds flat [2]int64 partitions when q.twoInt is active.
+	twoIntParts     []twoIntPartition
+	twoIntPartsOnce sync.Once
+	twoIntDisabled  atomic.Bool
 	// unstaged counts the workers that merged groups into the partitions
 	// while they scanned.
 	unstaged atomic.Int32
@@ -794,7 +798,7 @@ func EachParallel(ctx context.Context, snap *colstore.Snapshot, plan Node, opts 
 
 // Run executes plan over snap and returns its rows.
 func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) (*Result, error) {
-	return run(ctx, snap, plan, opts, true, true, defaultLimits())
+	return run(ctx, snap, plan, opts, true, true, true, defaultLimits())
 }
 
 // RunLake executes plan over an external LakeSource (Tier 0 metadata fast paths
@@ -804,7 +808,7 @@ func RunLake(ctx context.Context, src LakeSource, plan Node, opts Options) (*Res
 	return runLake(ctx, src, plan, opts)
 }
 
-func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, allowRowTop, allowSeeded bool, limits aggLimits) (*Result, error) {
+func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, allowRowTop, allowSeeded, allowTwoInt bool, limits aggLimits) (*Result, error) {
 	if snap.NeedsPrepare() {
 		minT, maxT := scanTimeBounds(plan)
 		prepared, owned, err := snap.PrepareTimeRange(ctx, minT, maxT)
@@ -825,6 +829,9 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 	}
 	if !allowSeeded {
 		q.seeded = nil
+	}
+	if !allowTwoInt {
+		q.twoInt = false
 	}
 	n, tracked := resolveWorkers(opts.Workers, opts.MaxWorkers)
 	if tracked {
@@ -984,6 +991,7 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 			return nil, budget.Check(err)
 		}
 		if rp != nil && (len(rp.hits) > 0 || len(rp.missed) > 0) {
+			q.twoInt = false
 			reusedBlocks = rp.reusedBlocks
 			stats, err = x.runWithResultReuse(ctx, snap, scan, counted, sliced, rp, opts.ResultCache, n)
 			if err != nil && !errors.Is(err, errEnough) {
@@ -1131,6 +1139,9 @@ func (x *execution) held() int64 {
 				n += w.agg.table.Retained() + 8*cap(w.agg.words)
 			}
 			n += 8 * cap(w.agg.seededWords)
+			if w.agg.twoIntTable != nil {
+				n += w.agg.twoIntTable.Retained() + 8*cap(w.agg.twoIntWords)
+			}
 			for _, users := range w.agg.users {
 				n += 8 * cap(users)
 			}
@@ -1188,6 +1199,9 @@ func (x *execution) release() {
 	for i := range x.parts {
 		x.parts[i].release()
 	}
+	for i := range x.twoIntParts {
+		x.twoIntParts[i].release()
+	}
 	for i := range x.dparts {
 		if set := x.dparts[i].set; set != nil {
 			set.Release()
@@ -1198,6 +1212,7 @@ func (x *execution) release() {
 	for i := range x.mergers {
 		if m := &x.mergers[i]; m.arena != nil {
 			m.own.release()
+			m.twoIntOwn.release()
 			if m.set != nil {
 				m.set.Release()
 			}

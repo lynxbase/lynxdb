@@ -21,7 +21,8 @@ type merger struct {
 	usersAcct mem.Account
 	// own holds the groups that the merger is merging: those of one
 	// partition after another that no worker merged groups into.
-	own groupPartition
+	own       groupPartition
+	twoIntOwn twoIntPartition
 	// lookup serves the merges of the groups that workers left staged.
 	lookup lookup
 	// users counts the distinct values per distinct count and shared group.
@@ -31,9 +32,10 @@ type merger struct {
 
 // mergeScratch is the memory a merger keeps between queries.
 type mergeScratch struct {
-	batch  []colVec
-	post   postEval
-	having havingEval
+	batch          []colVec
+	post           postEval
+	having         havingEval
+	twoIntWinWords []int64
 }
 
 var mergeScratchPool mem.Pool[mergeScratch]
@@ -42,7 +44,7 @@ func (m *merger) held() int {
 	if m.arena == nil {
 		return 0
 	}
-	n := m.post.held() + m.having.held() + m.sink.held() + m.arena.Size() + m.own.held() + m.lookup.held()
+	n := m.post.held() + m.having.held() + m.sink.held() + m.arena.Size() + m.own.held() + m.twoIntOwn.held() + m.lookup.held() + 8*cap(m.twoIntWinWords)
 	if m.set != nil {
 		n += m.set.Retained()
 	}
@@ -113,6 +115,17 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 	}
 	if x.seeded != nil {
 		return x.finishSeededAggregate(ws, floats)
+	}
+	if sinks, handled, err := x.finishTwoIntAggregate(ws, floats); handled || err != nil {
+		return sinks, err
+	}
+	// If two-int fallback flushed records into generic staged partitions,
+	// refresh staged/total before choosing the serial vs partitioned merge.
+	if x.q.twoInt {
+		for _, w := range ws {
+			staged = staged || w.agg.staged != nil
+			total += w.agg.groups
+		}
 	}
 	if x.keyEmbedded.Load() {
 		if err := x.finishKeyEmbeddedAggregate(ws, floats); err != nil {
