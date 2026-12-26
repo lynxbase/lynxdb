@@ -311,6 +311,11 @@ func appendWordDirTail(out []byte, dirBase int, listsSection []byte, wordsBytes,
 	}
 	if complete {
 		groupsWord |= flagIndexComplete
+	} else if summary != nil && summary.hasNonHex() {
+		var sumBuf [unlistedSummaryV2Total]byte
+		summary.put(sumBuf[:])
+		out = append(out, sumBuf[:]...)
+		groupsWord |= flagIndexSummary | flagIndexSummaryExt | flagIndexSummaryV2
 	} else {
 		var sumBuf [unlistedSummaryFullSize]byte
 		if summary != nil {

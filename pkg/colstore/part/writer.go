@@ -179,6 +179,7 @@ type Writer struct {
 	hasGroupWordIndex      bool
 	hasSharedWordIndex     bool
 	hasWordSummaryExt      bool
+	hasWordSummaryV2       bool
 	hasPageFilter          bool
 	hasSharedResidual      bool
 	hasStringBounds        bool
@@ -612,6 +613,7 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	w.hasGroupWordIndex = false
 	w.hasSharedWordIndex = false
 	w.hasWordSummaryExt = false
+	w.hasWordSummaryV2 = false
 	w.hasPageFilter = false
 	w.hasSharedResidual = false
 	w.hasStringBounds = false
@@ -2882,6 +2884,9 @@ func (w *Writer) Close() error {
 	}
 	if w.hasWordSummaryExt {
 		incompatFlags |= IncompatWordSummaryExt
+	}
+	if w.hasWordSummaryV2 {
+		incompatFlags |= IncompatWordSummaryV2
 	}
 	if w.hasPageFilter {
 		incompatFlags |= IncompatPageFilter

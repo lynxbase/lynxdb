@@ -16,20 +16,34 @@ func (s *UnlistedSummary) AllASCII() bool {
 	return s.anyChar>>36 == 0
 }
 
-func (s *UnlistedSummary) hasLengthInRange(minLen, maxLen int) bool {
-	if s.lenMask == 0 {
+func bytesRequireNonHex(b []byte) bool {
+	for _, c := range b {
+		if summaryCharMask[c]&^hexCharMask != 0 {
+			return true
+		}
+	}
+
+	return false
+}
+
+func maskHasLengthInRange(lenMask uint64, minLen, maxLen int) bool {
+	if lenMask == 0 {
 		return false
 	}
 	lo := uint(min(max(minLen-1, 0), 63))
 	if maxLen == 0 || maxLen >= 64 {
-		return s.lenMask>>lo != 0
+		return lenMask>>lo != 0
 	}
 	if minLen > maxLen {
 		return false
 	}
 	hi := uint(maxLen - 1)
 
-	return s.lenMask&(((uint64(1)<<(hi-lo+1))-1)<<lo) != 0
+	return lenMask&(((uint64(1)<<(hi-lo+1))-1)<<lo) != 0
+}
+
+func (s *UnlistedSummary) hasLengthInRange(minLen, maxLen int) bool {
+	return maskHasLengthInRange(s.lenMask, minLen, maxLen)
 }
 
 func (s *UnlistedSummary) hasAllTrigrams(lit []byte) bool {
@@ -60,6 +74,101 @@ func (s *UnlistedSummary) hasAllChars(lit []byte) bool {
 	return true
 }
 
+func (s *UnlistedSummary) nhHasAllChars(lit []byte) bool {
+	anyChar := s.nhAnyChar
+	for _, c := range lit {
+		if anyChar&summaryCharMask[c] == 0 {
+			return false
+		}
+	}
+
+	return true
+}
+
+func (s *UnlistedSummary) nhHasAllTrigrams(lit []byte) bool {
+	if len(lit) < 3 {
+		return true
+	}
+	v := uint64(lit[0]) | uint64(lit[1])<<8
+	for i := 2; i < len(lit); i++ {
+		v = (v | uint64(lit[i])<<16) & 0xffffff
+		b := ((v * 0x9e3779b97f4a7c15) >> 32) & 4095
+		if s.nhTrigram3[b>>6]&(uint64(1)<<(b&63)) == 0 {
+			return false
+		}
+		v >>= 8
+	}
+
+	return true
+}
+
+func (s *UnlistedSummary) nhMayMatchPrefix(prefix []byte) bool {
+	if len(prefix) == 0 {
+		return s.nhLenMask != 0
+	}
+	if s.nhLenMask>>uint(min(len(prefix)-1, 63)) == 0 {
+		return false
+	}
+	if s.nhPos0&summaryCharMask[prefix[0]] == 0 {
+		return false
+	}
+	if len(prefix) >= 2 {
+		if s.nhPos1&summaryCharMask[prefix[1]] == 0 || s.nhPrefix2&(1<<summaryPrefix2Bit(prefix)) == 0 {
+			return false
+		}
+	}
+	if len(prefix) >= 3 {
+		if s.nhPos2&summaryCharMask[prefix[2]] == 0 {
+			return false
+		}
+		p3 := uint64(prefix[0]) | uint64(prefix[1])<<8 | uint64(prefix[2])<<16
+		if !bloomHas1024(&s.nhPrefix3, p3) {
+			return false
+		}
+	}
+	if len(prefix) >= 4 {
+		p4 := uint64(prefix[0]) | uint64(prefix[1])<<8 | uint64(prefix[2])<<16 | uint64(prefix[3])<<24
+		if !bloomHas1024(&s.nhPrefix4, p4) {
+			return false
+		}
+	}
+	if !s.nhHasAllChars(prefix) {
+		return false
+	}
+
+	return s.nhHasAllTrigrams(prefix)
+}
+
+func (s *UnlistedSummary) nhMayMatchSuffix(sfx []byte) bool {
+	n := len(sfx)
+	if n == 0 {
+		return s.nhLenMask != 0
+	}
+	if s.nhLenMask>>uint(min(n-1, 63)) == 0 {
+		return false
+	}
+	if s.nhLastChar&summaryCharMask[sfx[n-1]] == 0 {
+		return false
+	}
+	if n >= 3 {
+		s3 := uint64(sfx[n-3]) | uint64(sfx[n-2])<<8 | uint64(sfx[n-1])<<16
+		if !bloomHas1024(&s.nhSuffix3, s3) {
+			return false
+		}
+	}
+	if n >= 4 {
+		s4 := uint64(sfx[n-4]) | uint64(sfx[n-3])<<8 | uint64(sfx[n-2])<<16 | uint64(sfx[n-1])<<24
+		if !bloomHas1024(&s.nhSuffix4, s4) {
+			return false
+		}
+	}
+	if !s.nhHasAllChars(sfx) {
+		return false
+	}
+
+	return s.nhHasAllTrigrams(sfx)
+}
+
 // MayMatchSubstring reports whether any unlisted word summarized by s may
 // contain the folded bytes of sub.
 func (s *UnlistedSummary) MayMatchSubstring(sub []byte) bool {
@@ -72,8 +181,16 @@ func (s *UnlistedSummary) MayMatchSubstring(sub []byte) bool {
 	if !s.hasAllChars(sub) {
 		return false
 	}
+	if !s.hasAllTrigrams(sub) {
+		return false
+	}
+	if s.hasV2 && bytesRequireNonHex(sub) {
+		if !maskHasLengthInRange(s.nhLenMask, len(sub), 0) || !s.nhHasAllChars(sub) || !s.nhHasAllTrigrams(sub) {
+			return false
+		}
+	}
 
-	return s.hasAllTrigrams(sub)
+	return true
 }
 
 // MayMatchGlob reports whether any unlisted word summarized by s may match the
@@ -85,6 +202,7 @@ func (s *UnlistedSummary) MayMatchGlob(pat []byte) bool {
 	}
 	litBytes, qMarks := 0, 0
 	hasStar := false
+	requiresNonHex := false
 	for _, c := range pat {
 		switch c {
 		case '*':
@@ -93,6 +211,9 @@ func (s *UnlistedSummary) MayMatchGlob(pat []byte) bool {
 			qMarks++
 		default:
 			litBytes++
+			if summaryCharMask[c]&^hexCharMask != 0 {
+				requiresNonHex = true
+			}
 		}
 	}
 	minBytes := litBytes + qMarks
@@ -116,9 +237,14 @@ func (s *UnlistedSummary) MayMatchGlob(pat []byte) bool {
 	if pfxEnd > 0 && !s.MayMatchPrefix(pat[:pfxEnd]) {
 		return false
 	}
-	// Trailing literal byte after last wildcard.
-	if last := pat[len(pat)-1]; last != '*' && last != '?' {
-		if s.lastChar&summaryCharMask[last] == 0 {
+	// Trailing literal suffix after last wildcard.
+	sfxStart := len(pat)
+	for sfxStart > 0 && pat[sfxStart-1] != '*' && pat[sfxStart-1] != '?' {
+		sfxStart--
+	}
+	sfx := pat[sfxStart:]
+	if len(sfx) > 0 {
+		if s.lastChar&summaryCharMask[sfx[len(sfx)-1]] == 0 {
 			return false
 		}
 	}
@@ -167,6 +293,68 @@ func (s *UnlistedSummary) MayMatchGlob(pat []byte) bool {
 		start = end
 	}
 
+	if s.hasV2 && requiresNonHex {
+		nhAllASCII := s.nhAnyChar>>36 == 0
+		nhMaxBytes := 0
+		if !hasStar {
+			if nhAllASCII {
+				nhMaxBytes = litBytes + qMarks
+			} else {
+				nhMaxBytes = litBytes + qMarks*utf8.UTFMax
+			}
+		}
+		if !maskHasLengthInRange(s.nhLenMask, minBytes, nhMaxBytes) {
+			return false
+		}
+		if pfxEnd > 0 && !s.nhMayMatchPrefix(pat[:pfxEnd]) {
+			return false
+		}
+		if len(sfx) > 0 && !s.nhMayMatchSuffix(sfx) {
+			return false
+		}
+		if nhAllASCII {
+			for i := 0; i < len(pat) && i < 3; i++ {
+				c := pat[i]
+				if c == '*' {
+					break
+				}
+				if c == '?' {
+					continue
+				}
+				switch i {
+				case 0:
+					if s.nhPos0&summaryCharMask[c] == 0 {
+						return false
+					}
+				case 1:
+					if s.nhPos1&summaryCharMask[c] == 0 {
+						return false
+					}
+				case 2:
+					if s.nhPos2&summaryCharMask[c] == 0 {
+						return false
+					}
+				}
+			}
+		}
+		for start := 0; start < len(pat); {
+			if pat[start] == '*' || pat[start] == '?' {
+				start++
+
+				continue
+			}
+			end := start + 1
+			for end < len(pat) && pat[end] != '*' && pat[end] != '?' {
+				end++
+			}
+			seg := pat[start:end]
+			if !s.nhHasAllChars(seg) || !s.nhHasAllTrigrams(seg) {
+				return false
+			}
+			start = end
+		}
+	}
+
 	return true
 }
 
@@ -184,8 +372,8 @@ func (s *UnlistedSummary) MayMatchFuzzy(word []byte, edits, prefixRunes int, swa
 		return s.MayMatchPrefix(word)
 	}
 	asciiWord := !hasNonASCII(word)
+	var head []byte
 	if prefixRunes > 0 {
-		var head []byte
 		if asciiWord {
 			head = word[:min(prefixRunes, len(word))]
 		} else {
@@ -217,18 +405,29 @@ func (s *UnlistedSummary) MayMatchFuzzy(word []byte, edits, prefixRunes int, swa
 		return false
 	}
 	if !asciiWord {
+		if s.hasV2 && len(head) > 0 && bytesRequireNonHex(head) {
+			if !maskHasLengthInRange(s.nhLenMask, minBytes, maxBytes) || !s.nhMayMatchPrefix(head) {
+				return false
+			}
+		}
+
 		return true
 	}
 	// Each character position of word whose byte never occurs in any unlisted
 	// word requires a deletion or substitution edit to eliminate.
 	anyChar := s.anyChar
 	missing := 0
+	nonHexCount := 0
 	for _, c := range word {
-		if anyChar&summaryCharMask[c] == 0 {
+		m := summaryCharMask[c]
+		if anyChar&m == 0 {
 			missing++
 			if missing > edits {
 				return false
 			}
+		}
+		if m&^hexCharMask != 0 {
+			nonHexCount++
 		}
 	}
 	// Pigeonhole over 3-grams: one adjacent transposition (ab -> ba) destroys
@@ -258,6 +457,48 @@ func (s *UnlistedSummary) MayMatchFuzzy(word []byte, edits, prefixRunes int, swa
 		}
 		if hits < need {
 			return false
+		}
+	}
+
+	if s.hasV2 && (nonHexCount > edits || (len(head) > 0 && bytesRequireNonHex(head))) {
+		nhMaxBytes := len(word) + edits*utf8.UTFMax
+		if s.nhAnyChar>>36 == 0 {
+			nhMaxBytes = runeLen + edits
+		}
+		if !maskHasLengthInRange(s.nhLenMask, minBytes, nhMaxBytes) {
+			return false
+		}
+		if len(head) > 0 && !s.nhMayMatchPrefix(head) {
+			return false
+		}
+		nhAny := s.nhAnyChar
+		nhMissing := 0
+		for _, c := range word {
+			if nhAny&summaryCharMask[c] == 0 {
+				nhMissing++
+				if nhMissing > edits {
+					return false
+				}
+			}
+		}
+		if nGrams > perEdit*edits {
+			need := nGrams - perEdit*edits
+			hits := 0
+			v := uint64(word[0]) | uint64(word[1])<<8
+			for i := 2; i < len(word); i++ {
+				v = (v | uint64(word[i])<<16) & 0xffffff
+				b := ((v * 0x9e3779b97f4a7c15) >> 32) & 4095
+				if s.nhTrigram3[b>>6]&(uint64(1)<<(b&63)) != 0 {
+					hits++
+					if hits >= need {
+						break
+					}
+				}
+				v >>= 8
+			}
+			if hits < need {
+				return false
+			}
 		}
 	}
 
@@ -312,15 +553,85 @@ func (s *UnlistedSummary) MayMatch(pat *tokenfilter.Pattern) bool {
 			if s.lastChar&summaryCharMask[info.Suffix[len(info.Suffix)-1]] == 0 {
 				return false
 			}
+			if info.MinBytes > 0 && info.MinBytes == info.MaxBytes {
+				off := info.MinBytes - len(info.Suffix)
+				for i, c := range info.Suffix {
+					switch off + i {
+					case 0:
+						if s.pos0&summaryCharMask[c] == 0 {
+							return false
+						}
+					case 1:
+						if s.pos1&summaryCharMask[c] == 0 {
+							return false
+						}
+					case 2:
+						if s.pos2&summaryCharMask[c] == 0 {
+							return false
+						}
+					}
+				}
+			}
 		}
+		requiresNonHex := bytesRequireNonHex(info.SummaryPrefix) || bytesRequireNonHex(info.Suffix)
 		for _, lit := range info.Literals {
 			if !s.hasAllChars(lit) || !s.hasAllTrigrams(lit) {
 				return false
+			}
+			if !requiresNonHex && bytesRequireNonHex(lit) {
+				requiresNonHex = true
 			}
 		}
 		if len(info.Anchor) > 0 && !hasNonASCII(info.Anchor) {
 			if !s.hasAllChars(info.Anchor) || !s.hasAllTrigrams(info.Anchor) {
 				return false
+			}
+			if !requiresNonHex && bytesRequireNonHex(info.Anchor) {
+				requiresNonHex = true
+			}
+		}
+		if s.hasV2 && requiresNonHex {
+			if info.MinBytes > 0 || info.MaxBytes > 0 {
+				if !maskHasLengthInRange(s.nhLenMask, info.MinBytes, info.MaxBytes) {
+					return false
+				}
+			}
+			if len(info.SummaryPrefix) > 0 && !s.nhMayMatchPrefix(info.SummaryPrefix) {
+				return false
+			}
+			if len(info.Suffix) > 0 {
+				if !s.nhMayMatchSuffix(info.Suffix) {
+					return false
+				}
+				if info.MinBytes > 0 && info.MinBytes == info.MaxBytes {
+					off := info.MinBytes - len(info.Suffix)
+					for i, c := range info.Suffix {
+						switch off + i {
+						case 0:
+							if s.nhPos0&summaryCharMask[c] == 0 {
+								return false
+							}
+						case 1:
+							if s.nhPos1&summaryCharMask[c] == 0 {
+								return false
+							}
+						case 2:
+							if s.nhPos2&summaryCharMask[c] == 0 {
+								return false
+							}
+						}
+					}
+				}
+			}
+			for _, lit := range info.Literals {
+				if !s.nhHasAllChars(lit) || !s.nhHasAllTrigrams(lit) {
+					return false
+				}
+			}
+			if len(info.Anchor) > 0 && !hasNonASCII(info.Anchor) {
+				if !s.nhHasAllChars(info.Anchor) || !s.nhHasAllTrigrams(info.Anchor) {
+					return false
+				}
 			}
 		}
 

@@ -239,6 +239,14 @@ func (sm *smallBuffers) mergeOverflow(src *wordSet) {
 }
 
 func (s *UnlistedSummary) orFrom(other *UnlistedSummary) {
+	if other.saturated {
+		s.AddAll()
+
+		return
+	}
+	if s.saturated {
+		return
+	}
 	s.lenMask |= other.lenMask
 	s.pos0 |= other.pos0
 	s.pos1 |= other.pos1
@@ -254,6 +262,31 @@ func (s *UnlistedSummary) orFrom(other *UnlistedSummary) {
 	s.trigram3[1] |= other.trigram3[1]
 	s.trigram3[2] |= other.trigram3[2]
 	s.trigram3[3] |= other.trigram3[3]
+	if other.hasV2 {
+		s.hasV2 = true
+		s.nhLenMask |= other.nhLenMask
+		s.nhPos0 |= other.nhPos0
+		s.nhPos1 |= other.nhPos1
+		s.nhPos2 |= other.nhPos2
+		s.nhLastChar |= other.nhLastChar
+		s.nhAnyChar |= other.nhAnyChar
+		s.nhPrefix2 |= other.nhPrefix2
+		for i := range s.nhPrefix3 {
+			s.nhPrefix3[i] |= other.nhPrefix3[i]
+		}
+		for i := range s.nhPrefix4 {
+			s.nhPrefix4[i] |= other.nhPrefix4[i]
+		}
+		for i := range s.nhSuffix3 {
+			s.nhSuffix3[i] |= other.nhSuffix3[i]
+		}
+		for i := range s.nhSuffix4 {
+			s.nhSuffix4[i] |= other.nhSuffix4[i]
+		}
+		for i := range s.nhTrigram3 {
+			s.nhTrigram3[i] |= other.nhTrigram3[i]
+		}
+	}
 }
 
 // addSmallFromCollected transfers a small column's already-tokenized words and
@@ -1394,7 +1427,7 @@ func (w *Writer) buildSmallIndex(budget int) []byte {
 	}
 	hasUnlisted := scol.hasOverflow || finalKeep < numWords
 	if hasUnlisted {
-		w.fillUnlistedSummary(&scol, out, ix.order[:finalKeep])
+		out, _ = w.fillUnlistedSummary(&scol, out, ix.order[:finalKeep], budget)
 	}
 
 	return out

@@ -105,3 +105,95 @@ func BenchmarkWordIndexPatternQueries(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkWordPatternHexIDSelectivity measures pattern settlement on blocks
+// where every row holds unique hex IDs alongside a tail of rare non-hex tokens
+// that saturate a legacy 256-bit unlisted 3-gram bloom.
+func BenchmarkWordPatternHexIDSelectivity(b *testing.B) {
+	r := rand.New(rand.NewSource(404))
+	const numBlocks = 4
+	const blockRows = 16384
+	docs := make([][]byte, numBlocks*blockRows)
+	templates := []string{
+		"failed to place order charge card cache",
+		"connection refused during conversion request",
+		"payment charge card cache failed order",
+		"error processing payment charge",
+		"post to email service expected 200 got 500 deadline exception",
+		"error cache send confirmation email",
+	}
+	noiseWords := []string{
+		"alpha", "beta", "gamma", "delta", "omega", "sigma", "theta", "zeta",
+		"alice", "bob", "david", "emily", "frank", "grace", "henry", "julia",
+		"kevin", "laura", "maria", "nancy", "oscar", "paula", "quinn", "roger",
+		"sarah", "tyler", "wendy", "yusuf", "zara", "shipping", "inventory",
+		"catalog", "gateway", "router", "worker", "metric", "health", "status",
+		"latency", "timeout", "payload", "headers", "cluster", "replica", "primary",
+	}
+	for blk := range numBlocks {
+		for i := range blockRows {
+			idx := blk*blockRows + i
+			extra := ""
+			if i < 120 {
+				extra = fmt.Sprintf(" %s%d", noiseWords[i%len(noiseWords)], idx)
+			}
+			docs[idx] = fmt.Appendf(nil, `{"ts":%d,"Body":"%s %016x%s"}`,
+				1_758_586_200_000_000_000+int64(idx)*1000, templates[i%len(templates)], r.Uint64(), extra)
+		}
+	}
+	snap := buildTable(b, docs, "ts", layout{blockRows: blockRows, parts: 1}).Snapshot()
+	defer snap.Release()
+
+	mustGlob := func(s string) tokenfilter.Pattern {
+		p, err := tokenfilter.Glob(s)
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		return p
+	}
+	mustTokenRe := func(s string) tokenfilter.Pattern {
+		p, err := tokenfilter.TokenRegexp(s)
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		return p
+	}
+	countOf := func(f *exec.Expr) exec.Node {
+		return &exec.Aggregate{Input: &exec.Scan{Filter: f}, Aggs: []exec.Agg{{Name: "n", Func: exec.Count}}}
+	}
+	body := anyOf("Body")
+	queries := []struct {
+		name string
+		plan exec.Node
+	}{
+		{"prefix_re_charg", countOf(exec.Match(body, mustTokenRe("charg.*")))},
+		{"prefix_re_ord", countOf(exec.Match(body, mustTokenRe("ord.*")))},
+		{"prefix_re_conn", countOf(exec.Match(body, mustTokenRe("conn.*")))},
+		{"wildcard_re_c_dot_che", countOf(exec.Match(body, mustTokenRe("c.che")))},
+		{"suffix_tion", countOf(exec.Match(body, mustGlob("*tion")))},
+		{"substring_nnec", countOf(exec.Match(body, mustGlob("*nnec*")))},
+	}
+
+	ctx := context.Background()
+	for _, q := range queries {
+		b.Run(q.name, func(b *testing.B) {
+			b.ReportAllocs()
+			var lastStats exec.Stats
+			for b.Loop() {
+				res, err := exec.Run(ctx, snap, q.plan, exec.Options{Workers: 1, Forgetful: true})
+				if err != nil {
+					b.Fatal(err)
+				}
+				if res.Rows != 1 {
+					b.Fatalf("rows=%d", res.Rows)
+				}
+				lastStats = res.Stats
+			}
+			b.ReportMetric(float64(lastStats.WordsByText), "w_text")
+			b.ReportMetric(float64(lastStats.WordsByList+lastStats.CountedByDirectory), "w_idx")
+			b.ReportMetric(float64(lastStats.TextPagesRead), "txt_pg")
+		})
+	}
+}

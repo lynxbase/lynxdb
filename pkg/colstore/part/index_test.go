@@ -583,19 +583,27 @@ func TestUnlistedSummary(t *testing.T) {
 	for _, w := range words {
 		s.Add([]byte(w))
 	}
-	var raw [unlistedSummaryFullSize]byte
+	var raw [unlistedSummaryV2Total]byte
 	s.put(raw[:])
 	var rt UnlistedSummary
 	rt.readFrom(raw[:])
 	if rt != s {
-		t.Fatal("UnlistedSummary roundtrip mismatch")
+		t.Fatal("UnlistedSummary v2 roundtrip mismatch")
+	}
+	// Legacy 120-byte summary reads back base+ext fields and disables v2.
+	var v1Raw [unlistedSummaryFullSize]byte
+	s.put(v1Raw[:])
+	var v1RT UnlistedSummary
+	v1RT.readFrom(v1Raw[:])
+	if v1RT.lenMask != s.lenMask || v1RT.trigram3 != s.trigram3 || v1RT.hasV2 {
+		t.Fatal("legacy 120-byte UnlistedSummary read mismatch")
 	}
 	// Legacy 80-byte summary reads back base fields and saturates extended fields.
 	var legacyRaw [unlistedSummarySize]byte
 	s.put(legacyRaw[:])
 	var legacyRT UnlistedSummary
 	legacyRT.readFrom(legacyRaw[:])
-	if legacyRT.lenMask != s.lenMask || legacyRT.anyChar != s.anyChar || legacyRT.lastChar != ^uint64(0) {
+	if legacyRT.lenMask != s.lenMask || legacyRT.anyChar != s.anyChar || legacyRT.lastChar != ^uint64(0) || legacyRT.hasV2 {
 		t.Fatal("legacy 80-byte UnlistedSummary read mismatch")
 	}
 	// Every prefix of every added word must match (zero false negatives).

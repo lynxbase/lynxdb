@@ -67,7 +67,11 @@ const (
 	// IncompatZstdDicts requires dictionary-aware decoding of cold frames.
 	IncompatZstdDicts uint64 = 1 << 11
 
-	supportedIncompatFlags = IncompatZstdDicts | IncompatPartDict | IncompatZstdFooter | IncompatGroupWordIndex | IncompatPageFilter | IncompatSharedResidual | IncompatCompactDictExceptions | IncompatPackedExceptions | IncompatSharedWordIndex | IncompatWordSummaryExt | IncompatBlobTier
+	// IncompatWordSummaryV2 marks parts whose incomplete WordIndex directories
+	// carry the 1080-byte non-hex UnlistedSummary v2 extension (flagIndexSummaryV2).
+	IncompatWordSummaryV2 uint64 = 1 << 12
+
+	supportedIncompatFlags = IncompatZstdDicts | IncompatPartDict | IncompatZstdFooter | IncompatGroupWordIndex | IncompatPageFilter | IncompatSharedResidual | IncompatCompactDictExceptions | IncompatPackedExceptions | IncompatSharedWordIndex | IncompatWordSummaryExt | IncompatBlobTier | IncompatWordSummaryV2
 )
 
 // Compatible feature flags stored in trailer bytes [24..32). Older v1 readers

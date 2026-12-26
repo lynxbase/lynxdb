@@ -1142,6 +1142,9 @@ func EncodeWordIndexBudgeted(listsDst, dirDst []byte, in WordIndexBudgetInput, s
 		for i := k; i < len(ranked); i++ {
 			sum.Add(ranked[i].Word)
 		}
+		if !sum.v1Crowded() || in.Universe < 4096 || in.Budget < unlistedSummaryV2Size*2 {
+			sum.hasV2 = false
+		}
 		comp := !in.HasOverflow && k == len(ranked)
 		sub := ranked[:k]
 		var eerr error
