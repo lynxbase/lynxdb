@@ -548,6 +548,11 @@ func (r *run) columnar(n ir.Node, root bool) (*pushed, error) {
 
 		return nil, err
 	}
+	if hasNonNumericArgBy(snap, plan) {
+		_ = r.acct.Set(before)
+
+		return nil, nil
+	}
 	if (!root || r.streaming) && handsOver(plan) {
 		if exec.Supports(snap, plan) != nil {
 			_ = r.acct.Set(before)
@@ -1246,4 +1251,35 @@ func collectRestVisibleKinds(prefix string, obj map[string]event.Value, kinds ma
 		}
 		kinds[full] |= 1 << kind
 	}
+}
+
+// hasNonNumericArgBy reports whether plan contains an ArgMin/ArgMax aggregate
+// whose ordering column holds string values in snap. Columnar exec.ArgMin and
+// exec.ArgMax only compare numeric values, so string-ordered ArgMin/ArgMax
+// falls back to the physical row engine.
+func hasNonNumericArgBy(snap *colstore.Snapshot, n exec.Node) bool {
+	for n != nil {
+		switch x := n.(type) {
+		case *exec.Aggregate:
+			for _, a := range x.Aggs {
+				if (a.Func == exec.ArgMin || a.Func == exec.ArgMax) && a.By != nil && a.By.Op == exec.OpColumn {
+					if snapshotStringOnly(snap, a.By.Path) {
+						return true
+					}
+				}
+			}
+			n = x.Input
+		case *exec.Filter:
+			n = x.Input
+		case *exec.Project:
+			n = x.Input
+		case *exec.Sort:
+			n = x.Input
+		case *exec.StreamStats:
+			n = x.Input
+		default:
+			return false
+		}
+	}
+	return false
 }

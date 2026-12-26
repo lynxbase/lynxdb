@@ -13,8 +13,9 @@ import (
 )
 
 // defaultLogPatternRegex masks UUIDs, IPv4 addresses, hex literals, and
-// numeric tokens with <*> for log template clustering.
-const defaultLogPatternRegex = `[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|(?:\d{1,3}\.){3}\d{1,3}|0[xX][0-9a-fA-F]+|\b\d+(?:\.\d+)?\b`
+// numeric tokens (including values with unit suffixes like 450ms) with <*>
+// for log template clustering.
+const defaultLogPatternRegex = `[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|(?:\d{1,3}\.){3}\d{1,3}|0[xX][0-9a-fA-F]+|\b\d+(?:\.\d+)?`
 
 // namedGroupCompatRe rewrites Perl/PCRE (?<name>...) to RE2 (?P<name>...).
 var namedGroupCompatRe = regexp.MustCompile(`\(\?<([A-Za-z_][A-Za-z0-9_]*)>`)
