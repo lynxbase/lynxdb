@@ -49,7 +49,7 @@ func (s *Server) effectiveQueryMaxMemory() int64 {
 		return cfgLimit
 	}
 	if s.rootPool != nil && s.rootPool.Query != nil {
-		return mem.AutoQueryMaxMemory(s.rootPool.Query.Limit())
+		return mem.AutoQueryMaxMemory(s.rootPool.Query.ElasticLimit())
 	}
 	return 0
 }

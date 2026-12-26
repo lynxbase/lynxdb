@@ -238,6 +238,7 @@ func (p *BytePool) SetFloor(floor int64) {
 		floor = 0
 	}
 	p.floor.Store(floor)
+	p.refreshFastLimits()
 }
 
 // ElasticLimit returns the maximum bytes p can hold, including evictable
@@ -771,7 +772,8 @@ type RootPool struct {
 	Cache          *BytePool // default 20% of EffectiveLimit, evictable down to 5% floor
 	Query          *BytePool // default 45% of EffectiveLimit, elastic up to 60% via Cache
 
-	pools [4]BytePool
+	cacheDisabled atomic.Bool
+	pools         [4]BytePool
 }
 
 // NewRootPool constructs a RootPool partitioning effectiveLimit across Ingest
@@ -893,11 +895,42 @@ func (r *RootPool) ConfigureMergeLimit(mergeMemory int64) (clamped bool) {
 	return false
 }
 
+// DisableCachePool releases the unused L1 block cache reservation in local
+// storage mode when no L1 cache is attached and shifts that capacity to
+// r.Query (from 45% to 65% of EffectiveLimit when Query uses its auto limit,
+// preserving Ingest, Merge, and host headroom). It is a no-op if the cache
+// pool already holds reservations or has an active Evictor.
+func (r *RootPool) DisableCachePool() {
+	if r == nil || r.Cache == nil || r.Query == nil {
+		return
+	}
+	if r.Cache.Used() > 0 || r.Cache.Evictor() != nil {
+		return
+	}
+	r.cacheDisabled.Store(true)
+	r.Cache.SetFloor(0)
+	r.Cache.SetLimit(0)
+	if !r.Query.elasticOff.Load() && r.EffectiveLimit > 0 {
+		ingestLimit := pctOf(r.EffectiveLimit, DefaultIngestPoolPct)
+		mergeLimit := pctOf(r.EffectiveLimit, DefaultMergePoolPct)
+		r.Query.SetLimit(max(int64(0), r.EffectiveLimit-ingestLimit-mergeLimit))
+	}
+}
+
+// CachePoolDisabled reports whether DisableCachePool has shifted the cache
+// pool share to Query.
+func (r *RootPool) CachePoolDisabled() bool {
+	if r == nil {
+		return false
+	}
+	return r.cacheDisabled.Load()
+}
+
 // ConfigureQueryLimit applies query.max_total_memory to r.Query. When
 // maxTotalMemory > 0, r.Query uses an explicit fixed ceiling of maxTotalMemory
 // bytes (no elastic borrowing past it). When maxTotalMemory <= 0, r.Query
-// reverts to its auto-sized 45% share of r.EffectiveLimit with elastic
-// borrowing from r.Cache above r.Cache.Floor().
+// reverts to its auto-sized share of r.EffectiveLimit (65% when the cache pool
+// is disabled, or 45% with elastic borrowing up to 60% from r.Cache).
 func (r *RootPool) ConfigureQueryLimit(maxTotalMemory int64) {
 	if r == nil || r.Query == nil {
 		return
@@ -910,8 +943,11 @@ func (r *RootPool) ConfigureQueryLimit(maxTotalMemory int64) {
 	if r.EffectiveLimit > 0 {
 		ingestLimit := pctOf(r.EffectiveLimit, DefaultIngestPoolPct)
 		mergeLimit := pctOf(r.EffectiveLimit, DefaultMergePoolPct)
-		cacheLimit := pctOf(r.EffectiveLimit, DefaultCachePoolPct)
-		autoLimit = r.EffectiveLimit - ingestLimit - mergeLimit - cacheLimit
+		var cacheLimit int64
+		if !r.cacheDisabled.Load() {
+			cacheLimit = pctOf(r.EffectiveLimit, DefaultCachePoolPct)
+		}
+		autoLimit = max(int64(0), r.EffectiveLimit-ingestLimit-mergeLimit-cacheLimit)
 	}
 	r.Query.SetLimit(autoLimit)
 }

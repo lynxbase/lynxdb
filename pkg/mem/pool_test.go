@@ -403,14 +403,14 @@ func TestQueryPool32ConcurrentBudgets(t *testing.T) {
 	}))
 
 	// 1. Dynamic SoftLimit shrinks as activeSpillable rises.
-	qLimit := root.Query.Limit() // 45 MiB
+	qElastic := root.Query.ElasticLimit() // 60 MiB (45 MiB base + 15 MiB evictable cache)
 	b0 := NewBudgetWithPool(36<<20, root.Query, nil)
 	b0.RegisterSpillable()
 	b0.RegisterSpillable() // nested registration on same Budget counts once
 	if got := root.Query.ActiveSpillable(); got != 1 {
 		t.Fatalf("ActiveSpillable after nested register = %d, want 1", got)
 	}
-	want1 := min(pctOf(36<<20, 70), pctOf(qLimit, 75))
+	want1 := min(pctOf(36<<20, 80), pctOf(qElastic, 75))
 	if got := b0.SoftLimit(); got != want1 {
 		t.Fatalf("SoftLimit(active=1) = %d, want %d", got, want1)
 	}
@@ -420,7 +420,7 @@ func TestQueryPool32ConcurrentBudgets(t *testing.T) {
 		extra[i] = NewBudgetWithPool(36<<20, root.Query, nil)
 		extra[i].RegisterSpillable()
 	}
-	want4 := min(pctOf(36<<20, 70), pctOf(qLimit, 75)/4)
+	want4 := min(pctOf(36<<20, 80), pctOf(qElastic, 75)/4)
 	if got := b0.SoftLimit(); got != want4 {
 		t.Fatalf("SoftLimit(active=4) = %d, want %d", got, want4)
 	}
@@ -443,21 +443,25 @@ func TestQueryPool32ConcurrentBudgets(t *testing.T) {
 	}
 	evictBudget := NewBudgetWithPool(60<<20, root.Query, nil)
 	evictBudget.RegisterSpillable()
-	// 34 MiB > QueryPool.SoftLimit() (33.75 MiB), triggers proactive cache eviction before 80% (36 MiB).
+	// 34 MiB > QueryPool.SoftLimit() (33.75 MiB) triggers proactive cache eviction;
+	// adding 12 MiB reaches 46 MiB > 75% of ElasticLimit (45 MiB) to enter PressureSoft.
 	if err := evictBudget.Reserve(34<<20, "stats"); err != nil {
 		t.Fatalf("Reserve 34 MiB: %v", err)
 	}
 	if evictCalls.Load() == 0 || root.EvictedForQueryBytes() == 0 {
 		t.Fatalf("expected CachePool.EvictBytes before LimitError: calls=%d bytes=%d", evictCalls.Load(), root.EvictedForQueryBytes())
 	}
+	if err := evictBudget.Reserve(12<<20, "stats"); err != nil {
+		t.Fatalf("Reserve +12 MiB: %v", err)
+	}
 	if !evictBudget.ShouldSpill() || evictBudget.Pressure() != PressureSoft {
-		t.Fatalf("expected ShouldSpill=true Pressure=soft at 34 MiB, got spill=%v pressure=%s", evictBudget.ShouldSpill(), evictBudget.Pressure())
+		t.Fatalf("expected ShouldSpill=true Pressure=soft at 46 MiB, got spill=%v pressure=%s", evictBudget.ShouldSpill(), evictBudget.Pressure())
 	}
 	evictBudget.AddSpilled(2 << 20)
 	if got := evictBudget.SpilledBytes(); got != 2<<20 {
 		t.Fatalf("SpilledBytes = %d, want %d", got, int64(2<<20))
 	}
-	evictBudget.Release(34 << 20)
+	evictBudget.Release(46 << 20)
 	evictBudget.Close()
 
 	// 3. LimitError distinguishes per-query vs total pool limits.
@@ -538,7 +542,7 @@ func TestQueryPool32ConcurrentBudgets(t *testing.T) {
 			acct := NewAccount(b, "stats")
 			defer acct.ReleaseAll()
 
-			if b.SoftLimit() < pctOf(qLimit, 75) {
+			if b.SoftLimit() < pctOf(qElastic, 75) {
 				sawShrunkSoft.Store(true)
 			}
 			for step := range 40 {
@@ -662,6 +666,79 @@ func TestRootPoolConfigureQueryLimitAndAutoMaxMemory(t *testing.T) {
 	largePool := pctOf(pctOf(128<<30, 85), DefaultQueryPoolPct) // ~48.96 GiB
 	if got := AutoQueryMaxMemory(largePool); got != DefaultAutoMaxQueryMemory {
 		t.Fatalf("128 GiB host AutoQueryMaxMemory = %d, want 32 GiB", got)
+	}
+}
+
+func TestRootPoolDisableCachePool(t *testing.T) {
+	const eff = 100 << 20
+	root := NewRootPool(eff)
+	if root.CachePoolDisabled() {
+		t.Fatal("expected CachePoolDisabled=false initially")
+	}
+	if got, want := root.Query.Limit(), int64(45<<20); got != want {
+		t.Fatalf("initial Query.Limit = %d, want %d", got, want)
+	}
+	if got, want := root.Query.ElasticLimit(), int64(60<<20); got != want {
+		t.Fatalf("initial Query.ElasticLimit = %d, want %d", got, want)
+	}
+
+	// Disabling cache in local mode shifts its 20% share into Query (45% -> 65%).
+	root.DisableCachePool()
+	if !root.CachePoolDisabled() {
+		t.Fatal("expected CachePoolDisabled=true")
+	}
+	if root.Cache.Limit() != 0 || root.Cache.Floor() != 0 {
+		t.Fatalf("Cache after disable: limit=%d floor=%d, want 0, 0", root.Cache.Limit(), root.Cache.Floor())
+	}
+	if got, want := root.Query.Limit(), int64(65<<20); got != want {
+		t.Fatalf("local-mode Query.Limit = %d, want %d", got, want)
+	}
+	if got, want := root.Query.ElasticLimit(), int64(65<<20); got != want {
+		t.Fatalf("local-mode Query.ElasticLimit = %d, want %d", got, want)
+	}
+	if got, want := root.Ingest.Limit()+root.Merge.Limit()+root.Query.Limit(), int64(eff); got != want {
+		t.Fatalf("pool sum = %d, want %d", got, want)
+	}
+
+	// Explicit query.max_total_memory overrides and reverts cleanly to 65%.
+	root.ConfigureQueryLimit(30 << 20)
+	if got := root.Query.ElasticLimit(); got != 30<<20 {
+		t.Fatalf("explicit Query.ElasticLimit = %d, want 30 MiB", got)
+	}
+	root.ConfigureQueryLimit(0)
+	if got := root.Query.Limit(); got != 65<<20 {
+		t.Fatalf("reverted local-mode Query.Limit = %d, want 65 MiB", got)
+	}
+
+	// Verify 32 concurrent spillable queries divide 75% of 65% fairly within cap.
+	b := NewBudgetWithPool(AutoQueryMaxMemory(root.Query.ElasticLimit()), root.Query, nil)
+	b.RegisterSpillable()
+	defer b.Close()
+	for range 31 {
+		root.Query.AddActiveSpillable(1)
+	}
+	defer root.Query.AddActiveSpillable(-31)
+	if got, want := b.SoftLimit(), pctOf(65<<20, 75)/32; got != want {
+		t.Fatalf("32-query SoftLimit = %d, want %d", got, want)
+	}
+	if 32*b.SoftLimit() > root.Query.Limit() {
+		t.Fatalf("32 * SoftLimit (%d) exceeds Query.Limit (%d)", 32*b.SoftLimit(), root.Query.Limit())
+	}
+
+	// Guard: DisableCachePool is a no-op if Cache already has reservations or an Evictor.
+	active := NewRootPool(eff)
+	if err := active.Cache.Reserve(1 << 20); err != nil {
+		t.Fatal(err)
+	}
+	active.DisableCachePool()
+	if active.CachePoolDisabled() || active.Query.Limit() != 45<<20 {
+		t.Fatalf("DisableCachePool must not fire while Cache.Used > 0")
+	}
+	active.Cache.Release(1 << 20)
+	active.Cache.SetEvictor(EvictorFunc(func(int64) int64 { return 0 }))
+	active.DisableCachePool()
+	if active.CachePoolDisabled() || active.Query.Limit() != 45<<20 {
+		t.Fatalf("DisableCachePool must not fire while Cache has an Evictor")
 	}
 }
 

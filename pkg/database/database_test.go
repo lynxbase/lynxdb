@@ -516,8 +516,8 @@ func TestQueryPool_AutoMaxMemoryAndRetainedJobAccounting(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Auto query.max_memory = min(32 GiB, floor(0.80 * QueryPool.Limit())).
-	wantAuto := mem.AutoQueryMaxMemory(root.Query.Limit())
+	// Auto query.max_memory = min(32 GiB, floor(0.80 * QueryPool.ElasticLimit())).
+	wantAuto := mem.AutoQueryMaxMemory(root.Query.ElasticLimit())
 	if got := db.queryMemoryLimit(QueryOptions{}); got != wantAuto {
 		t.Fatalf("auto queryMemoryLimit = %d, want %d", got, wantAuto)
 	}

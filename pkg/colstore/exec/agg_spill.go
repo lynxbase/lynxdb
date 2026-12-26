@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"math"
 	"sync"
+	"sync/atomic"
 
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/spill"
@@ -222,95 +223,157 @@ func (x *execution) enterGroupSpill() error {
 	return nil
 }
 
+type partChunkRef struct {
+	part int
+	ref  spill.ChunkRef
+}
+
+func recordFirstErr(dst *atomic.Pointer[error], err error) {
+	if err == nil {
+		return
+	}
+	e := err
+	dst.CompareAndSwap(nil, &e)
+}
+
 func (x *execution) flushInRAMPartsLocked(st *aggSpillState) error {
+	if len(x.parts) == 0 {
+		return nil
+	}
 	plan := x.q.agg
 	stride := len(plan.words)
-	var f spill.File
-	var fid uint32
-	var recBuf, tailBuf []byte
 	targetChunk := x.spillChunkTarget()
+	workers := min(max(1, len(x.workers)), len(x.parts))
 
-	for p := range x.parts {
-		gp := &x.parts[p]
-		gp.mu.Lock()
-		if gp.table == nil || gp.n == 0 {
-			gp.release()
-			gp.mu.Unlock()
-			continue
-		}
-		if f == nil {
-			var err error
-			f, err = x.spill.Create(x.queryID, spill.OpAgg)
-			if err != nil {
+	var nextPart atomic.Int32
+	var firstErr atomic.Pointer[error]
+
+	flushWorker := func() {
+		var f spill.File
+		var fid uint32
+		var recBuf, tailBuf []byte
+		var pending []partChunkRef
+		var rawBytes int64
+
+		for {
+			if firstErr.Load() != nil {
+				break
+			}
+			p := int(nextPart.Add(1) - 1)
+			if p >= len(x.parts) {
+				break
+			}
+			gp := &x.parts[p]
+			gp.mu.Lock()
+			if gp.table == nil || gp.n == 0 {
+				gp.release()
 				gp.mu.Unlock()
-				return err
+				continue
 			}
-			if err := f.InitHeader(spill.KindAggPartition); err != nil {
-				_ = f.Close()
-				gp.mu.Unlock()
-				return err
-			}
-			fid = st.addFile(f)
-		}
-		recBuf = recBuf[:0]
-		rowsInChunk := uint32(0)
-		flushChunk := func() error {
-			if len(recBuf) == 0 {
-				return nil
-			}
-			off, frameBytes, err := f.WriteFrame(uint32(p), rowsInChunk, recBuf)
-			if err != nil {
-				return err
-			}
-			x.noteSpilled(int64(frameBytes))
-			st.mu.Lock()
-			st.groupDir[p] = append(st.groupDir[p], spill.ChunkRef{
-				Offset:   off,
-				FileID:   fid,
-				RowCount: rowsInChunk,
-			})
-			st.rawGroupBytes += int64(len(recBuf))
-			st.mu.Unlock()
-			recBuf = recBuf[:0]
-			rowsInChunk = 0
-			return nil
-		}
-		var writeErr error
-		for g := 0; g < gp.n; g++ {
-			var words []int64
-			if stride > 0 {
-				words = gp.words[g*stride : (g+1)*stride]
-			}
-			tailBuf = tailBuf[:0]
-			if len(plan.states) != 0 {
-				tailBuf = plan.appendStates(tailBuf, &gp.heap, words)
-			}
-			recBuf = appendKeyPartRecord(recBuf, gp.table.KeyHash(g), gp.table.Key(g), words, tailBuf)
-			rowsInChunk++
-			if len(recBuf) >= targetChunk {
-				if writeErr = flushChunk(); writeErr != nil {
+			if f == nil {
+				var err error
+				f, err = x.spill.Create(x.queryID, spill.OpAgg)
+				if err != nil {
+					gp.mu.Unlock()
+					recordFirstErr(&firstErr, err)
 					break
 				}
+				if err := f.InitHeader(spill.KindAggPartition); err != nil {
+					_ = f.Close()
+					f = nil
+					gp.mu.Unlock()
+					recordFirstErr(&firstErr, err)
+					break
+				}
+				fid = st.addFile(f)
+			}
+			recBuf = recBuf[:0]
+			rowsInChunk := uint32(0)
+			flushChunk := func() error {
+				if len(recBuf) == 0 {
+					return nil
+				}
+				off, frameBytes, err := f.WriteFrame(uint32(p), rowsInChunk, recBuf)
+				if err != nil {
+					return err
+				}
+				x.noteSpilled(int64(frameBytes))
+				pending = append(pending, partChunkRef{
+					part: p,
+					ref: spill.ChunkRef{
+						Offset:   off,
+						FileID:   fid,
+						RowCount: rowsInChunk,
+					},
+				})
+				rawBytes += int64(len(recBuf))
+				recBuf = recBuf[:0]
+				rowsInChunk = 0
+				return nil
+			}
+			var writeErr error
+			for g := 0; g < gp.n; g++ {
+				var words []int64
+				if stride > 0 {
+					words = gp.words[g*stride : (g+1)*stride]
+				}
+				tailBuf = tailBuf[:0]
+				if len(plan.states) != 0 {
+					tailBuf = plan.appendStates(tailBuf, &gp.heap, words)
+				}
+				recBuf = appendKeyPartRecord(recBuf, gp.table.KeyHash(g), gp.table.Key(g), words, tailBuf)
+				rowsInChunk++
+				if len(recBuf) >= targetChunk {
+					if writeErr = flushChunk(); writeErr != nil {
+						break
+					}
+				}
+			}
+			if writeErr == nil {
+				writeErr = flushChunk()
+			}
+			gp.release()
+			gp.mu.Unlock()
+			if writeErr != nil {
+				recordFirstErr(&firstErr, writeErr)
+				break
 			}
 		}
-		if writeErr == nil {
-			writeErr = flushChunk()
-		}
-		gp.release()
-		gp.mu.Unlock()
-		if writeErr != nil {
-			return writeErr
+
+		if f != nil {
+			if firstErr.Load() == nil {
+				before := f.BytesWritten()
+				if err := f.FinishWrite(); err != nil {
+					recordFirstErr(&firstErr, err)
+				} else {
+					x.noteSpilled(f.BytesWritten() - before)
+				}
+			}
+			st.mu.Lock()
+			for _, pr := range pending {
+				st.groupDir[pr.part] = append(st.groupDir[pr.part], pr.ref)
+			}
+			st.rawGroupBytes += rawBytes
+			st.fileFinished[fid] = true
+			st.mu.Unlock()
 		}
 	}
-	if f != nil {
-		before := f.BytesWritten()
-		if err := f.FinishWrite(); err != nil {
-			return err
+
+	if workers == 1 {
+		flushWorker()
+	} else {
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				flushWorker()
+			}()
 		}
-		x.noteSpilled(f.BytesWritten() - before)
-		st.mu.Lock()
-		st.fileFinished[fid] = true
-		st.mu.Unlock()
+		wg.Wait()
+	}
+	if ep := firstErr.Load(); ep != nil {
+		return *ep
 	}
 	return nil
 }
@@ -460,12 +523,37 @@ func (x *execution) enterDistinctSpill() error {
 	if x.dSpilling.Load() {
 		return nil
 	}
-	if x.dparts != nil {
+	if len(x.dparts) > 0 {
+		if err := x.flushInRAMDistinctLocked(st); err != nil {
+			x.recordSpillErr(err)
+			return err
+		}
+	}
+	x.dSpilling.Store(true)
+	return nil
+}
+
+func (x *execution) flushInRAMDistinctLocked(st *aggSpillState) error {
+	targetChunk := x.spillChunkTarget()
+	workers := min(max(1, len(x.workers)), len(x.dparts))
+
+	var nextPart atomic.Int32
+	var firstErr atomic.Pointer[error]
+
+	flushWorker := func() {
 		var f spill.File
 		var fid uint32
 		var buf []byte
-		targetChunk := x.spillChunkTarget()
-		for i := range x.dparts {
+		var pending []partChunkRef
+
+		for {
+			if firstErr.Load() != nil {
+				break
+			}
+			i := int(nextPart.Add(1) - 1)
+			if i >= len(x.dparts) {
+				break
+			}
 			dp := &x.dparts[i]
 			dp.mu.Lock()
 			if dp.set == nil || dp.set.Len() == 0 {
@@ -482,14 +570,15 @@ func (x *execution) enterDistinctSpill() error {
 				f, err = x.spill.Create(x.queryID, spill.OpDistinct)
 				if err != nil {
 					dp.mu.Unlock()
-					x.recordSpillErr(err)
-					return err
+					recordFirstErr(&firstErr, err)
+					break
 				}
 				if err := f.InitHeader(spill.KindDistinctPartition); err != nil {
 					_ = f.Close()
+					f = nil
 					dp.mu.Unlock()
-					x.recordSpillErr(err)
-					return err
+					recordFirstErr(&firstErr, err)
+					break
 				}
 				fid = st.addFile(f)
 				x.noteSpilled(spill.FileHeaderSize)
@@ -507,9 +596,10 @@ func (x *execution) enterDistinctSpill() error {
 					return
 				}
 				x.noteSpilled(int64(frameBytes))
-				st.mu.Lock()
-				st.distDedup[i] = append(st.distDedup[i], spill.ChunkRef{Offset: off, FileID: fid, RowCount: count})
-				st.mu.Unlock()
+				pending = append(pending, partChunkRef{
+					part: i,
+					ref:  spill.ChunkRef{Offset: off, FileID: fid, RowCount: count},
+				})
 				buf = buf[:0]
 				count = 0
 			}
@@ -530,23 +620,45 @@ func (x *execution) enterDistinctSpill() error {
 			dp.acct.ReleaseAll()
 			dp.mu.Unlock()
 			if werr != nil {
-				x.recordSpillErr(werr)
-				return werr
+				recordFirstErr(&firstErr, werr)
+				break
 			}
 		}
+
 		if f != nil {
-			before := f.BytesWritten()
-			if err := f.FinishWrite(); err != nil {
-				x.recordSpillErr(err)
-				return err
+			if firstErr.Load() == nil {
+				before := f.BytesWritten()
+				if err := f.FinishWrite(); err != nil {
+					recordFirstErr(&firstErr, err)
+				} else {
+					x.noteSpilled(f.BytesWritten() - before)
+				}
 			}
-			x.noteSpilled(f.BytesWritten() - before)
 			st.mu.Lock()
+			for _, pr := range pending {
+				st.distDedup[pr.part] = append(st.distDedup[pr.part], pr.ref)
+			}
 			st.fileFinished[fid] = true
 			st.mu.Unlock()
 		}
 	}
-	x.dSpilling.Store(true)
+
+	if workers == 1 {
+		flushWorker()
+	} else {
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				flushWorker()
+			}()
+		}
+		wg.Wait()
+	}
+	if ep := firstErr.Load(); ep != nil {
+		return *ep
+	}
 	return nil
 }
 
