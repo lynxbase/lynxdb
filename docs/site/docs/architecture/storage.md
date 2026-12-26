@@ -128,6 +128,8 @@ The part format uses the `LXPT` magic and version 1. The reader opens `LXPT` v1 
 [header: "LXPT" (4B), version 1 (4B)]
   [block chunks ...] [token-filter pages for the group]
   [block chunks ...] [token-filter pages for the group]
+[cold blob frames (optional, inline or in a .lxblob sidecar)]
+[Zstd frame dictionaries and CRC32C checksums (optional, IncompatZstdDicts)]
 [part dictionaries (optional, IncompatPartDict)]
 [column directories for all blocks (dirs)]
 [recent-rows block (optional, SEC_RECENT)]
@@ -143,6 +145,8 @@ The 64-byte trailer ends with `[version:4][magic:4]` and carries independent CRC
 | `incompatFlags` | 0 | `IncompatPartDict` | Part contains `encShared` chunks referencing `SEC_DICTIONARIES` |
 | `incompatFlags` | 1 | `IncompatZstdFooter` | One or more TLV footer sections are Zstd-compressed (`secZstd`) |
 | `incompatFlags` | 2 | `IncompatFoldRuleV2` | Reserved for future tokenization/folding changes |
+| `incompatFlags` | 10 | `IncompatBlobTier` | Part has cold blob frames |
+| `incompatFlags` | 11 | `IncompatZstdDicts` | Cold frames use trained Zstd dictionaries |
 | `compatFlags` | 0 | `CompatNgramFilters` | Per-block 4-gram filters are present |
 | `compatFlags` | 1 | `CompatDictMetaTail` | Dictionaries include a `DictMetaTail` fence index and CRC table |
 | `compatFlags` | 2 | `CompatIndexDirLen` | `flagIndexed` directory stats record `indexDirLen` after `indexLen` |
@@ -163,6 +167,13 @@ The TLV footer begins with a 4-byte header (`u16 sectionCount`, `u16 reserved=0`
 - `0x000A SEC_RECENT` (optional, raw): recent-rows block offset, length, and sorted source positions.
 - `0x000B SEC_COLUMN_KINDS` (optional, raw): one kind bitmask byte per path so `CachedKinds` answers cold type-pruning checks without opening block directories.
 - `0x000C SEC_SHARED_WORDS` (required when `IncompatSharedWordIndex` is set): per-block offsets and lengths of the shared small-column `WordIndex` directories and lists co-located in `GroupWordDirs` and `GroupWordLists` (Zstd-compressed above 4 KiB).
+- `0x000E SEC_BLOB_TIER` locates inline cold bytes and any sidecar.
+- `0x000F SEC_TIME_FOLDS` lists string paths that repeat the event time and their truncation units.
+- `0x0010 SEC_ZSTD_DICTS` records each dictionary's ID, path, kind, offset, length and CRC32C. The section is required for codec 4 and optional when it only records rejected paths.
+
+The `traces` preset enables `zstd_dict` for new indexes. Set `zstd_dict: false` on index creation to opt out. The server defaults are `storage.zstd_dict` and `storage.zstd_dict_size`. The size target defaults to 65536 bytes and accepts 32768 through 114688 bytes.
+
+Compaction samples large flat string and variant columns with at least 256 values and 4 MiB of raw data. It keeps a new dictionary only if 64 separate validation frames project at least 15% savings including the dictionary. Rejected paths become eligible again when their raw bytes double. A flush never trains a dictionary. Readers fetch the contiguous dictionary region on first use and share one decoder per part. Upgrade readers before enabling writes because older versions reject the new incompatibility bit.
 
 Readers skip unknown TLV sections with `secRequired == 0` and return `ErrUnsupportedFeature` for unknown sections with `secRequired == 1`.
 

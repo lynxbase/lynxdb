@@ -206,6 +206,16 @@ func (s *mergeSlot) include(b *Block, ref *ColumnRef, key, dictionary bool, widt
 	}
 
 	size := int64(b.dataSize(ref))
+	if ref.Blob() {
+		_, t, err := b.blobTableFor(ref)
+		if err != nil {
+			return 0, err
+		}
+		size = int64(t.rawBytes())
+		if size > math.MaxUint32 {
+			return 0, ErrCorrupt
+		}
+	}
 	expanded := size
 	switch ref.enc {
 	case encConst:

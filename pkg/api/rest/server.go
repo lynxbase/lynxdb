@@ -373,6 +373,8 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 			TimeFields:              cfg.Storage.TimeFields,
 			SortKey:                 cfg.Storage.SortKey,
 			PartDictionary:          cfg.Storage.PartDictionary,
+			ZstdDict:                cfg.Storage.ZstdDictOn(),
+			ZstdDictSize:            int(cfg.Storage.ZstdDictSize),
 			NoWordIndex:             !cfg.Storage.WordIndexOn(),
 			NoNgramFilter:           !cfg.Storage.NgramFilterOn(),
 			MaxColumns:              cfg.Storage.MaxColumns,

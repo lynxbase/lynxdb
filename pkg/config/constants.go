@@ -329,6 +329,10 @@ const (
 	// LYNXDB_STORAGE_PART_DICTIONARY gives the parts of new indexes a dictionary for string columns that repeat across blocks.
 	// YAML key: storage.part_dictionary. Default: false.
 	LYNXDB_STORAGE_PART_DICTIONARY = "LYNXDB_STORAGE_PART_DICTIONARY"
+	// LYNXDB_STORAGE_ZSTD_DICT enables trained Zstd dictionaries during compaction.
+	LYNXDB_STORAGE_ZSTD_DICT = "LYNXDB_STORAGE_ZSTD_DICT"
+	// LYNXDB_STORAGE_ZSTD_DICT_SIZE sets the target size (32 to 112 KiB).
+	LYNXDB_STORAGE_ZSTD_DICT_SIZE = "LYNXDB_STORAGE_ZSTD_DICT_SIZE"
 	// LYNXDB_STORAGE_WORD_INDEX gives the large text columns of new indexes lists of their frequent words.
 	// YAML key: storage.word_index. Default: true.
 	LYNXDB_STORAGE_WORD_INDEX = "LYNXDB_STORAGE_WORD_INDEX"

@@ -125,6 +125,9 @@ type StorageConfig struct {
 	// dictionary of their own for the string columns whose values repeat
 	// across their blocks.
 	PartDictionary bool `yaml:"part_dictionary" json:"part_dictionary"`
+	// ZstdDict enables compaction-time Zstd dictionaries for new indexes.
+	ZstdDict     *bool    `yaml:"zstd_dict" json:"zstd_dict"`
+	ZstdDictSize ByteSize `yaml:"zstd_dict_size" json:"zstd_dict_size"`
 	// WordIndex gives the large text columns of the parts that merges write,
 	// in an index created after it is set, lists of their frequent words;
 	// nil gives them lists, as true does.
@@ -250,6 +253,9 @@ func (c *Config) Redacted() *Config {
 
 	return &cp
 }
+
+// ZstdDictOn is the server default for new indexes without a preset.
+func (s StorageConfig) ZstdDictOn() bool { return s.ZstdDict != nil && *s.ZstdDict }
 
 // WordIndexOn reports whether new indexes keep lists of the words of their
 // large text columns.

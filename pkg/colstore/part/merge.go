@@ -146,6 +146,7 @@ func MergeBoundsLimit(w *Writer, srcs []*Part, blockRows int, lo, hi Bound, limi
 	complete := false
 	defer func() {
 		if !complete {
+			w.blobStage.close()
 			w.dropPlans()
 		}
 	}()
@@ -214,6 +215,9 @@ func MergeBoundsLimit(w *Writer, srcs []*Part, blockRows int, lo, hi Bound, limi
 		}
 	}
 	err := m.planShared()
+	if err == nil && w.opts.ZstdDict && w.opts.Codec == CodecZstd && w.rows == 0 {
+		err = m.planZstdDicts()
+	}
 	if err == nil && afterSharedPlan != nil {
 		afterSharedPlan()
 	}
@@ -544,8 +548,8 @@ func (m *merger) canCopy(src *Part) bool {
 		(m.w.opts.NoWordIndex && !src.hasGroupWordIndex()) ||
 		(!m.w.opts.NoWordIndex && (!src.NoWordIndex() || !src.HasStringColumns()))
 	return wordIndexMatch &&
-		(!src.HasBlobTier() || m.w.opts.BlobTier) &&
-		m.w.opts.Level != LevelCompact && m.w.opts.Codec == CodecZstd &&
+		(!src.HasBlobTier() || m.w.opts.BlobTier || m.w.opts.ZstdDict) &&
+		m.w.copyZstdCompatible(src) && m.w.opts.Codec == CodecZstd &&
 		(m.w.opts.NoTokenFilter || len(src.groups) > 0) &&
 		(m.w.opts.Stored == nil || m.w.opts.Stored(src))
 }

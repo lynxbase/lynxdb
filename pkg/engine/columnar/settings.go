@@ -41,6 +41,8 @@ type Settings struct {
 	TimeFields            []string
 	Partition             time.Duration
 	PartDictionary        *bool
+	ZstdDict              *bool
+	ZstdDictSize          int
 	WordIndex             *bool
 	NgramFilter           *bool
 	MaxColumns            *int
@@ -56,6 +58,7 @@ func (s Settings) clone() Settings {
 	s.RetentionSize = copySetting(s.RetentionSize)
 	s.MaxTimeRange = copySetting(s.MaxTimeRange)
 	s.PartDictionary = copySetting(s.PartDictionary)
+	s.ZstdDict = copySetting(s.ZstdDict)
 	s.WordIndex = copySetting(s.WordIndex)
 	s.NgramFilter = copySetting(s.NgramFilter)
 	s.MaxColumns = copySetting(s.MaxColumns)
@@ -97,6 +100,7 @@ func ApplyPreset(preset string, s Settings) (Settings, error) {
 			SortKey:               []string{"trace_id"},
 			Partition:             6 * time.Hour,
 			PartDictionary:        &on,
+			ZstdDict:              new(true),
 			WordIndex:             &on,
 			NgramFilter:           &on,
 			FoldIndexedAttributes: &on,
@@ -174,6 +178,9 @@ func (s Settings) Validate() error {
 	if s.Partition != 0 && (s.Partition < minPartition || s.Partition > maxPartition) {
 		return fmt.Errorf("%w: partition %s is not a span from 1m to 366d", ErrSettings, s.Partition)
 	}
+	if s.ZstdDictSize != 0 && (s.ZstdDictSize < 32<<10 || s.ZstdDictSize > 112<<10) {
+		return fmt.Errorf("%w: zstd_dict_size must be 32 to 112 KiB", ErrSettings)
+	}
 	if s.MaxColumns != nil && (*s.MaxColumns < shred.MinColumns || *s.MaxColumns > shred.MaxAllowedColumns) {
 		return fmt.Errorf("%w: max_columns %d must be between %d and %d", ErrSettings, *s.MaxColumns, shred.MinColumns, shred.MaxAllowedColumns)
 	}
@@ -214,6 +221,12 @@ func (s Settings) fill(defaults Settings) Settings {
 	if s.Partition == 0 {
 		s.Partition = defaults.Partition
 	}
+	if s.ZstdDict == nil {
+		s.ZstdDict = defaults.ZstdDict
+	}
+	if s.ZstdDictSize == 0 {
+		s.ZstdDictSize = defaults.ZstdDictSize
+	}
 	if s.PartDictionary == nil {
 		s.PartDictionary = defaults.PartDictionary
 	}
@@ -250,6 +263,10 @@ func (want Settings) conflict(has Settings) string {
 		return "a different max_time_range policy"
 	case want.Partition != 0 && want.Partition != has.Partition:
 		return fmt.Sprintf("partition %s, not %s", has.Partition, want.Partition)
+	case want.ZstdDict != nil && *want.ZstdDict != has.ZstdDictEnabled():
+		return "a different zstd_dict setting"
+	case want.ZstdDictSize != 0 && want.ZstdDictSize != has.EffectiveZstdDictSize():
+		return "a different zstd_dict_size setting"
 	case want.PartDictionary != nil && *want.PartDictionary != has.partDictionary():
 		return fmt.Sprintf("part_dictionary %t, not %t", has.partDictionary(), *want.PartDictionary)
 	case want.WordIndex != nil && *want.WordIndex != has.wordIndex():
@@ -279,6 +296,17 @@ func (s Settings) SizeLimit() int64 {
 		return 0
 	}
 	return *s.RetentionSize
+}
+
+// ZstdDictEnabled reports whether compactions may train blob dictionaries.
+func (s Settings) ZstdDictEnabled() bool { return s.ZstdDict != nil && *s.ZstdDict }
+
+// EffectiveZstdDictSize returns the target dictionary size in bytes.
+func (s Settings) EffectiveZstdDictSize() int {
+	if s.ZstdDictSize == 0 {
+		return 64 << 10
+	}
+	return s.ZstdDictSize
 }
 
 // partDictionary reports whether the settings ask for part dictionaries.
@@ -312,6 +340,10 @@ func storeSettings(o colstore.StoreOptions) Settings {
 	ngramFilter := !o.Part.NoNgramFilter
 	s := Settings{SortKey: slices.Clone(o.SortKey), Partition: max(o.Partition, 0), PartDictionary: &o.Part.Dictionary,
 		WordIndex: &wordIndex, NgramFilter: &ngramFilter}
+	if o.Part.ZstdDict {
+		s.ZstdDict = new(true)
+	}
+	s.ZstdDictSize = o.Part.ZstdDictSize
 	if o.MaxColumns > 0 && o.MaxColumns != shred.DefaultMaxColumns {
 		mc := o.MaxColumns
 		s.MaxColumns = &mc
@@ -337,6 +369,7 @@ func storeSettings(o colstore.StoreOptions) Settings {
 // options returns base with the design of an index set to s.
 func (s Settings) options(base colstore.StoreOptions) colstore.StoreOptions {
 	base.SortKey, base.TimeField, base.TimeFields, base.Partition = s.SortKey, "", s.TimeFields, s.Partition
+	base.Part.ZstdDict, base.Part.ZstdDictSize = s.ZstdDictEnabled(), s.ZstdDictSize
 	base.Part.Dictionary, base.Part.NoWordIndex, base.Part.NoNgramFilter = s.partDictionary(), !s.wordIndex(), !s.ngramFilter()
 	if s.MaxColumns != nil {
 		base.MaxColumns = *s.MaxColumns
@@ -361,6 +394,8 @@ type settingsFile struct {
 	TimeFields            []string `json:"time_fields"`
 	Partition             string   `json:"partition"`
 	PartDictionary        bool     `json:"part_dictionary"`
+	ZstdDict              *bool    `json:"zstd_dict,omitempty"`
+	ZstdDictSize          int      `json:"zstd_dict_size,omitempty"`
 	WordIndex             *bool    `json:"word_index,omitempty"`
 	NgramFilter           *bool    `json:"ngram_filter,omitempty"`
 	MaxColumns            *int     `json:"max_columns,omitempty"`
@@ -378,13 +413,16 @@ func decodeSettingsJSON(data []byte) (Settings, error) {
 	}
 	wordIndex := f.WordIndex == nil || *f.WordIndex
 	ngramFilter := f.NgramFilter == nil || *f.NgramFilter
+	if f.ZstdDictSize != 0 && (f.ZstdDictSize < 32<<10 || f.ZstdDictSize > 112<<10) {
+		return Settings{}, fmt.Errorf("%s: invalid zstd_dict_size", settingsName)
+	}
 	if f.MaxColumns != nil && (*f.MaxColumns < shred.MinColumns || *f.MaxColumns > shred.MaxAllowedColumns) {
 		return Settings{}, fmt.Errorf("%s: invalid max_columns %d", settingsName, *f.MaxColumns)
 	}
 	if f.RetentionSize != nil && *f.RetentionSize < 0 {
 		return Settings{}, fmt.Errorf("%s: negative retention_size", settingsName)
 	}
-	s := Settings{IndexID: f.IndexID, RetentionSize: f.RetentionSize, SortKey: f.SortKey, TimeFields: f.TimeFields, Partition: partition, PartDictionary: &f.PartDictionary,
+	s := Settings{IndexID: f.IndexID, RetentionSize: f.RetentionSize, SortKey: f.SortKey, TimeFields: f.TimeFields, Partition: partition, PartDictionary: &f.PartDictionary, ZstdDict: f.ZstdDict, ZstdDictSize: f.ZstdDictSize,
 		WordIndex: &wordIndex, NgramFilter: &ngramFilter, MaxColumns: f.MaxColumns, FoldIndexedAttributes: f.FoldIndexedAttributes}
 	if f.Retention != nil {
 		d, err := time.ParseDuration(*f.Retention)
@@ -417,7 +455,7 @@ func encodeSettingsJSON(s Settings) ([]byte, error) {
 		IndexID:       s.IndexID,
 		RetentionSize: s.RetentionSize,
 		SortKey:       s.SortKey, TimeFields: s.TimeFields, Partition: s.Partition.String(),
-		PartDictionary: s.partDictionary(), WordIndex: &wordIndex, NgramFilter: &ngramFilter,
+		PartDictionary: s.partDictionary(), ZstdDict: s.ZstdDict, ZstdDictSize: s.ZstdDictSize, WordIndex: &wordIndex, NgramFilter: &ngramFilter,
 		MaxColumns: s.MaxColumns, FoldIndexedAttributes: s.FoldIndexedAttributes,
 	}
 	if s.Retention != nil {

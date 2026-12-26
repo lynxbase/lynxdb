@@ -552,7 +552,7 @@ func (st *blobStager) ensureSpillFile() error {
 	st.spillFile = f
 	st.spillPath = f.Name()
 	st.spillW = bufio.NewWriterSize(f, blobSpillBufBytes)
-	if len(st.memBuf) > 0 {
+	if cap(st.memBuf) > 0 {
 		if _, err := st.spillW.Write(st.memBuf); err != nil {
 			return err
 		}
@@ -561,6 +561,23 @@ func (st *blobStager) ensureSpillFile() error {
 	}
 
 	return nil
+}
+
+// A long column of small frames otherwise copies the entire cold region
+// at each slice growth. Use the first frame's ratio as a capacity hint,
+// capped at the spill limit. A failed reservation leaves staging incremental.
+func (st *blobStager) hint(raw uint64, firstRaw, firstStored int) {
+	if st.total != 0 || cap(st.memBuf) > 0 || raw < 1<<20 || firstRaw == 0 {
+		return
+	}
+	n := raw * uint64(firstStored) / uint64(firstRaw)
+	n = min(n+n/32, uint64(st.spillLimit))
+	if n <= uint64(firstStored) {
+		return
+	}
+	if st.memRes.budget == nil || st.memRes.take(int64(n)) {
+		st.memBuf = make([]byte, 0, n)
+	}
 }
 
 func (st *blobStager) appendBytes(p []byte) error {
@@ -579,7 +596,7 @@ func (st *blobStager) appendBytes(p []byte) error {
 		return nil
 	}
 	nextLen := int64(len(st.memBuf)) + int64(len(p))
-	if nextLen > st.spillLimit || (st.memRes.budget != nil && !st.memRes.take(int64(len(p)))) {
+	if nextLen > st.spillLimit || (st.memRes.budget != nil && nextLen > st.memRes.bytes && !st.memRes.take(nextLen-st.memRes.bytes)) {
 		if err := st.ensureSpillFile(); err != nil {
 			return err
 		}
@@ -682,13 +699,16 @@ func (st *blobStager) copyTo(dst func([]byte)) error {
 // promotesToBlob reports whether flat string/variant column c qualifies for
 // physical hot/cold separation under w.opts.
 func (w *Writer) promotesToBlob(c *shred.Column) bool {
-	if !w.opts.BlobTier || w.dry || c.Count <= 0 {
+	if w.dry || c.Count <= 0 || !w.opts.BlobTier && w.zdicts == nil {
 		return false
 	}
 	if c.Kind != vec.KindString && c.Kind != vec.KindVariant {
 		return false
 	}
-	totalBytes := c.DataEnd()
+	return w.zdicts.find(c.Path, c.Kind) != nil || w.opts.BlobTier && w.blobCandidate(c.Path, c.DataEnd(), c.Count)
+}
+
+func (w *Writer) blobCandidate(path string, totalBytes uint64, count int) bool {
 	if totalBytes <= 0 {
 		return false
 	}
@@ -700,11 +720,11 @@ func (w *Writer) promotesToBlob(c *shred.Column) bool {
 	if minCol <= 0 {
 		minCol = DefaultBlobMinColBytes
 	}
-	if totalBytes/uint64(c.Count) >= uint64(minAvg) || totalBytes >= uint64(minCol) {
+	if totalBytes/uint64(count) >= uint64(minAvg) || totalBytes >= uint64(minCol) {
 		return true
 	}
 	for _, p := range w.opts.BlobPaths {
-		if p == c.Path {
+		if p == path {
 			return true
 		}
 	}
@@ -722,6 +742,35 @@ func blobCodecID(codec Codec) uint8 {
 	default:
 		return blobCodecZstd
 	}
+}
+
+// blobFrameEnd is shared by the writer and the held-out compression test.
+func blobFrameEnd(c *shred.Column, from int) int {
+	if c.Ends64 == nil {
+		return frameEnd(c.Ends[:c.Count], from)
+	}
+	return frameEnd(c.Ends64[:c.Count], from)
+}
+
+func frameEnd[T uint32 | uint64](ends []T, from int) int {
+	var start T
+	if from > 0 {
+		start = ends[from-1]
+	}
+	end := ends[from]
+	to := from + 1
+	if end-start >= blobSingleRowThreshold {
+		return to
+	}
+	for to < len(ends) && end-start < blobFrameTargetRaw {
+		next := ends[to]
+		if next-end >= blobSingleRowThreshold || next-start > blobFrameTargetRaw {
+			break
+		}
+		end = next
+		to++
+	}
+	return to
 }
 
 // encodeBlobFrame encodes values [from..to) of c into the decompressed frame
@@ -783,6 +832,14 @@ func compressBlobFrame(bc *blobCodec, codecID uint8, raw []byte, compBuf *[]byte
 // and appends the compact HOT BlobChunkHeader + BlobFrameTable to w.block.
 func (w *Writer) encodeBlobColumn(ent *dirEntry, c *shred.Column) {
 	codecID := blobCodecID(w.values.codec)
+	var slot uint16
+	plan := w.zdicts.find(c.Path, c.Kind)
+	if plan != nil {
+		codecID = blobCodecZstdDict
+		if !w.parallelCol {
+			slot = w.zdicts.use(plan)
+		}
+	}
 	tbl := &w.blobTable
 	tbl.FrameFirstVal = tbl.FrameFirstVal[:0]
 	tbl.FrameCompLen = tbl.FrameCompLen[:0]
@@ -799,7 +856,15 @@ func (w *Writer) encodeBlobColumn(ent *dirEntry, c *shred.Column) {
 			return
 		}
 		w.blobRawBuf = encodeBlobFrame(w.blobRawBuf, c, from, to)
-		stored := compressBlobFrame(&w.values, codecID, w.blobRawBuf, &w.e.zbuf)
+		var stored []byte
+		if plan != nil {
+			stored = plan.compress(w.blobRawBuf, &w.e.zbuf)
+		} else {
+			stored = compressBlobFrame(&w.values, codecID, w.blobRawBuf, &w.e.zbuf)
+		}
+		if from == 0 && !w.parallelCol {
+			w.blobStage.hint(c.DataEnd(), len(w.blobRawBuf), len(stored))
+		}
 		crc := crc32.Checksum(stored, castagnoli)
 		tbl.FrameFirstVal = append(tbl.FrameFirstVal, uint32(from))
 		tbl.FrameCompLen = append(tbl.FrameCompLen, uint32(len(stored)))
@@ -813,34 +878,10 @@ func (w *Writer) encodeBlobColumn(ent *dirEntry, c *shred.Column) {
 		}
 	}
 
-	frameStart := 0
-	frameRaw := 0
-	for i := 0; i < c.Count && w.err == nil; i++ {
-		vLen := len(c.Bytes(i))
-		if vLen >= blobSingleRowThreshold {
-			if i > frameStart {
-				flushFrame(frameStart, i)
-			}
-			flushFrame(i, i+1)
-			frameStart = i + 1
-			frameRaw = 0
-
-			continue
-		}
-		if i > frameStart && frameRaw+vLen > blobFrameTargetRaw {
-			flushFrame(frameStart, i)
-			frameStart = i
-			frameRaw = 0
-		}
-		frameRaw += vLen
-		if frameRaw >= blobFrameTargetRaw {
-			flushFrame(frameStart, i+1)
-			frameStart = i + 1
-			frameRaw = 0
-		}
-	}
-	if frameStart < c.Count && w.err == nil {
-		flushFrame(frameStart, c.Count)
+	for from := 0; from < c.Count && w.err == nil; {
+		to := blobFrameEnd(c, from)
+		flushFrame(from, to)
+		from = to
 	}
 	if w.err != nil {
 		return
@@ -851,6 +892,7 @@ func (w *Writer) encodeBlobColumn(ent *dirEntry, c *shred.Column) {
 		BlobLen:    blobLen,
 		FrameCount: uint32(len(tbl.FrameFirstVal)),
 		Codec:      codecID,
+		ZdictID:    slot,
 	}
 	w.block = appendBlobChunkHeader(w.block, hdr)
 	w.block = appendBlobFrameTable(w.block, tbl, &w.blobs, &w.e.tmp, &w.e.zbuf)
@@ -881,11 +923,23 @@ func (w *Writer) copyBlobColumn(src *Part, ref *ColumnRef, chunk []byte) ([]byte
 	if src.blob == nil {
 		return nil, ErrCorrupt
 	}
+	if hdr.Codec == blobCodecZstdDict {
+		e, err := src.blobDict(ref, hdr)
+		if err != nil {
+			return nil, err
+		}
+		plan := w.zdicts.find(src.paths[ref.PathID], ref.Kind)
+		if plan == nil || plan.id != e.ID || plan.crc != e.CRC32C {
+			return nil, ErrCorrupt
+		}
+		hdr.ZdictID = w.zdicts.use(plan)
+	}
 	isExt := src.blobIsExternal(hdr)
 	if isExt && w.opts.PassthroughSidecar != nil && src.blob.tier.Sidecar != nil &&
 		*src.blob.tier.Sidecar == *w.opts.PassthroughSidecar {
 		// Zero-copy sidecar passthrough: retain external pointer verbatim.
 		out := append([]byte(nil), chunk...)
+		binary.LittleEndian.PutUint16(out[presLen+20:], hdr.ZdictID)
 		out[presLen+23] = hdr.Flags | blobFlagExternal
 		w.hasBlobTier = true
 		w.passthroughSidecarUsed = true
@@ -938,6 +992,7 @@ func (w *Writer) copyBlobColumn(src *Part, ref *ColumnRef, chunk []byte) ([]byte
 	out := make([]byte, len(chunk))
 	copy(out, chunk)
 	binary.LittleEndian.PutUint64(out[presLen:presLen+8], newRelOff)
+	binary.LittleEndian.PutUint16(out[presLen+20:], hdr.ZdictID)
 	out[presLen+23] = hdr.Flags &^ blobFlagExternal
 	w.hasBlobTier = true
 	w.blobStage.cols++
@@ -1137,7 +1192,7 @@ func (l *blobFrameLease) release() {
 // decompressBlobFrame decompresses a verified cold blob frame into a pooled
 // buffer (or returns sec directly with zero copies when stored uncompressed).
 // Payloads > blobBudgetThreshold (1 MiB) are charged against query Budget.
-func decompressBlobFrame(ctx context.Context, codecID uint8, sec []byte, rawLen uint32) (raw []byte, lease blobFrameLease, err error) {
+func (p *Part) decompressBlobFrame(ctx context.Context, dict *ZstdDictEntry, codecID uint8, sec []byte, rawLen uint32) (raw []byte, lease blobFrameLease, err error) {
 	if rawLen == 0 || rawLen > maxSectionSize {
 		return nil, blobFrameLease{}, ErrCorrupt
 	}
@@ -1148,12 +1203,10 @@ func decompressBlobFrame(ctx context.Context, codecID uint8, sec []byte, rawLen 
 		}
 
 		return sec, blobFrameLease{}, nil
-	case blobCodecZstd, blobCodecLZ4:
+	case blobCodecZstd, blobCodecLZ4, blobCodecZstdDict:
 		if uint32(len(sec)) == rawLen {
 			return sec, blobFrameLease{}, nil
 		}
-	case blobCodecZstdDict:
-		return nil, blobFrameLease{}, ErrUnsupportedFeature
 	default:
 		return nil, blobFrameLease{}, ErrCorrupt
 	}
@@ -1173,10 +1226,20 @@ func decompressBlobFrame(ctx context.Context, codecID uint8, sec []byte, rawLen 
 		pooled.b = make([]byte, 0, rawLen)
 	}
 	var out []byte
-	if codecID == blobCodecZstd {
-		codecs()
+	if codecID != blobCodecLZ4 {
 		var derr error
-		out, derr = decoder.DecodeAll(sec, pooled.b[:0])
+		if dict != nil {
+			d, err := p.zstdDec(ctx)
+			if err != nil {
+				blobFrameBufPool.Put(pooled)
+				lease.release()
+				return nil, blobFrameLease{}, err
+			}
+			out, derr = d.decode(dict.ID, sec, pooled.b[:0:rawLen])
+		} else {
+			codecs()
+			out, derr = decoder.DecodeAll(sec, pooled.b[:0])
+		}
 		if derr != nil || uint32(len(out)) != rawLen {
 			pooled.b = out[:0]
 			blobFrameBufPool.Put(pooled)
@@ -1518,6 +1581,10 @@ func (b *Block) blobDecodeSelected(ref *ColumnRef, rest []byte, vals []uint32, r
 		b.prefetchColdFrames(isExternal, baseOff, hdr.BlobOff, tbl, needFrames)
 	}
 
+	dict, err := b.part.blobDict(ref, hdr)
+	if err != nil {
+		return 0, 0, err
+	}
 	sound := b.part.blobSoundFor(ref.slot, hdr.FrameCount)
 	ctx := b.context()
 	k := 0
@@ -1539,7 +1606,7 @@ func (b *Block) blobDecodeSelected(ref *ColumnRef, rest []byte, vals []uint32, r
 		if perr != nil {
 			return read, frames, perr
 		}
-		frameRaw, lease, derr := decompressBlobFrame(ctx, hdr.Codec, sec, tbl.FrameRawLen[f])
+		frameRaw, lease, derr := b.part.decompressBlobFrame(ctx, dict, hdr.Codec, sec, tbl.FrameRawLen[f])
 		if derr != nil {
 			view.Release()
 
@@ -1682,6 +1749,10 @@ func (b *Block) decodeBlob(ref *ColumnRef, rest []byte, sparse bool, rows int, d
 	}
 	dst.Offsets = grow(dst.Offsets, rows+1)
 
+	dict, err := b.part.blobDict(ref, hdr)
+	if err != nil {
+		return err
+	}
 	sound := b.part.blobSoundFor(ref.slot, hdr.FrameCount)
 	ctx := b.context()
 	outRow := 0
@@ -1691,7 +1762,7 @@ func (b *Block) decodeBlob(ref *ColumnRef, rest []byte, sparse bool, rows int, d
 		if perr != nil {
 			return perr
 		}
-		frameRaw, lease, derr := decompressBlobFrame(ctx, hdr.Codec, sec, tbl.FrameRawLen[f])
+		frameRaw, lease, derr := b.part.decompressBlobFrame(ctx, dict, hdr.Codec, sec, tbl.FrameRawLen[f])
 		if derr != nil {
 			view.Release()
 
