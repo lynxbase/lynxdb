@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"sort"
 	"testing"
+
+	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
 // keyOrder mirrors the ordering SortBy documents for one decoded value.
@@ -341,5 +343,33 @@ func TestSortByMovesRowsThatArriveInStretches(t *testing.T) {
 				t.Fatalf("a row added after sorting: %v", last[len(last)-1])
 			}
 		})
+	}
+}
+
+func TestPermuteDenseKeepsColumnBuffers(t *testing.T) {
+	setEnds64ThresholdForTest(t, 6)
+	b := NewBatch(Options{})
+	short := b.Col("short", vec.KindString)
+	long := b.Col("long", vec.KindVariant)
+	for i, v := range []string{"a", "", "bc"} {
+		short.AppendBytes(i, []byte(v))
+		long.AppendBytes(i, []byte("payload-"+v))
+	}
+	b.AppendRows([]int64{0, 1, 2}, 0)
+	b.sort = &sortScratch{perm: []uint32{2, 0, 1}}
+	shortData, longData := &short.Data[0], &long.Data[0]
+	shortEnds, longEnds := &short.Ends[0], &long.Ends64[0]
+	b.permute()
+	for i, v := range []string{"bc", "a", ""} {
+		if string(short.Bytes(i)) != v || string(long.Bytes(i)) != "payload-"+v {
+			t.Fatalf("row %d: %q, %q", i, short.Bytes(i), long.Bytes(i))
+		}
+	}
+	if &short.Data[0] != shortData || &long.Data[0] != longData ||
+		&short.Ends[0] != shortEnds || &long.Ends64[0] != longEnds {
+		t.Fatal("permutation replaced a column buffer")
+	}
+	if b.sort.inv != nil || b.sort.order != nil || b.sort.slot != nil {
+		t.Fatal("dense permutation allocated sparse scratch")
 	}
 }
