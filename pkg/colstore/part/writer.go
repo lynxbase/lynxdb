@@ -3047,31 +3047,13 @@ func (d *dictBuilder) build(c *shred.Column, wide bool) (distinct int, ok bool) 
 	d.slots = d.slots[:size]
 	clear(d.slots)
 	d.hash, d.first, d.codes = d.hash[:0], d.first[:0], d.codes[:0]
-	mask := uint64(size - 1)
-	for i := 0; i < n; i++ {
-		val := c.Bytes(i)
-		h := xxhash.Sum64(val)
-		slot := h & mask
-		for {
-			e := d.slots[slot]
-			if e == 0 {
-				if len(d.first) == limit {
-					return 0, false
-				}
-				d.slots[slot] = uint32(len(d.first)) + 1
-				d.codes = append(d.codes, uint32(len(d.first)))
-				d.hash = append(d.hash, h)
-				d.first = append(d.first, uint32(i))
-
-				break
-			}
-			if d.hash[e-1] == h && string(c.Bytes(int(d.first[e-1]))) == string(val) {
-				d.codes = append(d.codes, e-1)
-
-				break
-			}
-			slot = (slot + 1) & mask
-		}
+	if c.Ends64 == nil {
+		ok = buildCodes(d, c.Data, c.Ends[:n], limit)
+	} else {
+		ok = buildCodes(d, c.Data, c.Ends64[:n], limit)
+	}
+	if !ok {
+		return 0, false
 	}
 	distinct = len(d.first)
 	d.order = d.order[:0]
@@ -3088,6 +3070,68 @@ func (d *dictBuilder) build(c *shred.Column, wide bool) (distinct int, ok bool) 
 	}
 
 	return distinct, true
+}
+
+// buildCodes walks the packed values in order, even for sparse columns.
+// Only the first value of an equal run needs a hash and a table lookup.
+func buildCodes[T uint32 | uint64](d *dictBuilder, data []byte, ends []T, limit int) bool {
+	slots := d.slots
+	mask := uint64(len(slots) - 1)
+	var prevVal []byte
+	var prevCode uint32
+	var lo T
+	for i, end := range ends {
+		val := data[lo:end]
+		lo = end
+		if i > 0 && sameDictValue(val, prevVal) {
+			d.codes = append(d.codes, prevCode)
+			continue
+		}
+		prevVal = val
+		// The hash only selects a slot. Codes follow first occurrence.
+		h := vec.Hash(val)
+		slot := h & mask
+		for {
+			e := slots[slot]
+			if e == 0 {
+				if len(d.first) == limit {
+					return false
+				}
+				slots[slot] = uint32(len(d.first)) + 1
+				prevCode = uint32(len(d.first))
+				d.hash = append(d.hash, h)
+				d.first = append(d.first, uint32(i))
+
+				break
+			}
+			if d.hash[e-1] == h {
+				first := d.first[e-1]
+				var start T
+				if first > 0 {
+					start = ends[first-1]
+				}
+				if bytes.Equal(data[start:ends[first]], val) {
+					prevCode = e - 1
+					break
+				}
+			}
+			slot = (slot + 1) & mask
+		}
+		d.codes = append(d.codes, prevCode)
+	}
+
+	return true
+}
+
+// Values such as numbered service names often share a long prefix.
+// Check the last byte before comparing the whole value.
+func sameDictValue(a, b []byte) bool {
+	n := len(a)
+	if n != len(b) {
+		return false
+	}
+
+	return n == 0 || a[n-1] == b[n-1] && bytes.Equal(a, b)
 }
 
 // sampleAllDistinct reports whether 64 evenly spaced values are all
