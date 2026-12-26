@@ -91,10 +91,16 @@ func bindRootPersistentFlags(root *cobra.Command) {
 	pf.BoolVar(&globalTLSSkipVerify, "tls-skip-verify", envBool("LYNXDB_TLS_SKIP_VERIFY"), "Skip TLS certificate verification")
 }
 
-func initTheme(root *cobra.Command) {
+func initTheme(cmd *cobra.Command) error {
 	ui.InitEnvWithMode(globalNoColor, globalTheme)
+	root := cmd.Root()
 	applyProjectRC(root)
-	applyProfile(root)
+	// Local config commands must remain available to repair a missing
+	// profile, including when a project file or environment selects it.
+	if cmd.Name() == "config" || (cmd.HasParent() && cmd.Parent().Name() == "config") {
+		return nil
+	}
+	return applyProfile(root)
 }
 
 // applyProjectRC loads the nearest .lynxdbrc and applies its values
@@ -123,28 +129,30 @@ func applyProjectRC(root *cobra.Command) {
 	}
 }
 
-// applyProfile resolves the --profile flag to a server URL.
-func applyProfile(root *cobra.Command) {
+// applyProfile resolves the selected profile before any server request.
+func applyProfile(root *cobra.Command) error {
 	if globalProfile == "" {
-		return
-	}
-
-	pf := root.PersistentFlags()
-
-	// Don't override if --server was explicitly set.
-	if pf.Changed("server") {
-		return
+		return nil
 	}
 
 	p, err := config.GetProfile(flagConfigPath, globalProfile)
 	if err != nil {
-		// Best-effort: don't fail init, the error will show at command time.
-		return
+		return usageError(err.Error())
 	}
 
-	if p.URL != "" {
+	pf := root.PersistentFlags()
+	if p.URL != "" && !pf.Changed("server") {
 		globalServer = p.URL
 	}
+	// A profile token belongs only to its own server. In particular, an
+	// explicit --server override must not send a different profile's token.
+	// Match the trailing-slash normalization used by the credentials store.
+	if p.Token != "" && p.URL != "" && !pf.Changed("token") &&
+		strings.TrimRight(p.URL, "/") == strings.TrimRight(globalServer, "/") {
+		globalToken = p.Token
+	}
+
+	return nil
 }
 
 func runWelcome(app *App, _ *cobra.Command, _ []string) error {
@@ -238,7 +246,7 @@ var globalHTTPClient *client.Client
 
 // apiClient returns the shared *client.Client, initializing it on first call.
 // Must be called after cobra flag parsing (globalServer is finalized).
-// Token resolution order: --token flag > LYNXDB_TOKEN env > credentials file > none.
+// Token resolution order: --token flag > matching profile > LYNXDB_TOKEN env > credentials file > none.
 func apiClient() *client.Client {
 	if globalHTTPClient == nil {
 		globalHTTPClient = newAPIClient()
@@ -269,9 +277,9 @@ func connectionOptions() []client.Option {
 }
 
 // resolveToken determines the auth token using the precedence cascade:
-// --token flag > LYNXDB_TOKEN env > credentials.yaml (by server URL) > empty.
+// --token flag > matching profile > LYNXDB_TOKEN env > credentials.yaml > empty.
 func resolveToken() string {
-	// Explicit --token flag (already populated from LYNXDB_TOKEN env as default).
+	// Explicit flag, matching profile, or the environment default.
 	if globalToken != "" {
 		return globalToken
 	}
