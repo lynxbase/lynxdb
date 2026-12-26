@@ -79,8 +79,8 @@ func (p *Part) collectImpacts(ctx context.Context, id uint32, dict map[string]*i
 		if !ok && !hasVariant && !p.hasRest {
 			complete[i>>3] |= 1 << (i & 7)
 		}
-		// The scalar ranking path currently scores strings only. Leave
-		// variant blocks unknown so their field totals cannot leak into IDF.
+		// The posting scorer requires a string column. Leave variants
+		// unknown so the scalar path counts their strings in the corpus.
 		if !ok || hasVariant {
 			continue
 		}

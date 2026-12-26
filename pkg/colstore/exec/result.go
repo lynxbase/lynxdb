@@ -96,6 +96,8 @@ type Stats struct {
 
 // Add merges another execution's stats into s.
 func (s *Stats) Add(other Stats) {
+	s.BM25SkippedBlocks += other.BM25SkippedBlocks
+	s.BM25SkippedMini += other.BM25SkippedMini
 	s.Blocks += other.Blocks
 	s.SkippedByKey += other.SkippedByKey
 	s.SkippedByToken += other.SkippedByToken
