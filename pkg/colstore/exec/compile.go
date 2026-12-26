@@ -121,7 +121,11 @@ type query struct {
 	located []*sexpr
 	final   []*sexpr
 	// Group the flags to avoid padding into a larger allocation size class.
+	// early is set when having or a sort reads a located pick or total.
 	early bool
+	// postAfterTop is set when q.post can be deferred until after Top-K
+	// selection because every sort key maps directly to an aggregate column.
+	postAfterTop bool
 	// timed is set when the filter asks only for a time from minT to maxT.
 	timed bool
 	// countsWords is set when a row-count query can reduce its filter to a
@@ -411,6 +415,7 @@ func compilePlanWithExt(ctx context.Context, snap *colstore.Snapshot, plan Node,
 				q.ordered = nil
 			}
 		}
+		q.planPostAfterTop()
 	}
 	if agg == nil {
 		if q.stream == nil && len(q.order) > 0 && (q.limit > 0 || (srt != nil && srt.Dedup != nil)) {
@@ -473,6 +478,34 @@ func compilePlanWithExt(ctx context.Context, snap *colstore.Snapshot, plan Node,
 	q.countsWords = countsWords(q)
 
 	return q, nil
+}
+
+// planPostAfterTop defers post-aggregate projection until after Top-K
+// selection when every sort key maps directly to an aggregate column and no
+// projected column needs cross-group totals.
+func (q *query) planPostAfterTop() {
+	if q.agg == nil || q.post == nil || q.early || q.limit <= 0 || len(q.order) == 0 ||
+		q.located != nil || q.rest || q.agg.chart != nil || q.agg.chartDrop || q.stream != nil {
+		return
+	}
+	for _, pe := range q.post {
+		if postUses(pe, OpTotal) {
+			return
+		}
+	}
+	for _, o := range q.order {
+		if o.col < 0 || o.col >= len(q.post) || q.post[o.col].op != OpColumn {
+			return
+		}
+	}
+	remapped := make([]orderSpec, len(q.order))
+	for i, o := range q.order {
+		o.col = q.post[o.col].col
+		remapped[i] = o
+	}
+	q.order = remapped
+	q.ranked = tiesBroken(q.order, len(q.agg.names))
+	q.postAfterTop = true
 }
 
 // markScanAhead records which paths the surviving filter and post-filter block

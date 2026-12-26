@@ -398,7 +398,7 @@ func (m *merger) emit(x *execution, table *vec.ByteTable, words []int64, h *stat
 		out = m.having.run(x.q, out, n)
 		n = out[0].len()
 	}
-	if x.q.post != nil && !x.q.early {
+	if x.q.post != nil && !x.q.early && !x.q.postAfterTop {
 		out = m.post.run(x.q, out, n)
 	}
 

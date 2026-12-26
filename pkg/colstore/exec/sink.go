@@ -84,7 +84,11 @@ func (s *sink) init(q *query) {
 // initFinal sets the sink up for the rows of the result.
 func (s *sink) initFinal(q *query) {
 	s.q = q
-	s.cols = make([]colVec, len(q.names))
+	numCols := len(q.names)
+	if q.postAfterTop {
+		numCols = len(q.agg.names)
+	}
+	s.cols = make([]colVec, numCols)
 	if q.limit > 0 && len(q.order) > 0 {
 		s.top = topK{k: q.limit, order: q.ranked}
 	}
@@ -784,7 +788,11 @@ func (t *topK) down(i int) {
 func gather(ctx context.Context, q *query, sinks []*sink, budget *mem.Budget, op string) ([]colVec, int, error) {
 	acct := mem.NewAccount(budget, op)
 	defer acct.ReleaseAll()
-	out := make([]colVec, len(q.names))
+	numCols := len(q.names)
+	if q.postAfterTop {
+		numCols = len(q.agg.names)
+	}
+	out := make([]colVec, numCols)
 	anyExtSort := false
 	var store spill.Store
 	queryID := "q"
@@ -966,7 +974,11 @@ func gatherExtSort(ctx context.Context, q *query, sinks []*sink, budget *mem.Bud
 			x.spilledBytes.Store(sp)
 		}
 	}
-	out := make([]colVec, len(q.names))
+	numCols := len(q.names)
+	if q.postAfterTop {
+		numCols = len(q.agg.names)
+	}
+	out := make([]colVec, numCols)
 	rows := 0
 	for {
 		if rows&1023 == 0 {

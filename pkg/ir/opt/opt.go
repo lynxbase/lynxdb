@@ -55,6 +55,7 @@ var rules = [...]rule{
 func Optimize(p *ir.Plan, opts Options) (*ir.Plan, []Applied) {
 	var counts [len(rules)]int
 	affineCount := 0
+	fdCount := 0
 	root := p.Root
 	for pass := 0; pass < 8; pass++ {
 		changed := false
@@ -75,6 +76,11 @@ func Optimize(p *ir.Plan, opts Options) (*ir.Plan, []Applied) {
 					affineCount += c
 					changed = true
 				}
+				if out, c := pruneFDGroupKeysTree(root, false); c > 0 {
+					root = out
+					fdCount += c
+					changed = true
+				}
 			}
 		}
 		if !changed {
@@ -87,8 +93,13 @@ func Optimize(p *ir.Plan, opts Options) (*ir.Plan, []Applied) {
 		if c := counts[i]; c > 0 {
 			applied = append(applied, Applied{Rule: r.name, Count: c})
 		}
-		if r.name == "fold-constants" && affineCount > 0 {
-			applied = append(applied, Applied{Rule: "fold-affine-aggregates", Count: affineCount})
+		if r.name == "fold-constants" {
+			if affineCount > 0 {
+				applied = append(applied, Applied{Rule: "fold-affine-aggregates", Count: affineCount})
+			}
+			if fdCount > 0 {
+				applied = append(applied, Applied{Rule: "prune-fd-group-keys", Count: fdCount})
+			}
 		}
 	}
 	return &ir.Plan{Root: root}, applied
