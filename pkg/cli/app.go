@@ -105,7 +105,9 @@ func NewRootCmd(opts ...AppOption) *cobra.Command {
 			return runRootCommand(app, cmd, args)
 		},
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-			initTheme(cmd.Root())
+			if err := initTheme(cmd); err != nil {
+				return err
+			}
 			return checkOutputFormat(cmd, args)
 		},
 		Args:          cobra.ArbitraryArgs,
