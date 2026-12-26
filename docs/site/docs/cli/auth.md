@@ -12,7 +12,7 @@ See [TLS & Authentication](../deployment/tls-auth.md) for server setup.
 
 ## login
 
-```
+```bash
 lynxdb login [--token <key>]
 ```
 
@@ -30,7 +30,7 @@ For an `https://` server whose certificate no system CA signed, such as the serv
 
 ## logout
 
-```
+```bash
 lynxdb logout [--all]
 ```
 
@@ -43,7 +43,7 @@ lynxdb logout --all
 
 ## auth
 
-```
+```bash
 lynxdb auth <subcommand>
 ```
 
@@ -51,7 +51,7 @@ lynxdb auth <subcommand>
 
 ### auth create
 
-```
+```bash
 lynxdb auth create --name <name> [--scope <scope>] [--expires <duration>] [--description <text>] [--indexes <patterns>] [--read-indexes <patterns>] [--write-indexes <patterns>]
 ```
 
@@ -107,7 +107,7 @@ lynxdb auth create --name web-01 --scope ingest --format json | jq -r .token
 
 ### auth list
 
-```
+```bash
 lynxdb auth list
 ```
 
@@ -139,7 +139,7 @@ lynxdb auth list --format json
 
 ### auth revoke
 
-```
+```bash
 lynxdb auth revoke <id> [--yes]
 ```
 
@@ -147,7 +147,7 @@ Revokes a key at once; requests that use it fail from then on. The command asks 
 
 ### auth rotate-root
 
-```
+```bash
 lynxdb auth rotate-root [--yes]
 ```
 
@@ -155,7 +155,7 @@ Creates a new root key, revokes the old one and prints the new token once. The C
 
 ### auth status
 
-```
+```bash
 lynxdb auth status
 ```
 

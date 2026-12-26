@@ -15,7 +15,7 @@ Examples use access logs with the fields `host`, `level`, `method`, `path`,
 
 ### search
 
-```
+```ppl
 source=main
 source=main level=ERROR host=web-* earliest=-1h
 search source=logs-* "connection refused"
@@ -27,7 +27,7 @@ Reads one or more indexes and filters them with a search expression. See
 
 ### describe
 
-```
+```ppl
 describe main
 ```
 
@@ -37,7 +37,7 @@ values, so `describe` reads the index.
 
 ### makeresults
 
-```
+```ppl
 makeresults count=3 | eval n = 1
 makeresults format=json data='[{"a":1,"b":"x"},{"a":2,"b":"y"}]'
 makeresults format=csv data='a,b\n1,x\n2,y'
@@ -48,7 +48,7 @@ set to the query time.
 
 ### multisearch and union
 
-```
+```ppl
 multisearch [ search source=main status=500 ] [ search source=main status=503 ]
 union main, audit
 ```
@@ -59,7 +59,7 @@ See [Joins and subsearches](./joins-and-subsearches.md).
 
 ### where
 
-```
+```ppl
 source=main | where status >= 500 AND NOT host LIKE 'api%'
 source=main | where isnull(user) OR user = ''
 ```
@@ -68,7 +68,7 @@ Keeps rows whose condition is TRUE. See [Expressions](./expressions.md).
 
 ### fields, table
 
-```
+```ppl
 source=main | fields _time, host, status
 source=main | fields - _raw, msg
 source=main | fields host, resp*
@@ -84,7 +84,7 @@ object as its own column: `http.path`, `http.status`.
 
 ### rename
 
-```
+```ppl
 source=main | rename response_time as rt, resp* as r_*
 ```
 
@@ -93,7 +93,7 @@ does nothing.
 
 ### eval
 
-```
+```ppl
 source=main | eval kb = bytes / 1024, slow = response_time > 500, class = if(status >= 500, 'error', 'ok')
 ```
 
@@ -102,7 +102,7 @@ ones before it.
 
 ### replace
 
-```
+```ppl
 source=main | replace 'web-01' with 'WEB1', 'web-02' with 'WEB2' in host
 ```
 
@@ -110,7 +110,7 @@ Replaces whole values (with `*` wildcards) in the listed fields.
 
 ### fillnull
 
-```
+```ppl
 source=main | fillnull with 'unknown' in user
 source=main | fillnull using user = 'none', bytes = 0
 source=main | fillnull value=0
@@ -121,7 +121,7 @@ NULL values of the columns each row has.
 
 ### convert
 
-```
+```ppl
 source=main | convert num(status), dur2sec(duration) as secs
 ```
 
@@ -130,7 +130,7 @@ Converts fields in place or into an alias. Functions: `auto`, `num`,
 
 ### dedup
 
-```
+```ppl
 source=main | dedup host
 source=main | dedup 2 host, level keepempty=true
 source=main | dedup level consecutive=true
@@ -141,7 +141,7 @@ NULL are dropped unless `keepempty=true`.
 
 ### sort, reverse, head
 
-```
+```ppl
 source=main | sort - response_time, host
 source=main | sort response_time desc
 source=main | sort 3 - response_time
@@ -162,7 +162,7 @@ defaults to 10 rows; `from` skips rows first. LynxDB turns `sort` followed by
 
 ### stats
 
-```
+```ppl
 source=main | stats count()
 source=main | stats count() as n, avg(response_time) as avg_ms by host, level
 source=main | stats p95(response_time), dc(user) by span(_time, 5m)
@@ -182,7 +182,7 @@ fails with `UNSUPPORTED_FEATURE`.
 
 ### eventstats
 
-```
+```ppl
 source=main | eventstats avg(response_time) as avg_rt by host
 | where response_time > avg_rt * 2
 ```
@@ -194,7 +194,7 @@ window functions `row_number`, `rank`, `dense_rank`, `percent_rank`,
 
 ### streamstats
 
-```
+```ppl
 source=main | streamstats count() as seq
 source=main | streamstats current=false count() as before by host
 source=main | streamstats window=5 global=false avg(response_time) as moving by host
@@ -207,7 +207,7 @@ with a `by` clause fail with `UNSUPPORTED_FEATURE`.
 
 ### top, rare
 
-```
+```ppl
 source=main | where status >= 500 | top 3 path
 source=main | top 3 path by host
 source=main | top 5 countfield=hits showperc=true path
@@ -221,7 +221,7 @@ drops the rows where a counted or `by` field is NULL.
 
 ### timechart, chart, bin, trendline
 
-```
+```ppl
 source=main | timechart span=1m count() by level
 source=main | chart count() over host by level
 source=main | bin _time span=5m | stats count() by _time
@@ -234,7 +234,7 @@ See [Time series](./time-series.md).
 
 ### parse
 
-```
+```ppl
 source=main | parse msg '(?<verb>[A-Z]+) (?<route>\S+) completed'
 ```
 
@@ -243,7 +243,7 @@ match get empty strings.
 
 ### grok
 
-```
+```ppl
 source=main | grok msg '%{WORD:verb} %{URIPATH:route} completed'
 ```
 
@@ -252,7 +252,7 @@ pattern definitions are not supported.
 
 ### rex
 
-```
+```ppl
 source=main | rex field=msg "(?<verb>[A-Z]+) (?<route>\S+)"
 source=main | rex field=path max_match=3 "(?<seg>[a-z0-9]+)"
 source=main | rex field=msg mode=sed "s/completed/done/"
@@ -268,7 +268,7 @@ preceded by a backslash it stands for itself, as in `s/\/api/\/v2/`.
 
 ### regex
 
-```
+```ppl
 source=main | regex path = 'users$'
 source=main | regex host != '^web'
 ```
@@ -277,7 +277,7 @@ Keeps (or with `!=` drops) rows whose field matches the RE2 expression.
 
 ### spath
 
-```
+```ppl
 source=main | spath input=payload path=user.id output=uid
 source=main | spath input=payload | eval uid = payload.user.id
 ```
@@ -288,7 +288,7 @@ members with dotted names in expressions.
 
 ### patterns
 
-```
+```ppl
 source=main | patterns msg
 source=main | patterns msg mode=aggregation
 ```
@@ -301,7 +301,7 @@ aggregation mode it returns `patterns_field`, `pattern_count` and
 
 ## Arrays and objects
 
-```
+```ppl
 source=main | eval tags = split(tag_list, ',') | expand tags
 source=main | mvexpand tags limit=3
 source=main | fields host, level | mvcombine level
@@ -321,7 +321,7 @@ array into one string, one element per line.
 
 ## Reshaping
 
-```
+```ppl
 source=main | stats count() as n by level | addcoltotals label='total' labelfield=level n
 source=main | stats count() as n by host | addtotals col=true label='all' labelfield=host
 source=main | stats count() as n by level | transpose
@@ -335,7 +335,7 @@ totals row; `addcoltotals` adds only the totals row. `transpose` turns up to
 
 ## explain
 
-```
+```ppl
 explain source=main | where status >= 500 | stats count() by host
 ```
 

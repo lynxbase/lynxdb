@@ -233,7 +233,7 @@ A query that does not compile prints the query with a caret under the position a
 lynxdb query --file access.log 'source=main | where status >'
 ```
 
-```
+```ppl
   source=main | where status >
                               ^
 

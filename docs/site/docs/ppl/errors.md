@@ -29,7 +29,7 @@ The source of the mapping is `pkg/api/rest/query_exec.go`.
 
 ## Examples
 
-```
+```ppl
 source=main | where
 ```
 ```json
@@ -39,7 +39,7 @@ source=main | where
            "expected": ["expression"]}}
 ```
 
-```
+```ppl
 source=main | stats count() by host | where nope = 1
 ```
 ```json
@@ -49,7 +49,7 @@ source=main | stats count() by host | where nope = 1
            "suggestion": "available fields: count(), host"}}
 ```
 
-```
+```ppl
 source=main | where 1 + 1
 ```
 ```json
@@ -58,7 +58,7 @@ source=main | where 1 + 1
            "position": {"line": 1, "column": 21}}}
 ```
 
-```
+```ppl
 source=main | kmeans centroids=3
 ```
 ```json
@@ -67,7 +67,7 @@ source=main | kmeans centroids=3
            "position": {"line": 1, "column": 15}}}
 ```
 
-```
+```ppl
 source=main | bin response_time bins=10
 ```
 ```json

@@ -41,7 +41,7 @@ LynxDB repository, 1000 lines such as:
 
 ## Anatomy of a query
 
-```
+```ppl
 source=main level=ERROR | stats count() as errors by host | sort - errors
 ```
 
@@ -59,20 +59,20 @@ case-sensitive.
 
 Free-text and field terms in the source command:
 
-```
+```ppl
 source=main "auth/login" status>=500 earliest=-1h
 ```
 
 Boolean expressions with `where`:
 
-```
+```ppl
 source=main | where status >= 500 AND host LIKE 'web%'
 source=main | where path IN ('/api/v1/users', '/api/v1/orders')
 ```
 
 ## Shape the rows
 
-```
+```ppl
 source=main
 | where response_time > 500
 | eval kb = bytes / 1024
@@ -93,7 +93,7 @@ PPL, so arithmetic is `bytes - 1` and `bytes * 8`. See [Syntax](./syntax.md).
 
 ## Aggregate
 
-```
+```ppl
 source=main status>=500
 | stats count() as errors, p95(response_time) as p95 by host
 | sort - errors
@@ -113,7 +113,7 @@ as `count()`. Give it an alias when a later command refers to it.
 
 ## Over time
 
-```
+```ppl
 source=main | timechart span=5m count() by level
 source=main | stats count() by span(_time, 1h), status
 ```
@@ -152,7 +152,7 @@ Optimizer rules:
 
 Errors carry a kind and a position:
 
-```
+```ppl
 source=main | stats count() by host | where nope = 1
                                             ^
 semantic error at line 1, column 45: field nope not found (available fields: count(), host)

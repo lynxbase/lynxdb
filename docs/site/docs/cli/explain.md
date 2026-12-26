@@ -9,7 +9,7 @@ description: Show how the server compiles and plans a PPL query, with optional e
 
 Ask the server how it plans a [PPL](../ppl/overview.md) query, without running it.
 
-```
+```bash
 lynxdb explain '<PPL query>' [flags]
 ```
 

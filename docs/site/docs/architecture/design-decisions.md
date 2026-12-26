@@ -177,7 +177,7 @@ Log data is heterogeneous:
 
 Schema-on-write systems need the schema before ingest; when logs change shape, they produce mapping conflicts, ingest failures or reindexing. LynxDB keeps the values of one path in a column per kind, so `status` as an integer in one service and as a string in another coexist, and extracts structure when it is needed:
 
-```
+```ppl
 source=main "Invalid user"
 | rex field=_raw "Invalid user (?<user>\S+) from (?<ip>\S+)"
 | where isnotnull(user)

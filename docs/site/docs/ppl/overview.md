@@ -1,16 +1,18 @@
 ---
 title: OpenSearch PPL in LynxDB
 sidebar_label: Overview
-description: LynxDB's query language is OpenSearch Piped Processing Language, compiled to a language-independent IR.
+description: OpenSearch Piped Processing Language (PPL) in LynxDB, compiled alongside SQL to a shared relational IR.
 ---
 
 # PPL overview
 
-LynxDB queries are written in OpenSearch Piped Processing Language (PPL). A
-query is a pipeline: a source command reads events, and each command after a
-`|` transforms the rows the previous command produced.
+OpenSearch Piped Processing Language (PPL) is one of LynxDB's supported query
+languages alongside [SQL](../sql/overview.md), with LogsQL planned on the same
+shared relational IR (`pkg/ir`). A PPL query is a pipeline: a source command
+reads events, and each command after a `|` transforms the rows the previous
+command produced.
 
-```
+```ppl
 source=main status>=500 earliest=-1h
 | stats count() as errors, p95(response_time) as p95 by host
 | sort - errors

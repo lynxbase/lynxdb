@@ -56,7 +56,7 @@ derives what to skip from the whole filter; when it does not, the scan
 that hands events to the row operators applies the pruning predicates
 first.
 
-```
+```ppl
 source=main error host="web-01" status>=500
 ```
 
@@ -74,7 +74,7 @@ relative bounds from `earliest=` and query-constant `now()`/`curdate()`
 comparisons stay symbolic in cached plans and resolve once per request at
 execution time.
 
-```
+```ppl
 source=main | where _time >= '2025-01-15 08:00:00' AND _time < '2025-01-15 09:00:00'
 ```
 

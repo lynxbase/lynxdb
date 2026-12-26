@@ -90,7 +90,7 @@ keeps rows without `status`. See [Search semantics](./search-and-types.md).
 
 ## Conditional expressions
 
-```
+```ppl
 eval class = case(status >= 500, 'server error',
                   status >= 400, 'client error'
                   else 'ok')
@@ -124,7 +124,7 @@ are a `SEMANTIC_ERROR`.
 
 ## Subqueries in expressions
 
-```
+```ppl
 where host IN [ source=main | where status = 503 | fields host ]
 where (host, path) IN [ source=allowlist | fields host, path ]
 where EXISTS [ source=main | where status = 999 ]

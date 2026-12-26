@@ -14,7 +14,7 @@ index `owners` holding `host`, `owner` and `team`.
 
 ## join
 
-```
+```ppl
 source=main | stats count() as n by host
 | join left=l right=r on l.host = r.host owners
 
@@ -48,7 +48,7 @@ right columns.
 
 ## lookup
 
-```
+```ppl
 source=main | stats count() as n by host | lookup owners host append owner, team
 source=main | lookup owners host output owner as who
 source=main | lookup geo ip as client_ip replace country
@@ -63,7 +63,7 @@ requires the output field list; `lookup owners host` alone fails with
 
 ## append, appendpipe, appendcol
 
-```
+```ppl
 source=main | stats count() as n by host | append [ source=owners | fields host, owner ]
 source=main | stats count() as n by level | appendpipe [ stats sum(n) as n | eval level = 'total' ]
 source=main | stats count() by host | appendcol [ stats count() as total ]
@@ -78,7 +78,7 @@ source=main | stats count() by host | appendcol [ stats count() as total ]
 
 ## union and multisearch
 
-```
+```ppl
 union owners, [ source=main | where status = 503 | head 2 ]
 multisearch [ search source=main status=503 ] [ search source=audit action=login ]
 ```
@@ -89,7 +89,7 @@ and merges their events newest first. Both are source commands.
 
 ## Subqueries in expressions
 
-```
+```ppl
 source=main | where host IN [ source=owners | where team = 'edge' | fields host ]
 source=main | where (host, path) IN [ source=allowlist | fields host, path ]
 source=main | where NOT EXISTS [ source=maintenance | where active = true ]
@@ -114,7 +114,7 @@ A correlated subquery fails to compile with `UNSUPPORTED_FEATURE`: a
 reference through the outer query's source name or alias, or to a field
 that only the outer query has, is reported at the reference.
 
-```
+```ppl
 source=main as o | where status IN [ source=main | where user = o.user | fields status ]
 ```
 
