@@ -23,6 +23,11 @@ const (
 	lambdaTransform1
 	lambdaTransform2
 	lambdaReduce
+	lambdaCount
+	lambdaFirst
+	lambdaFirstIndex
+	lambdaSortByAsc
+	lambdaSortByDesc
 )
 
 // Preallocated 2-byte slot identifiers eliminate string comparisons and linear
@@ -58,9 +63,26 @@ func hasVolatile(e ir.Expr) bool {
 }
 
 // lambdaCall translates a call of a higher-order array function: forall,
-// exists, filter, transform, and reduce. Non-lambda arguments come first in
+// exists, filter, transform, reduce, array_count, array_first,
+// array_first_index, and array_sort_by. Non-lambda arguments come first in
 // exec.Call.Args, followed by any outer columns captured by the lambda bodies.
 func (t *translator) lambdaCall(c *ir.Call) (*exec.Expr, error) {
+	name := c.Func.Name
+	callArgs := c.Args
+	sortDesc := false
+	if name == "array_sort_by" && len(callArgs) == 3 {
+		lit, ok := callArgs[2].(*ir.Literal)
+		if !ok {
+			return nil, fmt.Errorf("irplan: %s: desc must be a boolean constant", c)
+		}
+		b, isBool := lit.V.(bool)
+		if !isBool {
+			return nil, fmt.Errorf("irplan: %s: desc must be a boolean constant", c)
+		}
+		sortDesc = b
+		callArgs = callArgs[:2]
+	}
+
 	var args []*exec.Expr
 	var bodies []*exec.Expr
 	var arities []int
@@ -73,7 +95,7 @@ func (t *translator) lambdaCall(c *ir.Call) (*exec.Expr, error) {
 		}
 	}()
 
-	for _, a := range c.Args {
+	for _, a := range callArgs {
 		l, ok := a.(*ir.Lambda)
 		if !ok {
 			e, err := t.expr(a)
@@ -98,7 +120,6 @@ func (t *translator) lambdaCall(c *ir.Call) (*exec.Expr, error) {
 	}
 
 	own := len(args)
-	name := c.Func.Name
 	if len(bodies) == 0 || (name != "reduce" && own != 1) || (name == "reduce" && own != 2) {
 		return nil, fmt.Errorf("irplan: %s takes an array and a lambda", c)
 	}
@@ -192,6 +213,19 @@ func (t *translator) lambdaCall(c *ir.Call) (*exec.Expr, error) {
 		}
 	case "reduce":
 		op = lambdaReduce
+	case "array_count":
+		op, retKind = lambdaCount, vec.KindInt
+	case "array_first":
+		op = lambdaFirst
+	case "array_first_index":
+		op, retKind = lambdaFirstIndex, vec.KindInt
+	case "array_sort_by":
+		retKind = vec.KindVariant
+		if sortDesc {
+			op = lambdaSortByDesc
+		} else {
+			op = lambdaSortByAsc
+		}
 	default:
 		return nil, fmt.Errorf("irplan: unsupported higher-order function %s", name)
 	}
@@ -225,6 +259,16 @@ func (t *translator) lambdaCall(c *ir.Call) (*exec.Expr, error) {
 	return call, nil
 }
 
+type sortEntry struct {
+	raw    []byte
+	key    exec.Value
+	keyOff uint32
+	keyLen uint32
+}
+
+func cmpSortEntryAsc(a, b sortEntry) int  { return exec.Compare(a.key, b.key, false, false) }
+func cmpSortEntryDesc(a, b sortEntry) int { return exec.Compare(a.key, b.key, true, false) }
+
 // lambdas holds per-worker evaluation state for one higher-order call.
 // Field is kept a pure frameless leaf method so every parameter and outer
 // column read inside RowExpr executes without stack-split checks or spills.
@@ -237,7 +281,9 @@ type lambdas struct {
 	arity  int
 	// accBuf ping-pongs string/variant accumulator bytes across reduce steps so
 	// body0 never aliases its own previous output buffer.
-	accBuf [2][]byte
+	accBuf    [2][]byte
+	sortItems []sortEntry
+	sortArena []byte
 }
 
 func (l *lambdas) Field(path string) exec.Value {
@@ -445,6 +491,113 @@ func (l *lambdas) eval(op lambdaOp, args []exec.Value, buf []byte) (exec.Value, 
 			idx++
 		}
 		buf = variant.End(buf, mark)
+		return exec.Value{Kind: vec.KindVariant, Bytes: buf[start:]}, buf
+
+	case lambdaCount:
+		var count int64
+		for len(body) > 0 {
+			e, _, rest, ok := nextVariantElem(body)
+			if !ok {
+				return null, buf
+			}
+			body = rest
+			l.bound[0] = e
+			if is, known := truth(body0.Value(l)); known && is {
+				count++
+			}
+		}
+		return exec.Value{Kind: vec.KindInt, Int: count}, buf
+
+	case lambdaFirst:
+		for len(body) > 0 {
+			e, _, rest, ok := nextVariantElem(body)
+			if !ok {
+				return null, buf
+			}
+			body = rest
+			l.bound[0] = e
+			if is, known := truth(body0.Value(l)); known && is {
+				if e.IsNull() {
+					return null, buf
+				}
+				if e.Bytes != nil {
+					start := len(buf)
+					buf = append(buf, e.Bytes...)
+					e.Bytes = buf[start:]
+				}
+				return e, buf
+			}
+		}
+		return null, buf
+
+	case lambdaFirstIndex:
+		idx := int64(1)
+		for len(body) > 0 {
+			e, _, rest, ok := nextVariantElem(body)
+			if !ok {
+				return null, buf
+			}
+			body = rest
+			l.bound[0] = e
+			if is, known := truth(body0.Value(l)); known && is {
+				return exec.Value{Kind: vec.KindInt, Int: idx}, buf
+			}
+			idx++
+		}
+		return exec.Value{Kind: vec.KindInt, Int: 0}, buf
+
+	case lambdaSortByAsc, lambdaSortByDesc:
+		if len(body) == 0 {
+			start := len(buf)
+			buf, mark := variant.BeginArray(buf)
+			buf = variant.End(buf, mark)
+			return exec.Value{Kind: vec.KindVariant, Bytes: buf[start:]}, buf
+		}
+		items := l.sortItems[:0]
+		arena := l.sortArena[:0]
+		for len(body) > 0 {
+			e, raw, rest, ok := nextVariantElem(body)
+			if !ok {
+				clear(items)
+				l.sortItems = items[:0]
+				l.sortArena = arena[:0]
+				return null, buf
+			}
+			body = rest
+			l.bound[0] = e
+			k := body0.Value(l)
+			var off, length uint32
+			if (k.Kind == vec.KindString || k.Kind == vec.KindVariant) && len(k.Bytes) > 0 {
+				off = uint32(len(arena))
+				length = uint32(len(k.Bytes))
+				arena = append(arena, k.Bytes...)
+				k.Bytes = nil
+			}
+			items = append(items, sortEntry{raw: raw, key: k, keyOff: off, keyLen: length})
+		}
+		l.sortArena = arena
+		if len(arena) > 0 {
+			for i := range items {
+				if items[i].keyLen > 0 {
+					items[i].key.Bytes = arena[items[i].keyOff : items[i].keyOff+items[i].keyLen]
+				}
+			}
+		}
+		if len(items) > 1 {
+			if op == lambdaSortByDesc {
+				slices.SortStableFunc(items, cmpSortEntryDesc)
+			} else {
+				slices.SortStableFunc(items, cmpSortEntryAsc)
+			}
+		}
+		start := len(buf)
+		buf, mark := variant.BeginArray(buf)
+		for i := range items {
+			buf = append(buf, items[i].raw...)
+		}
+		buf = variant.End(buf, mark)
+		clear(items)
+		l.sortItems = items[:0]
 		return exec.Value{Kind: vec.KindVariant, Bytes: buf[start:]}, buf
 
 	default: // lambdaReduce

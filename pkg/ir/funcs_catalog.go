@@ -68,6 +68,13 @@ func arrayConcat(args []Type) (Type, error) {
 	return ArrayOf(t), nil
 }
 
+func elemOfArg0(args []Type) (Type, error) {
+	if len(args) > 0 {
+		return args[0].ElemType(), nil
+	}
+	return Any, nil
+}
+
 const (
 	errNullOnInvalid = "Returns NULL for arguments it cannot interpret."
 	errPlanTime      = "Invalid constant arguments are rejected at planning time."
@@ -298,6 +305,10 @@ func registerCollection() {
 	scalar(c, "filter", 2, []Param{p("a", Any), pl("predicate", 1)}, SameAs(0), "Elements for which the predicate is TRUE.")
 	scalar(c, "transform", 2, []Param{p("a", Any), pl("mapper", 2)}, Returns(ArrayOf(Any)), "Array of the lambda applied to each element (and its 0-based index for a two-parameter lambda).")
 	scalar(c, "reduce", 3, []Param{p("a", Any), p("init", Any), pl("combine", 2), pl("finish", 1)}, Returns(Any), "Left fold of the elements starting at init, finished by the optional one-parameter lambda.")
+	scalar(c, "array_count", 2, []Param{p("a", Any), pl("predicate", 1)}, Returns(Int), "Number of elements of a for which the predicate is TRUE.")
+	scalar(c, "array_first", 2, []Param{p("a", Any), pl("predicate", 1)}, elemOfArg0, "First element of a for which the predicate is TRUE, or NULL.")
+	scalar(c, "array_first_index", 2, []Param{p("a", Any), pl("predicate", 1)}, Returns(Int), "1-based index of the first element of a for which the predicate is TRUE, or 0.")
+	scalar(c, "array_sort_by", 2, []Param{p("a", Any), pl("key", 1), pc("desc", Bool)}, SameAs(0), "Array a stably sorted by the key lambda (descending when desc is TRUE), with NULL keys last.")
 	scalar(c, "mvjoin", 2, []Param{p("a", Any), p("sep", String)}, Returns(String), "String forms of the non-NULL elements joined by sep.")
 	aware(variadic(scalar(c, "mvappend", 1, []Param{p("x", Any)}, arrayConcat, "Array of the arguments with array arguments flattened one level; NULL arguments are skipped.")))
 	scalar(c, "split", 2, []Param{p("s", String), p("sep", String)}, Returns(strArray), "s split at every occurrence of sep; the empty separator splits into characters.")
