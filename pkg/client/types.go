@@ -348,6 +348,8 @@ type IndexInfo struct {
 	MaxTimeRangeOverride string `json:"max_time_range_override,omitempty"`
 	FirstEvent           string `json:"first_event,omitempty"`
 	LastEvent            string `json:"last_event,omitempty"`
+
+	FoldedIntoTime []string `json:"folded_into_time,omitempty"`
 }
 
 // DeleteIndexResult describes the events and committed part bytes removed.

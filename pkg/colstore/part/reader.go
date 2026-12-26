@@ -86,6 +86,7 @@ type Part struct {
 	dirCurIdx     uint32
 	dirCurOff     int
 	dirSlabCount  uint32
+	folds         []timeFold
 	footerKinds   []uint8 // union of column kinds per path from SEC_COLUMN_KINDS
 	kindsOnce     sync.Once
 	dirKinds      []uint8 // fallback union of column kinds from cached directories
@@ -842,6 +843,13 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 			releaseKinds()
 		}
 		if !valid {
+			return nil, ErrCorrupt
+		}
+	}
+
+	if has[secTimeFolds] {
+		d := sec[secTimeFolds]
+		if d.flags != 0 || !p.readTimeFolds(footer[d.off:][:d.storedLen]) {
 			return nil, ErrCorrupt
 		}
 	}

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/lynxbase/lynxdb/pkg/mem"
+	"github.com/lynxbase/lynxdb/pkg/timestamp"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -30,6 +31,10 @@ func TestZstdDictGate(t *testing.T) {
 
 func TestZstdDictMerge(t *testing.T) {
 	batch := spanBatch(512, 30<<10, 4<<10)
+	stamp := batch.Col("stamp", vec.KindString)
+	for i, ns := range batch.Times {
+		stamp.AppendBytes(i, timestamp.AppendRFC3339(nil, ns))
+	}
 	opts := Options{Ordered: true, NoTokenFilter: true, ZstdDict: true, Dictionary: true}
 	src := spanPart(t, batch, opts)
 	defer src.Close()
@@ -74,6 +79,12 @@ func TestZstdDictMerge(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer q.Close()
+	for _, part := range []*Part{p, q} {
+		id, ok := part.PathID("stamp")
+		if !ok || !part.TimeFold(id).Valid() {
+			t.Fatal("lost time fold alongside Zstd dictionary")
+		}
+	}
 	if q.zdicts.entries[0].ID != e.ID {
 		t.Fatal("lost dictionary")
 	}

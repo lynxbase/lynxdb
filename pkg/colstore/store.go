@@ -1130,6 +1130,7 @@ func (s *Store) appendBatchPiece(src *shred.Batch, from, to int, cutoff int64, p
 		if !copied {
 			kept := shred.NewBatch(s.shredOptions())
 			sh.batch.CopyRows(kept, 0, before)
+			kept.UpdateTimeFolds()
 			kept.Bytes = size
 			sh.batch = kept
 			s.opts.IngestBudget.Release(cost)
@@ -1164,6 +1165,7 @@ func (s *Store) appendBatchPiece(src *shred.Batch, from, to int, cutoff int64, p
 		if sh.buffered == 0 {
 			sh.since = time.Now()
 		}
+		sh.batch.UpdateTimeFolds()
 		sh.events.addTimes(sh.batch.Times[before:])
 		sh.events.Bytes = int64(sh.batch.Bytes)
 		sh.buffered += pieceBytes
@@ -1454,6 +1456,7 @@ func (s *Store) appendPieceWithSeq(lines []byte, at int64, in shred.Intake, cost
 			// acknowledged before this piece is safe to copy or reuse.
 			kept := shred.NewBatch(s.shredOptions())
 			sh.batch.CopyRows(kept, 0, before)
+			kept.UpdateTimeFolds()
 			kept.Bytes = size
 			sh.batch = kept
 			s.opts.IngestBudget.Release(cost)
@@ -1468,6 +1471,7 @@ func (s *Store) appendPieceWithSeq(lines []byte, at int64, in shred.Intake, cost
 	if sh.buffered == 0 {
 		sh.since = time.Now()
 	}
+	sh.batch.UpdateTimeFolds()
 	sh.events.addTimes(sh.batch.Times[before:])
 	sh.events.Bytes = int64(sh.batch.Bytes)
 	sh.buffered += len(lines)
@@ -2249,16 +2253,32 @@ func (s *Store) MergeState() (running, due int) {
 		}
 	}
 	whole, _ := s.wholeDue(free)
-	for _, set := range pickMerges(nonColdBase, s.opts.MergeFanIn, false) {
-		p := set[0].partition
-		if coldParts[p] {
-			if _, ok := coldDue[p]; !ok {
-				due += len(set)
-			}
+	// Only the count is needed here. Avoid materializing and sorting
+	// merge plans, including their per-run part lists, for every stats read.
+	type group struct {
+		partition int64
+		tier      int
+	}
+	groups := map[group]int{}
+	seen := map[uint64]bool{}
+	for _, h := range nonColdBase {
+		if seen[h.Run] {
 			continue
 		}
-		if _, ok := whole[p]; !ok {
-			due += len(set)
+		seen[h.Run] = true
+		p := h.Partition
+		if coldParts[p] {
+			if _, ok := coldDue[p]; ok {
+				continue
+			}
+		} else if _, ok := whole[p]; ok {
+			continue
+		}
+		groups[group{p, h.Tier}]++
+	}
+	if fan := s.opts.MergeFanIn; fan >= 2 {
+		for _, n := range groups {
+			due += n / fan * fan
 		}
 	}
 	for p, runs := range whole {

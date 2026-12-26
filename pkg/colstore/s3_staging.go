@@ -548,6 +548,7 @@ func (q *s3StagingQueue) drainItem(ctx context.Context, it *stagedItem) error {
 	entry.ETag = meta.ETag
 	entry.SHA256 = shaSum
 	entry.Location = manifest.LocationS3
+	entry.TimeFolds = remoteTimeFolds(it.handle.Part)
 	entry.Size = uint64(it.size)
 
 	// Warm NVMe L2 + L1 cache from the staged file before unlinking.

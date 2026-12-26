@@ -26,7 +26,8 @@ import (
 //	footer   tagged TLV section table and section payloads (paths, sort key,
 //	         block index, filters, totals, counted values, Zstd time counts,
 //	         dictionaries, numeric fallback ranges, recent block, column kinds,
-//	         shared small-column word index descriptors, time slices, blob tier)
+//	         shared small-column word index descriptors, time slices, blob tier,
+//	         time folds, Zstd frame dictionaries)
 //	trailer  fixed 64-byte trailer (footerOff, footerLen, hotTailOff,
 //	         compatFlags, incompatFlags, footerCRC, trailerCRC, trailerLen,
 //	         tokenUnicodeVer, dirsCRC, version, magic)

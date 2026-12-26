@@ -168,7 +168,8 @@ The TLV footer begins with a 4-byte header (`u16 sectionCount`, `u16 reserved=0`
 - `0x000B SEC_COLUMN_KINDS` (optional, raw): one kind bitmask byte per path so `CachedKinds` answers cold type-pruning checks without opening block directories.
 - `0x000C SEC_SHARED_WORDS` (required when `IncompatSharedWordIndex` is set): per-block offsets and lengths of the shared small-column `WordIndex` directories and lists co-located in `GroupWordDirs` and `GroupWordLists` (Zstd-compressed above 4 KiB).
 - `0x000E SEC_BLOB_TIER` locates inline cold bytes and any sidecar.
-- `0x000F SEC_ZSTD_DICTS` records each dictionary's ID, path, kind, offset, length and CRC32C. The section is required for codec 4 and optional when it only records rejected paths.
+- `0x000F SEC_TIME_FOLDS` lists string paths that repeat the event time and their truncation units.
+- `0x0010 SEC_ZSTD_DICTS` records each dictionary's ID, path, kind, offset, length and CRC32C. The section is required for codec 4 and optional when it only records rejected paths.
 
 The `traces` preset enables `zstd_dict` for new indexes. Set `zstd_dict: false` on index creation to opt out. The server defaults are `storage.zstd_dict` and `storage.zstd_dict_size`. The size target defaults to 65536 bytes and accepts 32768 through 114688 bytes.
 

@@ -19,6 +19,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
 	"github.com/lynxbase/lynxdb/pkg/mem"
+	"github.com/lynxbase/lynxdb/pkg/timestamp"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -561,6 +562,8 @@ type dirEntry struct {
 	minStrPfx       uint64
 	maxStrPfx       uint64
 	strMeta         uint8
+	fold            timestamp.Fold
+	canonical       bool
 	singleTokenMeta uint64
 	wordRows        uint32
 	// blobLen holds the compressed cold-region byte length of a flagBlob
@@ -1464,12 +1467,21 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 			w.indexFloats(&ent, c.Floats)
 		}
 	case vec.KindString, vec.KindVariant:
+		sp := w.sharedPlan(c.Path)
+		if c.Kind == vec.KindString && ent.pathID != 0 {
+			if sp != nil && sp.merged {
+				ent.fold = sp.fold
+			} else {
+				ent.fold, ent.canonical = c.TimeFold(w.times)
+			}
+			sum := w.pathSum(ent.pathID)
+			sum.fold = sum.fold.Intersect(ent.fold)
+		}
 		w.column.Reset()
 		w.colNgrams.Reset(maxColumnNgrams)
 		w.wordless = w.noWords[ent.pathID]
 		size := 0
 		pairs := len(w.ix.pairTokens)
-		sp := w.sharedPlan(c.Path)
 		var stAcc singleTokenAcc
 		if c.Kind == vec.KindString && (sp == nil || !sp.merged) {
 			stAcc = scanSingleTokenColumn(c)
@@ -1896,7 +1908,11 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 
 		return
 	}
-	w.sumEach(ent.pathID, c)
+	if ent.fold.Valid() && !w.sums[ent.pathID].off && tooManyStamps(c) {
+		w.noSum(ent.pathID)
+	} else {
+		w.sumEach(ent.pathID, c)
+	}
 	ent.enc = encFlat
 	w.ix.id, w.ix.idKind = 0, 1
 	if !w.dry && w.opts.NoWordIndex && !w.opts.NoTokenFilter && !w.wordless && !w.singleToken &&
@@ -1927,6 +1943,13 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 	}
 	if !lone {
 		stride, lenOutliers = 0, 0
+	}
+	if ent.canonical && c.Count >= minTimed && w.packs(c.Kind) {
+		if power, ok := ent.fold.DecimalPower(); ok {
+			ent.enc = encTimed
+			w.block = appendFoldedStamp(w.block, power, c.End(c.Count-1), c.Count)
+			return
+		}
 	}
 	if w.appendTimedOrFlat(slot, c, stride, lenOutliers) {
 		ent.enc = encTimed
@@ -2078,6 +2101,7 @@ func (w *Writer) asDict(ent *dirEntry, c *shred.Column) {
 // pathSum counts the rows of each string value at one path: held of the
 // path's values are counted, and off is set once some cannot be.
 type pathSum struct {
+	fold         timestamp.Fold
 	off          bool
 	index        map[string]int
 	rows         []uint64
@@ -2107,7 +2131,13 @@ func (w *Writer) sumCopied(src *Part, i int, pathMap []uint32) error {
 	for j := range refs {
 		ref := &refs[j]
 		id := pathMap[ref.PathID]
-		w.pathSum(id).values += uint64(ref.Count)
+		sum := w.pathSum(id)
+		sum.values += uint64(ref.Count)
+		if ref.Kind == vec.KindString {
+			// Copied blocks stay in their source partition. Intersect the
+			// source proof using its ID before collecting under the new ID.
+			sum.fold = sum.fold.Intersect(src.TimeFold(ref.PathID))
+		}
 		switch {
 		case ref.Kind != vec.KindString:
 			w.noSum(id)
@@ -2749,6 +2779,9 @@ func (w *Writer) Close() error {
 
 	// SEC_COLUMN_KINDS (optional, raw 1 byte per path for cold CachedKinds)
 	fb.addRaw(secColumnKinds, 0, w.colKinds)
+	if folds := w.appendTimeFolds(w.stats[:0]); len(folds) > 0 {
+		fb.addRaw(secTimeFolds, 0, folds)
+	}
 
 	// SEC_SHARED_WORDS (required when IncompatSharedWordIndex is set)
 	if w.hasSharedWordIndex {

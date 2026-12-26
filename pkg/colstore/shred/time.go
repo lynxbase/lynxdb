@@ -6,6 +6,7 @@ import (
 	"unsafe"
 
 	"github.com/lynxbase/lynxdb/pkg/timestamp"
+	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
 // EpochFloat converts an epoch with a fraction, in the unit that its size
@@ -47,4 +48,66 @@ func ParseTime(s []byte) (int64, bool) {
 	}
 
 	return 0, false
+}
+
+// UpdateTimeFolds records the newly appended values before a buffer becomes
+// visible. Sorting changes neither the summary nor the number of values.
+func (b *Batch) UpdateTimeFolds() {
+	for _, c := range b.cols {
+		if c.Kind != vec.KindString || int(c.folded) == c.Count || c.fold == timestamp.NotFolded {
+			continue
+		}
+		c.fold, _ = c.foldTimes(b.Times, int(c.folded), c.fold)
+		c.folded = int32(c.Count)
+	}
+}
+
+// BufferedTimeFold returns the summary last recorded by UpdateTimeFolds.
+func (c *Column) BufferedTimeFold() timestamp.Fold { return c.fold }
+
+// TimeFold checks a block's strings against their row times. The second
+// result says that canonical UTC spelling and integer division toward zero
+// both reproduce them, so the timed codec can write zero differences.
+func (c *Column) TimeFold(times []int64) (timestamp.Fold, bool) {
+	return c.foldTimes(times, 0, 0)
+}
+
+func (c *Column) foldTimes(times []int64, from int, f timestamp.Fold) (timestamp.Fold, bool) {
+	canonical := true
+	for i := from; i < c.Count; i++ {
+		v := c.Bytes(i)
+		if len(v) < 20 || len(v) > 35 || v[4] != '-' || v[10] != 'T' {
+			return timestamp.NotFolded, false
+		}
+		end := len(v) - 1
+		if v[end] != 'Z' {
+			end -= 5
+			if end < 19 || (v[end] != '+' && v[end] != '-') || v[end+3] != ':' {
+				return timestamp.NotFolded, false
+			}
+			canonical = false
+		}
+		if end != 19 && (end < 21 || end > 29 || v[19] != '.') {
+			return timestamp.NotFolded, false
+		}
+		x, ok := timestamp.Parse(unsafe.String(unsafe.SliceData(v), len(v)))
+		if !ok {
+			return timestamp.NotFolded, false
+		}
+		// A date just outside the Unix nanosecond range wraps to
+		// the opposite sign. Parse has already validated the digits.
+		year := 1000*int(v[0]-'0') + 100*int(v[1]-'0') + 10*int(v[2]-'0') + int(v[3]-'0')
+		if year < 1677 || year > 2262 || year == 1677 && x >= 0 || year == 2262 && x < 0 {
+			return timestamp.NotFolded, false
+		}
+		t := times[c.Row(i)]
+		f = f.Add(x, t)
+		if f == timestamp.NotFolded {
+			return f, false
+		}
+		if t < 0 || end > 19 && v[end-1] == '0' {
+			canonical = false
+		}
+	}
+	return f, canonical
 }

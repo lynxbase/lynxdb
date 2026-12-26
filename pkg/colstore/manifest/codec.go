@@ -332,6 +332,9 @@ func estimatePayloadSize(rec *DeltaRecord) (size int, hasKeyBounds bool, keyBoun
 	for i := range rec.Add {
 		p := &rec.Add[i]
 		n += 76 + len(p.Key) + len(p.ETag)
+		if p.TimeFolds != "" {
+			n += 12 + len(p.TimeFolds)
+		}
 		if kb := p.KeyBounds; kb != nil && (len(kb.FirstKey) > 0 || len(kb.LastKey) > 0) {
 			hasKeyBounds = true
 		}
@@ -611,6 +614,17 @@ func appendPayloadTail(dst []byte, rec *DeltaRecord, hasKeyBounds bool, keyBound
 	}
 
 	extCount := len(rec.Extensions)
+	foldsLen := 0
+	for i := range rec.Add {
+		n := len(rec.Add[i].TimeFolds)
+		foldsLen += uvarintSize(uint64(n)) + n
+	}
+	// Without a remote summary every length is a single zero byte.
+	if foldsLen == len(rec.Add) {
+		foldsLen = 0
+	} else {
+		extCount++
+	}
 	if hasKeyBounds {
 		extCount++
 	}
@@ -623,6 +637,15 @@ func appendPayloadTail(dst []byte, rec *DeltaRecord, hasKeyBounds bool, keyBound
 		dst = binary.AppendUvarint(dst, ext.Tag)
 		dst = binary.AppendUvarint(dst, uint64(len(ext.Value)))
 		dst = append(dst, ext.Value...)
+	}
+	if foldsLen > 0 {
+		dst = binary.AppendUvarint(dst, ExtTagPartTimeFolds)
+		dst = binary.AppendUvarint(dst, uint64(foldsLen))
+		for i := range rec.Add {
+			f := rec.Add[i].TimeFolds
+			dst = binary.AppendUvarint(dst, uint64(len(f)))
+			dst = append(dst, f...)
+		}
 	}
 	if hasKeyBounds {
 		dst = binary.AppendUvarint(dst, ExtTagPartKeyBounds)
@@ -1307,6 +1330,14 @@ func decodePayloadTail(r *payloadReader, arena *stringArena, rec *DeltaRecord) e
 				cp := make([]byte, len(val))
 				copy(cp, val)
 				exts = append(exts, Extension{Tag: tag, Value: cp})
+			case ExtTagPartTimeFolds:
+				fr := payloadReader{buf: val}
+				for j := range rec.Add {
+					rec.Add[j].TimeFolds = arena.clone(fr.readBytes(fr.uvarint()))
+				}
+				if fr.bad || len(fr.buf) != 0 {
+					return fmt.Errorf("%w: malformed part time folds", ErrCorrupt)
+				}
 			case ExtTagPartKeyBounds:
 				if err := decodePartKeyBounds(val, arena, rec.Add); err != nil {
 					return err

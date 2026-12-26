@@ -39,6 +39,9 @@ func indexEntry(ix columnar.IndexStats) map[string]interface{} {
 		"max_columns":             ix.Settings.EffectiveMaxColumns(),
 		"fold_indexed_attributes": ix.Settings.FoldIndexedAttributes,
 	}
+	if len(ix.FoldedIntoTime) > 0 {
+		entry["folded_into_time"] = ix.FoldedIntoTime
+	}
 	if ix.Settings.Retention != nil {
 		entry["retention_override"] = config.Duration(*ix.Settings.Retention).String()
 	}
