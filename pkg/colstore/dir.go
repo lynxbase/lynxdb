@@ -1699,14 +1699,14 @@ var asyncWritePool = sync.Pool{
 }
 
 // asyncPartWriter overlaps one bounded file write with encoding the next block
-// while running pf.before synchronously on the caller's goroutine. Small parts
-// below asyncWriteFlush write directly without allocating staging buffers or
-// starting a background goroutine.
+// while running pf.before on the caller's goroutine. Small parts normally
+// write directly, avoiding staging buffers and a background goroutine.
 type asyncPartWriter struct {
-	pf      *PartFile
-	headBuf [64]byte
-	headLen int
-	inline  bool
+	admission *IngestAdmission
+	pf        *PartFile
+	headBuf   [64]byte
+	headLen   int
+	inline    bool
 
 	holder *[2][]byte
 	cur    []byte
@@ -1766,6 +1766,12 @@ func (aw *asyncPartWriter) Write(p []byte) (int, error) {
 	}
 	if err := aw.loadErr(); err != nil {
 		return 0, err
+	}
+	// A merge may have just stopped yielding to ingest. Use its already
+	// reserved buffers immediately so small writes don't tie up the newly
+	// available permits in the kernel.
+	if aw.inline && aw.admission.Active() {
+		aw.promote()
 	}
 	if aw.inline {
 		if aw.pf.size == 0 && aw.headLen+len(p) <= len(aw.headBuf) {

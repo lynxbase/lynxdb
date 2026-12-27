@@ -3448,6 +3448,7 @@ func (rm *rangeMerges) merge(r *mergeRange) error {
 	var aw *asyncPartWriter
 	if rm.s.opts.MergeBudget.TryAcquire(asyncWriteReserve) {
 		aw = newAsyncPartWriter(pf)
+		aw.admission = rm.s.opts.Admission
 		out = aw
 		defer func() {
 			aw.Abort()
