@@ -330,6 +330,11 @@ type Store struct {
 	running int
 	// arrived holds, by partition, when rows were last flushed to it.
 	arrived map[int64]int64
+	// openedAt and startupQuiet defer automatic background merges (both tiered
+	// and whole-partition) on pre-existing partitions for closedQuiet after
+	// OpenStore so cold restarts do not contend with immediate queries.
+	openedAt     int64
+	startupQuiet map[int64]bool
 	// coldQuietSince tracks first observation time for cold partitions that
 	// had pre-existing deltas on startup (when arrived[p] == 0).
 	coldQuietSince map[int64]int64
@@ -466,15 +471,20 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 	s.idle = sync.NewCond(&s.mu)
 	s.busy = map[uint64]int64{}
 	s.arrived = map[int64]int64{}
+	s.startupQuiet = map[int64]bool{}
 	s.countRuns()
 	// Seed existing partitions with the startup timestamp so a cold restart
-	// observes the closedQuiet grace window before starting whole-partition
-	// background compactions; explicit Compact() bypasses this window.
+	// observes the closedQuiet grace window before starting automatic tiered or
+	// whole-partition background compactions; new flushes and Compact() bypass it.
 	if s.opts.Partition > 0 {
-		now := timeNow().UnixNano()
 		snap := s.Table().Snapshot()
-		for _, h := range snap.Parts() {
-			s.arrived[h.Partition] = now
+		if len(snap.Parts()) > 0 {
+			now := timeNow().UnixNano()
+			s.openedAt = now
+			for _, h := range snap.Parts() {
+				s.arrived[h.Partition] = now
+				s.startupQuiet[h.Partition] = true
+			}
 		}
 		snap.Release()
 	}
@@ -2187,6 +2197,7 @@ func (s *Store) DropStoredBefore(cutoff time.Time) ([]PartitionStats, error) {
 	s.mu.Lock()
 	for _, h := range old {
 		delete(s.arrived, h.Partition)
+		delete(s.startupQuiet, h.Partition)
 		delete(s.coldQuietSince, h.Partition)
 		s.removed.Events += h.MetaRows()
 		s.removed.Bytes += int64(h.MetaSize())
@@ -2548,6 +2559,7 @@ func (s *Store) noteArrival(files []*PartFile) {
 	defer s.mu.Unlock()
 	for _, f := range files {
 		s.arrived[f.Meta.Partition] = now
+		delete(s.startupQuiet, f.Meta.Partition)
 		delete(s.coldQuietSince, f.Meta.Partition)
 	}
 }
@@ -2818,6 +2830,19 @@ func (s *Store) startMerges(compact bool) (started, deferred bool) {
 			}
 		}
 		now := timeNow().UnixNano()
+		if len(s.startupQuiet) > 0 {
+			if now-s.openedAt >= int64(closedQuiet) {
+				clear(s.startupQuiet)
+			} else {
+				filtered := free[:0:0]
+				for _, h := range free {
+					if !s.startupQuiet[h.Partition] {
+						filtered = append(filtered, h)
+					}
+				}
+				free = filtered
+			}
+		}
 		var coldBase map[int64]uint64
 		nonColdBase := free
 		if s.mayHaveColdParts() {

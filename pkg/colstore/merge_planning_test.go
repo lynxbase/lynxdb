@@ -225,6 +225,89 @@ func TestExplicitCompactBypassesStartupGraceWindow(t *testing.T) {
 	}
 }
 
+func TestStartupTieredMergeGraceWindow(t *testing.T) {
+	skipSyncs(t)
+	hour := int64(time.Hour)
+	var now atomic.Int64
+	timeNow = func() time.Time { return time.Unix(0, now.Load()) }
+	defer func() { timeNow = time.Now }()
+	now.Store((firstTimedHour+4)*hour + hour/2)
+
+	dir := filepath.Join(t.TempDir(), "store")
+	// Stage 20 runs (> maxClosedTieredRuns) with background merges disabled.
+	s, err := OpenStore(dir, StoreOptions{
+		TimeField:     "ts",
+		Partition:     time.Hour,
+		MergeFanIn:    -1,
+		FlushInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := 0
+	for range 20 {
+		var buf bytes.Buffer
+		for i := rows; i < rows+25; i++ {
+			fmt.Fprintf(&buf, `{"n":%d,"ts":%d}`+"\n", i, int64(firstTimedHour)*3600e6+int64(i))
+		}
+		rows += 25
+		if _, err := s.Append(buf.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Sync(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	runsOf := func(st *Store) int {
+		snap := st.Table().Snapshot()
+		defer snap.Release()
+		seen := map[uint64]bool{}
+		for _, h := range snap.Parts() {
+			seen[h.Run] = true
+		}
+
+		return len(seen)
+	}
+
+	// Reopen with background merging enabled: even though 20 runs exceeds
+	// maxClosedTieredRuns (16), automatic tiered merges must stay deferred during
+	// the closedQuiet startup window.
+	now.Add(int64(time.Minute))
+	s, err = OpenStore(dir, StoreOptions{
+		TimeField:     "ts",
+		Partition:     time.Hour,
+		MergeFanIn:    8,
+		FlushInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Settle(); err != nil {
+		t.Fatal(err)
+	}
+	if got := runsOf(s); got != 20 {
+		t.Fatalf("runs immediately after cold reopen = %d, want 20 (tiered merges deferred during startup grace window)", got)
+	}
+
+	// Advance past closedQuiet: background compaction must resume automatically.
+	now.Add(int64(closedQuiet))
+	s.kick()
+	if err := s.Settle(); err != nil {
+		t.Fatal(err)
+	}
+	if got := runsOf(s); got != 1 {
+		t.Fatalf("runs after closedQuiet elapsed = %d, want 1", got)
+	}
+	if gotRows, gotSum := rowsAndSumOf(t, s.Table()); gotRows != int64(rows) || gotSum != int64(rows-1)*int64(rows)/2 {
+		t.Fatalf("data mismatch: rows=%d sum=%d", gotRows, gotSum)
+	}
+}
+
 func TestThrottledMergePlanningUsesWorkerPool(t *testing.T) {
 	skipSyncs(t)
 	pool := NewMergeWorkerPool(2)
