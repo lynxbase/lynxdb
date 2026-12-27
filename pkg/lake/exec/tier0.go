@@ -777,6 +777,12 @@ func evalExprOnVBlockMeta(e *exec.Expr, ix *lxidx.Index, file catalog.LakeFile, 
 	if !ok {
 		return triUnknown
 	}
+	// Virtual partition values and the derived event timestamp need not have
+	// a physical sidecar column. An unsupported comparison is unknown, not
+	// evidence that the column is missing. Time bounds are checked separately.
+	if _, isPartition := file.PartitionValues[col]; isPartition || col == part.TimePath {
+		return triUnknown
+	}
 	colID, exists := resolveLxIdxColumnID(ix, file, col)
 	if !exists {
 		// Column absent from file -> comparisons with literals are false.

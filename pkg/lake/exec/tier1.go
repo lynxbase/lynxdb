@@ -1393,16 +1393,7 @@ func extractTimeNanos(col *vec.Column, row int, timeNode *parquetpage.Node) int6
 			}
 		}
 		// Plain epoch integer fallback matching pkg/lake/parquetpage/stream.go.
-		switch {
-		case v >= 1e17 || v <= -1e17:
-			return v
-		case v >= 1e14 || v <= -1e14:
-			return v * 1e3
-		case v >= 1e11 || v <= -1e11:
-			return v * 1e6
-		default:
-			return v * 1e9
-		}
+		return v * epochNanosScale(v)
 	case vec.KindString:
 		if v, err := strconv.ParseInt(string(col.Bytes(row)), 10, 64); err == nil {
 			return v
@@ -1410,6 +1401,20 @@ func extractTimeNanos(col *vec.Column, row int, timeNode *parquetpage.Node) int6
 	}
 
 	return 0
+}
+
+// epochNanosScale is the scale selected for a plain integer event-time value.
+func epochNanosScale(v int64) int64 {
+	switch {
+	case v >= 1e17 || v <= -1e17:
+		return 1
+	case v >= 1e14 || v <= -1e14:
+		return 1e3
+	case v >= 1e11 || v <= -1e11:
+		return 1e6
+	default:
+		return 1e9
+	}
 }
 
 // compileTeddyFilters extracts multi-word AND / OR ASCII word and substring
@@ -1727,6 +1732,10 @@ func evalFilterRowExact(e *exec.Expr, row int, cols map[string]*vec.Column, time
 				}
 
 				return true, e.Nums.HasFloat(f) != e.Not
+			case vec.KindString:
+				// The executor can coerce numeric text (including a Hive
+				// partition value) to a number. Defer rather than reject it.
+				return false, true
 			default:
 				return true, false
 			}
