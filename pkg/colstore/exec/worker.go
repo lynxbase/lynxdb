@@ -289,6 +289,12 @@ type worker struct {
 
 	agg  aggWorker
 	sink sink
+
+	// Per-worker non-atomic bitset for fusedDC, merged into x.fusedDC.matched
+	// after workers complete.
+	fusedLocal       []uint64
+	fusedLocalAcct   mem.Account
+	fusedLocalFailed bool
 }
 
 var scratchPool mem.Pool[scratch]
@@ -466,6 +472,7 @@ func (w *worker) release() {
 		w.jsonGroups[i].idxPtr = nil
 		clear(w.jsonGroups[i].outs)
 	}
+	w.releaseFusedLocal()
 	w.jsonScratch.release()
 	clear(w.opers[:cap(w.opers)])
 	clear(w.vals[:cap(w.vals)])
@@ -566,7 +573,7 @@ func (w *worker) held() int {
 		n += used(w.entryCounts[i])
 	}
 
-	h := n + used(w.table) + 4*used(w.idx) + 8*used(w.entryBits) + w.anyCol.Retained() + w.anyCode.Retained() + w.hexCol.Retained() + w.hexRows.Retained() + 16*used(w.hexVals) + 4*(used(w.fusedRows)+used(w.fusedGids)) + 4*cap(w.idx2) + 4*cap(w.anyRows) + w.jsonScratch.held() + w.scratch.agg.held() + w.row.held()
+	h := n + used(w.table) + 4*used(w.idx) + 8*used(w.entryBits) + 8*cap(w.fusedLocal) + w.anyCol.Retained() + w.anyCode.Retained() + w.hexCol.Retained() + w.hexRows.Retained() + 16*used(w.hexVals) + 4*(used(w.fusedRows)+used(w.fusedGids)) + 4*cap(w.idx2) + 4*cap(w.anyRows) + w.jsonScratch.held() + w.scratch.agg.held() + w.row.held()
 	if w.dedup != nil {
 		h += w.dedup.held()
 	}

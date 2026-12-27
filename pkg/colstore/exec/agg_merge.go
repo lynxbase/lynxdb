@@ -152,6 +152,7 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 	var distinct [][]int64
 	if plan.distinct > 0 {
 		if x.fusedDC != nil {
+			x.fusedDC.mergeLocal(ws)
 			total := x.fusedDC.count()
 			distinct = make([][]int64, plan.distinct)
 			for d := range distinct {

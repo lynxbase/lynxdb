@@ -1185,3 +1185,104 @@ func BenchmarkValueSetProbeGeneral(b *testing.B) {
 		}
 	})
 }
+
+func TestValueSetHexBloomExactAndBudget(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(91, 92))
+	_, present := makeHex32Strings(rng, 2000)
+	_, absent := makeHex32Strings(rand.New(rand.NewPCG(93, 94)), 2000)
+
+	budget := mem.NewBudget(64<<20, nil)
+	vs := NewValueSet(budget, "subquery")
+	w := vs.NewWriter(context.Background(), 0)
+	if err := w.AddHex16Batch(present); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	w.Release()
+	if err := vs.Freeze(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(vs.hexBloom) == 0 {
+		t.Fatal("expected hexBloom to be built for 2000 keys")
+	}
+	for _, k := range present {
+		if _, ok := vs.LookupHex16(k[0], k[1]); !ok {
+			t.Fatalf("LookupHex16 missed present key %x", k)
+		}
+		if !vs.ContainsHex16(k[0], k[1]) {
+			t.Fatalf("ContainsHex16 missed present key %x", k)
+		}
+	}
+	for _, k := range absent {
+		if _, ok := vs.LookupHex16(k[0], k[1]); ok {
+			t.Fatalf("LookupHex16 falsely matched absent key %x", k)
+		}
+		if vs.ContainsHex16(k[0], k[1]) {
+			t.Fatalf("ContainsHex16 falsely matched absent key %x", k)
+		}
+	}
+	vs.Release()
+	if used := budget.Used(); used != 0 {
+		t.Fatalf("budget leak after ValueSet.Release: used=%d", used)
+	}
+}
+
+func BenchmarkValueSetLookupHex16Bloom(b *testing.B) {
+	const n = 500_000
+	rng := rand.New(rand.NewPCG(11, 22))
+	_, hexVals := makeHex32Strings(rng, n)
+	_, misses := makeHex32Strings(rand.New(rand.NewPCG(33, 44)), n)
+	vs := NewValueSet(nil, "subquery")
+	defer vs.Release()
+	w := vs.NewWriter(context.Background(), 0)
+	_ = w.AddHex16Batch(hexVals)
+	_ = w.Flush()
+	w.Release()
+	_ = vs.Freeze(context.Background())
+	savedBloom := vs.hexBloom
+	savedMask := vs.hexBloomMask
+
+	for _, bloomOn := range []bool{false, true} {
+		name := "BloomOff"
+		if bloomOn {
+			name = "BloomOn"
+			vs.hexBloom, vs.hexBloomMask = savedBloom, savedMask
+		} else {
+			vs.hexBloom, vs.hexBloomMask = nil, 0
+		}
+		b.Run(name+"/miss", func(b *testing.B) {
+			b.ReportAllocs()
+			i := 0
+			hits := 0
+			for b.Loop() {
+				k := misses[i%n]
+				if _, ok := vs.LookupHex16(k[0], k[1]); ok {
+					hits++
+				}
+				i++
+			}
+			if hits > 0 {
+				b.Fatal("unexpected hit")
+			}
+		})
+		b.Run(name+"/hit", func(b *testing.B) {
+			b.ReportAllocs()
+			i := 0
+			hits := 0
+			for b.Loop() {
+				k := hexVals[i%n]
+				if _, ok := vs.LookupHex16(k[0], k[1]); ok {
+					hits++
+				}
+				i++
+			}
+			if hits == 0 {
+				b.Fatal("no hits")
+			}
+		})
+	}
+	vs.hexBloom, vs.hexBloomMask = savedBloom, savedMask
+}
