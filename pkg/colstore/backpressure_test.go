@@ -119,3 +119,30 @@ func BenchmarkIngestAdmission(b *testing.B) {
 		})
 	}
 }
+
+func TestSoftPressureWakesMergeWorker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := newMergeWorkerPool(0, 8)
+		a := NewIngestAdmission(BackpressureConfig{ThrottleRunsToMerge: 4, WaitTimeout: time.Second}, pool, nil)
+		pool.SetProbes(func() bool { return !a.Active() }, nil)
+		for range pool.Limit() {
+			if !pool.TryAcquire() {
+				t.Fatal("failed to fill base permits")
+			}
+			defer pool.Release()
+		}
+		done := make(chan error, 1)
+		go func() { done <- pool.Acquire(t.Context()) }()
+		synctest.Wait()
+		start := time.Now()
+		a.change(0, 5)
+		if err := <-done; err != nil || time.Since(start) > 0 {
+			t.Fatalf("worker waited for polling tick: %v after %v", err, time.Since(start))
+		}
+		pool.Release()
+		a.change(0, -1)
+		if pool.TryAcquire() {
+			t.Fatal("boost retained below threshold")
+		}
+	})
+}
