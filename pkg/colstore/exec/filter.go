@@ -702,6 +702,9 @@ func (w *worker) evalAtLeast(p *pred, depth int) (verdict, error) {
 	if v, ok, err := w.evalDictEntry(p, depth); ok || err != nil {
 		return v, err
 	}
+	if v, ok, err := w.evalGroupWords(p, depth); ok || err != nil {
+		return v, err
+	}
 	counts := w.mask(depth)
 	clear(counts)
 	next := &w.sels[depth+1]
@@ -785,6 +788,9 @@ func (w *worker) evalWithin(p *pred, depth int) (verdict, error) {
 		return none, nil
 	}
 	if v, ok, err := w.evalDictEntry(p, depth); ok || err != nil {
+		return v, err
+	}
+	if v, ok, err := w.evalGroupWords(p, depth); ok || err != nil {
 		return v, err
 	}
 	v, err := w.settle(p.args[0], depth)
@@ -1510,6 +1516,9 @@ func (w *worker) eval(p *pred, depth int) (verdict, error) {
 		if p.within {
 			return w.evalWithin(p, depth)
 		}
+		if v, ok, err := w.evalGroupWords(p, depth); ok || err != nil {
+			return v, err
+		}
 		v, err := w.settle(p.args[0], depth)
 		switch {
 		case err != nil:
@@ -1564,6 +1573,9 @@ func (w *worker) evalAnd(p *pred, depth int, have bool) (verdict, error) {
 	}
 	if !have {
 		if v, ok, err := w.evalDictEntry(p, depth); ok || err != nil {
+			return v, err
+		}
+		if v, ok, err := w.evalGroupWords(p, depth); ok || err != nil {
 			return v, err
 		}
 	}
@@ -3206,6 +3218,9 @@ func (w *worker) evalOr(p *pred, depth int) (verdict, error) {
 		}
 	}
 	if v, ok, err := w.evalDictEntry(p, depth); ok || err != nil {
+		return v, err
+	}
+	if v, ok, err := w.evalGroupWords(p, depth); ok || err != nil {
 		return v, err
 	}
 	acc, next := &w.sels[depth], &w.sels[depth+1]

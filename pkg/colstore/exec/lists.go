@@ -854,6 +854,40 @@ func (w *worker) candidates(p *pred, ref *part.ColumnRef, x *part.WordIndex, sha
 		}
 		hits[j] = h
 	}
+	if x.IsGrouped() && len(hits) >= 2 {
+		nGroups := x.Groups()
+		words := vec.BitmapWords(nGroups)
+		member := w.entryBitBuf(0, words)
+		tmp := w.entryBitBuf(1, words)
+		clear(member)
+		var one [1]int
+		one[0] = hits[0].id
+		if err := x.OrWordsToGroups(one[:], member); err != nil {
+			return true, err
+		}
+		for _, h := range hits[1:] {
+			clear(tmp)
+			one[0] = h.id
+			if err := x.OrWordsToGroups(one[:], tmp); err != nil {
+				return true, err
+			}
+			var anyBits uint64
+			for i, word := range tmp {
+				v := member[i] & word
+				member[i] = v
+				anyBits |= v
+			}
+			if anyBits == 0 {
+				w.cands = w.cands[:0]
+
+				return true, nil
+			}
+		}
+		var err error
+		w.cands, err = x.AppendGroupBitmapRows(member, w.cands[:0])
+
+		return true, err
+	}
 	var err error
 	if w.cands, err = x.AppendList(hits[0].id, w.cands[:0]); err != nil || len(w.cands) == 0 {
 		return true, err
@@ -1026,6 +1060,49 @@ func (w *worker) narrowRows(p *pred, x *part.WordIndex, rows []uint32) ([]uint32
 			w.other, err = x.AppendWords(ids, w.other[:0])
 
 			return intersectLists(rows, w.other), true, err
+		}
+	}
+	if x.IsGrouped() && len(p.tokenWords) >= 2 {
+		var idsBuf [8]int
+		ids := idsBuf[:0]
+		for _, word := range p.tokenWords {
+			i, ok := x.Find(word)
+			if !ok {
+				continue
+			}
+			ids = append(ids, i)
+		}
+		if len(ids) >= 2 {
+			nGroups := x.Groups()
+			words := vec.BitmapWords(nGroups)
+			member := w.entryBitBuf(0, words)
+			tmp := w.entryBitBuf(1, words)
+			clear(member)
+			var one [1]int
+			one[0] = ids[0]
+			if err := x.OrWordsToGroups(one[:], member); err != nil {
+				return rows, false, err
+			}
+			for _, id := range ids[1:] {
+				clear(tmp)
+				one[0] = id
+				if err := x.OrWordsToGroups(one[:], tmp); err != nil {
+					return rows, false, err
+				}
+				var anyBits uint64
+				for i, word := range tmp {
+					v := member[i] & word
+					member[i] = v
+					anyBits |= v
+				}
+				if anyBits == 0 {
+					return rows[:0], false, nil
+				}
+			}
+			var err error
+			rows, err = x.FilterRowsByGroupBitmap(member, rows)
+
+			return rows, false, err
 		}
 	}
 	for _, word := range p.tokenWords {
@@ -1214,6 +1291,36 @@ func (w *worker) sharedPhraseEmpty(p *pred, sx *part.WordIndex) (bool, error) {
 			hits[j] = hits[j-1]
 		}
 		hits[j] = h
+	}
+	if sx.IsGrouped() {
+		nGroups := sx.Groups()
+		words := vec.BitmapWords(nGroups)
+		member := w.entryBitBuf(0, words)
+		tmp := w.entryBitBuf(1, words)
+		clear(member)
+		var one [1]int
+		one[0] = hits[0].id
+		if err := sx.OrWordsToGroups(one[:], member); err != nil {
+			return false, err
+		}
+		for _, h := range hits[1:] {
+			clear(tmp)
+			one[0] = h.id
+			if err := sx.OrWordsToGroups(one[:], tmp); err != nil {
+				return false, err
+			}
+			var anyBits uint64
+			for i, word := range tmp {
+				v := member[i] & word
+				member[i] = v
+				anyBits |= v
+			}
+			if anyBits == 0 {
+				return true, nil
+			}
+		}
+
+		return false, nil
 	}
 	var err error
 	if w.cands, err = sx.AppendList(hits[0].id, w.cands[:0]); err != nil || len(w.cands) == 0 {

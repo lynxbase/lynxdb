@@ -588,6 +588,7 @@ func DecodeWordLists(x *WordIndex, lists []byte) error {
 		x.lists = lists
 		x.listsVerified = true
 		x.read = false
+		x.codesLoaded = false
 
 		return nil
 	}
@@ -791,14 +792,8 @@ func (x *WordIndex) AppendListU16(i int, dst []uint16) ([]uint16, error) {
 		if int(id) >= x.groups {
 			return dst, ErrCorrupt
 		}
-		if x.secCount == 0 {
-			if err := x.loadLists(); err != nil {
-				return dst, err
-			}
-		} else if !x.codesLoaded {
-			if err := x.loadGroupCodes(); err != nil {
-				return dst, err
-			}
+		if err := x.ensureGroupCodes(); err != nil {
+			return dst, err
 		}
 		for r, k := range x.codes {
 			if k == id {
@@ -831,6 +826,9 @@ func (x *WordIndex) AppendListU16(i int, dst []uint16) ([]uint16, error) {
 	}
 	if x.groups == 0 {
 		return readListU16(dst, list, uint16(meta>>14), x.universe)
+	}
+	if err := x.ensureGroupCodes(); err != nil {
+		return dst, err
 	}
 	var err error
 	if x.glist, err = readList(x.glist[:0], list, uint16(meta>>14), x.groups); err != nil {

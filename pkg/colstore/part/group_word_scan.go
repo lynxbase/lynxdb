@@ -390,12 +390,33 @@ func (x *WordIndex) OrRangeToGroups(lo, hi int, dst vec.Bitmap) error {
 	return nil
 }
 
+func (x *WordIndex) ensureGroupCodes() error {
+	if x.codesLoaded {
+		return nil
+	}
+	if x.secCount == 0 {
+		if err := x.loadLists(); err != nil {
+			return err
+		}
+		if err := x.readCodes(x.codesOff); err != nil {
+			return err
+		}
+		x.codesLoaded = true
+
+		return nil
+	}
+
+	return x.loadGroupCodes()
+}
+
 // CountGroupBitmap returns the number of rows whose group ID is set in member.
 // When member is all-zero, it returns 0 without loading or decoding group codes.
 func (x *WordIndex) CountGroupBitmap(member vec.Bitmap) (int, error) {
-	if x.groups == 0 {
+	if x.groups == 0 || len(member) < vec.BitmapWords(x.groups) {
 		return 0, ErrCorrupt
 	}
+	words := vec.BitmapWords(x.groups)
+	member = member[:words]
 	anySet := false
 	for _, w := range member {
 		if w != 0 {
@@ -407,14 +428,8 @@ func (x *WordIndex) CountGroupBitmap(member vec.Bitmap) (int, error) {
 	if !anySet {
 		return 0, nil
 	}
-	if x.secCount == 0 {
-		if err := x.loadLists(); err != nil {
-			return 0, err
-		}
-	} else if !x.codesLoaded {
-		if err := x.loadGroupCodes(); err != nil {
-			return 0, err
-		}
+	if err := x.ensureGroupCodes(); err != nil {
+		return 0, err
 	}
 	n := 0
 	for _, k := range x.codes {
@@ -422,6 +437,119 @@ func (x *WordIndex) CountGroupBitmap(member vec.Bitmap) (int, error) {
 	}
 
 	return n, nil
+}
+
+// OrGroupBitmapToRows sets bit r in dst for every row r whose group ID is set
+// in member. When member is all-zero, it returns without loading group codes.
+func (x *WordIndex) OrGroupBitmapToRows(member, dst vec.Bitmap) error {
+	if x.groups == 0 || len(member) < vec.BitmapWords(x.groups) {
+		return ErrCorrupt
+	}
+	member = member[:vec.BitmapWords(x.groups)]
+	anySet := false
+	for _, w := range member {
+		if w != 0 {
+			anySet = true
+
+			break
+		}
+	}
+	if !anySet {
+		return nil
+	}
+	if err := x.ensureGroupCodes(); err != nil {
+		return err
+	}
+	orGroupCodesBitmap(x.codes, member, dst)
+
+	return nil
+}
+
+// AppendGroupBitmapRows appends to dst every ascending row r whose group ID is
+// set in member. When member is all-zero, it returns without loading group codes.
+func (x *WordIndex) AppendGroupBitmapRows(member vec.Bitmap, dst []uint32) ([]uint32, error) {
+	if x.groups == 0 || len(member) < vec.BitmapWords(x.groups) {
+		return dst, ErrCorrupt
+	}
+	member = member[:vec.BitmapWords(x.groups)]
+	anySet := false
+	for _, w := range member {
+		if w != 0 {
+			anySet = true
+
+			break
+		}
+	}
+	if !anySet {
+		return dst, nil
+	}
+	if err := x.ensureGroupCodes(); err != nil {
+		return dst, err
+	}
+	if len(member) == 1 {
+		m0 := member[0]
+		for r, k := range x.codes {
+			if (m0>>k)&1 != 0 {
+				dst = append(dst, uint32(r))
+			}
+		}
+
+		return dst, nil
+	}
+	for r, k := range x.codes {
+		if member[k>>6]&(1<<(k&63)) != 0 {
+			dst = append(dst, uint32(r))
+		}
+	}
+
+	return dst, nil
+}
+
+// FilterRowsByGroupBitmap keeps in rows every row r whose group ID is set in
+// member. When member is all-zero, it returns rows[:0] without loading codes.
+func (x *WordIndex) FilterRowsByGroupBitmap(member vec.Bitmap, rows []uint32) ([]uint32, error) {
+	if x.groups == 0 || len(member) < vec.BitmapWords(x.groups) {
+		return rows, ErrCorrupt
+	}
+	member = member[:vec.BitmapWords(x.groups)]
+	anySet := false
+	for _, w := range member {
+		if w != 0 {
+			anySet = true
+
+			break
+		}
+	}
+	if !anySet {
+		return rows[:0], nil
+	}
+	if err := x.ensureGroupCodes(); err != nil {
+		return rows, err
+	}
+	codes := x.codes
+	n := 0
+	if len(member) == 1 {
+		m0 := member[0]
+		for _, r := range rows {
+			if int(r) < len(codes) && (m0>>codes[r])&1 != 0 {
+				rows[n] = r
+				n++
+			}
+		}
+
+		return rows[:n], nil
+	}
+	for _, r := range rows {
+		if int(r) < len(codes) {
+			k := codes[r]
+			if member[k>>6]&(1<<(k&63)) != 0 {
+				rows[n] = r
+				n++
+			}
+		}
+	}
+
+	return rows[:n], nil
 }
 
 func (x *WordIndex) ensureListSections(ids []int, needCodes bool) error {

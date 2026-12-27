@@ -2630,6 +2630,7 @@ type WordIndex struct {
 	// Single-section (secCount == 0) decoded lists and offsets.
 	decoded       []byte
 	offs          []uint32
+	codesOff      int
 	read          bool
 	listsVerified bool
 	// Multi-section (secCount >= 2) lazy section state.
@@ -3828,9 +3829,11 @@ func (x *WordIndex) loadLists() error {
 		return ErrCorrupt
 	}
 	if x.groups != 0 {
-		if err := x.readCodes(int(at)); err != nil {
-			return err
+		width := groupWidth(x.groups)
+		if len(x.decoded)-int(at) != (x.universe*int(width)+7)/8 {
+			return ErrCorrupt
 		}
+		x.codesOff = int(at)
 	}
 	x.read = true
 
@@ -3856,14 +3859,8 @@ func (x *WordIndex) AppendList(i int, dst []uint32) ([]uint32, error) {
 		if int(id) >= x.groups {
 			return dst, ErrCorrupt
 		}
-		if x.secCount == 0 {
-			if err := x.loadLists(); err != nil {
-				return dst, err
-			}
-		} else if !x.codesLoaded {
-			if err := x.loadGroupCodes(); err != nil {
-				return dst, err
-			}
+		if err := x.ensureGroupCodes(); err != nil {
+			return dst, err
 		}
 		for r, k := range x.codes {
 			if k == id {
@@ -3902,6 +3899,9 @@ func (x *WordIndex) AppendList(i int, dst []uint32) ([]uint32, error) {
 	}
 	if x.groups == 0 {
 		return readList(dst, list, uint16(meta>>14), x.universe)
+	}
+	if err := x.ensureGroupCodes(); err != nil {
+		return dst, err
 	}
 	var err error
 	if x.glist, err = readList(x.glist[:0], list, uint16(meta>>14), x.groups); err != nil {
@@ -3968,6 +3968,9 @@ func (x *WordIndex) AppendRange(lo, hi int, dst []uint32) ([]uint32, error) {
 		}
 	}
 	if x.groups != 0 {
+		if err := x.ensureGroupCodes(); err != nil {
+			return dst, err
+		}
 		member := grow(x.member, (x.groups+63)/64)
 		clear(member)
 		x.member = member
@@ -4083,6 +4086,9 @@ func (x *WordIndex) OrWords(ids []int, dst vec.Bitmap) error {
 		}
 	}
 	if x.groups != 0 {
+		if err := x.ensureGroupCodes(); err != nil {
+			return err
+		}
 		member := grow(x.member, (x.groups+63)/64)
 		clear(member)
 		x.member = member

@@ -688,6 +688,9 @@ func (x *WordIndex) AppendWords(ids []int, dst []uint32) ([]uint32, error) {
 	if err := x.ensureSectionsForIDs(ids); err != nil {
 		return dst, err
 	}
+	if err := x.ensureGroupCodes(); err != nil {
+		return dst, err
+	}
 	member := grow(x.member, (x.groups+63)/64)
 	clear(member)
 	x.member = member
@@ -775,6 +778,9 @@ func (x *WordIndex) OrRange(lo, hi int, dst vec.Bitmap) error {
 		}
 	}
 	if x.groups != 0 {
+		if err := x.ensureGroupCodes(); err != nil {
+			return err
+		}
 		member := grow(x.member, (x.groups+63)/64)
 		clear(member)
 		x.member = member
