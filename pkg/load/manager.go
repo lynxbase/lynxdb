@@ -456,6 +456,30 @@ func (m *Manager) runJob(ctx context.Context, job *loadJob) {
 	}
 }
 
+// Admission precedes fill. Never retry a consumed stream or a checkpoint
+// whose commit outcome may be unknown.
+func (m *Manager) loadWithLedger(ctx context.Context, index string, cores int, entry *manifest.LoadLedgerEntry, fill func(*colstore.Loader) (colstore.IngestTotals, error)) error {
+	started := false
+	guarded := func(l *colstore.Loader) (colstore.IngestTotals, error) {
+		started = true
+		return fill(l)
+	}
+	for {
+		err := m.target.LoadWithLedger(ctx, index, cores, entry, guarded)
+		pressure, ok := errors.AsType[*colstore.BackpressureError](err)
+		if !ok || started {
+			return err
+		}
+		timer := time.NewTimer(pressure.RetryAfter)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
 func (m *Manager) runParquetFile(ctx context.Context, job *loadJob, jf *jobFile) {
 	jf.setStatus(FileRunning, "")
 
@@ -544,7 +568,7 @@ func (m *Manager) runParquetFile(ctx context.Context, job *loadJob, jf *jobFile)
 			RGStart: manifest.WholeFileRG,
 			RGEnd:   manifest.WholeFileRG,
 		}
-		err := m.target.LoadWithLedger(ctx, job.spec.Index, cores, &entry, func(l *colstore.Loader) (colstore.IngestTotals, error) {
+		err := m.loadWithLedger(ctx, job.spec.Index, cores, &entry, func(l *colstore.Loader) (colstore.IngestTotals, error) {
 			sum, rerr := parquet.ReadRemote(ctx, rf, parquet.Options{
 				TimeFields:     l.TimeFields(),
 				Since:          l.Since,
@@ -598,7 +622,7 @@ func (m *Manager) runParquetFile(ctx context.Context, job *loadJob, jf *jobFile)
 			RGEnd:   sl.end,
 		}
 		var sliceBytes atomic.Int64
-		err := m.target.LoadWithLedger(ctx, job.spec.Index, cores, &entry, func(l *colstore.Loader) (colstore.IngestTotals, error) {
+		err := m.loadWithLedger(ctx, job.spec.Index, cores, &entry, func(l *colstore.Loader) (colstore.IngestTotals, error) {
 			sum, rerr := parquet.ReadRemote(ctx, rf, parquet.Options{
 				TimeFields:     l.TimeFields(),
 				Since:          l.Since,
@@ -666,7 +690,7 @@ func (m *Manager) runLocalParquetFile(ctx context.Context, job *loadJob, jf *job
 			RGStart: manifest.WholeFileRG,
 			RGEnd:   manifest.WholeFileRG,
 		}
-		err := m.target.LoadWithLedger(ctx, job.spec.Index, cores, &entry, func(l *colstore.Loader) (colstore.IngestTotals, error) {
+		err := m.loadWithLedger(ctx, job.spec.Index, cores, &entry, func(l *colstore.Loader) (colstore.IngestTotals, error) {
 			sum, rerr := parquet.ReadLocal(ctx, lf, parquet.Options{
 				TimeFields:     l.TimeFields(),
 				Since:          l.Since,
@@ -717,7 +741,7 @@ func (m *Manager) runLocalParquetFile(ctx context.Context, job *loadJob, jf *job
 			RGEnd:   sl.end,
 		}
 		var sliceBytes atomic.Int64
-		err := m.target.LoadWithLedger(ctx, job.spec.Index, cores, &entry, func(l *colstore.Loader) (colstore.IngestTotals, error) {
+		err := m.loadWithLedger(ctx, job.spec.Index, cores, &entry, func(l *colstore.Loader) (colstore.IngestTotals, error) {
 			sum, rerr := parquet.ReadLocal(ctx, lf, parquet.Options{
 				TimeFields:     l.TimeFields(),
 				Since:          l.Since,
@@ -821,7 +845,7 @@ func (m *Manager) runTextFile(ctx context.Context, job *loadJob, jf *jobFile) {
 		RGEnd:   manifest.WholeFileRG,
 	}
 	var st textLoadStats
-	err := m.target.LoadWithLedger(ctx, job.spec.Index, cores, &entry, func(l *colstore.Loader) (colstore.IngestTotals, error) {
+	err := m.loadWithLedger(ctx, job.spec.Index, cores, &entry, func(l *colstore.Loader) (colstore.IngestTotals, error) {
 		var lerr error
 		st, lerr = loadTextStream(ctx, rc, jf.obj.URI, job.spec, l)
 		entry.Rows = uint64(st.Rows)

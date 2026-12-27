@@ -89,3 +89,48 @@ func TestAsyncPartWriterMatchesDirectWritesAndPropagatesErrors(t *testing.T) {
 		t.Fatal("expected error from writing to closed descriptor")
 	}
 }
+
+func TestAsyncWriterPressureDuringMerge(t *testing.T) {
+	t.Parallel()
+	dir, err := OpenDir(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	for _, n := range []int{8, 512} {
+		pf, err := dir.Create()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pf.Abort()
+		aw := newAsyncPartWriter(pf)
+		defer aw.Abort()
+		a := NewIngestAdmission(BackpressureConfig{MaxParts: 1}, nil, nil)
+		aw.admission = a
+		prefix := bytes.Repeat([]byte{1}, n)
+		if _, err := aw.Write(prefix); err != nil {
+			t.Fatal(err)
+		}
+		if !aw.inline {
+			t.Fatal("buffered before pressure")
+		}
+		a.change(1, 0)
+		if _, err := aw.Write([]byte("next")); err != nil {
+			t.Fatal(err)
+		}
+		if aw.inline {
+			t.Fatal("still issuing small writes under pressure")
+		}
+		a.change(-1, 0)
+		if _, err := aw.Write([]byte("end")); err != nil {
+			t.Fatal(err)
+		}
+		if err := aw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(pf.tmp)
+		if err != nil || !bytes.Equal(got, append(prefix, "nextend"...)) {
+			t.Fatalf("prefix %d: size=%d err=%v", n, len(got), err)
+		}
+	}
+}

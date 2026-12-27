@@ -256,6 +256,13 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 			if cfg.Ingest.BufferWaitTimeout > 0 {
 				runtimeCfg.Ingest.BufferWaitTimeout = cfg.Ingest.BufferWaitTimeout
 			}
+			runtimeCfg.Ingest.ThrottleParts = cfg.Ingest.ThrottleParts
+			runtimeCfg.Ingest.MaxParts = cfg.Ingest.MaxParts
+			runtimeCfg.Ingest.ThrottleRunsToMerge = cfg.Ingest.ThrottleRunsToMerge
+			runtimeCfg.Ingest.MaxRunsToMerge = cfg.Ingest.MaxRunsToMerge
+			if backpressureConfig(cfg.Ingest) != (colstore.BackpressureConfig{}) {
+				runtimeCfg.Ingest.BackpressureWaitTimeout = cfg.Ingest.BackpressureWaitTimeout
+			}
 			if cfg.Ingest.MaxIndexes > 0 {
 				runtimeCfg.Ingest.MaxIndexes = cfg.Ingest.MaxIndexes
 			}
@@ -388,6 +395,7 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 			JobTTL:                  cfg.Query.JobTTL,
 			RootPool:                rootPool,
 			IngestBufferWaitTimeout: ingestWaitTimeout,
+			Backpressure:            backpressureConfig(runtimeCfg.Ingest),
 			MaxIndexes:              runtimeCfg.Ingest.MaxIndexes,
 			Durability:              defaultDurability,
 			WALBatchBytes:           int(runtimeCfg.Ingest.WAL.BatchBytes.Int64()),
@@ -463,6 +471,7 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 	s.dbCfg.TierObserver = promMetrics
 	s.dbCfg.AdmissionObserver = promMetrics
 	s.dbCfg.IngestBudgetObserver = promMetrics
+	s.dbCfg.BackpressureObserver = promMetrics
 	s.dbCfg.WALObserver = promMetrics
 	defaultTraces := runtimeCfg.Ingest.OTLP.Routing.DefaultTracesIndex
 	if defaultTraces == "" {
@@ -601,9 +610,6 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 					errors.Is(err, colstore.ErrStagingFull) ||
 					errors.Is(err, columnar.ErrIndexUnavailable) {
 					return otlpcommon.SubmitBatchResult{}, status.Error(codes.Unavailable, err.Error())
-				}
-				if errors.Is(err, colstore.ErrIngestBufferFull) {
-					return otlpcommon.SubmitBatchResult{}, status.Error(codes.ResourceExhausted, err.Error())
 				}
 				return res, err
 			},
@@ -1851,4 +1857,12 @@ func requirePathValue(r *http.Request, w http.ResponseWriter, key string) (strin
 	}
 
 	return val, true
+}
+
+func backpressureConfig(i config.IngestConfig) colstore.BackpressureConfig {
+	return colstore.BackpressureConfig{
+		ThrottleParts: i.ThrottleParts, MaxParts: i.MaxParts,
+		ThrottleRunsToMerge: i.ThrottleRunsToMerge, MaxRunsToMerge: i.MaxRunsToMerge,
+		WaitTimeout: i.BackpressureWaitTimeout.Duration(),
+	}
 }

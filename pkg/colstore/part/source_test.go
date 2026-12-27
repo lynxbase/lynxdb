@@ -921,7 +921,7 @@ func TestRemoteSourceConcurrentReadersWithBudget(t *testing.T) {
 //     persistent corruption.
 func TestRemoteWordIndexUseCountsAndMiniSectionIsolation(t *testing.T) {
 	t.Parallel()
-	raw := buildMultiSectionOTelPart(t, 16384)
+	raw := buildMultiSectionOTelPart(t)
 	local, err := Open(raw)
 	if err != nil {
 		t.Fatal(err)

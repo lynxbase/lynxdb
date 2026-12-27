@@ -1080,10 +1080,38 @@ func TestWordIndexOrWords(t *testing.T) {
 	}
 }
 
+// Encode each deterministic fixture once. Corruption tests must have
+// their own copy of the encoded bytes.
+func cachedIndexPart(build func() (*shred.Batch, error)) func(testing.TB) []byte {
+	encode := sync.OnceValues(func() ([]byte, error) {
+		batch, err := build()
+		if err != nil {
+			return nil, err
+		}
+		var buf bytes.Buffer
+		w := NewWriter(&buf, Options{Level: LevelCompact})
+		if err := w.WriteBatch(batch); err != nil {
+			return nil, err
+		}
+		if err := w.Close(); err != nil {
+			return nil, err
+		}
+		return buf.Bytes(), nil
+	})
+	return func(t testing.TB) []byte {
+		t.Helper()
+		raw, err := encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return bytes.Clone(raw)
+	}
+}
+
 // buildMultiSectionOTelPart builds a 16K-row OTel-shaped part whose flat body
 // column produces a multi-section (S >= 4) Zstd-compressed WordIndex.
-func buildMultiSectionOTelPart(t testing.TB, rows int) []byte {
-	t.Helper()
+var buildMultiSectionOTelPart = cachedIndexPart(func() (*shred.Batch, error) {
+	const rows = 16384
 	batch := shred.NewBatch(shred.Options{})
 	rng := rand.New(rand.NewSource(101))
 	base := int64(1_700_000_000e9)
@@ -1109,26 +1137,16 @@ func buildMultiSectionOTelPart(t testing.TB, rows int) []byte {
 		}
 		sb.WriteString(`"}`)
 		if err := batch.AddJSON([]byte(sb.String()), base+int64(i)*1_000_000); err != nil {
-			t.Fatal(err)
+			return nil, err
 		}
 	}
-	var buf bytes.Buffer
-	w := NewWriter(&buf, Options{Level: LevelCompact})
-	if err := w.WriteBatch(batch); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	return bytes.Clone(buf.Bytes())
-}
+	return batch, nil
+})
 
 // buildGroupedMultiSectionPart builds a 16K-row templated part whose grouped
 // WordIndex has enough distinct listed words over groups to partition into
 // S >= 2 mini-sections plus a dedicated group-codes section.
-func buildGroupedMultiSectionPart(t testing.TB) []byte {
-	t.Helper()
+var buildGroupedMultiSectionPart = cachedIndexPart(func() (*shred.Batch, error) {
 	const rows = 16384
 	const nTemplates = 1200
 	rng := rand.New(rand.NewSource(202))
@@ -1160,25 +1178,16 @@ func buildGroupedMultiSectionPart(t testing.TB) []byte {
 		}
 		sb.WriteString(`"}`)
 		if err := batch.AddJSON([]byte(sb.String()), base+int64(i)*1_000_000); err != nil {
-			t.Fatal(err)
+			return nil, err
 		}
 	}
-	var buf bytes.Buffer
-	w := NewWriter(&buf, Options{Level: LevelCompact})
-	if err := w.WriteBatch(batch); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	return bytes.Clone(buf.Bytes())
-}
+	return batch, nil
+})
 
 func TestWordIndexMiniSectionsParityAndFrequencyOrder(t *testing.T) {
 	t.Parallel()
 	// 1. Flat 16K-row OTel-shaped multi-section (S >= 4) part.
-	raw := buildMultiSectionOTelPart(t, 16384)
+	raw := buildMultiSectionOTelPart(t)
 	p, err := Open(raw)
 	if err != nil {
 		t.Fatal(err)
@@ -1375,7 +1384,7 @@ func TestWordIndexMiniSectionsParityAndFrequencyOrder(t *testing.T) {
 
 func TestWordIndexMiniSectionCorruptionIsolation(t *testing.T) {
 	t.Parallel()
-	raw := buildMultiSectionOTelPart(t, 16384)
+	raw := buildMultiSectionOTelPart(t)
 	p, err := Open(raw)
 	if err != nil {
 		t.Fatal(err)
@@ -1502,7 +1511,7 @@ func TestWordIndexMiniSectionCorruptionIsolation(t *testing.T) {
 
 func TestWordIndexMiniSectionsConcurrent(t *testing.T) {
 	t.Parallel()
-	raw := buildMultiSectionOTelPart(t, 16384)
+	raw := buildMultiSectionOTelPart(t)
 	p, err := Open(raw)
 	if err != nil {
 		t.Fatal(err)
@@ -1570,7 +1579,7 @@ func TestWordIndexMiniSectionsConcurrent(t *testing.T) {
 
 func TestWordIndexMiniSectionBudget(t *testing.T) {
 	t.Parallel()
-	raw := buildMultiSectionOTelPart(t, 16384)
+	raw := buildMultiSectionOTelPart(t)
 	p, err := Open(raw)
 	if err != nil {
 		t.Fatal(err)

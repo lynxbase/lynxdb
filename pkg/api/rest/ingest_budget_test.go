@@ -205,3 +205,55 @@ func TestIngestMaxIndexesEnforcement(t *testing.T) {
 		}
 	}
 }
+
+func TestPartBackpressureResponsesAndReload(t *testing.T) {
+	t.Parallel()
+	cfg := config.DefaultConfig()
+	cfg.Ingest.MaxParts = 1
+	cfg.Ingest.BackpressureWaitTimeout = config.Duration(time.Millisecond)
+	cfg.Ingest.ESCompat.Enabled = true
+	cfg.Ingest.SplunkHEC.Enabled = true
+	srv, err := NewServer(Config{DataDir: t.TempDir(), Logger: testLogger(), Ingest: cfg.Ingest, RuntimeConfig: cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.db.Close()
+	if _, err := srv.db.AppendLines("seed", []byte("seed\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.db.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	post := func(path, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/x-ndjson")
+		w := httptest.NewRecorder()
+		srv.httpServer.Handler.ServeHTTP(w, r)
+		return w
+	}
+	for path, body := range map[string]string{
+		"/api/v1/ingest":            "{\"msg\":\"test\"}\n",
+		"/api/v1/ingest/raw":        "test\n",
+		"/services/collector/event": "{\"event\":\"test\"}\n",
+		"/_bulk":                    "{\"index\":{\"_index\":\"logs\"}}\n{\"msg\":\"test\"}\n",
+	} {
+		w := post(path, body)
+		if w.Code != 429 || w.Header().Get("Retry-After") != "1" || !strings.Contains(w.Body.String(), "max_parts") {
+			t.Fatalf("%s: %d %v %s", path, w.Code, w.Header(), w.Body.String())
+		}
+		if path == "/_bulk" && !strings.Contains(w.Body.String(), "es_rejected_execution_exception") {
+			t.Fatal(w.Body.String())
+		}
+	}
+	families := gatherMetrics(t, srv.promMetrics)
+	assertHistogramCount(t, families, "lynxdb_ingest_backpressure_wait_seconds", 4)
+	assertCounterVecLabelValue(t, families, "lynxdb_ingest_rejected_total", "reason", "max_parts", 4)
+	updated := *srv.runtimeCfg
+	updated.Ingest.MaxParts = 0
+	if _, err := srv.ReloadConfig(&updated); err != nil {
+		t.Fatal(err)
+	}
+	if w := post("/api/v1/ingest", "{\"msg\":\"ok\"}\n"); w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+}

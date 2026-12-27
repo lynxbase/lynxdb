@@ -416,9 +416,9 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			s.promMetrics.RecordIngestError()
-			if errors.Is(err, colstore.ErrIngestBufferFull) || errors.Is(err, columnar.ErrMaxIndexes) {
-				if errors.Is(err, colstore.ErrIngestBufferFull) {
-					w.Header().Set("Retry-After", ingestRetryAfterHeader(err))
+			if wait := colstore.IngestRetryAfter(err); wait > 0 || errors.Is(err, columnar.ErrMaxIndexes) {
+				if wait > 0 {
+					w.Header().Set("Retry-After", ingestRetryAfterHeader(wait))
 				}
 				respondESError(w, http.StatusTooManyRequests, "es_rejected_execution_exception", err.Error())
 				for _, index := range order {
@@ -458,12 +458,12 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			s.promMetrics.RecordIngestError()
-			if errors.Is(err, colstore.ErrIngestBufferFull) || errors.Is(err, columnar.ErrMaxIndexes) {
+			if wait := colstore.IngestRetryAfter(err); wait > 0 || errors.Is(err, columnar.ErrMaxIndexes) {
 				for _, pending := range order[i+1:] {
 					refused[pending] += len(byIndex[pending].items)
 				}
-				if errors.Is(err, colstore.ErrIngestBufferFull) {
-					w.Header().Set("Retry-After", ingestRetryAfterHeader(err))
+				if wait > 0 {
+					w.Header().Set("Retry-After", ingestRetryAfterHeader(wait))
 				}
 				respondESError(w, http.StatusTooManyRequests, "es_rejected_execution_exception", err.Error())
 				for _, p := range d.items {
@@ -673,9 +673,9 @@ func (s *Server) handleESIndexDoc(w http.ResponseWriter, r *http.Request) {
 	s.recordIngestOutcome(r.Context(), "native", indexName, done.Rows, int64(line.Len()), done.Rejected+done.Expired, time.Since(ingestStart), err)
 	if err != nil {
 		s.promMetrics.RecordIngestError()
-		if errors.Is(err, colstore.ErrIngestBufferFull) || errors.Is(err, columnar.ErrMaxIndexes) {
-			if errors.Is(err, colstore.ErrIngestBufferFull) {
-				w.Header().Set("Retry-After", ingestRetryAfterHeader(err))
+		if wait := colstore.IngestRetryAfter(err); wait > 0 || errors.Is(err, columnar.ErrMaxIndexes) {
+			if wait > 0 {
+				w.Header().Set("Retry-After", ingestRetryAfterHeader(wait))
 			}
 			respondESError(w, http.StatusTooManyRequests, "es_rejected_execution_exception", err.Error())
 			return

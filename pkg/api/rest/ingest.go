@@ -47,13 +47,8 @@ func respondIngestError(w http.ResponseWriter, err error) bool {
 	return respondIngestErrorAfter(w, err, "")
 }
 
-func ingestRetryAfterHeader(err error) string {
-	var bufFull *colstore.IngestBufferFullError
-	if errors.As(err, &bufFull) && bufFull.RetryAfter > 0 {
-		secs := max(1, int((bufFull.RetryAfter+time.Second-1)/time.Second))
-		return strconv.Itoa(secs)
-	}
-	return "1"
+func ingestRetryAfterHeader(wait time.Duration) string {
+	return strconv.Itoa(max(1, int((wait+time.Second-1)/time.Second)))
 }
 
 // respondIngestErrorAfter is respondIngestError for a body that was appended
@@ -63,11 +58,11 @@ func respondIngestErrorAfter(w http.ResponseWriter, err error, taken string) boo
 		return false
 	}
 	var memory *colstore.MergeMemoryError
-	switch {
-	case errors.Is(err, colstore.ErrIngestBufferFull):
-		w.Header().Set("Retry-After", ingestRetryAfterHeader(err))
+	switch wait := colstore.IngestRetryAfter(err); {
+	case wait > 0:
+		w.Header().Set("Retry-After", ingestRetryAfterHeader(wait))
 		respondError(w, ErrCodeTooManyRequests, http.StatusTooManyRequests, err.Error()+taken,
-			WithSuggestion("Retry after the Retry-After interval, reduce ingest concurrency, or raise ingest.max_buffer_bytes."))
+			WithSuggestion("Retry after the Retry-After interval or reduce ingest concurrency."))
 	case errors.Is(err, columnar.ErrMaxIndexes):
 		respondError(w, ErrCodeTooManyRequests, http.StatusTooManyRequests, err.Error()+taken,
 			WithSuggestion("Reuse existing indexes or raise ingest.max_indexes."))

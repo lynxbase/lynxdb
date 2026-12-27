@@ -444,6 +444,27 @@ func (i *IngestConfig) validate(effObjStore ObjectStoreConfig) error {
 	if i.BufferWaitTimeout < 0 {
 		return validationErr("ingest", "buffer_wait_timeout", i.BufferWaitTimeout.String(), "must not be negative (0 = reject immediately)")
 	}
+	if i.ThrottleRunsToMerge < 0 {
+		return validationErr("ingest", "throttle_runs_to_merge", fmt.Sprintf("%d", i.ThrottleRunsToMerge), "must not be negative (0 = disabled)")
+	}
+	if i.MaxRunsToMerge < 0 {
+		return validationErr("ingest", "max_runs_to_merge", fmt.Sprintf("%d", i.MaxRunsToMerge), "must not be negative (0 = disabled)")
+	}
+	if i.ThrottleParts < 0 {
+		return validationErr("ingest", "throttle_parts", fmt.Sprintf("%d", i.ThrottleParts), "must not be negative (0 = disabled)")
+	}
+	if i.MaxParts < 0 {
+		return validationErr("ingest", "max_parts", fmt.Sprintf("%d", i.MaxParts), "must not be negative (0 = disabled)")
+	}
+	if i.MaxParts > 0 && i.ThrottleParts > i.MaxParts {
+		return validationErr("ingest", "throttle_parts", fmt.Sprintf("%d", i.ThrottleParts), "must not exceed max_parts")
+	}
+	if i.MaxRunsToMerge > 0 && i.ThrottleRunsToMerge > i.MaxRunsToMerge {
+		return validationErr("ingest", "throttle_runs_to_merge", fmt.Sprintf("%d", i.ThrottleRunsToMerge), "must not exceed max_runs_to_merge")
+	}
+	if i.BackpressureWaitTimeout < 0 {
+		return validationErr("ingest", "backpressure_wait_timeout", i.BackpressureWaitTimeout.String(), "must not be negative (0 = reject immediately)")
+	}
 	if i.MaxIndexes < 0 {
 		return validationErr("ingest", "max_indexes", fmt.Sprintf("%d", i.MaxIndexes), "must not be negative (0 = unlimited)")
 	}

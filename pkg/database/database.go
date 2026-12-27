@@ -205,6 +205,8 @@ type Config struct {
 	// IngestBudgetObserver optionally receives ingest buffer wait and
 	// rejection observations.
 	IngestBudgetObserver colstore.IngestBudgetObserver
+	Backpressure         colstore.BackpressureConfig
+	BackpressureObserver colstore.BackpressureObserver
 	// MaxIndexes optionally caps the number of indexes in the database;
 	// zero leaves index count unlimited.
 	MaxIndexes int
@@ -389,6 +391,8 @@ func Open(cfg Config) (*DB, error) {
 		OnDamagedIndex: func(name string, err error) {
 			db.log.Error("index unavailable at startup", "index", name, "error", err)
 		},
+		Backpressure:         cfg.Backpressure,
+		BackpressureObserver: cfg.BackpressureObserver,
 		Store: colstore.StoreOptions{
 			WriteObserver:          writeObs,
 			OnDiskFull:             db.noteFull,
@@ -622,9 +626,12 @@ func (db *DB) MergeWorkersActive() int { return db.core.MergeWorkersActive() }
 // MergeWorkersLimit returns the current dynamic or explicit merge worker limit.
 func (db *DB) MergeWorkersLimit() int { return db.core.MergeWorkersLimit() }
 
-// MergeRunsBacklog returns the total sorted runs waiting to merge across all
-// open indexes.
+// MergeRunsBacklog counts runs due across open indexes, including inputs
+// of active merges until their replacements commit.
 func (db *DB) MergeRunsBacklog() int { return db.core.MergeRunsBacklog() }
+
+// SetBackpressure replaces the live compaction admission thresholds.
+func (db *DB) SetBackpressure(c colstore.BackpressureConfig) { db.core.SetBackpressure(c) }
 
 // SetIngestBufferWaitTimeout updates the maximum wait when the shared ingest
 // buffer pool is full. Values <= 0 reject immediately.

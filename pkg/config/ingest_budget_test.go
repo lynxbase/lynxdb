@@ -51,3 +51,37 @@ func TestIngestBufferConfigLoadValidateReload(t *testing.T) {
 		assertContains(t, changes.HotReloaded, key)
 	}
 }
+
+func TestCompactionBackpressureConfig(t *testing.T) {
+	defaults := DefaultConfig()
+	i := defaults.Ingest
+	if i.MaxParts != 0 || i.MaxRunsToMerge != 0 || i.ThrottleParts != 0 || i.ThrottleRunsToMerge != 0 || i.BackpressureWaitTimeout != Duration(5*time.Second) {
+		t.Fatal("unexpected admission defaults")
+	}
+	t.Setenv(LYNXDB_INGEST_THROTTLE_RUNS_TO_MERGE, "20")
+	t.Setenv(LYNXDB_INGEST_MAX_RUNS_TO_MERGE, "20")
+	t.Setenv(LYNXDB_INGEST_THROTTLE_PARTS, "100")
+	t.Setenv(LYNXDB_INGEST_MAX_PARTS, "200")
+	t.Setenv(LYNXDB_INGEST_BACKPRESSURE_WAIT_TIMEOUT, "250ms")
+	cfg, _, _, _, err := LoadWithOverrides("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	applied, _ := Reload(defaults, cfg)
+	i = applied.Ingest
+	if i.ThrottleRunsToMerge != 20 || i.MaxRunsToMerge != 20 || i.ThrottleParts != 100 || i.MaxParts != 200 || i.BackpressureWaitTimeout != Duration(250*time.Millisecond) {
+		t.Fatalf("incorrect reload: %+v", i)
+	}
+	for _, change := range []func(*IngestConfig){
+		func(i *IngestConfig) { i.MaxParts = -1 }, func(i *IngestConfig) { i.ThrottleParts = -1 },
+		func(i *IngestConfig) { i.MaxRunsToMerge = -1 }, func(i *IngestConfig) { i.ThrottleRunsToMerge = -1 },
+		func(i *IngestConfig) { i.MaxParts = 99 }, func(i *IngestConfig) { i.MaxRunsToMerge = 19 },
+		func(i *IngestConfig) { i.BackpressureWaitTimeout = -1 },
+	} {
+		bad := *applied
+		change(&bad.Ingest)
+		if err := bad.Validate(); err == nil {
+			t.Fatalf("accepted invalid settings: %+v", bad.Ingest)
+		}
+	}
+}

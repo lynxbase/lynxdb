@@ -83,6 +83,11 @@ lynxdb query 'source=main level=ERROR | stats count() by host'
 | `LYNXDB_INGEST_MAX_LINE_BYTES` | `ingest.max_line_bytes` | `1048576` |
 | `LYNXDB_INGEST_MAX_BUFFER_BYTES` | `ingest.max_buffer_bytes` | `0` (auto) |
 | `LYNXDB_INGEST_BUFFER_WAIT_TIMEOUT` | `ingest.buffer_wait_timeout` | `5s` |
+| `LYNXDB_INGEST_THROTTLE_RUNS_TO_MERGE` | `ingest.throttle_runs_to_merge` | `0` |
+| `LYNXDB_INGEST_MAX_RUNS_TO_MERGE` | `ingest.max_runs_to_merge` | `0` |
+| `LYNXDB_INGEST_THROTTLE_PARTS` | `ingest.throttle_parts` | `0` |
+| `LYNXDB_INGEST_MAX_PARTS` | `ingest.max_parts` | `0` |
+| `LYNXDB_INGEST_BACKPRESSURE_WAIT_TIMEOUT` | `ingest.backpressure_wait_timeout` | `5s` |
 | `LYNXDB_INGEST_MAX_INDEXES` | `ingest.max_indexes` | `0` (unlimited) |
 | `LYNXDB_INGEST_MODE` | `ingest.mode` | empty (`full`) |
 | `LYNXDB_INGEST_LIMITS_MAX_COMPRESSED_BODY_BYTES` | `ingest.limits.max_compressed_body_bytes` | `32mb` |

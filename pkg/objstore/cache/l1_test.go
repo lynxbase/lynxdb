@@ -3,6 +3,7 @@ package cache
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"hash/crc32"
 	"math/rand/v2"
 	"os"
@@ -54,24 +55,31 @@ func stampBlockPayload(dst []byte, key BlockKey, epoch uint64) {
 
 func verifyBlockPayload(t testing.TB, data []byte, wantKey BlockKey) {
 	t.Helper()
+	if err := checkBlockPayload(data, wantKey); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkBlockPayload(data []byte, wantKey BlockKey) error {
 	if int(wantKey.Length) != len(data) {
-		t.Fatalf("len(data) = %d, want %d", len(data), wantKey.Length)
+		return fmt.Errorf("len(data) = %d, want %d", len(data), wantKey.Length)
 	}
 	if len(data) < 36 {
-		return
+		return nil
 	}
 	gotLo := binary.LittleEndian.Uint64(data[0:8])
 	gotHi := binary.LittleEndian.Uint64(data[8:16])
 	gotOff := binary.LittleEndian.Uint64(data[16:24])
 	if gotLo != wantKey.ObjIDLo || gotHi != wantKey.ObjIDHi || gotOff != wantKey.Offset {
-		t.Fatalf("torn block header: got (%x,%x,%d), want (%x,%x,%d)",
+		return fmt.Errorf("torn block header: got (%x,%x,%d), want (%x,%x,%d)",
 			gotLo, gotHi, gotOff, wantKey.ObjIDLo, wantKey.ObjIDHi, wantKey.Offset)
 	}
 	wantCRC := binary.LittleEndian.Uint32(data[len(data)-4:])
 	gotCRC := crc32.Checksum(data[:len(data)-4], castagnoliTable)
 	if gotCRC != wantCRC {
-		t.Fatalf("torn block payload CRC32C: got %#08x, want %#08x", gotCRC, wantCRC)
+		return fmt.Errorf("torn block payload CRC32C: got %#08x, want %#08x", gotCRC, wantCRC)
 	}
+	return nil
 }
 
 func TestL1LocalModeZeroCostDisabled(t *testing.T) {

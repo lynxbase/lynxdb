@@ -84,6 +84,9 @@ func dropReason(err error) string {
 	if errors.Is(err, errFrameTooLarge) {
 		return "toolarge"
 	}
+	if e, ok := errors.AsType[*colstore.BackpressureError](err); ok {
+		return e.Reason
+	}
 	if errors.Is(err, colstore.ErrIngestBufferFull) {
 		return "buffer_full"
 	}

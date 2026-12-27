@@ -4,6 +4,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -77,4 +78,28 @@ func TestSyslogTCPBackpressureAndUDPDropOnBufferFull(t *testing.T) {
 	if m.GetCounter().GetValue() != 2 {
 		t.Fatalf("syslog dropped counter = %v, want 2", m.GetCounter().GetValue())
 	}
+}
+
+type pressuredSink struct{ calls int }
+
+func (s *pressuredSink) Write([]*event.Event) error {
+	s.calls++
+	if s.calls < 3 {
+		return &colstore.BackpressureError{Reason: "merge_backlog", RetryAfter: 2 * time.Second}
+	}
+	return nil
+}
+
+func TestSyslogMergeBackpressure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sink := &pressuredSink{}
+		r := Receiver{sink: sink, stop: make(chan struct{})}
+		start := time.Now()
+		if err := r.writeBatch("udp", nil); err == nil || dropReason(err) != "merge_backlog" || time.Since(start) != 0 {
+			t.Fatal(err)
+		}
+		if err := r.writeBatch("tcp", nil); err != nil || time.Since(start) != 2*time.Second {
+			t.Fatalf("tcp error %v after %v", err, time.Since(start))
+		}
+	})
 }
