@@ -466,17 +466,31 @@ func isDirectScanColumn(n ir.Node, col string) bool {
 }
 
 // snapshotStringOnly reports whether every part in snap is open and holds only
-// string (and possibly null) values at path, with no shredded sub-objects.
-// When true on both sides of a dc(X) semi-join, membership is pure string
-// equality so build and probe sides are mathematically symmetric.
+// string (and possibly null) values at path, with no shredded sub-objects or
+// unshredded overflow values. When true on both sides of a dc(X) semi-join,
+// membership is pure string equality so build and probe sides are
+// mathematically symmetric.
 func snapshotStringOnly(snap *colstore.Snapshot, path string) bool {
 	if snap == nil {
 		return false
 	}
-	const strOrNull = uint8(1<<vec.KindString) | uint8(1<<vec.KindNull)
+	const (
+		nullBit   = uint8(1 << vec.KindNull)
+		strOrNull = uint8(1<<vec.KindString) | nullBit
+	)
 	for _, h := range snap.Parts() {
-		if !h.IsOpen() || h.HasObject(path) {
+		if !h.IsOpen() || h.HasRest() || h.HasObject(path) {
 			return false
+		}
+		for i := 1; i < len(path); i++ {
+			if path[i] == '.' {
+				if ancID, ok := h.PathID(path[:i]); ok {
+					kinds, known := h.CachedKinds(ancID)
+					if !known || kinds&^nullBit != 0 {
+						return false
+					}
+				}
+			}
 		}
 		id, ok := h.PathID(path)
 		if !ok {

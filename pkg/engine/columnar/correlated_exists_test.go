@@ -418,19 +418,22 @@ func TestSymmetricSemiJoinExistsAndPartitionedThreshold(t *testing.T) {
 					t.Fatalf("compile: %v", err)
 				}
 				if tc.expectSym {
-					agg, ok := compiled.Plan.Root.(*ir.Aggregate)
+					probe := &run{ctx: t.Context(), tables: tables, opts: Options{Now: testNow}}
+					optRoot, _ := probe.optimizeWithSnapshots(compiled.Plan.Root)
+					probe.release()
+					agg, ok := optRoot.(*ir.Aggregate)
 					if !ok {
-						t.Fatalf("expected *ir.Aggregate root, got:\n%s", ir.Render(compiled.Plan))
+						t.Fatalf("expected *ir.Aggregate root, got:\n%s", ir.Render(&ir.Plan{Root: optRoot}))
 					}
 					if _, sym := matchSymmetricSemiJoinDC(agg); !sym {
-						t.Fatalf("expected matchSymmetricSemiJoinDC to match:\n%s", ir.Render(compiled.Plan))
+						t.Fatalf("expected matchSymmetricSemiJoinDC to match:\n%s", ir.Render(&ir.Plan{Root: optRoot}))
 					}
 				}
 				got, err := Run(t.Context(), compiled.Plan, tables, Options{Now: testNow})
 				if err != nil {
 					t.Fatalf("columnar run: %v", err)
 				}
-				want, err := Run(t.Context(), compiled.Plan, tables, Options{Now: testNow, rows: true, noValueSet: true})
+				want, err := Run(t.Context(), compiled.Logical, tables, Options{Now: testNow, rows: true, noValueSet: true})
 				if err != nil {
 					t.Fatalf("row oracle run: %v", err)
 				}

@@ -206,8 +206,9 @@ func mergeFilters(n ir.Node, _ *Options) (ir.Node, bool) {
 }
 
 // pushFilterBelowAggregate moves deterministic conjuncts that depend only on
-// direct-column group keys of a grouped Aggregate below the Aggregate.
-func pushFilterBelowAggregate(n ir.Node, _ *Options) (ir.Node, bool) {
+// direct-column group keys of a grouped Aggregate below the Aggregate when
+// invariant under group-key canonicalization.
+func pushFilterBelowAggregate(n ir.Node, opts *Options) (ir.Node, bool) {
 	f, ok := n.(*ir.Filter)
 	if !ok {
 		return n, false
@@ -232,18 +233,19 @@ func pushFilterBelowAggregate(n ir.Node, _ *Options) (ir.Node, bool) {
 	if len(groupMap) == 0 {
 		return n, false
 	}
+	mapGroupCol := func(col string) (string, bool) {
+		dst, found := groupMap[col]
+		return dst, found
+	}
 	inSchema := agg.Input.Schema()
 	var buf [8]ir.Expr
 	var push, keep []ir.Expr
 	for _, c := range ir.AppendConjuncts(buf[:0], f.Cond) {
-		if !canPushBelowAggregate(c, groupMap) {
+		if !canPushKeyFilter(c, agg.Input, opts, mapGroupCol) {
 			keep = append(keep, c)
 			continue
 		}
-		mapped, ok := remapExprCols(c, func(col string) (string, bool) {
-			dst, found := groupMap[col]
-			return dst, found
-		})
+		mapped, ok := remapExprCols(c, mapGroupCol)
 		if ok && exprResolvesInSchema(mapped, inSchema) {
 			push = append(push, mapped)
 		} else {
@@ -261,38 +263,10 @@ func pushFilterBelowAggregate(n ir.Node, _ *Options) (ir.Node, bool) {
 	return &ir.Filter{Input: &na, Cond: ir.And(keep...)}, true
 }
 
-func canPushBelowAggregate(e ir.Expr, groupMap map[string]string) bool {
-	ok := true
-	ir.WalkExpr(e, func(x ir.Expr) bool {
-		if !ok {
-			return false
-		}
-		switch v := x.(type) {
-		case *ir.FieldRef:
-			if _, found := groupMap[v.Name]; !found {
-				ok = false
-			}
-		case *ir.Search:
-			if v.Field == "" {
-				ok = false
-			} else if _, found := groupMap[v.Field]; !found {
-				ok = false
-			}
-		case *ir.Call:
-			if v.Func != nil && (v.Func.Volatile || v.Func.Name == "typeof") {
-				ok = false
-			}
-		}
-		return ok
-	})
-	return ok
-}
-
 // pushFilterBelowDedup moves deterministic conjuncts that depend only on a
-// non-consecutive Dedup's key columns below the Dedup. Every row sharing a
-// key evaluates those conjuncts identically, so filtering before dedup keeps
-// the exact same winners while letting storage filters and columnar dedup run.
-func pushFilterBelowDedup(n ir.Node, _ *Options) (ir.Node, bool) {
+// non-consecutive Dedup's key columns below the Dedup when invariant under
+// dedup-key canonicalization.
+func pushFilterBelowDedup(n ir.Node, opts *Options) (ir.Node, bool) {
 	f, ok := n.(*ir.Filter)
 	if !ok {
 		return n, false
@@ -309,9 +283,15 @@ func pushFilterBelowDedup(n ir.Node, _ *Options) (ir.Node, bool) {
 		}
 		keyNames[ref.Name] = true
 	}
+	mapDedupCol := func(col string) (string, bool) {
+		if !keyNames[col] {
+			return "", false
+		}
+		return col, true
+	}
 	var push, keep []ir.Expr
 	for _, c := range ir.AppendConjuncts(nil, f.Cond) {
-		if canPushBelowDedup(c, keyNames) {
+		if canPushKeyFilter(c, d.Input, opts, mapDedupCol) {
 			push = append(push, c)
 		} else {
 			keep = append(keep, c)
@@ -326,28 +306,6 @@ func pushFilterBelowDedup(n ir.Node, _ *Options) (ir.Node, bool) {
 		return &nd, true
 	}
 	return &ir.Filter{Input: &nd, Cond: ir.And(keep...)}, true
-}
-
-func canPushBelowDedup(e ir.Expr, keyNames map[string]bool) bool {
-	ok := true
-	ir.WalkExpr(e, func(x ir.Expr) bool {
-		switch v := x.(type) {
-		case *ir.FieldRef:
-			if !keyNames[v.Name] {
-				ok = false
-			}
-		case *ir.Search:
-			if v.Field == "" || !keyNames[v.Field] {
-				ok = false
-			}
-		case *ir.Call:
-			if v.Func != nil && v.Func.Volatile {
-				ok = false
-			}
-		}
-		return ok
-	})
-	return ok
 }
 
 // dedupCountToDC rewrites an ungrouped count() over a single-key, count=1,
@@ -444,7 +402,17 @@ func nodeRejectsNull(n ir.Node, key ir.Expr) bool {
 				return true
 			}
 			cur = x.Input
-		case *ir.Project, *ir.Hide, *ir.Sort, *ir.Dedup:
+		case *ir.Project:
+			if !projectPreservesCol(x, col) {
+				return false
+			}
+			cur = x.Input
+		case *ir.Hide:
+			if !hidePreservesCol(x, col) {
+				return false
+			}
+			cur = x.Input
+		case *ir.Sort, *ir.Dedup:
 			ins := cur.Inputs()
 			if len(ins) != 1 {
 				return false
@@ -452,7 +420,7 @@ func nodeRejectsNull(n ir.Node, key ir.Expr) bool {
 			cur = ins[0]
 		case *ir.Compute:
 			for _, a := range x.Assigns {
-				if a.Name == col {
+				if overlapsObjectPath(a.Name, col) {
 					return false
 				}
 			}

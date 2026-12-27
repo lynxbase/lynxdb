@@ -47,7 +47,8 @@ func planNeedsSnapshotOpt(n ir.Node) bool {
 			if found {
 				return false
 			}
-			if _, ok := x.(*ir.Aggregate); ok {
+			switch x.(type) {
+			case *ir.Aggregate, *ir.Dedup:
 				found = true
 				return false
 			}
