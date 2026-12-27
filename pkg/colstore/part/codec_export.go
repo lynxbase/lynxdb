@@ -338,6 +338,7 @@ type WordIndexScratch struct {
 	grpCodes   []uint32
 	grpListAt  []uint32
 	grpLists   []uint32
+	grpCounts  []uint32
 	grpGrouped []WordPosting
 }
 
@@ -414,7 +415,11 @@ func EncodeWordIndexSplit(listsDst, dirDst []byte, in WordIndexSplitInput, scrat
 
 	var secRaw [maxListSections]uint32
 	secCount := 1
-	if totalRaw > listSectionMinRaw && n >= 2 {
+	codesBytes := 0
+	if in.Groups > 0 {
+		codesBytes = (in.Universe*int(groupWidth(in.Groups)) + 7) / 8
+	}
+	if (totalRaw > listSectionMinRaw || (in.Groups > 0 && codesBytes >= minGroupedCodesSectionBytes && totalRaw >= 2)) && n >= 2 {
 		byFreq := grow(scratch.byFreq, n)
 		freqSorted := true
 		for i := range n {
@@ -444,9 +449,15 @@ func EncodeWordIndexSplit(listsDst, dirDst []byte, in WordIndexSplitInput, scrat
 			})
 		}
 		scratch.byFreq = byFreq
-		secCount = partitionListSectionsCore(byFreq, &scratch.secOf, n, &secRaw, func(tok int32) uint16 {
-			return sizes[tok]
-		})
+		if in.Groups > 0 {
+			secCount = partitionGroupedListSections(byFreq, &scratch.secOf, n, codesBytes, &secRaw, func(tok int32) uint16 {
+				return sizes[tok]
+			})
+		} else {
+			secCount = partitionListSectionsCore(byFreq, &scratch.secOf, n, &secRaw, func(tok int32) uint16 {
+				return sizes[tok]
+			})
+		}
 	}
 
 	listsBase := len(listsDst)
@@ -542,8 +553,17 @@ func EncodeWordIndexSplit(listsDst, dirDst []byte, in WordIndexSplitInput, scrat
 		dirDst = binary.LittleEndian.AppendUint16(dirDst, uint16(in.Postings[idx].Rows-1))
 		dirDst = binary.LittleEndian.AppendUint16(dirDst, forms[idx]<<14|metaVal)
 	}
+	var groupCounts []uint32
+	if in.Groups > 0 {
+		groupCounts = grow(scratch.grpCounts, in.Groups)
+		clear(groupCounts)
+		for _, c := range in.Codes {
+			groupCounts[c]++
+		}
+		scratch.grpCounts = groupCounts
+	}
 	scratch.buckets = buckets
-	dirDst = appendWordDirTail(dirDst, dirBase, listsDst[listsBase:], wordsBytes, n, in.Universe, in.Groups, in.Complete, &in.Summary, wordSec, buckets, secDescs, secCount)
+	dirDst = appendWordDirTail(dirDst, dirBase, listsDst[listsBase:], wordsBytes, n, in.Universe, in.Groups, groupCounts, in.Complete, &in.Summary, wordSec, buckets, secDescs, secCount)
 
 	return listsDst, dirDst, nil
 }
@@ -566,7 +586,7 @@ func DecodeWordDir(dir []byte, universe int, entries bool, x *WordIndex) error {
 	x.groupLists, x.groupListsOff = false, 0
 	x.lists, x.listsOff = nil, 0
 	if err := bindWordDir(dir, words, lists, wordBytes, stride, universe, entries, x); err != nil {
-		x.words, x.meta, x.wordSec, x.buckets = nil, nil, nil, nil
+		x.words, x.meta, x.wordSec, x.buckets, x.groupCounts = nil, nil, nil, nil, nil
 		x.n, x.listsLen, x.secCount = 0, 0, 0
 
 		return err

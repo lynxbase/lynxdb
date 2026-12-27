@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"hash/crc32"
+	"math"
 	"math/bits"
 	"slices"
 	"unsafe"
@@ -41,6 +42,8 @@ import (
 //	buckets    per bucket: u32 where it starts among the words
 //	secTable   only when flagIndexSections is set: u8 S followed by M entries
 //	           (M = S, or S+1 when groups > 0) of (u32 storedLen, u32 crc32c)
+//	groupCounts optional per-group row counts when flagIndexGroupCounts is set
+//	           (groups * u16 when universe <= 65535, else groups * u32)
 //	summary    optional UnlistedSummary when flagIndexSummary is set (80 bytes
 //	           base; 120 bytes when flagIndexSummaryExt is also set; 1200 bytes
 //	           when flagIndexSummaryV2 is also set)
@@ -72,12 +75,13 @@ const (
 	// extension and optional v2 non-hex high-selectivity extension), or splits
 	// lists into independently compressed mini-sections. Older parts leave
 	// these bits clear.
-	flagIndexComplete   uint32 = 1 << 31
-	flagIndexSummary    uint32 = 1 << 30
-	flagIndexSections   uint32 = 1 << 29
-	flagIndexSummaryExt uint32 = 1 << 28
-	flagIndexSummaryV2  uint32 = 1 << 27
-	indexGroupsMask     uint32 = 1<<27 - 1
+	flagIndexComplete    uint32 = 1 << 31
+	flagIndexSummary     uint32 = 1 << 30
+	flagIndexSections    uint32 = 1 << 29
+	flagIndexSummaryExt  uint32 = 1 << 28
+	flagIndexSummaryV2   uint32 = 1 << 27
+	flagIndexGroupCounts uint32 = 1 << 26
+	indexGroupsMask      uint32 = 1<<26 - 1
 	// maxListSections caps the number of independently compressed posting-list
 	// mini-sections (4-bit nibble per word -> 0..15).
 	maxListSections = 16
@@ -138,6 +142,25 @@ func summaryBytesForFlags(flags uint32) int {
 	}
 
 	return unlistedSummarySize
+}
+
+// groupCountsBytesForFlags returns the serialized per-group row-count array
+// byte size in a WordIndex directory for (flags, groups, universe).
+func groupCountsBytesForFlags(flags uint32, groups, universe int) int {
+	if flags&flagIndexGroupCounts == 0 || groups <= 0 {
+		return 0
+	}
+	if universe <= math.MaxUint16 {
+		return groups * 2
+	}
+
+	return groups * 4
+}
+
+// dirTailBytesForFlags returns the trailing bytes after buckets/secTable in a
+// WordIndex directory: optional groupCounts + optional summary + trailer.
+func dirTailBytesForFlags(flags uint32, groups, universe int) int {
+	return groupCountsBytesForFlags(flags, groups, universe) + summaryBytesForFlags(flags) + indexTrailer
 }
 
 // hexCharMask covers ASCII '0'..'9' (bits 0..9) and 'a'..'f' (bits 10..15).
@@ -647,7 +670,7 @@ func (ix *indexBuffers) held() int {
 		cap(ix.secOf) + cap(ix.wordSec) +
 		8*cap(ix.listed) + int(unsafe.Sizeof(indexColumn{}))*cap(ix.cols)
 	g := &ix.groups
-	n += 4*(cap(g.valAt)+cap(g.valWords)+cap(g.fill)+cap(g.slots)+cap(g.rep)+cap(g.valGroup)+cap(g.listAt)+cap(g.lists)) +
+	n += 4*(cap(g.valAt)+cap(g.valWords)+cap(g.fill)+cap(g.slots)+cap(g.rep)+cap(g.valGroup)+cap(g.listAt)+cap(g.lists)+cap(g.groupCounts)) +
 		2*(cap(g.forms)+cap(g.sizes)) + cap(g.codesBuf) + cap(g.tail)
 
 	return n
@@ -1032,6 +1055,7 @@ func (w *Writer) stageWordIndexBytes(pathID uint32, kind vec.Kind, dirBytes, lis
 	words := binary.LittleEndian.Uint32(tr[0:])
 	trLists := binary.LittleEndian.Uint32(tr[4:])
 	wordBytes := binary.LittleEndian.Uint32(tr[8:])
+	universe := binary.LittleEndian.Uint32(tr[12:])
 	rawGroups := binary.LittleEndian.Uint32(tr[16:])
 	flags := rawGroups &^ indexGroupsMask
 	groups := rawGroups & indexGroupsMask
@@ -1043,6 +1067,9 @@ func (w *Writer) stageWordIndexBytes(pathID uint32, kind vec.Kind, dirBytes, lis
 	}
 	if flags&flagIndexSummaryV2 != 0 {
 		w.hasWordSummaryV2 = true
+	}
+	if flags&flagIndexGroupCounts != 0 {
+		w.hasWordGroupCounts = true
 	}
 	dirFrom := len(w.blockWordDirBuf)
 	listsFrom := len(w.blockWordListBuf)
@@ -1058,8 +1085,8 @@ func (w *Writer) stageWordIndexBytes(pathID uint32, kind vec.Kind, dirBytes, lis
 		wordSecBytes := (words + 1) / 2
 		bucketsBytes := ((words + wordBucket - 1) / wordBucket) * 4
 		secTableStart := int(wordBytes) + int(words)*wordEntry + int(wordSecBytes) + int(bucketsBytes)
-		summaryBytes := summaryBytesForFlags(flags)
-		secTableEnd := len(dirBytes) - indexTrailer - summaryBytes
+		tailBytes := dirTailBytesForFlags(flags, int(groups), int(universe))
+		secTableEnd := len(dirBytes) - tailBytes
 		if secTableStart < 0 || secTableStart+1 > secTableEnd {
 			return 0, 0, 0, ErrCorrupt
 		}
@@ -1225,8 +1252,9 @@ func (w *Writer) copyWordIndex(src *Part, blockIdx int, ref *ColumnRef, blockDat
 	wordSecBytes := (words + 1) / 2
 	bucketsBytes := ((words + wordBucket - 1) / wordBucket) * 4
 	secTableStart := wordBytes + words*wordEntry + wordSecBytes + bucketsBytes
-	summaryBytes := summaryBytesForFlags(flags)
-	secTable := dirBytes[secTableStart : len(dirBytes)-indexTrailer-summaryBytes]
+	universe := int(binary.LittleEndian.Uint32(tr[12:]))
+	tailBytes := dirTailBytesForFlags(flags, int(groups), universe)
+	secTable := dirBytes[secTableStart : len(dirBytes)-tailBytes]
 	if crc32.Checksum(secTable, castagnoli) != listsOrTableCRC {
 		return 0, 0, 0, ErrCorrupt
 	}
@@ -1301,8 +1329,9 @@ func verifyWordIndexDirAndLists(src *Part, slot uint32, dirBytes, listsBytes []b
 	wordSecBytes := (words + 1) / 2
 	bucketsBytes := ((words + wordBucket - 1) / wordBucket) * 4
 	secTableStart := wordBytes + words*wordEntry + wordSecBytes + bucketsBytes
-	summaryBytes := summaryBytesForFlags(flags)
-	secTable := dirBytes[secTableStart : len(dirBytes)-indexTrailer-summaryBytes]
+	universe := int(binary.LittleEndian.Uint32(tr[12:]))
+	tailBytes := dirTailBytesForFlags(flags, int(groups), universe)
+	secTable := dirBytes[secTableStart : len(dirBytes)-tailBytes]
 	if crc32.Checksum(secTable, castagnoli) != listsOrTableCRC {
 		return ErrCorrupt
 	}
@@ -1488,9 +1517,12 @@ func (w *Writer) writeGroupWordIndexes(cg *closedGroupEntry) {
 		if e.secCount >= 2 {
 			dirBuf := w.groupWordDirBuf[e.dirFrom:e.dirTo]
 			tr := dirBuf[len(dirBuf)-indexTrailer:]
-			flags := binary.LittleEndian.Uint32(tr[16:]) &^ indexGroupsMask
-			summaryBytes := summaryBytesForFlags(flags)
-			secTable := dirBuf[e.secTableOff : len(dirBuf)-indexTrailer-summaryBytes]
+			rawGroups := binary.LittleEndian.Uint32(tr[16:])
+			flags := rawGroups &^ indexGroupsMask
+			groups := int(rawGroups & indexGroupsMask)
+			universe := int(binary.LittleEndian.Uint32(tr[12:]))
+			tailBytes := dirTailBytesForFlags(flags, groups, universe)
+			secTable := dirBuf[e.secTableOff : len(dirBuf)-tailBytes]
 			binary.LittleEndian.PutUint32(tr[20:], crc32.Checksum(secTable, castagnoli))
 			binary.LittleEndian.PutUint32(tr[24:], crc32.Checksum(dirBuf[:len(dirBuf)-4], castagnoli))
 		}
@@ -2194,7 +2226,7 @@ func (w *Writer) encodeIndex(c *indexColumn, order []int32, universe int) (index
 		}
 		ix.section = section
 
-		return w.appendWordDirectory(c, section, byWord, nil, nil, universe, 0, wordSec, secDescs[:secCount], secCount), len(section)
+		return w.appendWordDirectory(c, section, byWord, nil, nil, universe, 0, nil, wordSec, secDescs[:secCount], secCount), len(section)
 	}
 	data := ix.lists[:0]
 	for _, i := range byWord {
@@ -2212,7 +2244,7 @@ func (w *Writer) encodeIndex(c *indexColumn, order []int32, universe int) (index
 	section := w.blobs.appendBlob(ix.section[:0], data, &w.e.zbuf)
 	ix.section = section
 
-	return w.appendWordDirectory(c, section, byWord, nil, nil, universe, 0, nil, nil, 0), len(section)
+	return w.appendWordDirectory(c, section, byWord, nil, nil, universe, 0, nil, nil, nil, 0), len(section)
 }
 
 // countTokens sets ix.tokens to the distinct tokens of column c, each with
@@ -2476,23 +2508,38 @@ func parseWordDirShape(dirBuf []byte, secMode int, groupWordListsLen uint64) (wo
 	if l == 0 || (w == 0 && b != 0) || w > uint64(len(dirBuf))/wordEntry || b > uint64(len(dirBuf)) {
 		return 0, 0, 0, 0, false
 	}
+	u := uint64(binary.LittleEndian.Uint32(tr[12:]))
 	rawGroups := binary.LittleEndian.Uint32(tr[16:])
 	flags := rawGroups &^ indexGroupsMask
 	groups := rawGroups & indexGroupsMask
-	if flags&^(flagIndexComplete|flagIndexSummary|flagIndexSections|flagIndexSummaryExt|flagIndexSummaryV2) != 0 ||
+	if flags&^(flagIndexComplete|flagIndexSummary|flagIndexSections|flagIndexSummaryExt|flagIndexSummaryV2|flagIndexGroupCounts) != 0 ||
 		flags&(flagIndexComplete|flagIndexSummary) == flagIndexComplete|flagIndexSummary ||
 		(flags&flagIndexSummaryExt != 0 && flags&flagIndexSummary == 0) ||
 		(flags&flagIndexSummaryV2 != 0 && flags&(flagIndexSummary|flagIndexSummaryExt) != flagIndexSummary|flagIndexSummaryExt) {
 		return 0, 0, 0, 0, false
 	}
+	var gcBytes uint64
+	if flags&flagIndexGroupCounts != 0 {
+		if groups == 0 || u == 0 || uint64(groups) > u+1 {
+			return 0, 0, 0, 0, false
+		}
+		elemSize := uint64(2)
+		if u > math.MaxUint16 {
+			elemSize = 4
+		}
+		gcBytes = uint64(groups) * elemSize
+		if gcBytes > uint64(len(dirBuf)) {
+			return 0, 0, 0, 0, false
+		}
+	}
 	summary := uint64(summaryBytesForFlags(flags))
+	tailBytes := gcBytes + summary + indexTrailer
 	buckets := (w + wordBucket - 1) / wordBucket
 	if flags&flagIndexSections == 0 {
-		return int(w), int(l), int(b), 0, b+w*wordEntry+buckets*4+summary+indexTrailer == uint64(len(dirBuf))
+		return int(w), int(l), int(b), 0, b+w*wordEntry+buckets*4+tailBytes == uint64(len(dirBuf))
 	}
 	wordSecBytes := (w + 1) / 2
 	secTableOff := b + w*wordEntry + wordSecBytes + buckets*4
-	tailBytes := summary + indexTrailer
 	if secTableOff+1+tailBytes > uint64(len(dirBuf)) {
 		return 0, 0, 0, 0, false
 	}
@@ -2607,13 +2654,15 @@ type WordIndex struct {
 	summaryBuf    []byte
 	summary       UnlistedSummary
 	// groups, when not 0, is the number of groups of rows that the lists
-	// range over; codes holds the group of each row once read, and member
-	// marks the groups of a list.
-	groups int
-	codes  []uint32
-	member []uint64
-	glist  []uint32
-	union  vec.Bitmap
+	// range over; groupCounts is a zero-copy slice of dirBuf holding per-group
+	// row counts when flagIndexGroupCounts is set; codes holds the group of
+	// each row once read, and member marks the groups of a list.
+	groups      int
+	groupCounts []byte
+	codes       []uint32
+	member      []uint64
+	glist       []uint32
+	union       vec.Bitmap
 	// words, meta, wordSec and buckets are the words of the directory, their
 	// rows and lists, optional packed 4-bit section indices, and where their
 	// buckets start; n is the number of words, and cur holds the word that a
@@ -2686,6 +2735,14 @@ func bindWordDirChecked(dirBuf []byte, words, lists, wordBytes, stride, universe
 	entriesEnd := wordBytes + words*wordEntry
 	x.meta = dirBuf[wordBytes:entriesEnd]
 	x.universe, x.groups = int(binary.LittleEndian.Uint32(tr[12:])), int(rawGroups&indexGroupsMask)
+	gcBytes := groupCountsBytesForFlags(flags, x.groups, x.universe)
+	tailBytes := gcBytes + summaryBytes + indexTrailer
+	if gcBytes > 0 {
+		gcEnd := len(dirBuf) - indexTrailer - summaryBytes
+		x.groupCounts = dirBuf[gcEnd-gcBytes : gcEnd]
+	} else {
+		x.groupCounts = nil
+	}
 	if flags&flagIndexSections != 0 {
 		wordSecBytes := (words + 1) / 2
 		bucketsBytes := ((words + wordBucket - 1) / wordBucket) * 4
@@ -2693,7 +2750,7 @@ func bindWordDirChecked(dirBuf []byte, words, lists, wordBytes, stride, universe
 		bucketsEnd := wordSecEnd + bucketsBytes
 		x.wordSec = dirBuf[entriesEnd:wordSecEnd]
 		x.buckets = dirBuf[wordSecEnd:bucketsEnd]
-		secTable := dirBuf[bucketsEnd : len(dirBuf)-indexTrailer-summaryBytes]
+		secTable := dirBuf[bucketsEnd : len(dirBuf)-tailBytes]
 		if !verified && crc32.Checksum(secTable, castagnoli) != x.listsCRC {
 			return ErrCorrupt
 		}
@@ -2724,7 +2781,7 @@ func bindWordDirChecked(dirBuf []byte, words, lists, wordBytes, stride, universe
 		x.wordSec = nil
 		x.secCount = 0
 		x.hasCodesSec = false
-		x.buckets = dirBuf[entriesEnd : len(dirBuf)-indexTrailer-summaryBytes]
+		x.buckets = dirBuf[entriesEnd : len(dirBuf)-tailBytes]
 	}
 	if !verified {
 		// The lists range over the rows of the block, or over the entries of a
@@ -2734,6 +2791,21 @@ func bindWordDirChecked(dirBuf []byte, words, lists, wordBytes, stride, universe
 		}
 		if x.groups != 0 && (x.entries || x.groups > x.universe+1) {
 			return ErrCorrupt
+		}
+		if len(x.groupCounts) > 0 {
+			var sum uint64
+			if x.universe <= math.MaxUint16 {
+				for g := range x.groups {
+					sum += uint64(binary.LittleEndian.Uint16(x.groupCounts[g*2:]))
+				}
+			} else {
+				for g := range x.groups {
+					sum += uint64(binary.LittleEndian.Uint32(x.groupCounts[g*4:]))
+				}
+			}
+			if sum != uint64(x.universe) {
+				return ErrCorrupt
+			}
 		}
 		// A bucket starts with a whole word, the first at 0; the rest ascend.
 		last := -1

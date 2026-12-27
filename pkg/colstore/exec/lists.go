@@ -883,6 +883,20 @@ func (w *worker) candidates(p *pred, ref *part.ColumnRef, x *part.WordIndex, sha
 				return true, nil
 			}
 		}
+		if x.HasGroupCounts() {
+			est, err := x.CountGroupBitmap(member)
+			if err != nil {
+				return true, err
+			}
+			if est == 0 {
+				w.cands = w.cands[:0]
+
+				return true, nil
+			}
+			if est*share > ref.Count {
+				return false, nil
+			}
+		}
 		var err error
 		w.cands, err = x.AppendGroupBitmapRows(member, w.cands[:0])
 

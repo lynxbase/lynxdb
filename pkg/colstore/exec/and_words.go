@@ -213,6 +213,29 @@ func (w *worker) evalGroupWords(p *pred, depth int) (verdict, bool, error) {
 	if bitmapAllSet(dst, nGroups) {
 		return all, true, nil
 	}
+	if x.HasGroupCounts() {
+		n, err := x.CountGroupBitmap(dst)
+		if err != nil {
+			return none, true, err
+		}
+		if n == 0 {
+			return none, true, nil
+		}
+		if n == w.rows {
+			return all, true, nil
+		}
+		if 32*n < w.rows {
+			w.decoded = true
+			s := &w.sels[depth]
+			rows, err := x.AppendGroupBitmapRows(dst, s.list[:0])
+			if err != nil {
+				return none, true, err
+			}
+			s.kind, s.list = selList, rows
+
+			return some, true, nil
+		}
+	}
 	w.decoded = true
 	rowBits := w.bits(depth)
 	clear(rowBits)
@@ -228,6 +251,35 @@ func (w *worker) evalGroupWords(p *pred, depth int) (verdict, bool, error) {
 	}
 
 	return some, true, nil
+}
+
+// groupWordCount returns the exact matching row count of p in the open block
+// when every open leaf targets a single flat factorized WordIndex. When the
+// directory carries flagIndexGroupCounts, it sums per-group counts directly
+// without loading or decompressing group codes.
+func (w *worker) groupWordCount(p *pred) (int, bool, error) {
+	_, _, x, leaves, ok, err := w.groupWordTarget(p)
+	if err != nil || !ok || leaves == 0 {
+		return 0, false, err
+	}
+	nGroups := x.Groups()
+	dst := w.entryBitBuf(0, vec.BitmapWords(nGroups))
+	clear(dst)
+	if err := w.evalGroupWordNode(p, x, nGroups, dst, 0); err != nil {
+		return 0, false, err
+	}
+	if bitmapEmpty(dst) {
+		return 0, true, nil
+	}
+	if bitmapAllSet(dst, nGroups) {
+		return w.rows, true, nil
+	}
+	n, err := x.CountGroupBitmap(dst)
+	if err != nil {
+		return 0, false, err
+	}
+
+	return n, true, nil
 }
 
 // evalGroupWordNode evaluates p into dst (assumed cleared on entry, sized for

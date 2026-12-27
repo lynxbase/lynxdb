@@ -370,3 +370,118 @@ func TestFactorizedGroupWordIndexNoCodeLoadOnEmptyAndFull(t *testing.T) {
 		t.Fatalf("FilterRowsByGroupBitmap mismatch: got %d, want %d", len(gotFiltered), len(wantRows))
 	}
 }
+
+func TestFactorizedGroupWordCountConstKeyAndMultiCol(t *testing.T) {
+	t.Parallel()
+	const blockRows = 2048
+	s, err := colstore.OpenStore(filepath.Join(t.TempDir(), "store"), colstore.StoreOptions{
+		BlockRows:     blockRows,
+		BufferBytes:   64 << 10,
+		MergeFanIn:    8,
+		FlushInterval: -1,
+		Part:          part.Options{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	rng := rand.New(rand.NewSource(9191))
+	ts := int64(1_700_000_000_000_000_000)
+	templates := [8]string{
+		"worker dispatch alpha failed",
+		"worker dispatch alpha error",
+		"worker dispatch alpha failed error",
+		"worker dispatch alpha timeout",
+		"worker dispatch alpha failed cache",
+		"worker dispatch alpha connect",
+		"worker dispatch alpha connected",
+		"worker dispatch alpha connection",
+	}
+	services := [3]string{"svc-a", "svc-b", "svc-c"}
+	err = s.Load(context.Background(), 0, 0, func(l *colstore.Loader) error {
+		for bi, svc := range services {
+			bch := l.Batch()
+			nbytes := 0
+			for i := range blockRows {
+				msg := fmt.Sprintf("%s req=%016x span=%016x", templates[(i+bi)%len(templates)], rng.Uint64(), rng.Uint64())
+				doc := fmt.Sprintf(`{"ts":%d,"service":%q,"message":%q}`, ts, svc, msg)
+				if err := bch.AddJSON([]byte(doc), ts); err != nil {
+					return err
+				}
+				ts += 1_000_000
+				nbytes += len(doc) + 1
+			}
+			bch.Bytes = nbytes
+			if err := l.Put(bch); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := s.ReadSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Release()
+
+	mWord := func(w string) *exec.Expr { return exec.Match(anyOf("message"), tokenfilter.Word(w).IgnoreCase()) }
+	mPfx := func(p string) *exec.Expr { return exec.Match(anyOf("message"), tokenfilter.Prefix(p).IgnoreCase()) }
+	mustRe := func(expr string) tokenfilter.Pattern {
+		p, err := tokenfilter.TokenRegexp(expr)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return p.IgnoreCase()
+	}
+
+	filters := []struct {
+		name   string
+		filter *exec.Expr
+	}{
+		{"and_2", exec.And(mWord("failed"), mWord("error"))},
+		{"or_2", exec.Or(mWord("failed"), mWord("error"))},
+		{"and_not", exec.And(mWord("failed"), exec.Not(mWord("cache")))},
+		{"prefix_multiword", mPfx("conn")},
+		{"regexp_multiword", exec.Match(anyOf("message"), mustRe("conn.*"))},
+		{"const_col_and_bool", exec.And(exec.Eq(anyOf("service"), exec.Str("svc-b")), mWord("failed"), exec.Not(mWord("cache")))},
+		{"atleast_2of3", exec.AtLeast(2, mWord("failed"), mWord("error"), mWord("cache"))},
+	}
+	for _, tc := range filters {
+		t.Run(tc.name, func(t *testing.T) {
+			plans := []exec.Node{
+				&exec.Aggregate{
+					Input: &exec.Scan{Filter: tc.filter},
+					Keys:  []exec.Named{named("service", anyOf("service"))},
+					Aggs:  []exec.Agg{{Name: "n", Func: exec.Count}},
+				},
+				&exec.Aggregate{
+					Input: &exec.Scan{Filter: tc.filter},
+					Aggs:  []exec.Agg{{Name: "n", Func: exec.Count}},
+				},
+			}
+			for _, pl := range plans {
+				idxRes, err := exec.Run(context.Background(), snap, pl, exec.Options{Workers: 2, Forgetful: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				txtRes, err := exec.Run(context.Background(), snap, pl, exec.Options{Workers: 2, Forgetful: true, ScanText: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, want := resultRows(idxRes), resultRows(txtRes)
+				slices.Sort(got)
+				slices.Sort(want)
+				if !slices.Equal(got, want) {
+					t.Fatalf("mismatch: got %v, want %v", got, want)
+				}
+			}
+		})
+	}
+}

@@ -1328,6 +1328,13 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 			if ok {
 				return x.finishSingleGroup(w, n, constKey, constDrop, miss, cut || q.timeGranule != 0)
 			}
+			n, ok, err = w.groupWordCount(q.filter)
+			if err = w.faulted(err); err != nil {
+				return err
+			}
+			if ok {
+				return x.finishSingleGroup(w, n, constKey, constDrop, miss, cut || q.timeGranule != 0)
+			}
 		}
 		v, floor, err := w.evalBlock()
 		if err != nil {

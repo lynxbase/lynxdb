@@ -71,7 +71,11 @@ const (
 	// carry the 1080-byte non-hex UnlistedSummary v2 extension (flagIndexSummaryV2).
 	IncompatWordSummaryV2 uint64 = 1 << 12
 
-	supportedIncompatFlags = IncompatZstdDicts | IncompatPartDict | IncompatZstdFooter | IncompatGroupWordIndex | IncompatPageFilter | IncompatSharedResidual | IncompatCompactDictExceptions | IncompatPackedExceptions | IncompatSharedWordIndex | IncompatWordSummaryExt | IncompatBlobTier | IncompatWordSummaryV2
+	// IncompatWordGroupCounts marks parts whose factorized WordIndex directories
+	// carry per-group row counts (flagIndexGroupCounts) for zero-code counting.
+	IncompatWordGroupCounts uint64 = 1 << 13
+
+	supportedIncompatFlags = IncompatZstdDicts | IncompatPartDict | IncompatZstdFooter | IncompatGroupWordIndex | IncompatPageFilter | IncompatSharedResidual | IncompatCompactDictExceptions | IncompatPackedExceptions | IncompatSharedWordIndex | IncompatWordSummaryExt | IncompatBlobTier | IncompatWordSummaryV2 | IncompatWordGroupCounts
 )
 
 // Compatible feature flags stored in trailer bytes [24..32). Older v1 readers

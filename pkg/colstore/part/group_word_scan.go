@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"hash/crc32"
+	"math"
 	"math/bits"
 
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -316,6 +317,10 @@ func (c *GroupWordCursor) BindBlock(blk int, x *WordIndex) (GroupBlockStatus, in
 // IsGrouped reports whether x stores posting lists over row groups (groups > 0).
 func (x *WordIndex) IsGrouped() bool { return x.groups != 0 }
 
+// HasGroupCounts reports whether x carries per-group row counts in its
+// directory (flagIndexGroupCounts) so CountGroupBitmap runs without loading codes.
+func (x *WordIndex) HasGroupCounts() bool { return len(x.groupCounts) != 0 }
+
 // OrWordsToGroups sets in dst (sized for vec.BitmapWords(x.Groups())) every
 // group ID holding any word in ids, without loading or decoding group codes.
 func (x *WordIndex) OrWordsToGroups(ids []int, dst vec.Bitmap) error {
@@ -410,13 +415,44 @@ func (x *WordIndex) ensureGroupCodes() error {
 }
 
 // CountGroupBitmap returns the number of rows whose group ID is set in member.
-// When member is all-zero, it returns 0 without loading or decoding group codes.
+// When flagIndexGroupCounts is present in the directory, it sums per-group row
+// counts directly without loading or decompressing group codes. When member is
+// all-zero, it returns 0 without loading or decoding group codes.
 func (x *WordIndex) CountGroupBitmap(member vec.Bitmap) (int, error) {
 	if x.groups == 0 || len(member) < vec.BitmapWords(x.groups) {
 		return 0, ErrCorrupt
 	}
 	words := vec.BitmapWords(x.groups)
 	member = member[:words]
+	if len(x.groupCounts) != 0 {
+		n := 0
+		gc := x.groupCounts
+		if x.universe <= math.MaxUint16 {
+			for wi, w := range member {
+				base := wi << 6
+				for w != 0 {
+					g := base + bits.TrailingZeros64(w)
+					w &= w - 1
+					if g < x.groups {
+						n += int(binary.LittleEndian.Uint16(gc[g*2:]))
+					}
+				}
+			}
+		} else {
+			for wi, w := range member {
+				base := wi << 6
+				for w != 0 {
+					g := base + bits.TrailingZeros64(w)
+					w &= w - 1
+					if g < x.groups {
+						n += int(binary.LittleEndian.Uint32(gc[g*4:]))
+					}
+				}
+			}
+		}
+
+		return n, nil
+	}
 	anySet := false
 	for _, w := range member {
 		if w != 0 {
