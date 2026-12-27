@@ -1,17 +1,69 @@
 ---
 title: Backup and Restore
-description: Back up and restore LynxDB -- the data directory layout, consistent copies of a stopped server or a filesystem snapshot, and restoring whole indexes.
+description: Create, verify, and restore online index backups to local or S3-compatible storage, and make offline copies of single-volume local deployments.
 ---
 
 # Backup and Restore
 
-LynxDB keeps everything it stores in the `data_dir` directory, one subdirectory of `indexes/` per index. A backup is a copy of that directory taken at one moment: from a stopped server, or from an atomic filesystem snapshot.
+Use `lynxdb backup` to take an online backup of active indexes while the server keeps running. The destination can be a local directory or an S3-compatible prefix, regardless of whether the source uses `local`, `hybrid`, or `s3_primary` storage.
 
-## What to Back Up
+For a single-volume local deployment, a stopped-server copy or an atomic filesystem snapshot is also an option. A local `data_dir` copy is **not** a complete backup of a hybrid or S3-primary deployment.
+
+## Online index backups
+
+Run these commands against a running server (an admin API key is required when authentication is enabled). Back up one index, inspect the completed backup, and verify it:
+
+```bash
+lynxdb backup /mnt/backups/lynxdb --index web --backup-id web-001
+lynxdb backup list /mnt/backups/lynxdb
+lynxdb backup verify /mnt/backups/lynxdb --backup-id web-001
+```
+
+The path is on the **server** for `backup`, `backup list` and `restore`, but on the machine running the CLI for offline `backup verify`. If the server is remote, mount or copy the backup directory to the verifying machine first. Omit `--index` to select all active indexes, or specify several names with `--index web,api`. Unavailable indexes are not included in the default selection: explicitly check the returned index list.
+
+By default, the server flushes each selected index before pinning its committed part snapshot. Ingest and merges may continue while the immutable parts are copied; the snapshots of several indexes are pinned separately, not as one cross-index transaction. `--no-sync` skips the initial flush and can omit buffered events.
+
+Each complete backup has a `backups/<backup-id>/backup.json` descriptor and per-index settings and manifest checkpoints. Immutable parts are shared in the target's `parts/` pool. Subsequent backups to the same target reuse unchanged parts. Do not remove individual pooled parts or apply an object lifecycle rule that deletes them independently of the backups that reference them. Use a fresh backup ID for each run, or omit `--backup-id` to let LynxDB generate one.
+
+`backup verify` checks the stored manifests and referenced parts without contacting a running LynxDB server. A successful verification checks backup integrity, not whether the selected indexes contain all the data you intended to preserve.
+
+### Back up to S3
+
+Use a dedicated backup bucket or prefix, separate from the live storage prefix. Here `my-backup-bucket` is a placeholder for a bucket you already control and have configured:
+
+```bash
+lynxdb backup s3://my-backup-bucket/lynxdb/ --index web --backup-id web-s3-001
+lynxdb backup list s3://my-backup-bucket/lynxdb/
+lynxdb backup verify s3://my-backup-bucket/lynxdb/ --backup-id web-s3-001
+```
+
+The server needs credentials and network access to the backup bucket for backup, list and restore. Offline verification uses the verifying CLI's own S3 credentials. Supply `--endpoint`, `--region` and, when needed, `--force-path-style` for an S3-compatible service. The server commands use the configured `storage.object_store` connection settings unless overridden; offline verification does not inherit those server settings. If using the legacy `storage.s3` options, set the backup endpoint and region explicitly for a custom service. Do not place backup data under a prefix managed by live-part cleanup.
+
+Hybrid storage can have live parts on both local and S3 storage. In S3-primary mode, the durable parts and catalog are in S3, while the local directory can still hold staged writes during an outage. A local cache is not a copy of all S3 data. Use the online backup to capture the index snapshot rather than copying the cache or independently copying live S3 objects.
+
+### Restore an index without replacing it
+
+```bash
+lynxdb restore /mnt/backups/lynxdb --backup-id web-001 --index web --as web_restored
+lynxdb sql 'SELECT count(*) AS events FROM web_restored' --format csv --no-stats
+```
+
+Choose an unused index name. Restoring to an existing index fails rather than overwriting it. The restored index uses its saved settings, including any index-specific retention override. On a scratch server, choose retention settings that will not expire the events you are checking. Compare the returned count with the backup's recorded event count and run representative queries. To restore from S3, pass the backup URI as the source instead.
+
+An index backup is not a full server or point-in-time recovery archive. It does not contain a replayable WAL. Keep the actual server configuration, credentials and TLS material in a separate protected backup. `--include-config` opts in to exporting available auth, TLS and data-directory config files; it may contain private keys and secret configuration. Protect that backup and restore the configuration deliberately: `lynxdb restore` installs indexes, not the exported server identity or configuration.
+
+For large backups or restores, `--concurrency` controls the copy workers, `--bandwidth-limit` limits transfer bandwidth (for example `200MB`), and `--async` returns a job ID. Use `lynxdb backup list` to check recent backup and restore jobs.
+
+## Offline local backup
+
+### What to Back Up
+
+The remaining filesystem procedures assume `storage.mode: local`, with all index parts and the WAL on the data volume. If `storage.cold_local_dir` points to a different volume, a copy of `data_dir` alone is incomplete; use the online index backup or coordinate a stopped-server copy of both volumes and the configuration.
 
 | Component | Location | Contains |
 |-----------|----------|----------|
 | Indexes | `<data_dir>/indexes/<index>/` | The index's `settings.json`, `MANIFEST`, `MANIFEST.end` and `.part` files |
+| Local write-ahead log | `<data_dir>/wal/` | Pending WAL records when local WAL is enabled |
 | API keys | `<data_dir>/auth/keys.json` | Keys, when authentication is on |
 | TLS certificate | `<data_dir>/tls/` | The self-signed certificate and key, when `--tls` generated them |
 | Config file | `/etc/lynxdb/config.yaml` or `~/.config/lynxdb/config.yaml` | Server configuration |
@@ -19,7 +71,7 @@ LynxDB keeps everything it stores in the `data_dir` directory, one subdirectory 
 
 `<data_dir>/lynxdb.pid` holds the PID of the running server and needs no backup.
 
-### Inside an index directory
+#### Inside an index directory
 
 ```text
 /var/lib/lynxdb/indexes/main/
@@ -39,9 +91,9 @@ When a store opens, it reads the manifest, opens every part it names, and delete
 
 Because merges delete part files while the server runs, a file-by-file copy of a running server can hold a manifest that names parts the copy lacks. Copy a stopped server, or a snapshot.
 
-## Single-Node Backup
+### Single-volume local procedures {#single-node-backup}
 
-### Stop and Copy
+#### Stop and Copy
 
 Stopping the server writes the events it holds in memory and closes every index:
 
@@ -57,7 +109,7 @@ sudo systemctl start lynxdb
 
 The server is down for the time of the copy.
 
-### Filesystem Snapshot
+#### Filesystem Snapshot
 
 A snapshot that captures the whole data directory at one instant (LVM, ZFS, Btrfs, cloud volume snapshots) is a consistent copy of a running server. The restored server recovers the committed part set from that instant. Uncommitted events can be absent from the copy. See [Durability](#durability).
 
@@ -78,7 +130,7 @@ sudo zfs send tank/lynxdb@backup-$(date +%Y%m%d) > /backups/lynxdb-snapshot.zfs
 
 The snapshot must cover the whole data directory; snapshots of separate volumes are not taken at the same instant.
 
-### Incremental Copies with rsync
+#### Incremental Copies with rsync
 
 Part files never change once written, so `rsync` copies only the parts added since the last run. Run it against a stopped server or a mounted snapshot, not the live directory:
 
@@ -86,7 +138,7 @@ Part files never change once written, so `rsync` copies only the parts added sin
 rsync -a --delete /mnt/lynxdb-snap/ /backups/lynxdb-latest/
 ```
 
-### Backup Script
+#### Backup Script
 
 ```bash
 #!/bin/bash
@@ -112,9 +164,13 @@ ls -t "${BACKUP_DIR}"/lynxdb-*.tar.gz | tail -n +8 | xargs -r rm
 
 ## Durability
 
-Native ingest can acknowledge events still in memory. An abrupt stop can lose them until the store commits their parts. Graceful shutdown attempts to flush outstanding writes. Successful Elasticsearch bulk items and Splunk HEC indexer acknowledgements wait for sync. See [Acknowledgements and visibility](../architecture/storage.md#acknowledgements-and-visibility).
+With the default `ingest.durability: memory`, native ingest can acknowledge events still in memory. An abrupt stop can lose them until the store commits their parts. Graceful shutdown attempts to flush outstanding writes. Successful Elasticsearch bulk items and Splunk HEC indexer acknowledgements wait for sync.
 
-## Restoring from Backup
+With `local_wal`, the local write-ahead log is part of the server's crash-recovery state. With `s3_durable`, that state is in the configured S3 WAL bucket and prefix; a filesystem snapshot cannot capture it. Neither WAL mode replaces a verified index backup. See [Acknowledgements and visibility](../architecture/storage.md#acknowledgements-and-visibility).
+
+## Restoring from a local filesystem copy {#restoring-from-backup}
+
+These commands apply only to the offline, single-volume local archives above, not to an online backup or an S3-primary server. Validate the archive in an isolated environment before replacing files on a stopped production server.
 
 ### Whole Server
 
@@ -153,9 +209,9 @@ sudo chown -R lynxdb:lynxdb /var/lib/lynxdb
 sudo systemctl start lynxdb
 ```
 
-## Testing Backups
+## Testing local filesystem copies {#testing-backups}
 
-Restore a backup into a scratch container and compare its counts with the source:
+Restore the offline archive into a scratch container and compare its counts with the source:
 
 ```bash
 mkdir -p /tmp/lynxdb-restore
