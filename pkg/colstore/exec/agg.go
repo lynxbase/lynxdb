@@ -409,6 +409,64 @@ func (a *aggWorker) charge() error {
 	return b.Err()
 }
 
+// canHistogramSel reports whether all group keys are direct column references
+// that classify without a materialized row-index slice.
+func (a *aggWorker) canHistogramSel() bool {
+	w := a.w
+	for _, e := range a.plan.keys {
+		if e.op != OpColumn {
+			return false
+		}
+		if w.blockHasRest && e.path != w.q.restPath && w.q.paths[e.path] != part.TimePath {
+			return false
+		}
+	}
+
+	return true
+}
+
+// blockSel aggregates the n rows selected by s directly from its selection
+// bitmap when the block's variable group keys support direct histogramming,
+// falling back to materializing row indexes only when needed.
+func (a *aggWorker) blockSel(n int, s *selection) error {
+	if err := a.coded.open(); err != nil {
+		return err
+	}
+	if len(a.plan.keys) == 0 {
+		if a.plan.rows >= 0 {
+			a.words[a.plan.rows] += int64(n)
+		}
+
+		return a.charge()
+	}
+	if a.skipNullSeries() {
+		return nil
+	}
+	codes, domain, err := a.classify(n, nil)
+	if err != nil {
+		return err
+	}
+	if cs := a.plan.chart; cs != nil && !cs.UseNull && a.s.parts[cs.SeriesKey].mode == partNull {
+		return nil
+	}
+	if codes && a.s.wide < 0 {
+		switch {
+		case domain == 1:
+			g := a.group(a.codeKey(0))
+			if a.plan.rows >= 0 {
+				a.words[g*a.stride+a.plan.rows] += int64(n)
+			}
+
+			return a.finishBlock(nil)
+		case a.plan.rowsOnly && a.histogramSel(s, domain):
+			return a.finishBlock(nil)
+		}
+	}
+	idx := a.w.toIndexes(s)
+
+	return a.blockClassified(n, idx, codes, domain)
+}
+
 // block aggregates the n selected rows of the open block, the rows listed
 // in idx or every row when idx is nil.
 func (a *aggWorker) block(n int, idx []uint32) error {
@@ -441,6 +499,12 @@ func (a *aggWorker) block(n int, idx []uint32) error {
 	if cs := a.plan.chart; cs != nil && !cs.UseNull && a.s.parts[cs.SeriesKey].mode == partNull {
 		return nil
 	}
+
+	return a.blockClassified(n, idx, codes, domain)
+}
+
+func (a *aggWorker) blockClassified(n int, idx []uint32, codes bool, domain int) error {
+	var err error
 	if a.w.x.q.twoInt && a.w.ext == nil && !a.streaming {
 		if handled, err := a.tryTwoIntBlock(n, idx); handled || err != nil {
 			return err
@@ -496,6 +560,11 @@ func (a *aggWorker) block(n int, idx []uint32) error {
 		}
 		err = a.feed(&target{words: a.words, gid: gid, global: a.global, fromTable: true}, n, idx)
 	}
+
+	return a.finishBlock(err)
+}
+
+func (a *aggWorker) finishBlock(err error) error {
 	// Keys too long for the table to hold many of count as that many.
 	if a.groups > a.w.x.limits.TableGroups || (a.table != nil && a.table.Full()) || (a.groups > 0 && a.w.x.shouldSpill()) {
 		a.spill()
@@ -1043,6 +1112,201 @@ func (a *aggWorker) appendCode(key []byte, p *keyPart, c int, last bool) []byte 
 	return appendKeyInt(key, p.lo+int64(c)*p.step)
 }
 
+// emitHistogram folds non-zero code counts into the worker group table.
+func (a *aggWorker) emitHistogram(hist []uint32) {
+	for code, count := range hist {
+		if count != 0 {
+			g := a.group(a.codeKey(code))
+			if a.plan.rows >= 0 {
+				a.words[g*a.stride+a.plan.rows] += int64(count)
+			}
+		}
+	}
+}
+
+// histogramSel accumulates row counts for 1-key or 2-key dictionary group keys
+// directly from s.bits without materializing an index slice or intermediate
+// code buffer.
+func (a *aggWorker) histogramSel(s *selection, domain int) bool {
+	if s.kind != selBits {
+		return false
+	}
+	var varParts [2]*keyPart
+	varCount := 0
+	for k := range a.s.parts {
+		if p := &a.s.parts[k]; p.card > 1 {
+			if varCount == 2 {
+				return false
+			}
+			varParts[varCount] = p
+			varCount++
+		}
+	}
+	if varCount == 0 {
+		return false
+	}
+	words := s.bits
+	hist := sized(a.s.hist, max(domain, 256))
+	a.s.hist = hist
+	clear(hist)
+
+	switch varCount {
+	case 1:
+		p := varParts[0]
+		switch p.mode {
+		case partDict:
+			c := p.col
+			if c == nil || p.valid != nil {
+				return false
+			}
+			if len(c.Codes8) != 0 {
+				codes := c.Codes8
+				if !p.nullable {
+					for wi, word := range words {
+						base := wi << 6
+						for word != 0 {
+							hist[codes[base+bits.TrailingZeros64(word)]]++
+							word &= word - 1
+						}
+					}
+				} else {
+					valid := c.Valid
+					if len(words) > len(valid) {
+						return false
+					}
+					var missing uint32
+					for wi, word := range words {
+						if word == 0 {
+							continue
+						}
+						vw := valid[wi]
+						missing += uint32(bits.OnesCount64(word &^ vw))
+						word &= vw
+						base := wi << 6
+						for word != 0 {
+							hist[codes[base+bits.TrailingZeros64(word)]]++
+							word &= word - 1
+						}
+					}
+					hist[p.card-1] += missing
+				}
+			} else if len(c.Codes16) != 0 {
+				codes := c.Codes16
+				if !p.nullable {
+					for wi, word := range words {
+						base := wi << 6
+						for word != 0 {
+							hist[codes[base+bits.TrailingZeros64(word)]]++
+							word &= word - 1
+						}
+					}
+				} else {
+					valid := c.Valid
+					if len(words) > len(valid) {
+						return false
+					}
+					var missing uint32
+					for wi, word := range words {
+						if word == 0 {
+							continue
+						}
+						vw := valid[wi]
+						missing += uint32(bits.OnesCount64(word &^ vw))
+						word &= vw
+						base := wi << 6
+						for word != 0 {
+							hist[codes[base+bits.TrailingZeros64(word)]]++
+							word &= word - 1
+						}
+					}
+					hist[p.card-1] += missing
+				}
+			} else {
+				return false
+			}
+		case partShared:
+			codes := p.codes
+			if len(codes) == 0 {
+				return false
+			}
+			for wi, word := range words {
+				base := wi << 6
+				for word != 0 {
+					hist[codes[base+bits.TrailingZeros64(word)]]++
+					word &= word - 1
+				}
+			}
+		default:
+			return false
+		}
+	case 2:
+		p0, p1 := varParts[0], varParts[1]
+		if p0.mode != partDict || p1.mode != partDict ||
+			p0.col == nil || p1.col == nil ||
+			p0.valid != nil || p1.valid != nil ||
+			len(p0.col.Codes8) == 0 || len(p1.col.Codes8) == 0 {
+			return false
+		}
+		c0, c1 := p0.col.Codes8, p1.col.Codes8
+		card1 := uint32(p1.card)
+		if !p0.nullable && !p1.nullable {
+			for wi, word := range words {
+				base := wi << 6
+				for word != 0 {
+					r := base + bits.TrailingZeros64(word)
+					hist[uint32(c0[r])*card1+uint32(c1[r])]++
+					word &= word - 1
+				}
+			}
+		} else {
+			v0, v1 := p0.col.Valid, p1.col.Valid
+			if (v0 != nil && len(words) > len(v0)) || (v1 != nil && len(words) > len(v1)) {
+				return false
+			}
+			null0, null1 := uint32(p0.card-1), uint32(p1.card-1)
+			for wi, word := range words {
+				if word == 0 {
+					continue
+				}
+				vw0, vw1 := ^uint64(0), ^uint64(0)
+				if v0 != nil {
+					vw0 = v0[wi]
+				}
+				if v1 != nil {
+					vw1 = v1[wi]
+				}
+				base := wi << 6
+				if word&(vw0&vw1) == word {
+					for word != 0 {
+						r := base + bits.TrailingZeros64(word)
+						hist[uint32(c0[r])*card1+uint32(c1[r])]++
+						word &= word - 1
+					}
+					continue
+				}
+				for word != 0 {
+					bit := bits.TrailingZeros64(word)
+					r := base + bit
+					k0 := uint32(c0[r])
+					if (vw0>>uint(bit))&1 == 0 {
+						k0 = null0
+					}
+					k1 := uint32(c1[r])
+					if (vw1>>uint(bit))&1 == 0 {
+						k1 = null1
+					}
+					hist[k0*card1+k1]++
+					word &= word - 1
+				}
+			}
+		}
+	}
+
+	a.emitHistogram(hist[:domain])
+
+	return true
+}
+
 // histogram counts the selected rows per combined code and adds the counts
 // to their groups, touching the table once per code that occurs.
 func (a *aggWorker) histogram(n int, idx []uint32, domain int) {
@@ -1050,18 +1314,22 @@ func (a *aggWorker) histogram(n int, idx []uint32, domain int) {
 	s.hist = sized(s.hist, max(domain, 256))
 	hist := s.hist
 	clear(hist)
-	var single *keyPart
+	var varParts [2]*keyPart
+	varCount := 0
 	for k := range s.parts {
 		if p := &s.parts[k]; p.card > 1 {
-			if single != nil {
-				single = nil
-
-				break
+			if varCount < 2 {
+				varParts[varCount] = p
 			}
-			single = p
+			varCount++
 		}
 	}
-	if single != nil && len(single.counts) != 0 {
+	var single *keyPart
+	if varCount == 1 {
+		single = varParts[0]
+	}
+	switch {
+	case single != nil && len(single.counts) != 0:
 		rows := uint32(0)
 		for code, held := range single.counts {
 			hist[code] = held
@@ -1070,7 +1338,7 @@ func (a *aggWorker) histogram(n int, idx []uint32, domain int) {
 		if single.nullable {
 			hist[single.card-1] = uint32(n) - rows
 		}
-	} else if single != nil && single.mode == partDict && len(single.col.Codes8) != 0 && (idx == nil || single.dense) {
+	case single != nil && single.mode == partDict && len(single.col.Codes8) != 0 && (idx == nil || single.dense):
 		c := single.col
 		vec.Histogram8((*[256]uint32)(hist), c.Codes8)
 		if c.Valid != nil {
@@ -1079,17 +1347,25 @@ func (a *aggWorker) histogram(n int, idx []uint32, domain int) {
 			hist[0] -= missing
 			hist[single.card-1] += missing
 		}
-	} else {
+	case single != nil && single.mode == partDict && !single.nullable && !single.dense && len(single.col.Codes8) != 0 && idx != nil:
+		codes := single.col.Codes8
+		for _, r := range idx {
+			hist[codes[r]]++
+		}
+	case varCount == 2 && idx != nil &&
+		varParts[0].mode == partDict && varParts[1].mode == partDict &&
+		!varParts[0].nullable && !varParts[1].nullable &&
+		!varParts[0].dense && !varParts[1].dense &&
+		len(varParts[0].col.Codes8) != 0 && len(varParts[1].col.Codes8) != 0:
+		c0, c1 := varParts[0].col.Codes8, varParts[1].col.Codes8
+		card1 := uint32(varParts[1].card)
+		for _, r := range idx {
+			hist[uint32(c0[r])*card1+uint32(c1[r])]++
+		}
+	default:
 		vec.Histogram16(hist, a.codes(n, idx))
 	}
-	for code, count := range hist[:domain] {
-		if count != 0 {
-			g := a.group(a.codeKey(code))
-			if a.plan.rows >= 0 {
-				a.words[g*a.stride+a.plan.rows] += int64(count)
-			}
-		}
-	}
+	a.emitHistogram(hist[:domain])
 }
 
 // byRow folds repeating keys into the worker table. Blocks with little

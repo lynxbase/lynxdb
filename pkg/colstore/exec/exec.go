@@ -1294,6 +1294,7 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 		}
 	}
 	count, idx := w.rows, []uint32(nil)
+	var sel *selection
 	if q.filter != nil {
 		singleGroup := q.agg != nil && q.agg.rowsOnly && (len(q.agg.keys) == 0 || constOK)
 		if !w.blockHasRest && singleGroup {
@@ -1353,6 +1354,13 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 		case singleGroup:
 			// A count of rows in one group needs their number alone.
 			return x.finishSingleGroup(w, w.count(s), constKey, constDrop, miss, cut || q.timeGranule != 0)
+		case s.kind == selBits && q.agg != nil && q.agg.rowsOnly && len(q.agg.keys) > 0 &&
+			q.dedup == nil && x.rowTop == nil && x.streamProject == nil && x.least == nil &&
+			x.seeded == nil && w.pageMisses == nil && w.ext == nil && w.agg.canHistogramSel():
+			count = w.count(s)
+			if count > 0 && count < w.rows {
+				sel = s
+			}
 		default:
 			idx = w.toIndexes(s)
 			count = len(idx)
@@ -1364,6 +1372,7 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 			return nil
 		case w.rows:
 			idx = nil
+			sel = nil
 		default:
 			// A moving cutoff can exclude older matches from this visit.
 			if w.pageMisses != nil && floor == math.MinInt64 {
@@ -1376,7 +1385,7 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 	// Without a time key only the blocks that the range cuts are counted
 	// from their records: one inside the range has cheaper ways.
 	if q.timeKeys != nil && (cut || q.timeGranule != 0) {
-		if idx == nil && !cut {
+		if idx == nil && sel == nil && !cut {
 			_, why, decodedTime, err := w.agg.byTime(p, b.Index(), math.MinInt64, math.MaxInt64)
 			if err != nil {
 				return err
@@ -1443,6 +1452,10 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 		return x.leastBlock(w, n, count, idx)
 	}
 	if q.agg != nil {
+		if sel != nil {
+			return w.agg.blockSel(count, sel)
+		}
+
 		return w.agg.block(count, idx)
 	}
 
