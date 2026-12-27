@@ -470,3 +470,73 @@ func TestSettledPartitionCountsReadyHigherTiers(t *testing.T) {
 		t.Fatalf("due=%d, want four tier one runs and a flush", got)
 	}
 }
+
+func TestTieredPriorityPreservesRunOrder(t *testing.T) {
+	s := Store{opts: StoreOptions{MergeFanIn: 2, MergeBacklog: 4}}
+	s.due.Store(4)
+	var parts []*Handle
+	for _, m := range []PartMeta{
+		{Run: 3, Tier: 2, Partition: 1}, {Run: 4, Partition: 2}, {Run: 1, Tier: 2, Partition: 1},
+		{Run: 2, Partition: 2}, {Run: 4, Partition: 2},
+	} {
+		parts = append(parts, &Handle{PartMeta: m})
+	}
+	sets := s.tieredSets(parts)
+	if len(sets) != 2 || sets[0][0].id != 2 || sets[0][1].id != 4 || sets[1][0].id != 1 || sets[1][1].id != 3 {
+		t.Fatalf("merge order %+v", sets)
+	}
+	if group := sets[0][1].parts; len(group) != 2 || group[0] != parts[1] || group[1] != parts[4] {
+		t.Fatal("split or reordered one run")
+	}
+}
+
+func TestQuietRewriteOfReopenedDeferredRun(t *testing.T) {
+	skipSyncs(t)
+	var now atomic.Int64
+	now.Store((firstTimedHour + 3) * int64(time.Hour))
+	timeNow = func() time.Time { return time.Unix(0, now.Load()) }
+	defer func() { timeNow = time.Now }()
+	dir := t.TempDir()
+	opts := StoreOptions{Partition: time.Hour, TimeField: "ts", FlushInterval: -1, MergeFanIn: 2, MergeBudget: NewMergeBudget(1 << 30)}
+	opts.MergeBudget.SetPolicy(MergePolicy{DeferWordIndexTier: 3})
+	open := func() *Store {
+		s, err := OpenStore(dir, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	check := func(s *Store, want bool) {
+		s.kick()
+		if err := s.Settle(); err != nil {
+			t.Fatal(err)
+		}
+		snap := s.Table().Snapshot()
+		defer snap.Release()
+		if len(snap.Parts()) != 1 || snap.Parts()[0].DeferredIndexes() != want {
+			t.Fatalf("expected one run, deferred=%v", want)
+		}
+	}
+	s := open()
+	for i := range 2 {
+		if _, err := s.Append(timedDocs(i*100, 100, 1)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Sync(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(s, true)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	opts.MergeBudget.SetPolicy(MergePolicy{})
+	s = open()
+	defer s.Close()
+	check(s, true)
+	now.Add(int64(closedQuiet))
+	check(s, false)
+	if s.RunsDue() != 0 {
+		t.Fatal("final rewrite left debt")
+	}
+}
