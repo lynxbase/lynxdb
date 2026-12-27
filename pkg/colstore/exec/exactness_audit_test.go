@@ -696,3 +696,160 @@ func TestGroupWordsWithinNotAndNestedAtLeastExactness(t *testing.T) {
 		})
 	}
 }
+
+func TestSeededLimitSkippedGroupFloatPromotionExactness(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	b1 := shred.NewBatch(shred.Options{})
+	b1.Col("k", vec.KindInt).AppendInt(0, 1)
+	b1.Col("v", vec.KindInt).AppendInt(0, 10)
+	b1.AppendRows([]int64{100}, 0)
+	p1 := buildPartFromBatch(t, b1)
+
+	b2 := shred.NewBatch(shred.Options{})
+	b2.Col("k", vec.KindInt).AppendInt(0, 2)
+	b2.Col("v", vec.KindFloat).AppendFloat(0, 3.5)
+	b2.AppendRows([]int64{200}, 0)
+	p2 := buildPartFromBatch(t, b2)
+
+	tbl := colstore.NewTable()
+	t.Cleanup(tbl.Close)
+	if err := tbl.Apply([]*colstore.Handle{
+		colstore.NewHandle(p1, nil),
+		colstore.NewHandle(p2, nil),
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	snap := tbl.Snapshot()
+	t.Cleanup(snap.Release)
+
+	sres, err := sql.Compile(`SELECT k, SUM(v) AS s, SUM(v) / 4 AS q FROM events GROUP BY k LIMIT 1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := irplan.Plan(sres.Plan, irplan.Options{Now: time.Unix(1_700_000_000, 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fres, err := sql.Compile(`SELECT k, SUM(v) AS s, SUM(v) / 4 AS q FROM events GROUP BY k`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fullPlan, err := irplan.Plan(fres.Plan, irplan.Options{Now: time.Unix(1_700_000_000, 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFull, err := exec.RunNoSeededLimit(ctx, snap, fullPlan, exec.Options{Workers: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantByKey := make(map[int64]string, wantFull.Rows)
+	for i, rowStr := range formatRows(wantFull) {
+		wantByKey[wantFull.Value(i, 0).Int] = rowStr
+	}
+
+	for _, workers := range []int{1, 2} {
+		got, err := exec.Run(ctx, snap, plan, exec.Options{Workers: workers})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Rows != 1 {
+			t.Fatalf("workers=%d: rows=%d, want 1", workers, got.Rows)
+		}
+		// Both SUM(v) and SUM(v)/4 must be KindFloat regardless of which group won LIMIT 1.
+		if got.Value(0, 1).Kind != vec.KindFloat || got.Value(0, 2).Kind != vec.KindFloat {
+			t.Fatalf("workers=%d: expected KindFloat outputs, got s=%+v q=%+v",
+				workers, got.Value(0, 1), got.Value(0, 2))
+		}
+		gotStr := formatRows(got)[0]
+		if wantStr := wantByKey[got.Value(0, 0).Int]; gotStr != wantStr {
+			t.Fatalf("workers=%d mismatch:\ngot:  %s\nwant: %s", workers, gotStr, wantStr)
+		}
+	}
+}
+
+func TestTopBoundHighBytesEmptyNullsAndMixedLexical(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	var handles []*colstore.Handle
+	vals := [][]any{
+		{"", "42", "9", "\xff", "\xff\x00", "\xff\xff", "alpha", nil},
+		{int64(9), "2", "10", "abc", "\x00", "\xffa", "", float64(9.5)},
+	}
+	var ts int64 = 1000
+	for _, blkVals := range vals {
+		b := shred.NewBatch(shred.Options{})
+		times := make([]int64, len(blkVals))
+		for i, v := range blkVals {
+			times[i] = ts
+			ts += 10
+			b.Col("id", vec.KindInt).AppendInt(i, int64(ts))
+			switch x := v.(type) {
+			case nil:
+				b.Col("s", vec.KindNull).AppendNull(i)
+			case string:
+				b.Col("s", vec.KindString).AppendBytes(i, []byte(x))
+			case int64:
+				b.Col("s", vec.KindInt).AppendInt(i, x)
+			case float64:
+				b.Col("s", vec.KindFloat).AppendFloat(i, x)
+			}
+		}
+		b.AppendRows(times, 0)
+		handles = append(handles, colstore.NewHandle(buildPartFromBatch(t, b), nil))
+	}
+
+	tbl := colstore.NewTable()
+	t.Cleanup(tbl.Close)
+	if err := tbl.Apply(handles, nil); err != nil {
+		t.Fatal(err)
+	}
+	snap := tbl.Snapshot()
+	t.Cleanup(snap.Release)
+
+	for _, lexical := range []bool{false, true} {
+		for _, desc := range []bool{false, true} {
+			for _, nullsFirst := range []bool{false, true} {
+				for _, flt := range []*exec.Expr{nil, exec.Ne(anyOf("s"), exec.Str(""))} {
+					order := []exec.Order{
+						{Column: "s", Desc: desc, NullsFirst: nullsFirst, Lexical: lexical},
+						{Column: "id", Desc: false, NullsFirst: false, Lexical: true},
+					}
+					topPlan := &exec.Sort{
+						Input: &exec.Project{
+							Input: &exec.Scan{Filter: flt},
+							Exprs: []exec.Named{{Name: "s", Expr: anyOf("s")}, {Name: "id", Expr: anyOf("id")}},
+						},
+						By:    order,
+						Limit: 4,
+					}
+					fullPlan := &exec.Sort{
+						Input: &exec.Project{
+							Input: &exec.Scan{Filter: flt},
+							Exprs: []exec.Named{{Name: "s", Expr: anyOf("s")}, {Name: "id", Expr: anyOf("id")}},
+						},
+						By: order,
+					}
+					gotTop, err := exec.Run(ctx, snap, topPlan, exec.Options{Workers: 2})
+					if err != nil {
+						t.Fatal(err)
+					}
+					gotFull, err := exec.Run(ctx, snap, fullPlan, exec.Options{Workers: 1, ScanText: true})
+					if err != nil {
+						t.Fatal(err)
+					}
+					wantRows := formatRows(gotFull)
+					if len(wantRows) > 4 {
+						wantRows = wantRows[:4]
+					}
+					if !slices.Equal(formatRows(gotTop), wantRows) {
+						t.Fatalf("lex=%v desc=%v nf=%v flt=%v:\ngot:  %v\nwant: %v",
+							lexical, desc, nullsFirst, flt != nil, formatRows(gotTop), wantRows)
+					}
+				}
+			}
+		}
+	}
+}

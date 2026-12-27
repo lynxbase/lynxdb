@@ -1559,15 +1559,17 @@ func refOrder(a, b exec.Value, o exec.Order) int {
 	case b.IsNull():
 		return -null
 	}
-	// A string that holds a number sorts as that number, after a number
-	// of the same value.
+	// When Lexical is not set, a string that holds a number sorts as that
+	// number, after a number of the same value.
 	na, nb := a, b
 	ra, rb := refRank(a.Kind), refRank(b.Kind)
-	if n, ok := refNumeric(a); ok && a.Kind == vec.KindString {
-		na, ra = n, 2
-	}
-	if n, ok := refNumeric(b); ok && b.Kind == vec.KindString {
-		nb, rb = n, 2
+	if !o.Lexical {
+		if n, ok := refNumeric(a); ok && a.Kind == vec.KindString {
+			na, ra = n, 2
+		}
+		if n, ok := refNumeric(b); ok && b.Kind == vec.KindString {
+			nb, rb = n, 2
+		}
 	}
 	c := cmpInt(int64(ra), int64(rb))
 	if c == 0 {

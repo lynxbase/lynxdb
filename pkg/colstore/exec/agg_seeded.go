@@ -57,6 +57,12 @@ func (q *query) planSeededLimit() *seededLimitPlan {
 			}
 		}
 	}
+	for i := range ap.outs {
+		o := &ap.outs[i]
+		if (o.fn == Sum || o.fn == Min || o.fn == Max) && o.ints >= 0 && o.floats >= 0 {
+			return nil
+		}
+	}
 
 	return &seededLimitPlan{limit: q.limit}
 }
