@@ -1304,11 +1304,28 @@ func (c *Client) doGetRangeViaHTTPTransport(
 
 		return 0, isRetryableStatus(resp.StatusCode), retryAfter, classifyRetryReason(resp.StatusCode, nil), fmt.Errorf("s3 get %s: %w", userKey, apiErr)
 	}
+	// A server or proxy may ignore Range and send the full object with 200.
+	// As in the direct HTTP/1.1 path, skip its prefix before filling target.
+	availContentLen := resp.ContentLength
+	if resp.StatusCode == http.StatusOK && r.Offset > 0 {
+		skipped, skipErr := io.CopyN(io.Discard, resp.Body, r.Offset)
+		if skipErr != nil || skipped < r.Offset {
+			c.metrics.RecordGet(cls, objstore.GetStatusErr, 0)
+			if ctx.Err() != nil {
+				return 0, false, "", objstore.RetryReasonReset, ctx.Err()
+			}
+
+			return 0, false, "", objstore.RetryReasonReset, fmt.Errorf("s3 get %s: %w", userKey, objstore.ErrShortRead)
+		}
+		if availContentLen >= r.Offset {
+			availContentLen -= r.Offset
+		}
+	}
 	readN, readErr := io.ReadFull(resp.Body, target)
 	if readErr != nil {
 		c.metrics.RecordGet(cls, objstore.GetStatusErr, 0)
 		if (errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF)) &&
-			resp.ContentLength >= 0 && resp.ContentLength < r.Length {
+			availContentLen >= 0 && availContentLen < r.Length {
 			return readN, false, "", objstore.RetryReasonReset, fmt.Errorf("s3 get %s: %w", userKey, objstore.ErrShortRead)
 		}
 
