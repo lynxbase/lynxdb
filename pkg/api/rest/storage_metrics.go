@@ -74,7 +74,7 @@ func (pm *PrometheusMetrics) registerStorage(db *database.DB) {
 	}, func() float64 { return float64(db.MergeWorkersActive()) }))
 	pm.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Name: "lynxdb_merge_runs_backlog",
-		Help: "Sorted runs waiting to merge across all open indexes.",
+		Help: "Committed runs due for merge across open indexes, including inputs of active merges.",
 	}, func() float64 { return float64(db.MergeRunsBacklog()) }))
 	pm.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Name: "lynxdb_query_workers_cap",

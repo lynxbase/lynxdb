@@ -687,8 +687,8 @@ func (s *Store) MergesBehind() bool {
 	return s.opts.MergeBacklog > 0 && int(s.scheduled.Load()) >= s.opts.MergeBacklog
 }
 
-// RunsDue returns the number of sorted runs currently waiting to merge
-// without taking snapshots or acquiring locks.
+// RunsDue counts committed runs due for merge, including active inputs
+// until their replacements commit.
 func (s *Store) RunsDue() int {
 	return int(s.due.Load())
 }

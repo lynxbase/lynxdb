@@ -626,8 +626,8 @@ func (db *DB) MergeWorkersActive() int { return db.core.MergeWorkersActive() }
 // MergeWorkersLimit returns the current dynamic or explicit merge worker limit.
 func (db *DB) MergeWorkersLimit() int { return db.core.MergeWorkersLimit() }
 
-// MergeRunsBacklog returns the total sorted runs waiting to merge across all
-// open indexes.
+// MergeRunsBacklog counts runs due across open indexes, including inputs
+// of active merges until their replacements commit.
 func (db *DB) MergeRunsBacklog() int { return db.core.MergeRunsBacklog() }
 
 // SetBackpressure replaces the live compaction admission thresholds.
