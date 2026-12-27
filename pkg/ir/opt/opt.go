@@ -322,6 +322,7 @@ func dedupCountToDC(n ir.Node, _ *Options) (ir.Node, bool) {
 		input     ir.Node
 		keyExpr   ir.Expr
 		keyName   string
+		fromAgg   bool
 		dropNulls bool
 	)
 	switch src := agg.Input.(type) {
@@ -334,7 +335,6 @@ func dedupCountToDC(n ir.Node, _ *Options) (ir.Node, bool) {
 		}
 		input = src.Input
 		keyExpr = src.Keys[0]
-		keyName = keyExpr.String()
 		dropNulls = src.Nulls == ir.DedupDropNulls
 	case *ir.Aggregate:
 		if len(src.Groups) != 1 || len(src.Aggs) != 0 {
@@ -343,8 +343,12 @@ func dedupCountToDC(n ir.Node, _ *Options) (ir.Node, bool) {
 		input = src.Input
 		keyExpr = src.Groups[0].Expr
 		keyName = src.Groups[0].Name
+		fromAgg = true
 		dropNulls = src.DropNullGroups
 	default:
+		return n, false
+	}
+	if exprHasVolatile(keyExpr) {
 		return n, false
 	}
 
@@ -357,12 +361,21 @@ func dedupCountToDC(n ir.Node, _ *Options) (ir.Node, bool) {
 		case 0:
 			hasZeroArgCount = true
 		case 1:
-			if ref, isRef := a.Agg.Args[0].(*ir.FieldRef); isRef {
-				if ref.Name != keyName && a.Agg.Args[0].String() != keyName {
+			arg := a.Agg.Args[0]
+			if fromAgg {
+				ref, isRef := arg.(*ir.FieldRef)
+				if !isRef || ref.Name != keyName {
 					return n, false
 				}
-			} else if a.Agg.Args[0].String() != keyName {
-				return n, false
+			} else if keyRef, isKeyRef := keyExpr.(*ir.FieldRef); isKeyRef {
+				ref, isRef := arg.(*ir.FieldRef)
+				if !isRef || ref.Name != keyRef.Name {
+					return n, false
+				}
+			} else {
+				if _, isRef := arg.(*ir.FieldRef); isRef || arg.String() != keyExpr.String() {
+					return n, false
+				}
 			}
 		default:
 			return n, false
@@ -380,6 +393,21 @@ func dedupCountToDC(n ir.Node, _ *Options) (ir.Node, bool) {
 		}
 	}
 	return &ir.Aggregate{Input: input, Aggs: aggs}, true
+}
+
+func exprHasVolatile(e ir.Expr) bool {
+	volatile := false
+	ir.WalkExpr(e, func(x ir.Expr) bool {
+		if volatile {
+			return false
+		}
+		if c, ok := x.(*ir.Call); ok && (c.Func == nil || !c.Func.Deterministic()) {
+			volatile = true
+			return false
+		}
+		return true
+	})
+	return volatile
 }
 
 // nodeRejectsNull reports whether n is guaranteed to reject rows where key is NULL.

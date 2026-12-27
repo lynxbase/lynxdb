@@ -423,6 +423,31 @@ func TestDedupFilterPushdownAndCountRewrite(t *testing.T) {
 		}
 	})
 
+	t.Run("do_not_rewrite_count_null_or_const_expr_matching_group_alias", func(t *testing.T) {
+		for _, tc := range []struct {
+			alias string
+			arg   ir.Expr
+		}{
+			{alias: "NULL", arg: ir.NullLit()},
+			{alias: "(1) + (1)", arg: &ir.Binary{Op: ir.OpAdd, L: ir.IntLit(1), R: ir.IntLit(1), T: ir.Int}},
+		} {
+			distinctAgg := &ir.Aggregate{
+				Input:          scan,
+				Groups:         []ir.NamedExpr{{Name: tc.alias, Expr: trace}},
+				DropNullGroups: false,
+			}
+			countAgg := &ir.Aggregate{
+				Input: distinctAgg,
+				Aggs:  []ir.NamedAgg{{Name: "c", Agg: &ir.AggCall{Func: ir.MustFunc("count"), Args: []ir.Expr{tc.arg}, T: ir.Int}}},
+			}
+			optPlan, _ := Optimize(&ir.Plan{Root: countAgg}, Options{})
+			outAgg, ok := optPlan.Root.(*ir.Aggregate)
+			if !ok || outAgg.Aggs[0].Agg.Func.Name != "count" {
+				t.Fatalf("alias=%q arg=%s must not rewrite to distinct_count:\n%s", tc.alias, tc.arg, ir.Render(optPlan))
+			}
+		}
+	})
+
 	t.Run("key_filter_pushdown_guards_canonicalization_sensitive_predicates", func(t *testing.T) {
 		xRef := &ir.FieldRef{Name: "x", T: ir.Any}
 		addOneEq := &ir.Binary{

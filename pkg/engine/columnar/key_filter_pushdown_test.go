@@ -138,6 +138,16 @@ func TestKeyFilterPushdownExactness(t *testing.T) {
 				dialect: query.DialectSQL,
 				q:       `SELECT COUNT(*) AS c FROM (SELECT DISTINCT seq FROM (SELECT * EXCLUDE (seq) FROM main WHERE seq = 1) p) d`,
 			},
+			{
+				name:    "sql_count_null_over_distinct_aliased_null",
+				dialect: query.DialectSQL,
+				q:       `SELECT COUNT(NULL) AS c FROM (SELECT DISTINCT seq AS "NULL" FROM main) sub`,
+			},
+			{
+				name:    "sql_count_expr_over_nullable_distinct_aliased_expr",
+				dialect: query.DialectSQL,
+				q:       `SELECT COUNT(1 + 1) AS c FROM (SELECT DISTINCT m AS "(1) + (1)" FROM main) sub`,
+			},
 		}
 
 		for _, tc := range cases {
