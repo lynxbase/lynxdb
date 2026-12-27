@@ -16,6 +16,10 @@ type Options struct {
 	// Fold evaluates a constant expression; when nil, constant folding is
 	// skipped.
 	Fold func(ir.Expr) (*ir.Literal, bool)
+	// ColumnStats returns proven value statistics for a column read by scan.
+	// When nil or returning false, value-range and single-representation
+	// rewrites stay disabled for that column.
+	ColumnStats func(scan *ir.Scan, col string) (ColumnStats, bool)
 }
 
 // Applied records how often a rule fired.
@@ -72,7 +76,7 @@ func Optimize(p *ir.Plan, opts Options) (*ir.Plan, []Applied) {
 				return n
 			})
 			if rules[i].name == "fold-constants" {
-				if out, c := foldAffineAggregatesTree(root, false); c > 0 {
+				if out, c := foldAffineAggregatesTree(root, false, &opts); c > 0 {
 					root = out
 					affineCount += c
 					changed = true
@@ -103,7 +107,7 @@ func Optimize(p *ir.Plan, opts Options) (*ir.Plan, []Applied) {
 			}
 		}
 	}
-	return &ir.Plan{Root: root}, applied
+	return &ir.Plan{Root: root, Optimized: true}, applied
 }
 
 func foldConstants(n ir.Node, o *Options) (ir.Node, bool) {

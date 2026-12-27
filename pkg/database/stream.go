@@ -7,7 +7,6 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
-	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/query"
 )
@@ -146,7 +145,7 @@ func (db *DB) queryStream(
 	}
 	plan := c.Plan
 	if !opts.From.IsZero() || !opts.To.IsZero() {
-		plan = &ir.Plan{Root: db.narrowNode(plan.Root, opts.From, opts.To, opts.Now)}
+		plan = plan.WithRoot(db.narrowNode(plan.Root, opts.From, opts.To, opts.Now))
 	}
 
 	maxWorkers := db.core.QueryWorkersCap()

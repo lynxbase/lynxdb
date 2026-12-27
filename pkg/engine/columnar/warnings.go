@@ -254,7 +254,7 @@ func (r *run) absentFrom(scan *ir.Scan, read []string) []string {
 	var indexes []string
 	maxCols := shred.DefaultMaxColumns
 	for _, name := range names {
-		snap, ok := r.tables.Snapshot(name)
+		snap, ok := r.tableSnapshot(name)
 		if !ok {
 			continue
 		}

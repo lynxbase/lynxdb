@@ -97,6 +97,9 @@ func runStream(
 	defer r.release()
 
 	planRoot, hasSystem := bindSystemTables(r, plan.Root)
+	if plan.Optimized {
+		planRoot, _ = r.optimizeWithSnapshots(planRoot)
+	}
 	planSchema := planRoot.Schema()
 	clearSystemFields := func(batch *exec.Result) {
 		if hasSystem && !planSchema.Open && batch != nil {

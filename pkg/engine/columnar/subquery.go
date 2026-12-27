@@ -1820,7 +1820,7 @@ func (r *run) openSnapshot(scan *ir.Scan) (*colstore.Snapshot, error) {
 		if err := r.ctx.Err(); err != nil {
 			return nil, err
 		}
-		snap, ok := r.tables.Snapshot(name)
+		snap, ok := r.tableSnapshot(name)
 		switch {
 		case ok:
 			snaps = append(snaps, snap)

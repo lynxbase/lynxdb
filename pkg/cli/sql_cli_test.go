@@ -202,3 +202,36 @@ func TestCLI_ServerFlag_CHHTTPAddr(t *testing.T) {
 		t.Fatalf("cfg.HTTP.CHListen = %q, want 127.0.0.1:8123", cfg.HTTP.CHListen)
 	}
 }
+
+func TestCLI_AffineAggregateExactness(t *testing.T) {
+	affinePath := filepath.Join(t.TempDir(), "affine.ndjson")
+	docs := strings.Join([]string{
+		`{"x":9223372036854775807,"g":"overflow"}`,
+		`{"x":-9223372036854775807,"g":"overflow"}`,
+		`{"x":10000000000000000.0,"g":"float"}`,
+		`{"x":-10000000000000000.0,"g":"float"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(affinePath, []byte(docs), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	want := strings.Join([]string{
+		`{"a":0,"g":"float","s":0}`,
+		`{"a":-9223372036854776000,"g":"overflow","s":-18446744073709552000}`,
+	}, "\n")
+
+	sqlOut, _, err := runCmd(t, "sql", "--file", affinePath, "SELECT g, SUM(x + 1) AS s, AVG(x + 1) AS a FROM main GROUP BY g ORDER BY g", "-F", "ndjson", "--no-stats")
+	if err != nil {
+		t.Fatalf("lynxdb sql --file affine.ndjson: %v", err)
+	}
+	if got := strings.TrimSpace(sqlOut); got != want {
+		t.Fatalf("SQL output mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+
+	pplOut, _, err := runCmd(t, "query", "--file", affinePath, "source=main | stats sum(x + 1) as s, avg(x + 1) as a by g | sort g", "-F", "ndjson", "--no-stats")
+	if err != nil {
+		t.Fatalf("lynxdb query --file affine.ndjson: %v", err)
+	}
+	if got := strings.TrimSpace(pplOut); got != want {
+		t.Fatalf("PPL output mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+}

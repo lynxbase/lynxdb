@@ -467,7 +467,7 @@ func runLocalParquetDirect(ctx context.Context, matches []string, lq localQuery)
 	}
 	plan := c.Plan
 	if !opts.From.IsZero() || !opts.To.IsZero() {
-		plan = &ir.Plan{Root: ir.Transform(plan.Root, func(n ir.Node) ir.Node {
+		plan = plan.WithRoot(ir.Transform(plan.Root, func(n ir.Node) ir.Node {
 			sc, ok := n.(*ir.Scan)
 			if !ok {
 				return n
@@ -493,7 +493,7 @@ func runLocalParquetDirect(ctx context.Context, matches []string, lq localQuery)
 			cp.Time = tr
 
 			return &cp
-		})}
+		}))
 	}
 
 	tables := localParquetTables{
