@@ -263,6 +263,9 @@ type aggWorker struct {
 	twoIntTable  *vec.Int2Table
 	twoIntWords  []int64
 	twoIntStaged *vec.Int2Partitions
+	oneIntTable  *vec.Int1Table
+	oneIntWords  []int64
+	oneIntStaged *vec.Int1Partitions
 	usedGeneric  bool
 	// highCard marks that block-dictionary folding observed low cross-block
 	// key reuse, so subsequent high-cardinality dictionary blocks stream
@@ -429,6 +432,9 @@ func (a *aggWorker) charge() error {
 	if a.twoIntTable != nil {
 		n += int64(a.twoIntTable.Retained()) + 8*int64(cap(a.twoIntWords))
 	}
+	if a.oneIntTable != nil {
+		n += int64(a.oneIntTable.Retained()) + 8*int64(cap(a.oneIntWords))
+	}
 	for _, u := range a.users {
 		n += 8 * int64(cap(u))
 	}
@@ -537,6 +543,11 @@ func (a *aggWorker) blockClassified(n int, idx []uint32, codes bool, domain int)
 	var err error
 	if a.w.x.q.twoInt && a.w.ext == nil && !a.streaming {
 		if handled, err := a.tryTwoIntBlock(n, idx); handled || err != nil {
+			return err
+		}
+	}
+	if a.w.x.q.oneInt && a.w.ext == nil && !a.streaming {
+		if handled, err := a.tryOneIntBlock(n, idx, codes, domain); handled || err != nil {
 			return err
 		}
 	}
@@ -1621,6 +1632,11 @@ func (a *aggWorker) histogram(n int, idx []uint32, domain int) {
 // byRow folds repeating keys into the worker table. Blocks with little
 // reuse stream their runs directly to the merge partitions.
 func (a *aggWorker) byRow(n int, idx []uint32) error {
+	if len(a.s.parts) == 2 && a.plan.rowsOnly && a.plan.distinct == 0 && (a.stride == 0 || a.stride == 1) && !a.streaming {
+		if a.byRowIntString(n, idx) {
+			return nil
+		}
+	}
 	s := a.s
 	s.lkeys, s.lends, s.lrows, s.lhash = s.lkeys[:0], s.lends[:0], s.lrows[:0], s.lhash[:0]
 	s.gid = sized(s.gid, n)
@@ -1734,6 +1750,271 @@ func (a *aggWorker) byRow(n int, idx []uint32) error {
 	}
 
 	return nil
+}
+
+// byRowIntString streams or folds 2-key (int64, string) COUNT(*) blocks
+// directly from a stack key buffer without appendRowKey dispatch, intermediate
+// lkeys copies, or gid materialization.
+func (a *aggWorker) byRowIntString(n int, idx []uint32) bool {
+	if n == 0 {
+		return true
+	}
+	s := a.s
+	vals0, c0, isConst0, ok0 := pureIntKey(&s.parts[0])
+	p1 := &s.parts[1]
+	if !ok0 || p1.nullable || p1.dense || (p1.mode != partDict && p1.mode != partBytes) {
+		return false
+	}
+	c1 := p1.col
+	tagStr := bytesTag(p1.kind)
+	intSeed := tagSeeds[tagInt]
+
+	var stackBuf [256]byte
+	stackBuf[0] = tagInt
+	stackBuf[9] = tagStr
+	buildKey := func(k0 int64, v []byte) ([]byte, uint64) {
+		need := 10 + len(v)
+		if need <= len(stackBuf) {
+			binary.LittleEndian.PutUint64(stackBuf[1:], uint64(k0))
+			copy(stackBuf[10:], v)
+			key := stackBuf[:need]
+
+			return key, vec.Hash(key[1:]) ^ intSeed
+		}
+		key := append(appendKeyInt(s.key[:0], k0), tagStr)
+		key = append(key, v...)
+		s.key = key
+
+		return key, vec.Hash(key[1:]) ^ intSeed
+	}
+
+	if p1.mode == partDict {
+		codes16 := c1.Codes16
+		codes8 := c1.Codes8
+		use16 := len(codes16) != 0
+		codeAt := func(r int) uint16 {
+			if use16 {
+				return codes16[r]
+			}
+
+			return uint16(codes8[r])
+		}
+		fold := false
+		if !a.highCard && a.staged == nil && a.groups < min(warmGroups, a.w.x.limits.TableGroups) {
+			const sample = 512
+			if n < sample {
+				fold = true
+			} else {
+				var last [256]uint64
+				repeats := 0
+				for j := range sample {
+					r := j
+					if idx != nil {
+						r = int(idx[j])
+					}
+					k0 := c0
+					if !isConst0 {
+						k0 = vals0[r]
+					}
+					h := vec.HashTwoInts(k0, int64(codeAt(r)))
+					slot := &last[uint8(h)]
+					if *slot == h {
+						repeats++
+						if repeats == 4 {
+							fold = true
+
+							break
+						}
+					}
+					*slot = h
+				}
+			}
+		}
+
+		var countBuf [1]int64
+		emit := func(k0 int64, code uint16, run int64) {
+			key, h := buildKey(k0, c1.DictValue(int(code)))
+			if fold {
+				id := a.group(key, h)
+				if a.plan.rows >= 0 {
+					a.words[id] += run
+				}
+
+				return
+			}
+			var state []int64
+			if a.stride == 1 {
+				countBuf[0] = run
+				state = countBuf[:]
+			}
+			a.stage(h, 0, false, key, state)
+		}
+
+		before := a.groups
+		firstR := 0
+		if idx != nil {
+			firstR = int(idx[0])
+		}
+		prevK := c0
+		if !isConst0 {
+			prevK = vals0[firstR]
+		}
+		prevC := codeAt(firstR)
+		run := int64(1)
+		if idx == nil && !isConst0 {
+			if use16 {
+				for j := 1; j < n; j++ {
+					k, cd := vals0[j], codes16[j]
+					if k == prevK && cd == prevC {
+						run++
+
+						continue
+					}
+					emit(prevK, prevC, run)
+					prevK, prevC, run = k, cd, 1
+				}
+			} else {
+				for j := 1; j < n; j++ {
+					k, cd := vals0[j], uint16(codes8[j])
+					if k == prevK && cd == prevC {
+						run++
+
+						continue
+					}
+					emit(prevK, prevC, run)
+					prevK, prevC, run = k, cd, 1
+				}
+			}
+		} else {
+			for j := 1; j < n; j++ {
+				r := j
+				if idx != nil {
+					r = int(idx[j])
+				}
+				k := c0
+				if !isConst0 {
+					k = vals0[r]
+				}
+				cd := codeAt(r)
+				if k == prevK && cd == prevC {
+					run++
+
+					continue
+				}
+				emit(prevK, prevC, run)
+				prevK, prevC, run = k, cd, 1
+			}
+		}
+		emit(prevK, prevC, run)
+		if fold {
+			if a.groups >= 4096 && (a.groups-before)*4 > n {
+				a.highCard = true
+			}
+			if a.groups >= min(warmGroups, a.w.x.limits.TableGroups) || (a.table != nil && a.table.Full()) || (a.groups > 0 && a.w.x.shouldSpill()) {
+				a.spill()
+				if a.staged != nil && a.w.x.shouldSpill() {
+					a.spillStagedToDisk()
+				}
+			}
+		}
+
+		return true
+	}
+
+	// partBytes: flat string column.
+	offs, data := c1.Offsets, c1.Data
+	fold := false
+	if !a.highCard && a.staged == nil && a.groups < min(warmGroups, a.w.x.limits.TableGroups) {
+		const sample = 512
+		if n < sample {
+			fold = true
+		} else {
+			var last [256]uint64
+			repeats := 0
+			for j := range sample {
+				r := j
+				if idx != nil {
+					r = int(idx[j])
+				}
+				k0 := c0
+				if !isConst0 {
+					k0 = vals0[r]
+				}
+				_, h := buildKey(k0, data[offs[r]:offs[r+1]])
+				slot := &last[uint8(h)]
+				if *slot == h {
+					repeats++
+					if repeats == 4 {
+						fold = true
+
+						break
+					}
+				}
+				*slot = h
+			}
+		}
+	}
+	var countBuf [1]int64
+	emit := func(k0 int64, v []byte, run int64) {
+		key, h := buildKey(k0, v)
+		if fold {
+			id := a.group(key, h)
+			if a.plan.rows >= 0 {
+				a.words[id] += run
+			}
+
+			return
+		}
+		var state []int64
+		if a.stride == 1 {
+			countBuf[0] = run
+			state = countBuf[:]
+		}
+		a.stage(h, 0, false, key, state)
+	}
+	before := a.groups
+	firstR := 0
+	if idx != nil {
+		firstR = int(idx[0])
+	}
+	prevK := c0
+	if !isConst0 {
+		prevK = vals0[firstR]
+	}
+	prevV := data[offs[firstR]:offs[firstR+1]]
+	run := int64(1)
+	for j := 1; j < n; j++ {
+		r := j
+		if idx != nil {
+			r = int(idx[j])
+		}
+		k := c0
+		if !isConst0 {
+			k = vals0[r]
+		}
+		v := data[offs[r]:offs[r+1]]
+		if k == prevK && string(v) == string(prevV) {
+			run++
+
+			continue
+		}
+		emit(prevK, prevV, run)
+		prevK, prevV, run = k, v, 1
+	}
+	emit(prevK, prevV, run)
+	if fold {
+		if a.groups >= 4096 && (a.groups-before)*4 > n {
+			a.highCard = true
+		}
+		if a.groups >= min(warmGroups, a.w.x.limits.TableGroups) || (a.table != nil && a.table.Full()) || (a.groups > 0 && a.w.x.shouldSpill()) {
+			a.spill()
+			if a.staged != nil && a.w.x.shouldSpill() {
+				a.spillStagedToDisk()
+			}
+		}
+	}
+
+	return true
 }
 
 // integerGroups numbers the integers of one block without encoding a key

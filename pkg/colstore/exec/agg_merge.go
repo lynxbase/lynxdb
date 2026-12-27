@@ -23,6 +23,7 @@ type merger struct {
 	// partition after another that no worker merged groups into.
 	own       groupPartition
 	twoIntOwn twoIntPartition
+	oneIntOwn oneIntPartition
 	// lookup serves the merges of the groups that workers left staged.
 	lookup lookup
 	// users counts the distinct values per distinct count and shared group.
@@ -45,7 +46,7 @@ func (m *merger) held() int {
 	if m.arena == nil {
 		return 0
 	}
-	n := m.post.held() + m.having.held() + m.sink.held() + m.arena.Size() + m.own.held() + m.twoIntOwn.held() + m.lookup.held() + 8*(cap(m.twoIntWinWords)+cap(m.topWinWords))
+	n := m.post.held() + m.having.held() + m.sink.held() + m.arena.Size() + m.own.held() + m.twoIntOwn.held() + m.oneIntOwn.held() + m.lookup.held() + 8*(cap(m.twoIntWinWords)+cap(m.topWinWords))
 	if m.set != nil {
 		n += m.set.Retained()
 	}
@@ -120,9 +121,12 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 	if sinks, handled, err := x.finishTwoIntAggregate(ws, floats); handled || err != nil {
 		return sinks, err
 	}
-	// If two-int fallback flushed records into generic staged partitions,
+	if sinks, handled, err := x.finishOneIntAggregate(ws, floats); handled || err != nil {
+		return sinks, err
+	}
+	// If integer fallback flushed records into generic staged partitions,
 	// refresh staged/total before choosing the serial vs partitioned merge.
-	if x.q.twoInt {
+	if x.q.twoInt || x.q.oneInt {
 		for _, w := range ws {
 			staged = staged || w.agg.staged != nil
 			total += w.agg.groups

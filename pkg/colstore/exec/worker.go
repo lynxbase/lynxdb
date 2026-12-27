@@ -418,6 +418,10 @@ func (w *worker) release() {
 		w.agg.twoIntTable.Release()
 		wordPool.Put(w.agg.twoIntWords)
 	}
+	if w.agg.oneIntTable != nil {
+		w.agg.oneIntTable.Release()
+		wordPool.Put(w.agg.oneIntWords)
+	}
 	w.agg.sp.releaseArenas()
 	w.agg.coded.release()
 	if w.ext != nil {

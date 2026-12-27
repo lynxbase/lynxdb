@@ -132,6 +132,7 @@ type query struct {
 	// single WordIndex directory count on some or all blocks.
 	countsWords    bool
 	twoInt         bool
+	oneInt         bool
 	hasExtract     bool
 	hasJSONExtract bool
 	// places is set when a plan without an aggregate records where its rows
@@ -483,6 +484,7 @@ func compilePlanWithExt(ctx context.Context, snap *colstore.Snapshot, plan Node,
 	q.markScanAhead()
 	q.countsWords = countsWords(q)
 	q.twoInt = twoIntEligible(q)
+	q.oneInt = oneIntEligible(q)
 
 	return q, nil
 }

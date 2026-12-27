@@ -198,6 +198,10 @@ type execution struct {
 	twoIntParts     []twoIntPartition
 	twoIntPartsOnce sync.Once
 	twoIntDisabled  atomic.Bool
+	// oneIntParts holds flat int64 partitions when q.oneInt is active.
+	oneIntParts     []oneIntPartition
+	oneIntPartsOnce sync.Once
+	oneIntDisabled  atomic.Bool
 	// unstaged counts the workers that merged groups into the partitions
 	// while they scanned.
 	unstaged atomic.Int32
@@ -832,6 +836,7 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 	}
 	if !allowTwoInt {
 		q.twoInt = false
+		q.oneInt = false
 	}
 	n, tracked := resolveWorkers(opts.Workers, opts.MaxWorkers)
 	if tracked {
@@ -1020,6 +1025,7 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 			}
 			if rp != nil && (len(rp.hits) > 0 || len(rp.missed) > 0) {
 				q.twoInt = false
+				q.oneInt = false
 				reusedBlocks = rp.reusedBlocks
 				stats, err = x.runWithResultReuse(ctx, snap, scan, counted, sliced, rp, opts.ResultCache, n)
 				if err != nil && !errors.Is(err, errEnough) {
@@ -1171,6 +1177,9 @@ func (x *execution) held() int64 {
 			if w.agg.twoIntTable != nil {
 				n += w.agg.twoIntTable.Retained() + 8*cap(w.agg.twoIntWords)
 			}
+			if w.agg.oneIntTable != nil {
+				n += w.agg.oneIntTable.Retained() + 8*cap(w.agg.oneIntWords)
+			}
 			for _, users := range w.agg.users {
 				n += 8 * cap(users)
 			}
@@ -1231,6 +1240,9 @@ func (x *execution) release() {
 	for i := range x.twoIntParts {
 		x.twoIntParts[i].release()
 	}
+	for i := range x.oneIntParts {
+		x.oneIntParts[i].release()
+	}
 	for i := range x.dparts {
 		if set := x.dparts[i].set; set != nil {
 			set.Release()
@@ -1242,6 +1254,7 @@ func (x *execution) release() {
 		if m := &x.mergers[i]; m.arena != nil {
 			m.own.release()
 			m.twoIntOwn.release()
+			m.oneIntOwn.release()
 			if m.set != nil {
 				m.set.Release()
 			}
