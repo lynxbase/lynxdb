@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"runtime"
 	"slices"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -2361,7 +2360,6 @@ func (s *Store) runCounts(free []*Handle) (due int) {
 		groups[group{h.Partition, h.Tier}]++
 	}
 	if fan := s.mergePolicy().FanIn; fan >= 2 {
-
 		for g, n := range groups {
 			if n < fan {
 				continue
@@ -2477,31 +2475,36 @@ func pickMerges(parts []*Handle, fanIn int, compact bool) [][]sortedRun {
 }
 
 func pickMergesWith(parts []*Handle, fanIn int, compact bool, rewriteLone func(sortedRun) bool) [][]sortedRun {
-	index := map[uint64]int{}
-	var runs []sortedRun
-	for _, h := range parts {
-		i, ok := index[h.Run]
-		if !ok {
-			i = len(runs)
-			index[h.Run] = i
-			runs = append(runs, sortedRun{id: h.Run, tier: h.Tier, partition: h.Partition})
-		}
-		runs[i].parts = append(runs[i].parts, h)
-	}
-	sort.Slice(runs, func(i, j int) bool {
-		a, b := &runs[i], &runs[j]
-		if a.partition != b.partition {
-			return a.partition < b.partition
-		}
-		// Compaction takes a partition whatever the tiers of its runs.
-		if a.tier != b.tier && !compact {
-			return a.tier < b.tier
-		}
-
-		return a.id < b.id
-	})
-	if !compact && fanIn < 2 {
+	if !compact && (fanIn < 2 || len(parts) < fanIn) {
 		return nil
+	}
+	// Keep each run's original part order. A single pointer array backs all
+	// groups, including the common case of thousands of single-part runs.
+	ordered := slices.Clone(parts)
+	slices.SortStableFunc(ordered, func(a, b *Handle) int {
+		if a.Partition != b.Partition {
+			return cmp.Compare(a.Partition, b.Partition)
+		}
+		if !compact && a.Tier != b.Tier {
+			return cmp.Compare(a.Tier, b.Tier)
+		}
+		return cmp.Compare(a.Run, b.Run)
+	})
+	n := 0
+	for i, h := range ordered {
+		if i == 0 || ordered[i-1].Run != h.Run {
+			n++
+		}
+	}
+	runs := make([]sortedRun, 0, n)
+	for len(ordered) > 0 {
+		h := ordered[0]
+		end := 1
+		for end < len(ordered) && ordered[end].Run == h.Run {
+			end++
+		}
+		runs = append(runs, sortedRun{id: h.Run, tier: h.Tier, partition: h.Partition, parts: ordered[:end:end]})
+		ordered = ordered[end:]
 	}
 	var sets [][]sortedRun
 	for first := 0; first < len(runs); {
@@ -2782,6 +2785,14 @@ func (s *Store) startMerges(compact bool) (started, deferred bool) {
 		s.mu.Unlock()
 		return false, false
 	}
+	limit := s.mergePolicy().MaxConcurrent
+	if limit == 0 && !compact {
+		limit = 4
+	}
+	if limit > 0 && s.running >= limit {
+		s.mu.Unlock()
+		return false, false
+	}
 	// A merge lets go of its runs once it has committed, so the table as it
 	// is under the lock holds no part that a merge has replaced and that
 	// counts as free.
@@ -2821,10 +2832,6 @@ func (s *Store) startMerges(compact bool) (started, deferred bool) {
 		lone         bool
 	}
 	var jobs []mergeJob
-	limit := s.mergePolicy().MaxConcurrent
-	if limit == 0 && !compact {
-		limit = 4
-	}
 	full := func() bool { return limit > 0 && s.running+len(jobs) >= limit }
 
 	enqueue := func(runs []sortedRun, intermediate bool) {
