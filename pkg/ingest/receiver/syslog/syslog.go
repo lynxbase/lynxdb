@@ -264,20 +264,23 @@ func (r *Receiver) processBatch(transport string, batch []*event.Event) error {
 	return nil
 }
 
-// writeBatch writes processed events to the sink. For TCP, buffer-full errors
-// pause reads (applying TCP window backpressure) and retry until buffer space
-// frees or the receiver stops. For UDP, the error is returned immediately so
-// the caller drops the batch and increments buffer_full counters.
+// TCP can pause reads and retry. UDP reports the reason to the drop counter.
 func (r *Receiver) writeBatch(transport string, batch []*event.Event) error {
 	for {
 		err := r.sink.Write(batch)
-		if err == nil || transport != "tcp" || !errors.Is(err, colstore.ErrIngestBufferFull) {
+		if err == nil || transport != "tcp" {
 			return err
 		}
-		wait := 50 * time.Millisecond
-		var bufFull *colstore.IngestBufferFullError
-		if errors.As(err, &bufFull) && bufFull.RetryAfter > 0 {
-			wait = min(bufFull.RetryAfter, 200*time.Millisecond)
+		wait := colstore.IngestRetryAfter(err)
+		if wait == 0 {
+			return err
+		}
+		if errors.Is(err, colstore.ErrIngestBufferFull) {
+			wait = 50 * time.Millisecond
+			var bufFull *colstore.IngestBufferFullError
+			if errors.As(err, &bufFull) && bufFull.RetryAfter > 0 {
+				wait = min(bufFull.RetryAfter, 200*time.Millisecond)
+			}
 		}
 		timer := time.NewTimer(wait)
 		select {

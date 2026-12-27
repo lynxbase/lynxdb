@@ -18,12 +18,14 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/panicerr"
 	logscollector "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	tracecollector "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	_ "google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/tap"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 const DefaultMaxRecvBytes = 64 << 20
@@ -298,17 +300,7 @@ func (s *logsService) Export(ctx context.Context, req *logscollector.ExportLogsS
 	for _, ib := range batches {
 		res, err := s.receiver.submit(ctx, ib.Index, ib.Batch)
 		if err != nil {
-			if _, ok := status.FromError(err); ok {
-				return nil, err
-			}
-			if errors.Is(err, colstore.ErrIngestBufferFull) {
-				return nil, status.Error(codes.ResourceExhausted, err.Error())
-			}
-			if colstore.IsDiskFull(err) || errors.Is(err, colstore.ErrClosed) ||
-				errors.Is(err, wal.ErrUnavailable) || errors.Is(err, wal.ErrFenced) {
-				return nil, status.Error(codes.Unavailable, err.Error())
-			}
-			return nil, status.Error(codes.Internal, err.Error())
+			return nil, submitError(err)
 		}
 		accepted += res.Accepted
 		refused += res.Refused
@@ -411,17 +403,7 @@ func (s *traceService) Export(ctx context.Context, req *tracecollector.ExportTra
 	for _, ib := range batches {
 		res, err := s.receiver.submit(submitCtx, ib.Index, ib.Batch)
 		if err != nil {
-			if _, ok := status.FromError(err); ok {
-				return nil, err
-			}
-			if errors.Is(err, colstore.ErrIngestBufferFull) {
-				return nil, status.Error(codes.ResourceExhausted, err.Error())
-			}
-			if colstore.IsDiskFull(err) || errors.Is(err, colstore.ErrClosed) ||
-				errors.Is(err, wal.ErrUnavailable) || errors.Is(err, wal.ErrFenced) {
-				return nil, status.Error(codes.Unavailable, err.Error())
-			}
-			return nil, status.Error(codes.Internal, err.Error())
+			return nil, submitError(err)
 		}
 		accepted += res.Accepted
 		refused += res.Refused
@@ -488,4 +470,22 @@ func (r *Receiver) recordDropped(source, reason string, count int) {
 	if r.metrics != nil {
 		r.metrics.RecordDroppedRecords(source, reason, count)
 	}
+}
+
+func submitError(err error) error {
+	if _, ok := status.FromError(err); ok {
+		return err
+	}
+	if wait := colstore.IngestRetryAfter(err); wait > 0 {
+		st := status.New(codes.ResourceExhausted, err.Error())
+		withRetry, detailErr := st.WithDetails(&errdetails.RetryInfo{RetryDelay: durationpb.New(wait)})
+		if detailErr != nil {
+			return st.Err()
+		}
+		return withRetry.Err()
+	}
+	if colstore.IsDiskFull(err) || errors.Is(err, colstore.ErrClosed) || errors.Is(err, wal.ErrUnavailable) || errors.Is(err, wal.ErrFenced) {
+		return status.Error(codes.Unavailable, err.Error())
+	}
+	return status.Error(codes.Internal, err.Error())
 }

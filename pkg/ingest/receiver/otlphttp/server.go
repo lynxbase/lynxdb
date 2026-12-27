@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -270,15 +269,9 @@ func (r *Receiver) handleLogs(w http.ResponseWriter, req *http.Request) {
 	for _, ib := range batches {
 		res, err := r.submit(submitCtx, ib.Index, ib.Batch)
 		if err != nil {
-			var bufFull *colstore.IngestBufferFullError
-			if errors.As(err, &bufFull) {
-				secs := max(1, int((bufFull.RetryAfter+time.Second-1)/time.Second))
+			if wait := colstore.IngestRetryAfter(err); wait > 0 {
+				secs := max(1, int((wait+time.Second-1)/time.Second))
 				w.Header().Set("Retry-After", strconv.Itoa(secs))
-				http.Error(w, err.Error(), http.StatusTooManyRequests)
-				return
-			}
-			if errors.Is(err, colstore.ErrIngestBufferFull) {
-				w.Header().Set("Retry-After", "1")
 				http.Error(w, err.Error(), http.StatusTooManyRequests)
 				return
 			}
@@ -400,15 +393,9 @@ func (r *Receiver) handleTraces(w http.ResponseWriter, req *http.Request) {
 	for _, ib := range batches {
 		res, err := r.submit(submitCtx, ib.Index, ib.Batch)
 		if err != nil {
-			var bufFull *colstore.IngestBufferFullError
-			if errors.As(err, &bufFull) {
-				secs := max(1, int((bufFull.RetryAfter+time.Second-1)/time.Second))
+			if wait := colstore.IngestRetryAfter(err); wait > 0 {
+				secs := max(1, int((wait+time.Second-1)/time.Second))
 				w.Header().Set("Retry-After", strconv.Itoa(secs))
-				http.Error(w, err.Error(), http.StatusTooManyRequests)
-				return
-			}
-			if errors.Is(err, colstore.ErrIngestBufferFull) {
-				w.Header().Set("Retry-After", "1")
 				http.Error(w, err.Error(), http.StatusTooManyRequests)
 				return
 			}

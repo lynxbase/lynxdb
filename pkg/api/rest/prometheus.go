@@ -48,6 +48,7 @@ type PrometheusMetrics struct {
 	ingestBytesTotal           prometheus.Counter
 	ingestErrorsTotal          prometheus.Counter
 	ingestBufferWait           prometheus.Histogram
+	ingestBackpressureWait     prometheus.Histogram
 	ingestRejectedTotal        *prometheus.CounterVec
 	ingestESBulkRequestsTotal  *prometheus.CounterVec
 	ingestESBulkItemsTotal     *prometheus.CounterVec
@@ -189,6 +190,11 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 		ingestErrorsTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "lynxdb_ingest_errors_total",
 			Help: "Total ingest errors.",
+		}),
+		ingestBackpressureWait: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "lynxdb_ingest_backpressure_wait_seconds",
+			Help:    "Time spent waiting for committed parts or merge runs to drain.",
+			Buckets: prometheus.ExponentialBuckets(0.0001, 2, 19),
 		}),
 		ingestBufferWait: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "lynxdb_ingest_buffer_wait_seconds",
@@ -352,6 +358,7 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 		pm.ingestBytesTotal,
 		pm.ingestErrorsTotal,
 		pm.ingestBufferWait,
+		pm.ingestBackpressureWait,
 		pm.ingestRejectedTotal,
 		pm.ingestESBulkRequestsTotal,
 		pm.ingestESBulkItemsTotal,
@@ -453,6 +460,11 @@ func (pm *PrometheusMetrics) ObserveAdmissionReject(reason string) {
 // ObserveIngestBufferWait records time spent waiting for ingest buffer headroom.
 func (pm *PrometheusMetrics) ObserveIngestBufferWait(wait time.Duration) {
 	pm.ingestBufferWait.Observe(wait.Seconds())
+}
+
+// ObserveIngestBackpressureWait records both soft pacing and hard admission waits.
+func (pm *PrometheusMetrics) ObserveIngestBackpressureWait(wait time.Duration) {
+	pm.ingestBackpressureWait.Observe(wait.Seconds())
 }
 
 // ObserveIngestRejected counts an ingest request rejected for reason (such as "buffer_full").

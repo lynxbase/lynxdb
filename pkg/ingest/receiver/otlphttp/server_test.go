@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -272,5 +273,18 @@ func TestHandler_SubmitErrorReturns503AndReleasesBatch(t *testing.T) {
 	// After handleLogs returns, defer ReleaseBatches must have called shred.Put, which resets Rows to 0.
 	if seenBatch == nil || seenBatch.Rows != 0 {
 		t.Fatalf("expected batch to be reset and returned to pool on error, Rows = %v", seenBatch)
+	}
+}
+
+func TestBackpressureRetryAfter(t *testing.T) {
+	r, err := New(Config{Listen: "127.0.0.1:0"}, func(context.Context, string, *shred.Batch) (otlpcommon.SubmitBatchResult, error) {
+		return otlpcommon.SubmitBatchResult{}, &colstore.BackpressureError{RetryAfter: 2100 * time.Millisecond}
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := post(r, "/v1/logs", "application/json", []byte(`{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"body":{"stringValue":"a"}}]}]}]}`))
+	if w.Code != 429 || w.Header().Get("Retry-After") != "3" {
+		t.Fatalf("got %d %v %s", w.Code, w.Header(), w.Body.String())
 	}
 }

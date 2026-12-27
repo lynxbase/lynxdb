@@ -152,6 +152,9 @@ func (s *Server) ReloadConfig(updated *config.Config) ([]string, error) {
 		if applied.Ingest.BufferWaitTimeout != old.Ingest.BufferWaitTimeout {
 			s.db.SetIngestBufferWaitTimeout(applied.Ingest.BufferWaitTimeout.Duration())
 		}
+		if c := backpressureConfig(applied.Ingest); c != backpressureConfig(old.Ingest) {
+			s.db.SetBackpressure(c)
+		}
 		if applied.Ingest.MaxIndexes != old.Ingest.MaxIndexes {
 			s.db.SetMaxIndexes(applied.Ingest.MaxIndexes)
 		}
