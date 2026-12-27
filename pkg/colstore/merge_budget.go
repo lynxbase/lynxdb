@@ -187,10 +187,19 @@ func (b *MergeBudget) acquire(ctx context.Context, n int64) error {
 		return err
 	}
 	defer b.gate.Release(1)
-	if b.pool.TryReserve(n) {
+	if b.reserve(n) {
 		return nil
 	}
 	return b.acquirePoolSlow(ctx, n)
+}
+
+// With an unbounded accounting pool, the gate still enforces the fallback
+// budget. Callers hold the gate during the check and reservation.
+func (b *MergeBudget) reserve(n int64) bool {
+	if b.pool.Limit() <= 0 && b.pool.Used() > b.limit-n {
+		return false
+	}
+	return b.pool.TryReserve(n)
 }
 
 func (b *MergeBudget) acquirePoolSlow(ctx context.Context, n int64) error {
@@ -207,7 +216,7 @@ func (b *MergeBudget) acquirePoolSlow(ctx context.Context, n int64) error {
 		case <-b.released:
 		case <-tick.C:
 		}
-		if b.pool.TryReserve(n) {
+		if b.reserve(n) {
 			return nil
 		}
 	}
@@ -224,7 +233,7 @@ func (b *MergeBudget) TryAcquire(bytes int64) bool {
 	if !b.gate.TryAcquire(1) {
 		return false
 	}
-	ok := b.pool.TryReserve(bytes)
+	ok := b.reserve(bytes)
 	b.gate.Release(1)
 	return ok
 }

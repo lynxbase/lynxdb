@@ -972,10 +972,14 @@ func (r *RootPool) ConfigureMergeLimit(mergeMemory int64) (clamped bool) {
 		r.Merge.resize.Lock()
 		defer r.Merge.resize.Unlock()
 		// A higher base could otherwise strand a loan: Release only repays
-		// bytes above the current base. Fixed budgets do not borrow.
-		if mergeMemory > 0 {
-			r.Query.repay(r.Query.loaned.Load())
+		// bytes above the current base. A shrink keeps outstanding loans
+		// charged until the ranges holding those bytes drain.
+		base := mergeMemory
+		if base <= 0 {
+			base = pctOf(r.EffectiveLimit, DefaultMergePoolPct)
 		}
+		excess := max(0, r.Merge.Used()-base)
+		r.Query.repay(r.Query.loaned.Load() - excess)
 	}
 	if mergeMemory > 0 {
 		limit := mergeMemory
