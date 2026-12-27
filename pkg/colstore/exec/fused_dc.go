@@ -450,14 +450,10 @@ func (w *worker) fusedMarkStrings(path int, vs *ValueSet, havePre bool, sel *sel
 					}
 				}
 				if vs.HasHex() && len(vals) > 0 {
-					var prevLo, prevHi uint64
-					hasPrev := false
-					for _, k := range vals {
-						if hasPrev && k[0] == prevLo && k[1] == prevHi {
-							continue
-						}
-						prevLo, prevHi, hasPrev = k[0], k[1], true
-						if gid, ok := vs.LookupHex16(k[0], k[1]); ok {
+					var gidBuf [64]uint32
+					for off := 0; off < len(vals); off += 64 {
+						gids := vs.LookupHex16Batch(vals[off:min(off+64, len(vals))], gidBuf[:0])
+						for _, gid := range gids {
 							w.markFusedBit(matched, gid)
 						}
 					}
@@ -587,9 +583,11 @@ func (w *worker) fusedMarkSparseDict(path int, ref *part.ColumnRef, sel *selecti
 		hr := &w.hexRows
 		vals := hr.Values
 		if !hr.HasEmpty {
-			if vs.HasHex() {
-				for _, v := range vals {
-					if gid, ok := vs.LookupHex16(v[0], v[1]); ok {
+			if vs.HasHex() && len(vals) > 0 {
+				var gidBuf [64]uint32
+				for off := 0; off < len(vals); off += 64 {
+					gids := vs.LookupHex16Batch(vals[off:min(off+64, len(vals))], gidBuf[:0])
+					for _, gid := range gids {
 						w.markFusedBit(matched, gid)
 					}
 				}

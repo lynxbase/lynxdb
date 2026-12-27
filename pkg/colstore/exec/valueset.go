@@ -1330,6 +1330,105 @@ func (s *ValueSet) LookupHex16(lo, hi uint64) (uint32, bool) {
 	}
 }
 
+// LookupHex16Batch probes all packed hex keys in vals in 16-key batches so
+// Bloom filter and shard slot cache misses overlap in parallel, appending the
+// dense ID of every matching key to dst.
+func (s *ValueSet) LookupHex16Batch(vals [][2]uint64, dst []uint32) []uint32 {
+	const batch = 16
+	bloom := s.hexBloom
+	bloomMask := s.hexBloomMask
+	hasBloom := len(bloom) > 0
+	var hs [batch]uint64
+	var pass [batch]int
+	var slots [batch]uint32
+	for off := 0; off < len(vals); off += batch {
+		chunk := vals[off:min(off+batch, len(vals))]
+		n := len(chunk)
+		for j := 0; j < n; j++ {
+			hs[j] = hashHex16(chunk[j][0], chunk[j][1])
+		}
+		m := 0
+		if hasBloom {
+			for j := 0; j < n; j++ {
+				h := hs[j]
+				bitsMask := uint64(1)<<(h&63) | uint64(1)<<((h>>6)&63) | uint64(1)<<((h>>12)&63)
+				if bloom[uint(h>>18)&bloomMask]&bitsMask == bitsMask {
+					pass[m] = j
+					m++
+				}
+			}
+			if m == 0 {
+				continue
+			}
+		} else {
+			for j := 0; j < n; j++ {
+				pass[j] = j
+			}
+			m = n
+		}
+		// Load primary shard slot for every surviving key in parallel before
+		// dereferencing key pages.
+		for k := 0; k < m; k++ {
+			h := hs[pass[k]]
+			sh := &s.hexShards[h&valueSetMask]
+			shSlots := sh.slots
+			if len(shSlots) == 0 {
+				slots[k] = 0
+
+				continue
+			}
+			slots[k] = shSlots[uint(h>>6)&uint(len(shSlots)-1)]
+		}
+		for k := 0; k < m; k++ {
+			slot := slots[k]
+			if slot == 0 {
+				continue
+			}
+			j := pass[k]
+			h := hs[j]
+			lo, hi := chunk[j][0], chunk[j][1]
+			sh := &s.hexShards[h&valueSetMask]
+			fp := uint32(h>>56) << 24
+			if slot&slotFPMask == fp {
+				localID := (slot & slotIDMask) - 1
+				p := sh.pages[localID>>hexPageShift]
+				po := (localID & hexPageMask) << 1
+				_ = p[po+1]
+				if p[po] == lo && p[po+1] == hi {
+					dst = append(dst, sh.baseID+localID)
+
+					continue
+				}
+			}
+			// Primary slot collided; continue linear probe from next slot.
+			shSlots := sh.slots
+			mask := uint(len(shSlots) - 1)
+			idx := (uint(h>>6) + 1) & mask
+			pages := sh.pages
+			for {
+				sl := shSlots[idx&mask]
+				if sl == 0 {
+					break
+				}
+				if sl&slotFPMask == fp {
+					localID := (sl & slotIDMask) - 1
+					p := pages[localID>>hexPageShift]
+					po := (localID & hexPageMask) << 1
+					_ = p[po+1]
+					if p[po] == lo && p[po+1] == hi {
+						dst = append(dst, sh.baseID+localID)
+
+						break
+					}
+				}
+				idx++
+			}
+		}
+	}
+
+	return dst
+}
+
 // ContainsHex16 reports whether packed hex key (lo, hi) is in s.
 func (s *ValueSet) ContainsHex16(lo, hi uint64) bool {
 	h := hashHex16(lo, hi)

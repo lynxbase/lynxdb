@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"runtime"
+	"slices"
 	"sync"
 	"testing"
 
@@ -1224,6 +1225,21 @@ func TestValueSetHexBloomExactAndBudget(t *testing.T) {
 			t.Fatalf("ContainsHex16 falsely matched absent key %x", k)
 		}
 	}
+	// Verify LookupHex16Batch matches scalar LookupHex16 on mixed hits/misses.
+	mixed := make([][2]uint64, 0, len(present)+len(absent))
+	var wantIDs []uint32
+	for i := range present {
+		mixed = append(mixed, present[i], absent[i])
+		gid, ok := vs.LookupHex16(present[i][0], present[i][1])
+		if !ok {
+			t.Fatalf("missing present[%d]", i)
+		}
+		wantIDs = append(wantIDs, gid)
+	}
+	gotIDs := vs.LookupHex16Batch(mixed, nil)
+	if !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("LookupHex16Batch: got %d ids, want %d", len(gotIDs), len(wantIDs))
+	}
 	vs.Release()
 	if used := budget.Used(); used != 0 {
 		t.Fatalf("budget leak after ValueSet.Release: used=%d", used)
@@ -1285,4 +1301,55 @@ func BenchmarkValueSetLookupHex16Bloom(b *testing.B) {
 		})
 	}
 	vs.hexBloom, vs.hexBloomMask = savedBloom, savedMask
+}
+
+func BenchmarkValueSetLookupHex16Batch(b *testing.B) {
+	const n = 500_000
+	rng := rand.New(rand.NewPCG(51, 52))
+	_, present := makeHex32Strings(rng, n)
+	_, absent := makeHex32Strings(rand.New(rand.NewPCG(53, 54)), n)
+	vs := NewValueSet(nil, "subquery")
+	defer vs.Release()
+	w := vs.NewWriter(context.Background(), 0)
+	_ = w.AddHex16Batch(present)
+	_ = w.Flush()
+	w.Release()
+	_ = vs.Freeze(context.Background())
+
+	// 10% hit / 90% miss realistic semi-join probe stream of 4,096 keys.
+	const probeN = 4096
+	probes := make([][2]uint64, probeN)
+	for i := range probes {
+		if i%10 == 0 {
+			probes[i] = present[i*97%n]
+		} else {
+			probes[i] = absent[i*97%n]
+		}
+	}
+
+	b.Run("Scalar", func(b *testing.B) {
+		b.ReportAllocs()
+		var out []uint32
+		for b.Loop() {
+			out = out[:0]
+			for _, v := range probes {
+				if gid, ok := vs.LookupHex16(v[0], v[1]); ok {
+					out = append(out, gid)
+				}
+			}
+		}
+		if len(out) == 0 {
+			b.Fatal("no hits")
+		}
+	})
+	b.Run("Batch16", func(b *testing.B) {
+		b.ReportAllocs()
+		var out []uint32
+		for b.Loop() {
+			out = vs.LookupHex16Batch(probes, out[:0])
+		}
+		if len(out) == 0 {
+			b.Fatal("no hits")
+		}
+	})
 }
