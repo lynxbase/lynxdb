@@ -76,6 +76,11 @@ const (
 	OpNot
 	OpMatch
 	OpHourOfDay
+	OpMinuteOfHour
+	OpSecondOfMinute
+	OpDayOfMonth
+	OpMonthOfYear
+	OpYear
 	OpAdd
 	OpSub
 	OpMul
@@ -451,6 +456,21 @@ func MatchAny(p tokenfilter.Pattern) *Expr { return &Expr{Op: OpMatchAny, Patter
 
 // HourOfDay is the UTC hour, 0 to 23, of a time in nanoseconds.
 func HourOfDay(t *Expr) *Expr { return &Expr{Op: OpHourOfDay, Args: []*Expr{t}} }
+
+// MinuteOfHour is the UTC minute, 0 to 59, of a time in nanoseconds.
+func MinuteOfHour(t *Expr) *Expr { return &Expr{Op: OpMinuteOfHour, Args: []*Expr{t}} }
+
+// SecondOfMinute is the UTC second, 0 to 59, of a time in nanoseconds.
+func SecondOfMinute(t *Expr) *Expr { return &Expr{Op: OpSecondOfMinute, Args: []*Expr{t}} }
+
+// DayOfMonth is the UTC day of month, 1 to 31, of a time in nanoseconds.
+func DayOfMonth(t *Expr) *Expr { return &Expr{Op: OpDayOfMonth, Args: []*Expr{t}} }
+
+// MonthOfYear is the UTC month, 1 to 12, of a time in nanoseconds.
+func MonthOfYear(t *Expr) *Expr { return &Expr{Op: OpMonthOfYear, Args: []*Expr{t}} }
+
+// YearOf is the UTC calendar year of a time in nanoseconds.
+func YearOf(t *Expr) *Expr { return &Expr{Op: OpYear, Args: []*Expr{t}} }
 
 // Add is a + b.
 func Add(a, b *Expr) *Expr { return pair(OpAdd, a, b) }

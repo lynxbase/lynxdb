@@ -1676,13 +1676,21 @@ func (t *translator) operationCall(c *ir.Call) (*exec.Expr, error) {
 		}
 
 		return exec.Bin(a, exec.Int(int64(width))), nil
-	case name == "hour" && len(c.Args) == 1 && c.Args[0].Type().Kind == ir.KindTimestamp:
+	case (name == "hour" || name == "minute" || name == "second" || name == "day" || name == "month" || name == "year") &&
+		len(c.Args) == 1 && c.Args[0].Type().Kind == ir.KindTimestamp:
 		a, err := t.expr(c.Args[0])
 		if err != nil {
 			return nil, err
 		}
 
-		return exec.HourOfDay(a), nil
+		return timePartExpr(name, a), nil
+	case extractTimePartName(c) != "":
+		a, err := t.expr(c.Args[1])
+		if err != nil {
+			return nil, err
+		}
+
+		return timePartExpr(extractTimePartName(c), a), nil
 	case name == "timestampdiff" && len(c.Args) == 3 &&
 		c.Args[1].Type().Kind == ir.KindTimestamp && c.Args[2].Type().Kind == ir.KindTimestamp:
 		unit, _ := text(c.Args[0])
@@ -1867,6 +1875,41 @@ func hasTemporalArg(args []ir.Expr) bool {
 var diffUnits = map[string]time.Duration{
 	"microsecond": time.Microsecond, "millisecond": time.Millisecond, "second": time.Second,
 	"minute": time.Minute, "hour": time.Hour, "day": 24 * time.Hour, "week": 7 * 24 * time.Hour,
+}
+
+func extractTimePartName(c *ir.Call) string {
+	if c.Func.Name != "extract" || len(c.Args) != 2 || c.Args[1].Type().Kind != ir.KindTimestamp {
+		return ""
+	}
+	unit, ok := text(c.Args[0])
+	if !ok {
+		return ""
+	}
+	switch fn := strings.ToLower(unit); fn {
+	case "hour", "minute", "second", "day", "month", "year":
+		return fn
+	}
+
+	return ""
+}
+
+func timePartExpr(name string, a *exec.Expr) *exec.Expr {
+	switch name {
+	case "hour":
+		return exec.HourOfDay(a)
+	case "minute":
+		return exec.MinuteOfHour(a)
+	case "second":
+		return exec.SecondOfMinute(a)
+	case "day":
+		return exec.DayOfMonth(a)
+	case "month":
+		return exec.MonthOfYear(a)
+	case "year":
+		return exec.YearOf(a)
+	}
+
+	return nil
 }
 
 // bucketWidth returns the nanoseconds of n units for the units whose

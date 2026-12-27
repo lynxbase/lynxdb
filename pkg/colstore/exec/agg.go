@@ -951,9 +951,20 @@ func (a *aggWorker) classifyComputed(e *sexpr, p *keyPart, n int, idx []uint32) 
 		p.vbuf = append(p.vbuf[:0], valid...)
 		p.valid, p.nullable = p.vbuf, true
 	}
-	lo, hi := int64(0), int64(23)
-	if e.op != OpHourOfDay && n > 0 {
-		lo, hi = vec.MinMaxInt64(vals[:n])
+	var lo, hi int64
+	switch e.op {
+	case OpHourOfDay:
+		lo, hi = 0, 23
+	case OpMinuteOfHour, OpSecondOfMinute:
+		lo, hi = 0, 59
+	case OpDayOfMonth:
+		lo, hi = 1, 31
+	case OpMonthOfYear:
+		lo, hi = 1, 12
+	default:
+		if n > 0 {
+			lo, hi = vec.MinMaxInt64(vals[:n])
+		}
 	}
 	if e.op == OpBin && e.bin.d > 1 && lo%e.bin.d == 0 {
 		p.step, p.stepMul, p.stepShift = e.bin.d, e.bin.mul, e.bin.shift

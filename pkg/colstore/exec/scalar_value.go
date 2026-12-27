@@ -264,12 +264,12 @@ func scalarValue(op Op, pat *tokenfilter.Pattern, args []Value, buf []byte) (Val
 		return arith(op, a, b), buf
 	case OpMod:
 		return arith(op, a, b), buf
-	case OpHourOfDay:
+	case OpHourOfDay, OpMinuteOfHour, OpSecondOfMinute, OpDayOfMonth, OpMonthOfYear, OpYear:
 		if a.Kind != vec.KindInt {
 			return Value{}, buf
 		}
 
-		return Value{Kind: vec.KindInt, Int: hourOfDay(a.Int)}, buf
+		return Value{Kind: vec.KindInt, Int: evalTimePart(op, a.Int)}, buf
 	case OpBin:
 		if x, ok := numeric(a); ok {
 			a = x

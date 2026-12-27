@@ -1436,7 +1436,8 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 	s := &sexpr{op: e.Op, pat: e.Pattern, strict: strict(e.Op), depth: depth, slot: q.slots}
 	q.slots++
 	switch e.Op {
-	case OpHourOfDay, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpBin:
+	case OpHourOfDay, OpMinuteOfHour, OpSecondOfMinute, OpDayOfMonth, OpMonthOfYear, OpYear,
+		OpAdd, OpSub, OpMul, OpDiv, OpMod, OpBin:
 		s.ints = true
 	}
 	for i, a := range e.Args {

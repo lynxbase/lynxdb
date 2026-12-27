@@ -1396,8 +1396,18 @@ func (w *worker) toSparseList(s *selection, maxRows int) bool {
 	}
 }
 
-// hourNanos is the length of an hour in the unit of the row time.
-const hourNanos = 3_600_000_000_000
+const (
+	secondNanos = 1_000_000_000
+	minuteNanos = 60 * secondNanos
+	hourNanos   = 3_600 * secondNanos
+	dayNanos    = 86_400 * secondNanos
+)
+
+var (
+	secondBinDiv = makeBinDiv(secondNanos)
+	minuteBinDiv = makeBinDiv(minuteNanos)
+	dayBinDiv    = makeBinDiv(dayNanos)
+)
 
 func hourOfDay(t int64) int64 {
 	if t >= 0 {
@@ -1409,6 +1419,112 @@ func hourOfDay(t int64) int64 {
 	}
 
 	return (h%24 + 24) % 24
+}
+
+func minuteOfHour(t int64) int64 {
+	m := minuteBinDiv.floorDiv(t) % 60
+	if m < 0 {
+		m += 60
+	}
+
+	return m
+}
+
+func secondOfMinute(t int64) int64 {
+	s := secondBinDiv.floorDiv(t) % 60
+	if s < 0 {
+		s += 60
+	}
+
+	return s
+}
+
+// civilFromUnixNanos returns the proleptic Gregorian UTC (year, month, day) of
+// a Unix nanosecond timestamp, matching time.Unix(0, t).UTC().Date() for every
+// int64 value including pre-1970 timestamps and math.MinInt64.
+func civilFromUnixNanos(t int64) (year, month, day int64) {
+	z := dayBinDiv.floorDiv(t) + 719468
+	var era int64
+	if z >= 0 {
+		era = z / 146097
+	} else {
+		era = (z - 146096) / 146097
+	}
+	doe := z - era*146097
+	yoe := (doe - doe/1460 + doe/36524 - doe/146096) / 365
+	y := yoe + era*400
+	doy := doe - (365*yoe + yoe/4 - yoe/100)
+	mp := (5*doy + 2) / 153
+	d := doy - (153*mp+2)/5 + 1
+	var m int64
+	if mp < 10 {
+		m = mp + 3
+	} else {
+		m = mp - 9
+	}
+	if m <= 2 {
+		y++
+	}
+
+	return y, m, d
+}
+
+func isTimePartOp(op Op) bool {
+	return op >= OpHourOfDay && op <= OpYear
+}
+
+func evalTimePart(op Op, t int64) int64 {
+	switch op {
+	case OpHourOfDay:
+		return hourOfDay(t)
+	case OpMinuteOfHour:
+		return minuteOfHour(t)
+	case OpSecondOfMinute:
+		return secondOfMinute(t)
+	case OpDayOfMonth:
+		_, _, d := civilFromUnixNanos(t)
+
+		return d
+	case OpMonthOfYear:
+		_, m, _ := civilFromUnixNanos(t)
+
+		return m
+	case OpYear:
+		y, _, _ := civilFromUnixNanos(t)
+
+		return y
+	}
+
+	return 0
+}
+
+func evalTimePartSlice(op Op, out, a []int64) {
+	switch op {
+	case OpHourOfDay:
+		for i, t := range a {
+			out[i] = hourOfDay(t)
+		}
+	case OpMinuteOfHour:
+		for i, t := range a {
+			out[i] = minuteOfHour(t)
+		}
+	case OpSecondOfMinute:
+		for i, t := range a {
+			out[i] = secondOfMinute(t)
+		}
+	case OpDayOfMonth:
+		for i, t := range a {
+			_, _, out[i] = civilFromUnixNanos(t)
+		}
+	case OpMonthOfYear:
+		for i, t := range a {
+			_, out[i], _ = civilFromUnixNanos(t)
+		}
+	case OpYear:
+		for i, t := range a {
+			out[i], _, _ = civilFromUnixNanos(t)
+		}
+	}
 }
 
 // evalInt computes an integer expression for n selected rows, the rows
@@ -1476,7 +1592,7 @@ func (w *worker) evalInt(e *sexpr, n int, idx []uint32, depth int) (vals []int64
 		}
 	}
 	var out []int64
-	if e.op == OpHourOfDay {
+	if isTimePartOp(e.op) {
 		a, v, err := w.evalInt(e.args[0], n, idx, depth+1)
 		if err != nil {
 			return nil, nil, err
@@ -1489,9 +1605,7 @@ func (w *worker) evalInt(e *sexpr, n int, idx []uint32, depth int) (vals []int64
 			out = sized(w.ints[depth], n)
 			w.ints[depth] = out
 		}
-		for i, t := range a[:n] {
-			out[i] = hourOfDay(t)
-		}
+		evalTimePartSlice(e.op, out, a[:n])
 		valid = v
 	} else if e.op == OpBin && e.bin.d > 0 {
 		a, v, err := w.evalInt(e.args[0], n, idx, depth+1)
