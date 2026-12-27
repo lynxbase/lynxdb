@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/query"
 	"github.com/lynxbase/lynxdb/pkg/spill"
@@ -293,4 +294,152 @@ func TestCorrelatedExistsAndSemiJoinMemoryAndSpill(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestSymmetricSemiJoinExistsAndPartitionedThreshold(t *testing.T) {
+	rng := rand.New(rand.NewPCG(701, 709))
+	base := testNow.Add(-1e9).UnixMicro()
+	const numTraces = 240
+	traces := make([]string, numTraces)
+	for i := range traces {
+		traces[i] = fmt.Sprintf("%016x%016x", rng.Uint64(), rng.Uint64())
+	}
+	var docs []string
+	for i := range 3000 {
+		svc := "frontend"
+		tid := traces[rng.IntN(numTraces)]
+		switch i % 5 {
+		case 0:
+			svc = "payment"
+			tid = traces[rng.IntN(160)]
+		case 1:
+			svc = "cart"
+		}
+		body := "request completed ok"
+		switch i % 7 {
+		case 0:
+			body = "request error talking to upstream"
+		case 1:
+			body = "handler failed with timeout"
+		}
+		// Include empty TraceId rows on both sides, plus NULL/missing rows.
+		if i%11 == 0 {
+			tid = ""
+		}
+		if i%29 == 0 {
+			docs = append(docs, fmt.Sprintf(`{"ts":%d,"ServiceName":%q,"TraceId":null,"Body":%q}`, base+int64(i), svc, body))
+			continue
+		}
+		if i%43 == 0 {
+			docs = append(docs, fmt.Sprintf(`{"ts":%d,"ServiceName":%q,"Body":%q}`, base+int64(i), svc, body))
+			continue
+		}
+		docs = append(docs, fmt.Sprintf(`{"ts":%d,"ServiceName":%q,"TraceId":%q,"Body":%q}`, base+int64(i), svc, tid, body))
+	}
+	tables := testTables{"otel_logs": tableOfOpts(t, part.Options{}, docs...)}
+
+	cases := []struct {
+		name      string
+		dialect   query.Dialect
+		q         string
+		expectSym bool
+	}{
+		{
+			name:      "sql_exists_nonempty_outer",
+			dialect:   query.DialectSQL,
+			q:         `SELECT count(*) AS c FROM (SELECT DISTINCT TraceId FROM otel_logs WHERE TraceId <> '' AND Body @@ ts_any(['error', 'failed'])) a WHERE EXISTS (SELECT 1 FROM otel_logs b WHERE b.TraceId = a.TraceId AND b.ServiceName = 'payment')`,
+			expectSym: true,
+		},
+		{
+			name:      "sql_exists_nonempty_inner",
+			dialect:   query.DialectSQL,
+			q:         `SELECT count(*) AS c FROM (SELECT DISTINCT TraceId FROM otel_logs WHERE Body @@ ts_any(['error', 'failed'])) a WHERE EXISTS (SELECT 1 FROM otel_logs b WHERE b.TraceId = a.TraceId AND b.TraceId <> '' AND b.ServiceName = 'payment')`,
+			expectSym: true,
+		},
+		{
+			name:      "sql_exists_allow_empty_match",
+			dialect:   query.DialectSQL,
+			q:         `SELECT count(*) AS c FROM (SELECT DISTINCT TraceId FROM otel_logs WHERE Body @@ ts_any(['error', 'failed'])) a WHERE EXISTS (SELECT 1 FROM otel_logs b WHERE b.TraceId = a.TraceId AND b.ServiceName = 'payment')`,
+			expectSym: true,
+		},
+		{
+			name:      "sql_not_exists_with_nulls_and_empty",
+			dialect:   query.DialectSQL,
+			q:         `SELECT count(*) AS c FROM (SELECT DISTINCT TraceId FROM otel_logs WHERE Body @@ ts_any(['error', 'failed'])) a WHERE NOT EXISTS (SELECT 1 FROM otel_logs b WHERE b.TraceId = a.TraceId AND b.ServiceName = 'payment')`,
+			expectSym: false,
+		},
+		{
+			name:      "sql_not_exists_nonempty_outer",
+			dialect:   query.DialectSQL,
+			q:         `SELECT count(*) AS c FROM (SELECT DISTINCT TraceId FROM otel_logs WHERE TraceId <> '' AND Body @@ ts_any(['error', 'failed'])) a WHERE NOT EXISTS (SELECT 1 FROM otel_logs b WHERE b.TraceId = a.TraceId AND b.ServiceName = 'payment')`,
+			expectSym: false,
+		},
+		{
+			name:      "sql_distinct_count_star_keeps_null_group",
+			dialect:   query.DialectSQL,
+			q:         `SELECT count(*) AS c FROM (SELECT DISTINCT TraceId FROM otel_logs WHERE Body @@ 'error') a`,
+			expectSym: false,
+		},
+		{
+			name:      "ppl_in_nonempty_outer",
+			dialect:   query.DialectPPL,
+			q:         `source=otel_logs (Body=error OR Body=failed) | where TraceId != '' and TraceId IN [ source=otel_logs | where ServiceName = 'payment' | fields TraceId ] | stats dc(TraceId) as c`,
+			expectSym: true,
+		},
+		{
+			name:      "ppl_exists_nonempty_outer",
+			dialect:   query.DialectPPL,
+			q:         `source=otel_logs as a | where a.TraceId != '' AND match(a.Body, 'error failed') | where exists [ source=otel_logs as b | where b.ServiceName = 'payment' AND a.TraceId = b.TraceId ] | stats dc(TraceId) as c`,
+			expectSym: true,
+		},
+		{
+			name:      "ppl_left_semi_join_dc",
+			dialect:   query.DialectPPL,
+			q:         `source=otel_logs | where TraceId != '' AND match(Body, 'error failed') | left semi join left=a right=b on a.TraceId = b.TraceId [ source=otel_logs | where ServiceName = 'payment' ] | stats dc(TraceId) as c`,
+			expectSym: true,
+		},
+		{
+			name:      "ppl_not_in_untouched",
+			dialect:   query.DialectPPL,
+			q:         `source=otel_logs | where TraceId != '' AND match(Body, 'error failed') AND TraceId NOT IN [ source=otel_logs | where ServiceName = 'payment' | dedup TraceId | fields TraceId ] | stats dc(TraceId) as c`,
+			expectSym: false,
+		},
+	}
+
+	oldThresh := valueSetCardinalityThreshold
+	t.Cleanup(func() { valueSetCardinalityThreshold = oldThresh })
+
+	for _, thresh := range []int{40_000_000, 20} {
+		valueSetCardinalityThreshold = thresh
+		for _, tc := range cases {
+			t.Run(fmt.Sprintf("thresh_%d/%s", thresh, tc.name), func(t *testing.T) {
+				compiled, err := query.CompileWith(tc.q, query.Options{Dialect: tc.dialect})
+				if err != nil {
+					t.Fatalf("compile: %v", err)
+				}
+				if tc.expectSym {
+					agg, ok := compiled.Plan.Root.(*ir.Aggregate)
+					if !ok {
+						t.Fatalf("expected *ir.Aggregate root, got:\n%s", ir.Render(compiled.Plan))
+					}
+					if _, sym := matchSymmetricSemiJoinDC(agg); !sym {
+						t.Fatalf("expected matchSymmetricSemiJoinDC to match:\n%s", ir.Render(compiled.Plan))
+					}
+				}
+				got, err := Run(t.Context(), compiled.Plan, tables, Options{Now: testNow})
+				if err != nil {
+					t.Fatalf("columnar run: %v", err)
+				}
+				want, err := Run(t.Context(), compiled.Plan, tables, Options{Now: testNow, rows: true, noValueSet: true})
+				if err != nil {
+					t.Fatalf("row oracle run: %v", err)
+				}
+				gotVal := got.Maps()[0]["c"].AsInt()
+				wantVal := want.Maps()[0]["c"].AsInt()
+				if gotVal != wantVal {
+					t.Fatalf("got %d, want %d (plan:\n%s)", gotVal, wantVal, ir.Render(compiled.Plan))
+				}
+			})
+		}
+	}
 }

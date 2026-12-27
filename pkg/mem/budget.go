@@ -20,7 +20,7 @@ const (
 	// the query limit is large enough that 64 KiB is well under the limit.
 	defaultAccountStep = 64 << 10
 
-	budgetSoftLimitPct int64 = 70
+	budgetSoftLimitPct int64 = 80
 	poolFairSharePct   int64 = 75
 )
 
@@ -113,7 +113,7 @@ func formatLimitBytes(b int64) string {
 // use and treat a nil receiver as an unlimited budget.
 type Budget struct {
 	limit        int64
-	softCap      int64 // 70% of limit (0 when limit <= 0)
+	softCap      int64 // 80% of limit (0 when limit <= 0)
 	parent       *BytePool
 	cancel       context.CancelFunc
 	cappedByPool bool // true when limit was clamped down to parent.ElasticLimit()
@@ -179,7 +179,7 @@ func (b *Budget) Limit() int64 {
 }
 
 // SoftLimit returns the dynamic cooperative spill threshold for this query:
-// min(0.70 * queryHardLimit, 0.75 * parent.Limit() / max(activeSpillable, 1)).
+// min(0.80 * queryHardLimit, 0.75 * parent.ElasticLimit() / max(activeSpillable, 1)).
 // Returns 0 when neither b nor its parent pool has a positive limit.
 func (b *Budget) SoftLimit() int64 {
 	if b == nil {
@@ -187,7 +187,7 @@ func (b *Budget) SoftLimit() int64 {
 	}
 	soft := b.softCap
 	if b.parent != nil {
-		if poolLimit := b.parent.Limit(); poolLimit > 0 {
+		if poolLimit := b.parent.ElasticLimit(); poolLimit > 0 {
 			active := max(int64(b.parent.ActiveSpillable()), 1)
 			share := max(int64(1), pctOf(poolLimit, poolFairSharePct)/active)
 			if soft <= 0 || share < soft {
@@ -199,7 +199,7 @@ func (b *Budget) SoftLimit() int64 {
 }
 
 // ShouldSpill reports true when b.Used() has reached b.SoftLimit() or the
-// parent pool has reached 80% of its base limit. Intended for block/batch
+// parent pool has reached 80% of its elastic limit. Intended for block/batch
 // boundary checks; the fast path inlines into callers with a single atomic
 // load for standalone budgets and zero division on the single-query path.
 func (b *Budget) ShouldSpill() bool {
@@ -218,7 +218,7 @@ func (b *Budget) ShouldSpill() bool {
 
 func (b *Budget) shouldSpillParent(used int64) bool {
 	p := b.parent
-	limit := p.limit.Load()
+	limit := p.ElasticLimit()
 	if limit <= 0 {
 		return false
 	}

@@ -222,6 +222,7 @@ func TestTextOfReadsTheValuesOfItsPages(t *testing.T) {
 				}
 			}
 			for _, share := range []int{1, 3, 50, 1000} {
+				b.d.clearPageCache()
 				var ids []uint32
 				for _, id := range all {
 					if r.Intn(share) == 0 {
@@ -411,6 +412,7 @@ func TestTextOfDisjointSliceOffsets(t *testing.T) {
 		p.ForgetReadAhead()
 		p.SetReadAhead(func(off, n int) { disjointAsked = append(disjointAsked, [2]int{off, off + n}) })
 		disjointAsked = disjointAsked[:0]
+		b.d.clearPageCache()
 		var gotCol vec.Column
 		gotRead, gotPages, err := b.textOfChunk(ref, disjoint, ids, &gotCol)
 		if err != nil {
@@ -454,4 +456,197 @@ func TestTextOfDisjointSliceOffsets(t *testing.T) {
 		}
 	}
 	p.SetReadAhead(nil)
+}
+
+func TestTextOfBlockPageCache(t *testing.T) {
+	t.Parallel()
+	p := buildTuned(t, pagedDocs(20000), 16384, Options{}, smallPages)
+	var b Block
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	textID, ok := p.PathID("text")
+	if !ok {
+		t.Fatal("missing text path")
+	}
+	sparseID, ok := p.PathID("sparse")
+	if !ok {
+		t.Fatal("missing sparse path")
+	}
+	textRef, ok := b.Column(textID, vec.KindString)
+	if !ok {
+		t.Fatal("missing text column")
+	}
+	sparseRef, ok := b.Column(sparseID, vec.KindString)
+	if !ok {
+		t.Fatal("missing sparse column")
+	}
+
+	var fullText vec.Column
+	if err := b.Decode(textRef, &fullText); err != nil {
+		t.Fatal(err)
+	}
+	var idsA, idsB []uint32
+	for r := 0; r < b.Rows; r += 7 {
+		idsA = append(idsA, uint32(r))
+	}
+	for r := 3; r < b.Rows; r += 11 {
+		idsB = append(idsB, uint32(r))
+	}
+
+	var gotA, gotB vec.Column
+	readA, pagesA, err := b.TextOf(textRef, idsA, &gotA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pagesA < 2 || readA != pagesA {
+		t.Fatalf("first TextOf: read=%d pages=%d, want all pages >= 2", readA, pagesA)
+	}
+	for k, id := range idsA {
+		if !bytes.Equal(gotA.Bytes(k), fullText.Bytes(int(id))) {
+			t.Fatalf("first TextOf mismatch at row %d", id)
+		}
+	}
+
+	// Second TextOf on the same open block and column must reuse cached pages.
+	readB, pagesB, err := b.TextOf(textRef, idsB, &gotB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pagesB != pagesA || readB != 0 {
+		t.Fatalf("cached TextOf: read=%d pages=%d, want 0/%d", readB, pagesB, pagesA)
+	}
+	for k, id := range idsB {
+		if !bytes.Equal(gotB.Bytes(k), fullText.Bytes(int(id))) {
+			t.Fatalf("cached TextOf mismatch at row %d", id)
+		}
+	}
+
+	// Switching columns within the same block retains the previous column's pages.
+	var fullSparse vec.Column
+	if err := b.Decode(sparseRef, &fullSparse); err != nil {
+		t.Fatal(err)
+	}
+	var sparseIDs []uint32
+	for r := 0; r < b.Rows; r++ {
+		if fullSparse.IsValid(r) {
+			sparseIDs = append(sparseIDs, uint32(r))
+			if len(sparseIDs) == 64 {
+				break
+			}
+		}
+	}
+	var gotSparse vec.Column
+	readS, _, err := b.TextOf(sparseRef, sparseIDs, &gotSparse)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if readS == 0 {
+		t.Fatalf("expected column switch to read pages, got read=0")
+	}
+	for k, id := range sparseIDs {
+		if !bytes.Equal(gotSparse.Bytes(k), fullSparse.Bytes(int(id))) {
+			t.Fatalf("sparse TextOf mismatch at row %d", id)
+		}
+	}
+	// Returning to the first column after reading sparse must still hit cache.
+	readBack, _, err := b.TextOf(textRef, idsA, &gotA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if readBack != 0 {
+		t.Fatalf("expected multi-column cache hit on text after sparse, got read=%d", readBack)
+	}
+	// Re-opening the same (part, block) preserves the page cache; Release clears it.
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	textRef, _ = b.Column(textID, vec.KindString)
+	readSame, _, err := b.TextOf(textRef, idsB, &gotB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if readSame != 0 {
+		t.Fatalf("expected same-block OpenBlock to retain page cache, got read=%d", readSame)
+	}
+	b.Release()
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	textRef, _ = b.Column(textID, vec.KindString)
+	readAfterRelease, _, err := b.TextOf(textRef, idsA, &gotA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if readAfterRelease == 0 {
+		t.Fatal("expected Release to clear page cache")
+	}
+
+	// Opening another block invalidates the previous block's cached pages.
+	if p.NumBlocks() > 1 {
+		if err := p.OpenBlock(1, &b); err != nil {
+			t.Fatal(err)
+		}
+		ref1, ok := b.Column(textID, vec.KindString)
+		if !ok {
+			t.Fatal("missing text column in block 1")
+		}
+		var full1, got1 vec.Column
+		if err := b.Decode(ref1, &full1); err != nil {
+			t.Fatal(err)
+		}
+		read1, _, err := b.TextOf(ref1, []uint32{0, uint32(b.Rows - 1)}, &got1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if read1 == 0 {
+			t.Fatalf("expected new block to read pages, got read=0")
+		}
+		if !bytes.Equal(got1.Bytes(0), full1.Bytes(0)) || !bytes.Equal(got1.Bytes(1), full1.Bytes(b.Rows-1)) {
+			t.Fatal("block 1 TextOf mismatch")
+		}
+	}
+}
+
+func BenchmarkTextOfMultiTermSameBlock(b *testing.B) {
+	p := buildTuned(b, pagedDocs(20000), 16384, Options{}, smallPages)
+	var blk Block
+	if err := p.OpenBlock(0, &blk); err != nil {
+		b.Fatal(err)
+	}
+	textID, _ := p.PathID("text")
+	ref, _ := blk.Column(textID, vec.KindString)
+	var termIDs [6][]uint32
+	for t := range termIDs {
+		for r := t; r < blk.Rows; r += 19 {
+			termIDs[t] = append(termIDs[t], uint32(r))
+		}
+	}
+
+	for _, cacheOn := range []bool{false, true} {
+		name := "CacheOff"
+		if cacheOn {
+			name = "CacheOn"
+		}
+		b.Run(name, func(b *testing.B) {
+			var dst vec.Column
+			b.ReportAllocs()
+			b.ResetTimer()
+			var totalReads int64
+			for range b.N {
+				blk.d.clearPageCache()
+				for t := range termIDs {
+					if !cacheOn {
+						blk.d.clearPageCache()
+					}
+					read, _, err := blk.TextOf(ref, termIDs[t], &dst)
+					if err != nil {
+						b.Fatal(err)
+					}
+					totalReads += int64(read)
+				}
+			}
+			b.ReportMetric(float64(totalReads)/float64(b.N), "pages-read/op")
+		})
+	}
 }

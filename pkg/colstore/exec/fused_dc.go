@@ -93,6 +93,27 @@ func (f *fusedDCState) addFloat(v float64) {
 	f.numMu.Unlock()
 }
 
+// maxFusedLocalWords caps the per-worker non-atomic fusedDC bitset at 1 MiB
+// (8,388,608 distinct keys), avoiding atomic cache-line bouncing across workers.
+const maxFusedLocalWords = 1 << 17
+
+func (f *fusedDCState) mergeLocal(ws []*worker) {
+	if f == nil {
+		return
+	}
+	for _, w := range ws {
+		if w == nil || len(w.fusedLocal) == 0 {
+			continue
+		}
+		for i, word := range w.fusedLocal {
+			if word != 0 {
+				f.matched[i].Or(word)
+			}
+		}
+		w.releaseFusedLocal()
+	}
+}
+
 func (f *fusedDCState) count() int64 {
 	var total int64
 	for i := range f.matched {
@@ -332,7 +353,55 @@ func (x *execution) fusedDCBlock(w *worker) error {
 	return nil
 }
 
-func markFusedBit(matched []atomic.Uint64, gid uint32) {
+func (w *worker) initFusedLocal(words int) bool {
+	need := int64(words) * 8
+	if !hasOptionalHeadroom(w.x.budget, need) {
+		w.fusedLocalFailed = true
+
+		return false
+	}
+	local := valueSetEntries64.Get(words)
+	actualBytes := int64(cap(local)) * 8
+	if !hasOptionalHeadroom(w.x.budget, actualBytes) {
+		valueSetEntries64.Put(local)
+		w.fusedLocalFailed = true
+
+		return false
+	}
+	w.fusedLocalAcct.Init(w.x.budget, w.x.op)
+	if err := w.fusedLocalAcct.ReserveNow(actualBytes); err != nil {
+		valueSetEntries64.Put(local)
+		w.fusedLocalFailed = true
+
+		return false
+	}
+	clear(local)
+	w.fusedLocal = local
+
+	return true
+}
+
+func (w *worker) releaseFusedLocal() {
+	if w.fusedLocal != nil {
+		valueSetEntries64.Put(w.fusedLocal)
+		w.fusedLocal = nil
+	}
+	w.fusedLocalAcct.ReleaseAll()
+}
+
+func (w *worker) markFusedBit(matched []atomic.Uint64, gid uint32) {
+	if local := w.fusedLocal; len(local) > 0 {
+		local[gid>>6] |= uint64(1) << (gid & 63)
+
+		return
+	}
+	if len(matched) > 0 && len(matched) <= maxFusedLocalWords && !w.fusedLocalFailed {
+		if w.initFusedLocal(len(matched)) {
+			w.fusedLocal[gid>>6] |= uint64(1) << (gid & 63)
+
+			return
+		}
+	}
 	word := gid >> 6
 	bit := uint64(1) << (gid & 63)
 	if matched[word].Load()&bit == 0 {
@@ -362,7 +431,7 @@ func (w *worker) fusedMarkStrings(path int, vs *ValueSet, havePre bool, sel *sel
 	if !havePre {
 		if ref.Const() {
 			if gid, ok := vs.LookupBytes(ref.ConstBytes()); ok {
-				markFusedBit(matched, gid)
+				w.markFusedBit(matched, gid)
 			}
 
 			return nil
@@ -377,19 +446,15 @@ func (w *worker) fusedMarkStrings(path int, vs *ValueSet, havePre bool, sel *sel
 				w.decoded = true
 				if hasEmpty {
 					if gid, ok := vs.LookupBytes(nil); ok {
-						markFusedBit(matched, gid)
+						w.markFusedBit(matched, gid)
 					}
 				}
 				if vs.HasHex() && len(vals) > 0 {
-					var prevLo, prevHi uint64
-					hasPrev := false
-					for _, k := range vals {
-						if hasPrev && k[0] == prevLo && k[1] == prevHi {
-							continue
-						}
-						prevLo, prevHi, hasPrev = k[0], k[1], true
-						if gid, ok := vs.LookupHex16(k[0], k[1]); ok {
-							markFusedBit(matched, gid)
+					var gidBuf [64]uint32
+					for off := 0; off < len(vals); off += 64 {
+						gids := vs.LookupHex16Batch(vals[off:min(off+64, len(vals))], gidBuf[:0])
+						for _, gid := range gids {
+							w.markFusedBit(matched, gid)
 						}
 					}
 				}
@@ -405,7 +470,7 @@ func (w *worker) fusedMarkStrings(path int, vs *ValueSet, havePre bool, sel *sel
 				t := &w.candText
 				for code := 0; code < t.Rows; code++ {
 					if gid, ok := vs.LookupBytes(t.Bytes(code)); ok {
-						markFusedBit(matched, gid)
+						w.markFusedBit(matched, gid)
 					}
 				}
 
@@ -442,7 +507,7 @@ func (w *worker) fusedMarkStrings(path int, vs *ValueSet, havePre bool, sel *sel
 			}
 		}
 		if gid, ok := vs.LookupBytes(ref.ConstBytes()); ok {
-			markFusedBit(matched, gid)
+			w.markFusedBit(matched, gid)
 		}
 
 		return nil
@@ -505,7 +570,7 @@ func (w *worker) fusedMarkSparseDict(path int, ref *part.ColumnRef, sel *selecti
 		t := &w.candText
 		for k := range cands {
 			if gid, ok := vs.LookupBytes(t.Data[t.Offsets[k]:t.Offsets[k+1]]); ok {
-				markFusedBit(matched, gid)
+				w.markFusedBit(matched, gid)
 			}
 		}
 
@@ -518,10 +583,12 @@ func (w *worker) fusedMarkSparseDict(path int, ref *part.ColumnRef, sel *selecti
 		hr := &w.hexRows
 		vals := hr.Values
 		if !hr.HasEmpty {
-			if vs.HasHex() {
-				for _, v := range vals {
-					if gid, ok := vs.LookupHex16(v[0], v[1]); ok {
-						markFusedBit(matched, gid)
+			if vs.HasHex() && len(vals) > 0 {
+				var gidBuf [64]uint32
+				for off := 0; off < len(vals); off += 64 {
+					gids := vs.LookupHex16Batch(vals[off:min(off+64, len(vals))], gidBuf[:0])
+					for _, gid := range gids {
+						w.markFusedBit(matched, gid)
 					}
 				}
 			}
@@ -532,11 +599,11 @@ func (w *worker) fusedMarkSparseDict(path int, ref *part.ColumnRef, sel *selecti
 		for k, v := range vals {
 			if empty[k] != 0 {
 				if gid, ok := vs.LookupBytes(nil); ok {
-					markFusedBit(matched, gid)
+					w.markFusedBit(matched, gid)
 				}
 			} else if vs.HasHex() {
 				if gid, ok := vs.LookupHex16(v[0], v[1]); ok {
-					markFusedBit(matched, gid)
+					w.markFusedBit(matched, gid)
 				}
 			}
 		}
@@ -550,7 +617,7 @@ func (w *worker) fusedMarkSparseDict(path int, ref *part.ColumnRef, sel *selecti
 		t := &w.candText
 		for k := range cands {
 			if gid, ok := vs.LookupBytes(t.Data[t.Offsets[k]:t.Offsets[k+1]]); ok {
-				markFusedBit(matched, gid)
+				w.markFusedBit(matched, gid)
 			}
 		}
 
@@ -564,7 +631,7 @@ func (w *worker) fusedMarkSparseDict(path int, ref *part.ColumnRef, sel *selecti
 	t := &w.candText
 	for _, code := range cands {
 		if gid, ok := vs.LookupBytes(t.Bytes(int(code))); ok {
-			markFusedBit(matched, gid)
+			w.markFusedBit(matched, gid)
 		}
 	}
 
@@ -607,7 +674,7 @@ func (w *worker) fusedMarkSparseFlat(path int, ref *part.ColumnRef, sel *selecti
 		t := &w.candText
 		for k := range sel.list {
 			if gid, ok := vs.LookupBytes(t.Data[t.Offsets[k]:t.Offsets[k+1]]); ok {
-				markFusedBit(matched, gid)
+				w.markFusedBit(matched, gid)
 			}
 		}
 
@@ -629,7 +696,7 @@ func (w *worker) fusedMarkSparseFlat(path int, ref *part.ColumnRef, sel *selecti
 					}
 					prevLo, prevHi, hasPrev = v[0], v[1], true
 					if gid, ok := vs.LookupHex16(v[0], v[1]); ok {
-						markFusedBit(matched, gid)
+						w.markFusedBit(matched, gid)
 					}
 				}
 			}
@@ -640,11 +707,11 @@ func (w *worker) fusedMarkSparseFlat(path int, ref *part.ColumnRef, sel *selecti
 		for k, v := range vals {
 			if empty[k] != 0 {
 				if gid, ok := vs.LookupBytes(nil); ok {
-					markFusedBit(matched, gid)
+					w.markFusedBit(matched, gid)
 				}
 			} else if vs.HasHex() {
 				if gid, ok := vs.LookupHex16(v[0], v[1]); ok {
-					markFusedBit(matched, gid)
+					w.markFusedBit(matched, gid)
 				}
 			}
 		}
@@ -658,7 +725,7 @@ func (w *worker) fusedMarkSparseFlat(path int, ref *part.ColumnRef, sel *selecti
 		t := &w.candText
 		for k := range sel.list {
 			if gid, ok := vs.LookupBytes(t.Data[t.Offsets[k]:t.Offsets[k+1]]); ok {
-				markFusedBit(matched, gid)
+				w.markFusedBit(matched, gid)
 			}
 		}
 
@@ -681,11 +748,11 @@ func (w *worker) fusedMarkHex16Col(hc *part.Hex16Column, sel *selection, vs *Val
 			if hc.IsValid(int(r)) {
 				if hc.HasEmpty {
 					if gid, ok := vs.LookupBytes(nil); ok {
-						markFusedBit(matched, gid)
+						w.markFusedBit(matched, gid)
 					}
 				} else if vs.HasHex() {
 					if gid, ok := vs.LookupHex16(hc.Values[0][0], hc.Values[0][1]); ok {
-						markFusedBit(matched, gid)
+						w.markFusedBit(matched, gid)
 					}
 				}
 
@@ -709,7 +776,7 @@ func (w *worker) fusedMarkHex16Col(hc *part.Hex16Column, sel *selection, vs *Val
 		for _, code := range cands {
 			if hc.HasEmpty && code == 0 {
 				if gid, ok := vs.LookupBytes(nil); ok {
-					markFusedBit(matched, gid)
+					w.markFusedBit(matched, gid)
 				}
 
 				continue
@@ -717,7 +784,7 @@ func (w *worker) fusedMarkHex16Col(hc *part.Hex16Column, sel *selection, vs *Val
 			if vs.HasHex() {
 				k := hc.Values[int(code)-off]
 				if gid, ok := vs.LookupHex16(k[0], k[1]); ok {
-					markFusedBit(matched, gid)
+					w.markFusedBit(matched, gid)
 				}
 			}
 		}
@@ -739,7 +806,7 @@ func (w *worker) fusedMarkHex16Col(hc *part.Hex16Column, sel *selection, vs *Val
 				}
 				prevLo, prevHi, hasPrev = k[0], k[1], true
 				if gid, ok := vs.LookupHex16(k[0], k[1]); ok {
-					markFusedBit(matched, gid)
+					w.markFusedBit(matched, gid)
 				}
 			}
 
@@ -750,12 +817,12 @@ func (w *worker) fusedMarkHex16Col(hc *part.Hex16Column, sel *selection, vs *Val
 			ri := int(r)
 			if hc.Empty.Get(ri) {
 				if gid, ok := vs.LookupBytes(nil); ok {
-					markFusedBit(matched, gid)
+					w.markFusedBit(matched, gid)
 				}
 			} else if vs.HasHex() {
 				k := vals[ri]
 				if gid, ok := vs.LookupHex16(k[0], k[1]); ok {
-					markFusedBit(matched, gid)
+					w.markFusedBit(matched, gid)
 				}
 			}
 		}
@@ -768,7 +835,7 @@ func (w *worker) fusedMarkDecoded(c *vec.Column, havePre bool, sel *selection, v
 		if !havePre {
 			if c.Valid == nil || c.Valid.Count() > 0 {
 				if gid, ok := vs.LookupBytes(c.DictValue(0)); ok {
-					markFusedBit(matched, gid)
+					w.markFusedBit(matched, gid)
 				}
 			}
 
@@ -778,7 +845,7 @@ func (w *worker) fusedMarkDecoded(c *vec.Column, havePre bool, sel *selection, v
 		for _, r := range idx {
 			if c.IsValid(int(r)) {
 				if gid, ok := vs.LookupBytes(c.DictValue(0)); ok {
-					markFusedBit(matched, gid)
+					w.markFusedBit(matched, gid)
 				}
 
 				return
@@ -789,7 +856,7 @@ func (w *worker) fusedMarkDecoded(c *vec.Column, havePre bool, sel *selection, v
 			dn := c.DictLen()
 			for code := 0; code < dn; code++ {
 				if gid, ok := vs.LookupBytes(c.DictValue(code)); ok {
-					markFusedBit(matched, gid)
+					w.markFusedBit(matched, gid)
 				}
 			}
 
@@ -818,7 +885,7 @@ func (w *worker) fusedMarkDecoded(c *vec.Column, havePre bool, sel *selection, v
 		cands := w.collectDictCodes(c, idx)
 		for _, code := range cands {
 			if gid, ok := vs.LookupBytes(c.DictValue(int(code))); ok {
-				markFusedBit(matched, gid)
+				w.markFusedBit(matched, gid)
 			}
 		}
 	default:
@@ -839,7 +906,7 @@ func (w *worker) fusedMarkDecoded(c *vec.Column, havePre bool, sel *selection, v
 						}
 						prevLo, prevHi, hasPrev = lo, hi, true
 						if gid, hit := vs.LookupHex16(lo, hi); hit {
-							markFusedBit(matched, gid)
+							w.markFusedBit(matched, gid)
 						}
 					}
 
@@ -859,7 +926,7 @@ func (w *worker) fusedMarkDecoded(c *vec.Column, havePre bool, sel *selection, v
 					}
 					prevLo, prevHi, hasPrev = lo, hi, true
 					if gid, hit := vs.LookupHex16(lo, hi); hit {
-						markFusedBit(matched, gid)
+						w.markFusedBit(matched, gid)
 					}
 				}
 
@@ -882,7 +949,7 @@ func (w *worker) fusedMarkDecoded(c *vec.Column, havePre bool, sel *selection, v
 				}
 				prevLo, prevHi, hasPrev = lo, hi, true
 				if gid, hit := vs.LookupHex16(lo, hi); hit {
-					markFusedBit(matched, gid)
+					w.markFusedBit(matched, gid)
 				}
 			}
 
@@ -892,7 +959,7 @@ func (w *worker) fusedMarkDecoded(c *vec.Column, havePre bool, sel *selection, v
 			for r := 0; r < w.rows; r++ {
 				if c.IsValid(r) {
 					if gid, ok := vs.LookupBytes(data[offs[r]:offs[r+1]]); ok {
-						markFusedBit(matched, gid)
+						w.markFusedBit(matched, gid)
 					}
 				}
 			}
@@ -904,7 +971,7 @@ func (w *worker) fusedMarkDecoded(c *vec.Column, havePre bool, sel *selection, v
 			ri := int(r)
 			if c.IsValid(ri) {
 				if gid, ok := vs.LookupBytes(data[offs[ri]:offs[ri+1]]); ok {
-					markFusedBit(matched, gid)
+					w.markFusedBit(matched, gid)
 				}
 			}
 		}
@@ -933,7 +1000,7 @@ func (w *worker) fusedCollectAndPost(fd *fusedDCPlan, havePre bool, sel *selecti
 	}
 	if v == all {
 		for _, gid := range w.fusedGids {
-			markFusedBit(matched, gid)
+			w.markFusedBit(matched, gid)
 		}
 
 		return nil
@@ -946,7 +1013,7 @@ func (w *worker) fusedCollectAndPost(fd *fusedDCPlan, havePre bool, sel *selecti
 			j++
 		}
 		if j < len(rows) && rows[j] == r {
-			markFusedBit(matched, gids[j])
+			w.markFusedBit(matched, gids[j])
 		}
 	}
 

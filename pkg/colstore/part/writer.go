@@ -179,6 +179,8 @@ type Writer struct {
 	hasGroupWordIndex      bool
 	hasSharedWordIndex     bool
 	hasWordSummaryExt      bool
+	hasWordSummaryV2       bool
+	hasWordGroupCounts     bool
 	hasPageFilter          bool
 	hasSharedResidual      bool
 	hasStringBounds        bool
@@ -423,6 +425,12 @@ type writerBuffers struct {
 	// ts accumulates per-block minute time slices for the time-major directory.
 	ts timeSliceWriter
 
+	// pwc accumulates part-wide exact word counts for covered KindString columns.
+	pwc pwcBuffers
+
+	// intSums accumulates per-block exact 128-bit integer sums for KindInt columns.
+	intSums intSumsBuffers
+
 	// Cold blob tier encoding scratch reused across columns and blocks.
 	blobTable  BlobFrameTable
 	blobRawBuf []byte
@@ -499,6 +507,8 @@ func resetWriterBuffers(b *writerBuffers, limit int) bool {
 	b.small.clearRefs()
 	b.wordRows.reset()
 	b.ts.clearRefs()
+	b.pwc.reset()
+	b.intSums.reset()
 	b.dictw.w, b.dictw.l = nil, nil
 
 	e := &b.e
@@ -515,6 +525,8 @@ func resetWriterBuffers(b *writerBuffers, limit int) bool {
 		80*(cap(b.blockWordEntries)+cap(b.groupWordEntries))+
 		b.wordRows.retained()+
 		b.ts.capBytes()+
+		b.pwc.held()+
+		b.intSums.held()+
 		cap(b.blobRawBuf)+cap(b.blobParBuf)+
 		b.ix.held()+b.small.held() <= limit
 }
@@ -558,6 +570,7 @@ type dirEntry struct {
 	blockWordIdx    uint32
 	minI            int64
 	maxI            int64
+	sumI            vec.Int128
 	minF            float64
 	maxF            float64
 	minStrPfx       uint64
@@ -603,6 +616,8 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	w.index, w.dirs, w.keys, w.lastKey, w.keyStats = w.index[:0], w.dirs[:0], w.keys[:0], w.lastKey[:0], w.keyStats[:0]
 	w.timeCounts = w.timeCounts[:0]
 	w.ts.reset()
+	w.pwc.reset()
+	w.intSums.reset()
 	w.numRanges = w.numRanges[:0]
 	w.rows, w.raw, w.minT, w.maxT = 0, 0, 0, 0
 	clear(w.sums)
@@ -612,6 +627,8 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	w.hasGroupWordIndex = false
 	w.hasSharedWordIndex = false
 	w.hasWordSummaryExt = false
+	w.hasWordSummaryV2 = false
+	w.hasWordGroupCounts = false
 	w.hasPageFilter = false
 	w.hasSharedResidual = false
 	w.hasStringBounds = false
@@ -725,6 +742,7 @@ func (w *Writer) WriteBatch(b *shred.Batch) error {
 		// The budget of the indexes is a share of the whole block.
 		w.buildIndexes()
 	}
+	w.reconcileBatchWordCounts(cols)
 	// The row times stay ahead of a member at the time path, which lookups
 	// of the path would otherwise find instead.
 	sort.SliceStable(w.ents, func(i, j int) bool {
@@ -756,6 +774,7 @@ func (w *Writer) WriteBatch(b *shred.Batch) error {
 	w.appendNumRanges(mergeNumRanges(w.blockNumRanges))
 	dirBase := uint32(len(w.dirs))
 	blockIdx := int32(len(w.index) / indexEntrySize)
+	w.recordBatchIntSums(blockIdx)
 	// The block lies behind the group that its filters may have closed.
 	binary.LittleEndian.PutUint64(entry[20:], w.off)
 	binary.LittleEndian.PutUint32(entry[40:], dirBase)
@@ -1243,6 +1262,7 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 	if err != nil {
 		return err
 	}
+	dstBlock := int32(len(w.index) / indexEntrySize)
 	sorted, prev := true, uint64(0)
 	for at := 0; at < len(ents); at += dirEntrySize {
 		id := binary.LittleEndian.Uint32(ents[at:])
@@ -1252,6 +1272,12 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 		if pathMap[id] == noPath {
 			pathMap[id] = w.pathID(src.paths[id])
 		}
+	}
+	if err := w.copyBlockIntSums(src, i, dstBlock, ents, stats, pathMap); err != nil {
+		return err
+	}
+	for at := 0; at < len(ents); at += dirEntrySize {
+		id := binary.LittleEndian.Uint32(ents[at:])
 		// Its filters lack the words of the path, which so stays without.
 		if src.noWords[id] {
 			w.noWords[pathMap[id]] = true
@@ -1297,6 +1323,7 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 		}
 		w.blockWordEntries[k].pathID = pathMap[srcID]
 	}
+	w.observeCopiedBlockWordCounts(src, ents, stats, true, true)
 	if !w.opts.NoTokenFilter && src.HasSharedWords(i) {
 		if err := w.copySharedWordIndex(src, i); err != nil {
 			return err
@@ -1472,6 +1499,7 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 			// The member that the row times were taken from.
 			ent.enc = encTime
 			ent.minI, ent.maxI = vec.MinMaxInt64(c.Ints)
+			ent.sumI = vec.SumInt128(c.Ints)
 			w.block = append(w.block, power)
 		} else {
 			w.encodeInts(&ent, c.Ints)
@@ -1766,9 +1794,11 @@ func (w *Writer) encodeInts(ent *dirEntry, vals []int64) {
 	ent.minI, ent.maxI = vec.MinMaxInt64(vals)
 	if ent.minI == ent.maxI {
 		ent.enc = encConst
+		ent.sumI = mulInt64ToInt128(ent.minI, uint64(len(vals)))
 
 		return
 	}
+	ent.sumI = vec.SumInt128(vals)
 	ent.enc = encFlat
 	w.block = appendInts(w.block, vals, &w.blobs, &w.e)
 }
@@ -2759,6 +2789,16 @@ func (w *Writer) Close() error {
 		fb.addCompressible(secBM25Stats, 0, w.bm25Footer(), footerCountsZstdMin, w.opts.Level)
 	}
 
+	// SEC_PART_WORD_COUNTS (optional; Zstd-compressed and lazily decoded on read)
+	if pwc := w.partWordCountsFooter(); len(pwc) > 0 {
+		fb.addCompressible(secPartWordCounts, 0, pwc, footerWordCountsZstdMin, w.opts.Level)
+	}
+
+	// SEC_PART_INT_SUMS (optional; Zstd-compressed and lazily decoded on read)
+	if pis := w.partIntSumsFooter(); len(pis) > 0 {
+		fb.addCompressible(secPartIntSums, 0, pis, footerIntSumsZstdMin, w.opts.Level)
+	}
+
 	// SEC_COUNTS (optional, present iff at least one path is counted)
 	if !w.noCounts {
 		if sums := w.appendSums(nil); len(sums) > 1 {
@@ -2882,6 +2922,12 @@ func (w *Writer) Close() error {
 	}
 	if w.hasWordSummaryExt {
 		incompatFlags |= IncompatWordSummaryExt
+	}
+	if w.hasWordSummaryV2 {
+		incompatFlags |= IncompatWordSummaryV2
+	}
+	if w.hasWordGroupCounts {
+		incompatFlags |= IncompatWordGroupCounts
 	}
 	if w.hasPageFilter {
 		incompatFlags |= IncompatPageFilter

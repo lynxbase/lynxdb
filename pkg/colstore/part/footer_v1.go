@@ -67,7 +67,15 @@ const (
 	// IncompatZstdDicts requires dictionary-aware decoding of cold frames.
 	IncompatZstdDicts uint64 = 1 << 11
 
-	supportedIncompatFlags = IncompatZstdDicts | IncompatPartDict | IncompatZstdFooter | IncompatGroupWordIndex | IncompatPageFilter | IncompatSharedResidual | IncompatCompactDictExceptions | IncompatPackedExceptions | IncompatSharedWordIndex | IncompatWordSummaryExt | IncompatBlobTier
+	// IncompatWordSummaryV2 marks parts whose incomplete WordIndex directories
+	// carry the 1080-byte non-hex UnlistedSummary v2 extension (flagIndexSummaryV2).
+	IncompatWordSummaryV2 uint64 = 1 << 12
+
+	// IncompatWordGroupCounts marks parts whose factorized WordIndex directories
+	// carry per-group row counts (flagIndexGroupCounts) for zero-code counting.
+	IncompatWordGroupCounts uint64 = 1 << 13
+
+	supportedIncompatFlags = IncompatZstdDicts | IncompatPartDict | IncompatZstdFooter | IncompatGroupWordIndex | IncompatPageFilter | IncompatSharedResidual | IncompatCompactDictExceptions | IncompatPackedExceptions | IncompatSharedWordIndex | IncompatWordSummaryExt | IncompatBlobTier | IncompatWordSummaryV2 | IncompatWordGroupCounts
 )
 
 // Compatible feature flags stored in trailer bytes [24..32). Older v1 readers
@@ -131,23 +139,25 @@ const (
 	secZstd     uint16 = 1 << 1
 	secKnown    uint16 = secRequired | secZstd
 
-	secPaths        uint16 = 0x0001
-	secSortKey      uint16 = 0x0002
-	secBlockIndex   uint16 = 0x0003
-	secFilters      uint16 = 0x0004
-	secTotals       uint16 = 0x0005
-	secCounts       uint16 = 0x0006
-	secTimeCounts   uint16 = 0x0007
-	secDictionaries uint16 = 0x0008
-	secNumRanges    uint16 = 0x0009
-	secRecent       uint16 = 0x000A
-	secColumnKinds  uint16 = 0x000B
-	secSharedWords  uint16 = 0x000C
-	secTimeSlices   uint16 = 0x000D
-	secBlobTier     uint16 = 0x000E
-	secTimeFolds    uint16 = 0x000F
-	secZstdDicts    uint16 = 0x0010
-	secBM25Stats    uint16 = 0x0011
+	secPaths          uint16 = 0x0001
+	secSortKey        uint16 = 0x0002
+	secBlockIndex     uint16 = 0x0003
+	secFilters        uint16 = 0x0004
+	secTotals         uint16 = 0x0005
+	secCounts         uint16 = 0x0006
+	secTimeCounts     uint16 = 0x0007
+	secDictionaries   uint16 = 0x0008
+	secNumRanges      uint16 = 0x0009
+	secRecent         uint16 = 0x000A
+	secColumnKinds    uint16 = 0x000B
+	secSharedWords    uint16 = 0x000C
+	secTimeSlices     uint16 = 0x000D
+	secBlobTier       uint16 = 0x000E
+	secTimeFolds      uint16 = 0x000F
+	secZstdDicts      uint16 = 0x0010
+	secBM25Stats      uint16 = 0x0011
+	secPartWordCounts uint16 = 0x0012
+	secPartIntSums    uint16 = 0x0013
 
 	// hotTailMaxBytes caps EOF - dirsOff for which hotTailOff starts at dirsOff
 	// so a single ranged GET brings dirs and footer together.
@@ -414,7 +424,7 @@ func parseSectionTable(footer []byte, dst []sectionDesc) ([]sectionDesc, error) 
 		} else if uint64(d.rawLen) > maxFooterSectionBytes {
 			return nil, ErrCorrupt
 		}
-		if d.id >= secPaths && d.id <= secBM25Stats {
+		if d.id >= secPaths && d.id <= secPartIntSums {
 			bit := uint32(1) << d.id
 			if seenKnown&bit != 0 {
 				return nil, ErrCorrupt
@@ -584,7 +594,7 @@ func (b *tlvFooterBuilder) finish(dst []byte) []byte {
 // (preserving Zstd compression and any unknown optional sections) and appends
 // SEC_RECENT with payload recentPayload.
 func appendRecentTLV(oldFooter, recentPayload []byte) ([]byte, error) {
-	var descBuf [16]sectionDesc
+	var descBuf [24]sectionDesc
 	descs, err := parseSectionTable(oldFooter, descBuf[:0])
 	if err != nil {
 		return nil, err
@@ -665,6 +675,10 @@ func footerRegionName(id uint16) string {
 		return "footer.blob_tier"
 	case secBM25Stats:
 		return "footer.bm25_stats"
+	case secPartWordCounts:
+		return "footer.word_counts"
+	case secPartIntSums:
+		return "footer.int_sums"
 	default:
 		return "footer.other"
 	}

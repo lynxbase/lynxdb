@@ -232,10 +232,10 @@ func TestSearchFieldTermsSkipTheBlocksThatMatchSkips(t *testing.T) {
 				t.Fatalf("%s did not run in the columnar executor", q)
 			}
 			rows[i] = render(res.Maps())
-			read[i] = fmt.Sprintf("blocks %d, skipped by token %d, words by list %d, by filter %d, by text %d",
-				st.Blocks, st.SkippedByToken, st.WordsByList, st.WordsByFilter, st.WordsByText)
-			if search == `msg=zebra` && st.SkippedByToken == 0 {
-				t.Errorf("%s skipped no block by its token filter: %s", q, read[i])
+			read[i] = fmt.Sprintf("blocks %d, counted by index %d, skipped by token %d, words by list %d, by filter %d, by text %d",
+				st.Blocks, st.CountedByIndex, st.SkippedByToken, st.WordsByList, st.WordsByFilter, st.WordsByText)
+			if search == `msg=zebra` && st.SkippedByToken == 0 && st.CountedByIndex == 0 {
+				t.Errorf("%s skipped no block by its token filter or part word counts: %s", q, read[i])
 			}
 		}
 		if rows[0] != rows[1] || rows[0] == "n=0" {

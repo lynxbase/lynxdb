@@ -315,4 +315,89 @@ func TestDedupFilterPushdownAndCountRewrite(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("distinct_aggregate_exists_pushdown_and_dc_rewrite", func(t *testing.T) {
+		innerScan := &ir.Scan{Sources: []ir.Source{{Name: "otel_logs"}}, Out: ir.OpenSchema()}
+		innerProj := &ir.Project{Input: innerScan, Names: []string{"TraceId"}}
+		existsSQ := &ir.Subquery{Mode: ir.SubqueryExists, Args: []ir.Expr{trace}, Plan: innerProj, T: ir.Bool}
+
+		outerFilt := &ir.Filter{
+			Input: scan,
+			Cond:  &ir.Binary{Op: ir.OpNe, L: trace, R: ir.StringLit(""), T: ir.Bool},
+		}
+		distinctAgg := &ir.Aggregate{
+			Input:          outerFilt,
+			Groups:         []ir.NamedExpr{{Name: "TraceId", Expr: trace}},
+			DropNullGroups: false,
+		}
+		topFilt := &ir.Filter{Input: distinctAgg, Cond: existsSQ}
+		countAgg := &ir.Aggregate{
+			Input: topFilt,
+			Aggs:  []ir.NamedAgg{{Name: "count(*)", Agg: &ir.AggCall{Func: ir.MustFunc("count"), T: ir.Int}}},
+		}
+		optPlan, _ := Optimize(&ir.Plan{Root: countAgg}, Options{})
+		if err := ir.Validate(optPlan); err != nil {
+			t.Fatal(err)
+		}
+		outAgg, ok := optPlan.Root.(*ir.Aggregate)
+		if !ok || len(outAgg.Aggs) != 1 || outAgg.Aggs[0].Agg.Func.Name != "distinct_count" {
+			t.Fatalf("expected distinct_count rewrite, got:\n%s", ir.Render(optPlan))
+		}
+		if _, ok := outAgg.Input.(*ir.Filter); !ok {
+			t.Fatalf("expected merged Filter under Aggregate, got:\n%s", ir.Render(optPlan))
+		}
+	})
+
+	t.Run("do_not_rewrite_nullable_distinct_count_star", func(t *testing.T) {
+		distinctAgg := &ir.Aggregate{
+			Input:          scan,
+			Groups:         []ir.NamedExpr{{Name: "TraceId", Expr: trace}},
+			DropNullGroups: false,
+		}
+		countAgg := &ir.Aggregate{
+			Input: distinctAgg,
+			Aggs:  []ir.NamedAgg{{Name: "count(*)", Agg: &ir.AggCall{Func: ir.MustFunc("count"), T: ir.Int}}},
+		}
+		optPlan, _ := Optimize(&ir.Plan{Root: countAgg}, Options{})
+		outAgg := optPlan.Root.(*ir.Aggregate)
+		if outAgg.Aggs[0].Agg.Func.Name != "count" {
+			t.Fatalf("nullable DISTINCT count(*) must not rewrite to distinct_count:\n%s", ir.Render(optPlan))
+		}
+	})
+
+	t.Run("do_not_rewrite_not_exists_over_nullable_distinct", func(t *testing.T) {
+		innerProj := &ir.Project{Input: scan, Names: []string{"TraceId"}}
+		notExists := &ir.Subquery{Mode: ir.SubqueryExists, Args: []ir.Expr{trace}, Plan: innerProj, Not: true, T: ir.Bool}
+		distinctAgg := &ir.Aggregate{
+			Input:          scan,
+			Groups:         []ir.NamedExpr{{Name: "TraceId", Expr: trace}},
+			DropNullGroups: false,
+		}
+		countAgg := &ir.Aggregate{
+			Input: &ir.Filter{Input: distinctAgg, Cond: notExists},
+			Aggs:  []ir.NamedAgg{{Name: "count(*)", Agg: &ir.AggCall{Func: ir.MustFunc("count"), T: ir.Int}}},
+		}
+		optPlan, _ := Optimize(&ir.Plan{Root: countAgg}, Options{})
+		outAgg := optPlan.Root.(*ir.Aggregate)
+		if outAgg.Aggs[0].Agg.Func.Name != "count" {
+			t.Fatalf("NOT EXISTS over nullable DISTINCT must not rewrite to distinct_count:\n%s", ir.Render(optPlan))
+		}
+	})
+
+	t.Run("rewrite_count_col_over_nullable_distinct", func(t *testing.T) {
+		distinctAgg := &ir.Aggregate{
+			Input:          scan,
+			Groups:         []ir.NamedExpr{{Name: "TraceId", Expr: trace}},
+			DropNullGroups: false,
+		}
+		countAgg := &ir.Aggregate{
+			Input: distinctAgg,
+			Aggs:  []ir.NamedAgg{{Name: "count(TraceId)", Agg: &ir.AggCall{Func: ir.MustFunc("count"), Args: []ir.Expr{trace}, T: ir.Int}}},
+		}
+		optPlan, _ := Optimize(&ir.Plan{Root: countAgg}, Options{})
+		outAgg := optPlan.Root.(*ir.Aggregate)
+		if outAgg.Aggs[0].Agg.Func.Name != "distinct_count" {
+			t.Fatalf("count(col) over DISTINCT should rewrite to distinct_count:\n%s", ir.Render(optPlan))
+		}
+	})
 }

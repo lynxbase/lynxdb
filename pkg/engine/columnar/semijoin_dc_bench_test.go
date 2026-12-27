@@ -69,7 +69,10 @@ func buildSemiJoinDCBenchTables(b *testing.B, rows int) testTables {
 		for _, sp := range specs {
 			n := partN * sp.share / 100
 			for j := 0; j < n; j++ {
-				traceIdx := rng.IntN(sp.pool)
+				var traceID string
+				if j%5 != 0 {
+					traceID = traces[rng.IntN(sp.pool)]
+				}
 				var body string
 				switch r := rowID % 100; {
 				case r < 3:
@@ -84,7 +87,7 @@ func buildSemiJoinDCBenchTables(b *testing.B, rows int) testTables {
 					body = "service healthcheck heartbeat completed with status ok"
 				}
 				doc := fmt.Appendf(nil, `{"ts":%d,"ServiceName":%q,"TraceId":%q,"Body":%q}`,
-					base+int64(rowID), sp.name, traces[traceIdx], body)
+					base+int64(rowID), sp.name, traceID, body)
 				if err := block.AddJSON(doc, 0); err != nil {
 					b.Fatal(err)
 				}
@@ -113,42 +116,61 @@ func buildSemiJoinDCBenchTables(b *testing.B, rows int) testTables {
 	return testTables{"otel_logs": tbl}
 }
 
-func BenchmarkSemiJoinDC(b *testing.B) {
+func BenchmarkSemiJoinExistsDistinctCount(b *testing.B) {
 	const rows = 400_000
 	tables := buildSemiJoinDCBenchTables(b, rows)
 
 	cases := []struct {
 		name      string
+		dialect   query.Dialect
 		ppl       string
 		threshold int
 	}{
 		{
-			name:      "Q84_FusedAndSelected",
+			name:      "PPL_FusedAndSelected",
+			dialect:   query.DialectPPL,
 			ppl:       `source=otel_logs | where TraceId != '' AND ServiceName = 'frontend' AND match(Body, 'failed') AND TraceId IN [ source=otel_logs | where TraceId != '' AND ServiceName = 'payment' | stats count() by TraceId | fields TraceId ] | stats dc(TraceId) as d`,
 			threshold: 40_000_000,
 		},
 		{
-			name:      "Q84_Rows_Selected",
+			name:      "PPL_RowsSelected",
+			dialect:   query.DialectPPL,
 			ppl:       `source=otel_logs | where TraceId != '' AND ServiceName = 'frontend' AND match(Body, 'failed') AND TraceId IN [ source=otel_logs | where TraceId != '' AND ServiceName = 'payment' | stats count() by TraceId | fields TraceId ] | stats count() as c`,
 			threshold: 40_000_000,
 		},
 		{
-			name:      "Q86_PhraseAndInSet",
+			name:      "PPL_PhraseAndInSet",
+			dialect:   query.DialectPPL,
 			ppl:       `source=otel_logs | where TraceId != '' AND ServiceName = 'frontend' AND match_phrase(Body, 'payment failed') AND TraceId IN [ source=otel_logs | where TraceId != '' AND ServiceName = 'payment' | stats count() by TraceId | fields TraceId ] | stats dc(TraceId) as d`,
 			threshold: 40_000_000,
 		},
 		{
-			name:      "Q88_PartitionedIntersect",
-			ppl:       `source=otel_logs | where TraceId != '' AND match(Body, 'failed') AND match(Body, 'order') AND TraceId IN [ source=otel_logs | where TraceId != '' AND ServiceName = 'cart' | stats count() by TraceId | fields TraceId ] | stats dc(TraceId) as d`,
+			name:      "PPL_PartitionedIntersect",
+			dialect:   query.DialectPPL,
+			ppl:       `source=otel_logs | where TraceId != '' AND match(Body, 'failed') AND match(Body, 'order') AND TraceId IN [ source=otel_logs | where ServiceName = 'cart' | fields TraceId ] | stats dc(TraceId) as d`,
 			threshold: 25_000,
 		},
 		{
-			name:      "Q89_SwapPaymentCart",
+			name:      "SQL_Exists_PartitionedIntersect",
+			dialect:   query.DialectSQL,
+			ppl:       `SELECT count(*) FROM (SELECT DISTINCT TraceId FROM otel_logs WHERE TraceId <> '' AND Body @@ ts_all(['failed', 'order'])) a WHERE EXISTS (SELECT 1 FROM otel_logs b WHERE b.TraceId = a.TraceId AND b.ServiceName = 'cart')`,
+			threshold: 25_000,
+		},
+		{
+			name:      "SQL_Exists_BelowThreshold",
+			dialect:   query.DialectSQL,
+			ppl:       `SELECT count(*) FROM (SELECT DISTINCT TraceId FROM otel_logs WHERE TraceId <> '' AND Body @@ ts_any(['error', 'failed'])) a WHERE EXISTS (SELECT 1 FROM otel_logs b WHERE b.TraceId = a.TraceId AND b.ServiceName = 'payment')`,
+			threshold: 40_000_000,
+		},
+		{
+			name:      "PPL_SwapSelective",
+			dialect:   query.DialectPPL,
 			ppl:       `source=otel_logs | where TraceId != '' AND ServiceName = 'payment' AND TraceId IN [ source=otel_logs | where TraceId != '' AND ServiceName = 'cart' | stats count() by TraceId | fields TraceId ] | stats dc(TraceId) as d`,
 			threshold: 40_000_000,
 		},
 		{
-			name:      "Q90_SwapBodyFrontend",
+			name:      "PPL_SwapTextFilter",
+			dialect:   query.DialectPPL,
 			ppl:       `source=otel_logs | where TraceId != '' AND match(Body, 'payment') AND TraceId IN [ source=otel_logs | where TraceId != '' AND ServiceName = 'frontend' | stats count() by TraceId | fields TraceId ] | stats dc(TraceId) as d`,
 			threshold: 40_000_000,
 		},
@@ -158,7 +180,7 @@ func BenchmarkSemiJoinDC(b *testing.B) {
 	b.Cleanup(func() { valueSetCardinalityThreshold = oldThresh })
 
 	for _, tc := range cases {
-		compiled, err := query.Compile(tc.ppl)
+		compiled, err := query.CompileWith(tc.ppl, query.Options{Dialect: tc.dialect})
 		if err != nil {
 			b.Fatalf("compile %s: %v", tc.name, err)
 		}

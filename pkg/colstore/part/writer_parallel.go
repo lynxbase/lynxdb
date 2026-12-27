@@ -36,6 +36,7 @@ type colEncodeResult struct {
 	entIdx       int32
 	ixColIdx     int32
 	smallColIdx  int32
+	pwcSnapIdx   int32
 	chunkFrom    int
 	chunkTo      int
 	tokFrom      int
@@ -179,6 +180,7 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 		bufs.ngramKeys = bufs.ngramKeys[:0]
 		bufs.ownedNgrams = bufs.ownedNgrams[:0]
 		bufs.blobParBuf = bufs.blobParBuf[:0]
+		bufs.pwc.resetSnap()
 		saved[k] = savedBufs{
 			sums:     bufs.sums,
 			presence: bufs.presenceGroups,
@@ -250,6 +252,7 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 				entIdx:       int32(len(wk.ents) - 1),
 				ixColIdx:     -1,
 				smallColIdx:  -1,
+				pwcSnapIdx:   -1,
 				chunkFrom:    chunkFrom,
 				chunkTo:      len(wk.block),
 				blobFrom:     blobFrom,
@@ -392,7 +395,11 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 			ent := &wk.ents[ic.ent]
 			colBytes := int64(ent.length) + int64(ent.blobLen)
 			budget := int((effectiveBlockLen / indexShare) * colBytes / max(totalTextLen, 1))
+			snapBefore := len(wk.pwc.snapCols)
 			idxBytes, pfBytes := wk.columnIndex(ic, budget)
+			if len(wk.pwc.snapCols) > snapBefore {
+				res.pwcSnapIdx = int32(snapBefore)
+			}
 			if len(pfBytes) > 0 {
 				res.pfFrom = len(wk.ix.pageFilterBuf)
 				wk.ix.pageFilterBuf = append(wk.ix.pageFilterBuf, pfBytes...)
@@ -463,10 +470,14 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 	}
 
 	indexed := false
+	pwcGen := uint32(len(w.index)/indexEntrySize) + 1
 	for tIdx, colIdx := range tasks {
 		c := cols[colIdx]
 		res := &results[tIdx]
 		wk := &workers[res.worker]
+		if res.pwcSnapIdx >= 0 {
+			w.mergeWordCountSnap(&wk.pwc, int(res.pwcSnapIdx), pwcGen)
+		}
 		ent := wk.ents[res.entIdx]
 		ent.off = uint32(len(w.block))
 		if res.pfTo > res.pfFrom {

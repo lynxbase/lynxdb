@@ -498,18 +498,31 @@ func (t *ByteTable) IDs(ids []uint32, hashes []uint64, keys *Keys, warm []int64,
 	cand := t.cand[:n]
 	candSlots := t.pending[:n]
 	hashes = hashes[:n]
-	ctrlBase := unsafe.Pointer(unsafe.SliceData(t.ctrl))
+	ctrl := t.ctrl
+	ctrlBase := unsafe.Pointer(unsafe.SliceData(ctrl))
 	entries := t.entries
-	mask := uint64(len(entries) - 1)
-	const noSlot = ^uint32(0)
+	startCap := len(entries)
+	mask := uint64(startCap - 1)
+	// High bit marks an empty slot found on first probe (no matching H2 in the
+	// probe sequence), allowing direct insertion in Pass 3 without re-probing.
+	const slotEmptyBit = uint32(1) << 31
 	// Pass 1A probes only the 16-slot control-byte groups (8x smaller than
 	// entries) so ctrl stays cache-resident without eviction from entry reads.
 	if SIMD {
 		for j, h := range hashes {
 			h2 := ctrlH2(h)
 			i := h & mask
+			if c := ctrl[i]; c == 0 {
+				candSlots[j] = slotEmptyBit | uint32(i)
+
+				continue
+			} else if c == h2 {
+				candSlots[j] = uint32(i)
+
+				continue
+			}
 			probeStride := uint64(0)
-			sl := noSlot
+			var sl uint32
 			for {
 				p := unsafe.Add(ctrlBase, i)
 				if eqMask := matchCtrlByte16SIMD(p, h2); eqMask != 0 {
@@ -518,7 +531,10 @@ func (t *ByteTable) IDs(ids []uint32, hashes []uint64, keys *Keys, warm []int64,
 
 					break
 				}
-				if matchCtrlEmpty16SIMD(p) != 0 {
+				if emptyMask := matchCtrlEmpty16SIMD(p); emptyMask != 0 {
+					b := uint64(bits.TrailingZeros64(emptyMask) >> ctrlBitShift)
+					sl = slotEmptyBit | uint32((i+b)&mask)
+
 					break
 				}
 				probeStride += ctrlGroupSize
@@ -530,8 +546,17 @@ func (t *ByteTable) IDs(ids []uint32, hashes []uint64, keys *Keys, warm []int64,
 		for j, h := range hashes {
 			h2 := ctrlH2(h)
 			i := h & mask
+			if c := ctrl[i]; c == 0 {
+				candSlots[j] = slotEmptyBit | uint32(i)
+
+				continue
+			} else if c == h2 {
+				candSlots[j] = uint32(i)
+
+				continue
+			}
 			probeStride := uint64(0)
-			sl := noSlot
+			var sl uint32
 			for {
 				p := unsafe.Add(ctrlBase, i)
 				if eqMask := matchCtrlByte16Scalar(p, h2); eqMask != 0 {
@@ -540,7 +565,10 @@ func (t *ByteTable) IDs(ids []uint32, hashes []uint64, keys *Keys, warm []int64,
 
 					break
 				}
-				if matchCtrlByte16Scalar(p, 0) != 0 {
+				if emptyMask := matchCtrlByte16Scalar(p, 0); emptyMask != 0 {
+					b := uint64(bits.TrailingZeros64(emptyMask) >> ctrlBitShift)
+					sl = slotEmptyBit | uint32((i+b)&mask)
+
 					break
 				}
 				probeStride += ctrlGroupSize
@@ -551,14 +579,13 @@ func (t *ByteTable) IDs(ids []uint32, hashes []uint64, keys *Keys, warm []int64,
 	}
 	// Pass 1B streams entry reads independently across the batch for full MLP.
 	for j, sl := range candSlots {
-		if sl == noSlot {
+		if sl&slotEmptyBit != 0 {
 			cand[j] = 0
 
 			continue
 		}
 		cand[j] = entries[sl]
 	}
-	pending := t.pending[:0]
 	// Pass 2 touches the key page and optional caller state for each matched
 	// candidate before Pass 3 verifies key bytes.
 	touched := t.touched
@@ -573,17 +600,25 @@ func (t *ByteTable) IDs(ids []uint32, hashes []uint64, keys *Keys, warm []int64,
 		}
 	}
 	t.touched = touched
-	// A key that the table lacks, or whose H2 tag collides with another key
-	// first in the group, is left to the single-key lookup in batch order.
+	// Pass 3 verifies matched keys, directly inserts absent keys whose empty
+	// slot is still free (no duplicate earlier in the batch and no resize),
+	// and falls back to IDHashed only on H2 collisions, batch duplicates, or
+	// post-grow slots.
 	for j, s := range cand {
 		if s != 0 && string(t.keyAt(uint32(s>>32))) == string(keys.at(j)) {
 			ids[j] = uint32(s) - 1
 
 			continue
 		}
-		pending = append(pending, uint32(j))
-	}
-	for _, j := range pending {
-		ids[j] = uint32(t.IDHashed(keys.at(int(j)), hashes[j]))
+		if sl := candSlots[j]; sl&slotEmptyBit != 0 && len(t.entries) == startCap {
+			slot := uint64(sl &^ slotEmptyBit)
+			if t.ctrl[slot] == 0 {
+				h := hashes[j]
+				ids[j] = uint32(t.add(slot, h, ctrlH2(h), keys.at(j)))
+
+				continue
+			}
+		}
+		ids[j] = uint32(t.IDHashed(keys.at(j), hashes[j]))
 	}
 }

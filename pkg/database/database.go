@@ -958,7 +958,7 @@ func (db *DB) queryMemoryLimit(opts QueryOptions) int64 {
 		return limit
 	}
 	if qp := db.queryPool(); qp != nil {
-		return mem.AutoQueryMaxMemory(qp.Limit())
+		return mem.AutoQueryMaxMemory(qp.ElasticLimit())
 	}
 
 	return 0

@@ -397,6 +397,17 @@ func (x *execution) finish(snap *colstore.Snapshot, sinks []*sink) ([]Column, in
 		if err := x.resolve(snap, q, q.final, out, n, len(x.workers)); err != nil {
 			return nil, 0, err
 		}
+		if q.postAfterTop {
+			if n > 0 {
+				post := postEval{x: x, rows: x.rows}
+				out = post.run(q, out, n)
+				if err := x.check(); err != nil {
+					return nil, 0, err
+				}
+			} else {
+				out = make([]colVec, len(q.post))
+			}
+		}
 
 		return x.shown(snap, out, n)
 	}

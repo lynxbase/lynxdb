@@ -16,6 +16,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/ppl"
+	"github.com/lynxbase/lynxdb/pkg/sql"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -71,6 +72,20 @@ func compilePPL(t *testing.T, text string) exec.Node {
 	res, err := ppl.Compile(text)
 	if err != nil {
 		t.Fatalf("ppl.Compile(%q): %v", text, err)
+	}
+	node, err := irplan.Plan(res.Plan, irplan.Options{Now: time.Unix(1_700_010_000, 0)})
+	if err != nil {
+		t.Fatalf("irplan.Plan(%q): %v", text, err)
+	}
+
+	return node
+}
+
+func compileSQL(t *testing.T, text string) exec.Node {
+	t.Helper()
+	res, err := sql.Compile(text)
+	if err != nil {
+		t.Fatalf("sql.Compile(%q): %v", text, err)
 	}
 	node, err := irplan.Plan(res.Plan, irplan.Options{Now: time.Unix(1_700_010_000, 0)})
 	if err != nil {
@@ -742,4 +757,210 @@ func TestRowTopBoundSkipsBlocksAndDefersReadAhead(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTopBoundLexicalAndEmptyExcludedStrings(t *testing.T) {
+	rng := rand.New(rand.NewPCG(26, 2026))
+	const (
+		numParts   = 2
+		blocksPart = 16
+		rowsBlock  = 512
+	)
+	var handles []*colstore.Handle
+	for pIdx := 0; pIdx < numParts; pIdx++ {
+		var buf bytes.Buffer
+		w := part.NewWriter(&buf, part.Options{Dictionary: true})
+		for b := 0; b < blocksPart; b++ {
+			gb := pIdx*blocksPart + b
+			batch := shred.NewBatch(shred.Options{})
+			times := make([]int64, rowsBlock)
+			for r := 0; r < rowsBlock; r++ {
+				times[r] = int64(1_700_000_000_000_000_000) + int64(gb*rowsBlock+r)*1_000_000
+				batch.Col("id", vec.KindInt).AppendInt(r, int64(gb*rowsBlock+r))
+
+				// Sparse string column: ~80% "", mix of numeric strings ("2013", "500")
+				// and text phrases, plus an all-empty const block and a sparse/null block.
+				switch {
+				case gb == 5:
+					batch.Col("phrase", vec.KindString).AppendBytes(r, []byte(""))
+				case gb == 7 && r%5 == 0:
+					batch.Col("phrase", vec.KindNull).AppendNull(r)
+				case gb == 7 && r%5 == 1:
+					// missing
+				case gb == 0 && r < 12:
+					// Seed early blocks with small lexical phrases and numeric strings.
+					switch r % 4 {
+					case 0:
+						batch.Col("phrase", vec.KindString).AppendBytes(r, []byte("'exis-query"))
+					case 1:
+						batch.Col("phrase", vec.KindString).AppendBytes(r, []byte("(http://example)"))
+					case 2:
+						batch.Col("phrase", vec.KindString).AppendBytes(r, []byte("+100"))
+					default:
+						batch.Col("phrase", vec.KindString).AppendBytes(r, []byte("-5"))
+					}
+				case r%5 != 0:
+					batch.Col("phrase", vec.KindString).AppendBytes(r, []byte(""))
+				case r%25 == 0:
+					// Numeric strings present in every non-const block so !ref.NonNumeric().
+					batch.Col("phrase", vec.KindString).AppendBytes(r, []byte(fmt.Sprintf("%d", 2000+gb*10+rng.IntN(100))))
+				default:
+					batch.Col("phrase", vec.KindString).AppendBytes(r, []byte(fmt.Sprintf("phrase-%02d-%03d", gb, rng.IntN(50))))
+				}
+			}
+			batch.AppendRows(times, 0)
+			if err := w.WriteBatch(batch); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		p, err := part.Open(bytes.Clone(buf.Bytes()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		handles = append(handles, colstore.NewHandle(p, nil))
+	}
+
+	tbl := colstore.NewTable()
+	defer tbl.Close()
+	if err := tbl.Apply(handles, nil); err != nil {
+		t.Fatal(err)
+	}
+	snap := tbl.Snapshot()
+	defer snap.Release()
+
+	ctx := context.Background()
+	totalBlocks := int64(numParts * blocksPart)
+
+	t.Run("sql_lexical_asc_skips_blocks", func(t *testing.T) {
+		plan := compileSQL(t, `SELECT phrase FROM events WHERE phrase <> '' ORDER BY phrase LIMIT 10`)
+		want, err := exec.RunNoRowTop(ctx, snap, plan, exec.Options{Workers: 4, Forgetful: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := exec.Run(ctx, snap, plan, exec.Options{Workers: 4, Forgetful: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertResultsMatchRowForRow(t, got, want)
+		// SQL lexical order puts "'exis-query" (0x27) before "-5" (0x2D) and "+100" (0x2B).
+		if got.Rows != 10 {
+			t.Fatalf("expected 10 rows, got %d", got.Rows)
+		}
+		if first := string(got.Row(0, nil)[0].Bytes); first != "'exis-query" {
+			t.Fatalf("SQL lexical order expected first='exis-query, got %q", first)
+		}
+		if got.Stats.SkippedByStats < totalBlocks/2 {
+			t.Fatalf("expected >= %d blocks skipped, got %d (blocks=%d)", totalBlocks/2, got.Stats.SkippedByStats, got.Stats.Blocks)
+		}
+	})
+
+	t.Run("sql_lexical_desc_skips_blocks", func(t *testing.T) {
+		plan := compileSQL(t, `SELECT phrase FROM events WHERE phrase <> '' ORDER BY phrase DESC LIMIT 10`)
+		want, err := exec.RunNoRowTop(ctx, snap, plan, exec.Options{Workers: 4, Forgetful: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := exec.Run(ctx, snap, plan, exec.Options{Workers: 4, Forgetful: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertResultsMatchRowForRow(t, got, want)
+		if got.Stats.SkippedByStats == 0 {
+			t.Fatalf("expected DESC lexical top-N to skip blocks, got 0")
+		}
+	})
+
+	t.Run("sql_nulls_first_with_not_empty_skips_sparse_safely", func(t *testing.T) {
+		plan := compileSQL(t, `SELECT phrase FROM events WHERE phrase <> '' ORDER BY phrase ASC NULLS FIRST LIMIT 10`)
+		want, err := exec.RunNoRowTop(ctx, snap, plan, exec.Options{Workers: 4, Forgetful: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := exec.Run(ctx, snap, plan, exec.Options{Workers: 4, Forgetful: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertResultsMatchRowForRow(t, got, want)
+		if got.Stats.SkippedByStats < totalBlocks/2 {
+			t.Fatalf("expected >= %d blocks skipped with excludeNull, got %d", totalBlocks/2, got.Stats.SkippedByStats)
+		}
+	})
+
+	t.Run("sql_not_eq_empty_preserves_nulls_first", func(t *testing.T) {
+		plan := compileSQL(t, `SELECT phrase FROM events WHERE NOT (phrase = '') ORDER BY phrase ASC NULLS FIRST LIMIT 10`)
+		want, err := exec.RunNoRowTop(ctx, snap, plan, exec.Options{Workers: 4, Forgetful: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := exec.Run(ctx, snap, plan, exec.Options{Workers: 4, Forgetful: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertResultsMatchRowForRow(t, got, want)
+	})
+
+	t.Run("ppl_mixed_numeric_strings_preserves_order_and_skips", func(t *testing.T) {
+		plan := compilePPL(t, `source=events | where phrase != '' | sort phrase | head 10 | fields phrase`)
+		want, err := exec.RunNoRowTop(ctx, snap, plan, exec.Options{Workers: 4, Forgetful: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := exec.Run(ctx, snap, plan, exec.Options{Workers: 4, Forgetful: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertResultsMatchRowForRow(t, got, want)
+		// PPL mixed sort puts numeric strings ("-5", "+100", "2000"...) before non-numeric strings.
+		if first := string(got.Row(0, nil)[0].Bytes); first != "-5" {
+			t.Fatalf("PPL mixed order expected first=-5, got %q", first)
+		}
+		if got.Stats.SkippedByStats < totalBlocks/2 {
+			t.Fatalf("expected PPL mixed sort to skip >= %d blocks, got %d", totalBlocks/2, got.Stats.SkippedByStats)
+		}
+	})
+
+	t.Run("explicit_lexical_order_skips_blocks", func(t *testing.T) {
+		plan := &exec.Sort{
+			Input: &exec.Project{
+				Input: &exec.Scan{Filter: exec.Ne(exec.Col("phrase", exec.KindAny), exec.Str(""))},
+				Exprs: []exec.Named{{Name: "phrase", Expr: exec.Col("phrase", exec.KindAny)}},
+			},
+			By:    []exec.Order{{Column: "phrase", Lexical: true}},
+			Limit: 10,
+		}
+		want, err := exec.RunNoRowTop(ctx, snap, plan, exec.Options{Workers: 4, Forgetful: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := exec.Run(ctx, snap, plan, exec.Options{Workers: 4, Forgetful: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertResultsMatchRowForRow(t, got, want)
+		if first := string(got.Row(0, nil)[0].Bytes); first != "'exis-query" {
+			t.Fatalf("explicit lexical sort expected first='exis-query, got %q", first)
+		}
+		if got.Stats.SkippedByStats < totalBlocks/2 {
+			t.Fatalf("expected explicit lexical sort to skip >= %d blocks, got %d", totalBlocks/2, got.Stats.SkippedByStats)
+		}
+	})
+
+	t.Run("ppl_desc_mixed_numeric_strings", func(t *testing.T) {
+		plan := compilePPL(t, `source=events | where phrase != '' | sort - phrase | head 10 | fields phrase`)
+		want, err := exec.RunNoRowTop(ctx, snap, plan, exec.Options{Workers: 4, Forgetful: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := exec.Run(ctx, snap, plan, exec.Options{Workers: 4, Forgetful: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertResultsMatchRowForRow(t, got, want)
+		if got.Stats.SkippedByStats == 0 {
+			t.Fatalf("expected PPL DESC mixed sort to skip blocks, got 0")
+		}
+	})
 }

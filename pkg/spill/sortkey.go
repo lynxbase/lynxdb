@@ -148,6 +148,18 @@ func AppendSortKeyString(dst []byte, s []byte, desc bool) []byte {
 	return dst
 }
 
+// AppendSortKeyStringLexical appends a memcomparable string key component in
+// pure lexicographic byte order without parsing numeric strings as numbers.
+func AppendSortKeyStringLexical(dst []byte, s []byte, desc bool) []byte {
+	start := len(dst)
+	dst = append(dst, sortTagString)
+	dst = appendEscapedBytes(dst, s)
+	if desc {
+		invertBytes(dst[start:])
+	}
+	return dst
+}
+
 // AppendSortKeyVariant appends a memcomparable variant key component.
 func AppendSortKeyVariant(dst []byte, raw []byte, desc bool) []byte {
 	start := len(dst)
@@ -162,6 +174,12 @@ func AppendSortKeyVariant(dst []byte, raw []byte, desc bool) []byte {
 // AppendSortKey encodes a typed value (matching vec.Kind) as one memcomparable
 // sort key component.
 func AppendSortKey(dst []byte, kind vec.Kind, intVal int64, floatVal float64, boolVal bool, raw []byte, desc, nullsFirst bool) []byte {
+	return AppendSortKeyWithLexical(dst, kind, intVal, floatVal, boolVal, raw, desc, nullsFirst, false)
+}
+
+// AppendSortKeyWithLexical encodes a typed value as one memcomparable sort key
+// component; when lexical is true, string values compare purely by byte order.
+func AppendSortKeyWithLexical(dst []byte, kind vec.Kind, intVal int64, floatVal float64, boolVal bool, raw []byte, desc, nullsFirst, lexical bool) []byte {
 	switch kind {
 	case vec.KindNull:
 		return AppendSortKeyNull(dst, nullsFirst)
@@ -172,6 +190,9 @@ func AppendSortKey(dst []byte, kind vec.Kind, intVal int64, floatVal float64, bo
 	case vec.KindFloat:
 		return AppendSortKeyFloat(dst, floatVal, desc)
 	case vec.KindString:
+		if lexical {
+			return AppendSortKeyStringLexical(dst, raw, desc)
+		}
 		return AppendSortKeyString(dst, raw, desc)
 	case vec.KindVariant:
 		return AppendSortKeyVariant(dst, raw, desc)

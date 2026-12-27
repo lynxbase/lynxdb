@@ -181,18 +181,18 @@ func TestForcedSpillDifferentialParity_AggDistinctDDSketchAndSort(t *testing.T) 
 			store := spill.NewLocalStore(spill.DefaultConfig(t.TempDir()))
 			defer store.Close()
 
-			// 2 MiB SoftLimit + 8 MiB HardLimit via RootPool elastic Query pool
-			// (Query base = 3 MiB -> SoftLimit = 2.25 MiB, elastic headroom = 8 MiB).
-			// For low-group distinct_count_by_service (~380 KiB dlogs), tighten
-			// Query base to 512 KiB so distinct dlogs deterministically spill.
+			// 8 MiB HardLimit on QueryPool with simulated concurrent spillable
+			// peers so SoftLimit drops to ~1.5 MiB (or ~384 KiB for low-group
+			// distinct_count_by_service) while retaining 8 MiB hard headroom.
 			root := mem.NewRootPool(16 << 20)
+			root.DisableCachePool()
+			root.Query.SetLimit(8 << 20)
+			peers := int32(3)
 			if tc.name == "distinct_count_by_service" {
-				root.Query.SetLimit(512 << 10)
-			} else {
-				root.Query.SetLimit(3 << 20)
+				peers = 15
 			}
-			root.Cache.SetLimit(8 << 20)
-			root.Cache.SetFloor(0)
+			root.Query.AddActiveSpillable(peers)
+			defer root.Query.AddActiveSpillable(-peers)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			budget := mem.NewBudgetWithPool(8<<20, root.Query, cancel)
@@ -297,9 +297,10 @@ func TestSpillFaultInjection_DiskFullCleanCleanup(t *testing.T) {
 	defer store.Close()
 
 	root := mem.NewRootPool(16 << 20)
-	root.Query.SetLimit(2 << 20)
-	root.Cache.SetLimit(6 << 20)
-	root.Cache.SetFloor(0)
+	root.DisableCachePool()
+	root.Query.SetLimit(8 << 20)
+	root.Query.AddActiveSpillable(3)
+	defer root.Query.AddActiveSpillable(-3)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	budget := mem.NewBudgetWithPool(8<<20, root.Query, cancel)

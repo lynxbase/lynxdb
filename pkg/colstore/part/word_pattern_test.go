@@ -336,10 +336,9 @@ func TestWordIndexAppendMatchingWordsAgreement(t *testing.T) {
 
 func TestLegacy80ByteUnlistedSummaryForwardCompat(t *testing.T) {
 	t.Parallel()
-	// Build a part with an incomplete WordIndex (120-byte extended summary),
-	// then rewrite its WordIndex directory into a legacy 80-byte summary
-	// (clearing flagIndexSummaryExt) and verify DecodeWordDir reads it cleanly
-	// and never falsely prunes patterns.
+	// Build an incomplete WordIndex (1200-byte v2 summary), then rewrite its
+	// directory into both a legacy 120-byte (v1) summary and a legacy 80-byte
+	// summary and verify DecodeWordDir reads both cleanly without false negatives.
 	var summary UnlistedSummary
 	summary.Add([]byte("omittedtion"))
 	summary.Add([]byte("omittednnecword"))
@@ -347,45 +346,249 @@ func TestLegacy80ByteUnlistedSummaryForwardCompat(t *testing.T) {
 		{Word: []byte("alpha"), IDs: []uint32{0, 1}, Rows: 2},
 		{Word: []byte("cache"), IDs: []uint32{2}, Rows: 1},
 	}
-	_, extDir, err := EncodeWordIndexSplit(nil, nil, WordIndexSplitInput{
+	_, v2Dir, err := EncodeWordIndexSplit(nil, nil, WordIndexSplitInput{
 		Universe: 16, Postings: postings, Complete: false, Summary: summary,
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Strip the 40-byte extension between base summary (80B) and trailer (28B).
-	trStart := len(extDir) - indexTrailer
-	legacyDir := make([]byte, 0, len(extDir)-unlistedSummaryExtSize)
-	legacyDir = append(legacyDir, extDir[:trStart-unlistedSummaryExtSize]...)
-	legacyDir = append(legacyDir, extDir[trStart:]...)
-	ltr := legacyDir[len(legacyDir)-indexTrailer:]
-	rawGroups := binary.LittleEndian.Uint32(ltr[16:])
-	if rawGroups&flagIndexSummaryExt == 0 {
-		t.Fatal("expected flagIndexSummaryExt to be set on new WordIndex")
+	trStart := len(v2Dir) - indexTrailer
+	rawGroups := binary.LittleEndian.Uint32(v2Dir[trStart+16:])
+	if rawGroups&(flagIndexSummary|flagIndexSummaryExt|flagIndexSummaryV2) != (flagIndexSummary | flagIndexSummaryExt | flagIndexSummaryV2) {
+		t.Fatalf("expected flagIndexSummary|Ext|V2 set, got %#x", rawGroups)
 	}
-	binary.LittleEndian.PutUint32(ltr[16:], rawGroups&^flagIndexSummaryExt)
-	binary.LittleEndian.PutUint32(ltr[24:], crc32.Checksum(legacyDir[:len(legacyDir)-4], castagnoli))
+
+	gTion, _ := tokenfilter.Glob("*tion")
+	gZzz, _ := tokenfilter.Glob("*zzz")
+
+	// 1. Strip 1080-byte v2 extension -> legacy 120-byte (v1) summary.
+	v1Dir := make([]byte, 0, len(v2Dir)-unlistedSummaryV2Size)
+	v1Dir = append(v1Dir, v2Dir[:trStart-unlistedSummaryV2Size]...)
+	v1Dir = append(v1Dir, v2Dir[trStart:]...)
+	v1tr := v1Dir[len(v1Dir)-indexTrailer:]
+	binary.LittleEndian.PutUint32(v1tr[16:], rawGroups&^flagIndexSummaryV2)
+	binary.LittleEndian.PutUint32(v1tr[24:], crc32.Checksum(v1Dir[:len(v1Dir)-4], castagnoli))
 
 	var x WordIndex
+	if err := DecodeWordDir(v1Dir, 16, false, &x); err != nil {
+		t.Fatalf("DecodeWordDir legacy 120B summary: %v", err)
+	}
+	if x.summary.hasV2 {
+		t.Fatal("legacy 120B summary must not set hasV2")
+	}
+	if x.CanSettlePattern(&gTion) {
+		t.Fatal("legacy 120B summary falsely ruled out *tion present in omittedtion")
+	}
+	if !x.CanSettlePattern(&gZzz) {
+		t.Fatal("legacy 120B summary failed to prune *zzz via anyChar")
+	}
+
+	// 2. Strip both ext and v2 extensions -> legacy 80-byte summary.
+	stripBoth := unlistedSummaryExtSize + unlistedSummaryV2Size
+	legacyDir := make([]byte, 0, len(v2Dir)-stripBoth)
+	legacyDir = append(legacyDir, v2Dir[:trStart-stripBoth]...)
+	legacyDir = append(legacyDir, v2Dir[trStart:]...)
+	ltr := legacyDir[len(legacyDir)-indexTrailer:]
+	binary.LittleEndian.PutUint32(ltr[16:], rawGroups&^(flagIndexSummaryExt|flagIndexSummaryV2))
+	binary.LittleEndian.PutUint32(ltr[24:], crc32.Checksum(legacyDir[:len(legacyDir)-4], castagnoli))
+
 	if err := DecodeWordDir(legacyDir, 16, false, &x); err != nil {
 		t.Fatalf("DecodeWordDir legacy 80B summary: %v", err)
 	}
-	gTion, _ := tokenfilter.Glob("*tion")
-	gZzz, _ := tokenfilter.Glob("*zzz")
+	if x.summary.hasV2 {
+		t.Fatal("legacy 80B summary must not set hasV2")
+	}
 	if x.CanSettlePattern(&gTion) {
-		t.Fatal("legacy summary falsely ruled out *tion present in omittedtion")
+		t.Fatal("legacy 80B summary falsely ruled out *tion present in omittedtion")
 	}
 	if !x.CanSettlePattern(&gZzz) {
-		t.Fatal("legacy summary failed to prune *zzz via anyChar")
+		t.Fatal("legacy 80B summary failed to prune *zzz via anyChar")
 	}
 
-	// Conflicting flagIndexSummaryExt without flagIndexSummary must fail validation.
-	badDir := slices.Clone(extDir)
-	btr := badDir[len(badDir)-indexTrailer:]
-	binary.LittleEndian.PutUint32(btr[16:], (rawGroups&^flagIndexSummary)|flagIndexSummaryExt)
-	binary.LittleEndian.PutUint32(btr[24:], crc32.Checksum(badDir[:len(badDir)-4], castagnoli))
-	if err := DecodeWordDir(badDir, 16, false, &x); err != ErrCorrupt {
-		t.Fatalf("flagIndexSummaryExt without flagIndexSummary: got %v, want ErrCorrupt", err)
+	// 3. Conflicting flag combinations must fail validation.
+	for _, tc := range []struct {
+		name  string
+		flags uint32
+	}{
+		{"ext_without_summary", (rawGroups &^ (flagIndexSummary | flagIndexSummaryV2)) | flagIndexSummaryExt},
+		{"v2_without_ext", (rawGroups &^ flagIndexSummaryExt) | flagIndexSummaryV2},
+		{"v2_without_summary", (rawGroups &^ flagIndexSummary) | flagIndexSummaryV2},
+	} {
+		badDir := slices.Clone(v2Dir)
+		btr := badDir[len(badDir)-indexTrailer:]
+		binary.LittleEndian.PutUint32(btr[16:], tc.flags)
+		binary.LittleEndian.PutUint32(btr[24:], crc32.Checksum(badDir[:len(badDir)-4], castagnoli))
+		if err := DecodeWordDir(badDir, 16, false, &x); err != ErrCorrupt {
+			t.Fatalf("%s: got %v, want ErrCorrupt", tc.name, err)
+		}
+	}
+}
+
+func TestUnlistedSummaryV2AdversarialHexAndUnicode(t *testing.T) {
+	t.Parallel()
+
+	// Adversarial high-cardinality block: 10,000 unique hex IDs that
+	// saturate the legacy 256-bit trigram3 / 128-bit prefix3/4 blooms,
+	// mixed with 120 non-hex alphabetic tokens that do not match the test patterns.
+	r := rand.New(rand.NewSource(2026))
+	var s UnlistedSummary
+	for range 10000 {
+		buf := make([]byte, 8)
+		r.Read(buf)
+		s.Add([]byte(hex.EncodeToString(buf)))
+	}
+	nonHexNoise := []string{
+		"alpha", "beta", "gamma", "delta", "omega", "sigma", "theta", "zeta",
+		"alice", "bob", "david", "emily", "frank", "grace", "henry", "julia",
+		"kevin", "laura", "maria", "nancy", "oscar", "paula", "quinn", "roger",
+		"sarah", "tyler", "wendy", "yusuf", "zara", "shipping", "inventory",
+		"catalog", "gateway", "router", "worker", "metric", "health", "status",
+		"latency", "timeout", "payload", "headers", "cluster", "replica", "primary",
+		"browser", "desktop", "mobile", "tablet", "profile", "account", "billing",
+		"invoice", "receipt", "summary", "package", "address", "country", "zipcode",
+		"uswest", "useast", "eucentral", "apsouth", "prod01", "prod02", "stage01",
+		"retry01", "retry02", "shard01", "shard02", "node01", "node02", "pod01",
+		"pod02", "svc01", "svc02", "req01", "req02", "msg01", "msg02", "evt01",
+		"evt02", "job01", "job02", "task01", "task02", "span01", "span02", "log01",
+		"log02", "host01", "host02", "zone01", "zone02", "disk01", "disk02", "net01",
+		"net02", "cpu01", "cpu02", "mem01", "mem02", "app01", "app02", "web01",
+		"web02", "api01", "api02", "db01", "db02", "kv01", "kv02", "mq01",
+	}
+	for _, w := range nonHexNoise {
+		s.Add([]byte(w))
+	}
+
+	mustRe := func(expr string) tokenfilter.Pattern {
+		p, err := tokenfilter.TokenRegexp(expr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	mustGlob := func(expr string) tokenfilter.Pattern {
+		p, err := tokenfilter.Glob(expr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	// Verify v1 (legacy 120B) is saturated and misses patterns, while v2 settles
+	// every non-matching alphabetic pattern.
+	var v1Raw [unlistedSummaryFullSize]byte
+	s.put(v1Raw[:])
+	var v1 UnlistedSummary
+	v1.readFrom(v1Raw[:])
+
+	patterns := []struct {
+		name string
+		pat  tokenfilter.Pattern
+	}{
+		{"re_charg", mustRe("charg.*")},
+		{"re_ord", mustRe("ord.*")},
+		{"re_conn", mustRe("conn.*")},
+		{"re_c_dot_che", mustRe("c.che")},
+		{"pfx_conn", tokenfilter.Prefix("conn").IgnoreCase()},
+		{"pfx_charg", tokenfilter.Prefix("charg").IgnoreCase()},
+		{"fuzzy_conn_1", tokenfilter.Fuzzy("connection", 1, 0, false)},
+		{"fuzzy_conn_2", tokenfilter.Fuzzy("connection", 2, 0, false)},
+		{"glob_suffix_tion", mustGlob("*tion")},
+		{"glob_inside_nnec", mustGlob("*nnec*")},
+	}
+	v1FalsePositives := 0
+	for _, tc := range patterns {
+		if v1.MayMatch(&tc.pat) {
+			v1FalsePositives++
+		}
+		if s.MayMatch(&tc.pat) {
+			t.Errorf("v2 summary failed to prune %s on adversarial hex+noise block", tc.name)
+		}
+	}
+	if v1FalsePositives < 8 {
+		t.Fatalf("expected legacy v1 to saturate on adversarial block, got only %d/%d false positives", v1FalsePositives, len(patterns))
+	}
+
+	// Pure-hex pattern must NOT be falsely pruned by non-hex summary.
+	var hexMatch UnlistedSummary
+	hexMatch.Add([]byte("deadbeef1234"))
+	hexMatch.Add([]byte("shipping"))
+	gBeef := mustGlob("*beef*")
+	if !hexMatch.MayMatch(&gBeef) {
+		t.Fatal("v2 summary falsely pruned pure-hex pattern *beef* present in deadbeef1234")
+	}
+	if !hexMatch.MayMatchPrefix([]byte("dead")) {
+		t.Fatal("v2 summary falsely pruned pure-hex prefix dead present in deadbeef1234")
+	}
+
+	// Unicode safety: non-ASCII unlisted tokens (İ, K, ſ, cäche) must never be
+	// falsely pruned by TokenRegexp or Glob/Fuzzy.
+	for _, tc := range []struct {
+		word string
+		pat  tokenfilter.Pattern
+	}{
+		{"cäche", mustGlob("c?che")},
+		{"cäche", mustRe("c.che")},
+		{"ſession", mustRe("s.*")},
+		{"Kelvin", mustRe("k.*")},
+		{"istanbulü", mustGlob("*stan*")},
+		{"café", tokenfilter.Fuzzy("cafe", 1, 0, false)},
+	} {
+		var u UnlistedSummary
+		u.Add([]byte(tc.word))
+		if u.AllASCII() {
+			t.Fatalf("AllASCII() = true for non-ASCII word %q", tc.word)
+		}
+		if !u.MayMatch(&tc.pat) {
+			t.Fatalf("v2 summary falsely pruned non-ASCII word %q for pattern", tc.word)
+		}
+	}
+
+	// End-to-end 16,384-row part: verify Writer emits IncompatWordSummaryV2
+	// and WordIndex.CanSettlePattern settles every test pattern from directory alone.
+	docs := make([]string, 16384)
+	templates := []string{
+		"failed to place order charge card cache",
+		"connection refused during conversion request",
+		"payment charge card cache failed order",
+		"error processing payment charge",
+		"post to email service expected 200 got 500",
+	}
+	for i := range docs {
+		buf := make([]byte, 8)
+		r.Read(buf)
+		// Include unique hex IDs on every row plus ~150 rare non-hex tokens
+		// so most omitted tokens are hex IDs alongside a small non-hex tail.
+		extra := ""
+		if i < 150 {
+			extra = fmt.Sprintf(" %s%d", nonHexNoise[i%len(nonHexNoise)], i)
+		}
+		docs[i] = fmt.Sprintf(`{"Body":"%s %s%s"}`, templates[i%len(templates)], hex.EncodeToString(buf), extra)
+	}
+	p := buildPart(t, docs, 16384, Options{})
+	if p.IncompatFlags()&IncompatWordSummaryV2 == 0 {
+		t.Fatal("expected IncompatWordSummaryV2 to be set on part with crowded unlisted words")
+	}
+	var blk Block
+	if err := p.OpenBlock(0, &blk); err != nil {
+		t.Fatal(err)
+	}
+	bodyID, _ := p.PathID("Body")
+	ref, _ := blk.Column(bodyID, vec.KindString)
+	x, err := blk.Words(ref)
+	if err != nil || x == nil {
+		t.Fatalf("Words: x=%v err=%v", x, err)
+	}
+	if x.Complete() {
+		t.Fatal("expected incomplete WordIndex on high-cardinality block")
+	}
+	for _, tc := range patterns {
+		if pfx, isPfx := tc.pat.AppendPrefix(nil); isPfx {
+			if !x.CanSettlePrefix(pfx) {
+				t.Errorf("CanSettlePrefix(%s) = false on high-cardinality block", tc.name)
+			}
+		} else if !x.CanSettlePattern(&tc.pat) {
+			t.Errorf("CanSettlePattern(%s) = false on high-cardinality block", tc.name)
+		}
 	}
 }
 

@@ -1405,7 +1405,7 @@ func (ow *orderedWorker) flush() {
 		out = ow.having.run(q, out, n)
 		n = out[0].len()
 	}
-	if q.post != nil && !q.early {
+	if q.post != nil && !q.early && !q.postAfterTop {
 		out = ow.post.run(q, out, n)
 	}
 	if err := ow.w.sink.add(out); err != nil {

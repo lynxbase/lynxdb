@@ -499,6 +499,9 @@ func (q *query) aggregate(a *Aggregate) error {
 		if err != nil {
 			return err
 		}
+		if g.Func == Count {
+			e = q.simplifyCountZeroAdd(e)
+		}
 		if e.op == OpLiteral {
 			return unsupported("an aggregate of a literal")
 		}
@@ -637,6 +640,53 @@ func (q *query) numericColumnKinds(path string, fallback uint8) uint8 {
 		return fallback
 	}
 	return kinds
+}
+
+// simplifyCountZeroAdd drops an identity "+ 0" wrapper on Count arguments
+// when the operand can hold only numeric or null values in this snapshot,
+// allowing COUNT(x + 0) from affine aggregate folding to share the aggArg
+// of SUM(x) without running evalInt.
+func (q *query) simplifyCountZeroAdd(e *sexpr) *sexpr {
+	if e.op == OpIf && len(e.args) == 3 && e.args[2].op == OpLiteral && e.args[2].lit.IsNull() {
+		if u := q.stripNumericZeroAdd(e.args[1]); u != e.args[1] {
+			cp := *e
+			cp.args = []*sexpr{e.args[0], u, e.args[2]}
+			return &cp
+		}
+		return e
+	}
+	return q.stripNumericZeroAdd(e)
+}
+
+func (q *query) stripNumericZeroAdd(e *sexpr) *sexpr {
+	if e.op != OpAdd || len(e.args) != 2 {
+		return e
+	}
+	var u *sexpr
+	switch {
+	case e.args[1].op == OpLiteral && e.args[1].lit.Kind == vec.KindInt && e.args[1].lit.Int == 0:
+		u = e.args[0]
+	case e.args[0].op == OpLiteral && e.args[0].lit.Kind == vec.KindInt && e.args[0].lit.Int == 0:
+		u = e.args[1]
+	default:
+		return e
+	}
+	if u.op == OpLiteral {
+		return e
+	}
+	kinds := u.kinds
+	if u.op == OpColumn {
+		if q.restPath >= 0 || q.extPaths != nil || q.hasObject(q.paths[u.path]) {
+			return e
+		}
+		if u.kind == KindAny {
+			kinds = q.numericColumnKinds(q.paths[u.path], kinds)
+		}
+	}
+	if kinds == 0 || kinds&^(numericKinds|nullBit) != 0 {
+		return e
+	}
+	return u
 }
 
 // allocate gives aggregate g of argument out.arg the words and the states

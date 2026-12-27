@@ -202,9 +202,10 @@ func postExpr(e *Expr, in []string, slots *int) (*pexpr, error) {
 		*slots++
 
 		return &pexpr{op: OpTotal, col: of.col, slot: *slots - 1}, nil
-	case OpHourOfDay, OpAdd, OpSub, OpMul, OpDiv:
+	case OpHourOfDay, OpMinuteOfHour, OpSecondOfMinute, OpDayOfMonth, OpMonthOfYear, OpYear,
+		OpAdd, OpSub, OpMul, OpDiv:
 		want := 2
-		if e.Op == OpHourOfDay {
+		if isTimePartOp(e.Op) {
 			want = 1
 		}
 		if len(e.Args) != want {
@@ -375,7 +376,7 @@ func (p *postEval) eval(e *pexpr, in []colVec, n int) *colVec {
 		}
 
 		return out
-	case OpHourOfDay:
+	case OpHourOfDay, OpMinuteOfHour, OpSecondOfMinute, OpDayOfMonth, OpMonthOfYear, OpYear:
 		a := p.eval(e.args[0], in, n)
 		if a == nil {
 			return nil
@@ -383,9 +384,7 @@ func (p *postEval) eval(e *pexpr, in []colVec, n int) *colVec {
 		out := p.buf(e.slot)
 		if a.kind == vec.KindInt {
 			vals := out.bulkInts(n)
-			for i, t := range a.ints[:n] {
-				vals[i] = hourOfDay(t)
-			}
+			evalTimePartSlice(e.op, vals, a.ints[:n])
 
 			return out
 		}
@@ -395,7 +394,7 @@ func (p *postEval) eval(e *pexpr, in []colVec, n int) *colVec {
 				return nil
 			}
 			if v := a.value(i); v.Kind == vec.KindInt {
-				out.appendInt(vec.KindInt, hourOfDay(v.Int))
+				out.appendInt(vec.KindInt, evalTimePart(e.op, v.Int))
 			} else {
 				out.appendNull()
 			}

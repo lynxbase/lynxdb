@@ -103,7 +103,7 @@ func BenchmarkSkipByTopBound(b *testing.B) {
 				b.Fatal(err)
 			}
 			x := &execution{q: q, ords: map[*part.Part]int{p: 0}, rowTop: newRowTopState(q)}
-			x.rowTop.snap.Store(newTopBoundSnap(tc.worst, 1<<16))
+			x.rowTop.snap.Store(newTopBoundSnap(tc.worst, 1<<16, false))
 			w := newWorker(x)
 			defer w.release()
 			w.open(p, &blk)
@@ -112,7 +112,11 @@ func BenchmarkSkipByTopBound(b *testing.B) {
 			b.ResetTimer()
 			skipped := 0
 			for b.Loop() {
-				if x.skipByTopBound(w) {
+				skip, err := x.skipByTopBound(w)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if skip {
 					skipped++
 				}
 			}
@@ -195,7 +199,7 @@ func BenchmarkFilterByTopBound(b *testing.B) {
 				b.Fatal(err)
 			}
 			x := &execution{q: q, ords: map[*part.Part]int{p: 0}, rowTop: newRowTopState(q)}
-			x.rowTop.snap.Store(newTopBoundSnap(tc.worst, 1<<44))
+			x.rowTop.snap.Store(newTopBoundSnap(tc.worst, 1<<44, false))
 			w := newWorker(x)
 			defer w.release()
 			w.open(p, &blk)
@@ -319,6 +323,99 @@ func BenchmarkTopNBoundScan(b *testing.B) {
 			for b.Loop() {
 				if _, err := RunNoRowTop(ctx, snap, tc.plan, Options{Workers: 4, Forgetful: true}); err != nil {
 					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkLexicalStringTopBound(b *testing.B) {
+	const (
+		blocks       = 64
+		rowsPerBlock = 16384
+	)
+	rng := rand.New(rand.NewPCG(26, 100))
+	var buf bytes.Buffer
+	w := part.NewWriter(&buf, part.Options{Dictionary: true})
+	var ts int64 = 1_700_000_000_000_000_000
+	for blk := 0; blk < blocks; blk++ {
+		batch := shred.NewBatch(shred.Options{})
+		times := make([]int64, rowsPerBlock)
+		for r := 0; r < rowsPerBlock; r++ {
+			var phrase string
+			switch {
+			case blk == 0 && r < 20:
+				if r%2 == 0 {
+					phrase = fmt.Sprintf("'exis-%02d", r)
+				} else {
+					phrase = fmt.Sprintf("%d", -10+r)
+				}
+			case r%5 != 0:
+				phrase = ""
+			case r%250 == 0:
+				// Numeric string present in every block so !ref.NonNumeric().
+				phrase = fmt.Sprintf("%d", 2000+blk*10+rng.IntN(50))
+			default:
+				phrase = fmt.Sprintf("query-%03d-%03d", blk, rng.IntN(200))
+			}
+			batch.Col("phrase", vec.KindString).AppendBytes(r, []byte(phrase))
+			times[r] = ts
+			ts += 1_000_000
+		}
+		batch.AppendRows(times, 0)
+		if err := w.WriteBatch(batch); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		b.Fatal(err)
+	}
+	p, err := part.Open(bytes.Clone(buf.Bytes()))
+	if err != nil {
+		b.Fatal(err)
+	}
+	tbl := colstore.NewTable()
+	b.Cleanup(tbl.Close)
+	if err := tbl.Apply([]*colstore.Handle{colstore.NewHandle(p, nil)}, nil); err != nil {
+		b.Fatal(err)
+	}
+	snap := tbl.Snapshot()
+	b.Cleanup(snap.Release)
+
+	ctx := context.Background()
+	cases := []struct {
+		name    string
+		lexical bool
+	}{
+		{"SQL_Lexical", true},
+		{"PPL_Mixed", false},
+	}
+	for _, tc := range cases {
+		plan := &Sort{
+			Input: &Project{
+				Input: &Scan{Filter: Ne(Col("phrase", KindAny), Str(""))},
+				Exprs: []Named{{Name: "phrase", Expr: Col("phrase", KindAny)}},
+			},
+			By:    []Order{{Column: "phrase", Lexical: tc.lexical}},
+			Limit: 10,
+		}
+		b.Run(tc.name+"/BoundOff", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := RunNoRowTop(ctx, snap, plan, Options{Workers: 4, Forgetful: true}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(tc.name+"/BoundOn", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				res, err := Run(ctx, snap, plan, Options{Workers: 4, Forgetful: true})
+				if err != nil {
+					b.Fatal(err)
+				}
+				if res.Stats.SkippedByStats == 0 {
+					b.Fatal("expected blocks skipped by top bound")
 				}
 			}
 		})

@@ -505,9 +505,9 @@ func TestCodecExportWordIndexParityAndMiniSections(t *testing.T) {
 						if err := wantX.loadListSection(wantX.wordSection(i)); err != nil {
 							t.Fatal(err)
 						}
-						if err := wantX.loadGroupCodes(); err != nil {
-							t.Fatal(err)
-						}
+					}
+					if err := wantX.ensureGroupCodes(); err != nil {
+						t.Fatal(err)
 					}
 					meta := binary.LittleEndian.Uint16(wantX.meta[i*wordEntry+2:])
 					if meta>>14 == listSingle {

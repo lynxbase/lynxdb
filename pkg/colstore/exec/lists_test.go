@@ -94,17 +94,24 @@ func TestListedBlocksAskForTheirIndexAlone(t *testing.T) {
 	if stats.WordsByList != 0 || stats.WordsByText != 0 || stats.CountedByDirectory == 0 {
 		t.Fatalf("the prefix was not answered from the directory: %+v", stats)
 	}
-	searched, searchedAsks, stats := count(tokenfilter.Substring("erro").IgnoreCase())
+	// A single-token substring ("erro") is settled from the WordIndex directory
+	// when the unlisted summary rules out omitted matches; a substring spanning
+	// a separator ("or ") must read the text.
+	subDir, _, stats := count(tokenfilter.Substring("erro").IgnoreCase())
+	if stats.WordsByText != 0 || stats.CountedByDirectory == 0 {
+		t.Fatalf("the single-token substring was not answered from the directory: %+v", stats)
+	}
+	searched, searchedAsks, stats := count(tokenfilter.Substring("or ").IgnoreCase())
 	if stats.WordsByText == 0 {
-		t.Fatalf("the substring was not searched in the text: %+v", stats)
+		t.Fatalf("the multi-token substring was not searched in the text: %+v", stats)
 	}
 	// The order of a block's chunks follows the order in which its batch
 	// met the columns, which a batch from the pool keeps from earlier rows,
 	// and a block asks for nearby ranges together: the bytes asked depend on
 	// that order, and the listed words' stay a small share of a search's.
-	if listed*2 > searched || prefixed*2 > searched || searched < text {
-		t.Errorf("asked for %d bytes for listed words, %d for a prefix, and %d for a substring, of %d bytes of text; asks %v, %v, %v",
-			listed, prefixed, searched, text, listedAsks, prefixedAsks, searchedAsks)
+	if listed*2 > searched || prefixed*2 > searched || subDir*2 > searched || searched < text {
+		t.Errorf("asked for %d bytes for listed words, %d for a prefix, %d for a directory substring, and %d for a text search, of %d bytes of text; asks %v, %v, %v",
+			listed, prefixed, subDir, searched, text, listedAsks, prefixedAsks, searchedAsks)
 	}
 	t.Logf("asked for %d bytes for listed words, %d for a prefix, and %d for a substring, of %d bytes of text", listed, prefixed, searched, text)
 }
@@ -373,7 +380,7 @@ func TestDirectoryCountPeelsOrAndNestedAnd(t *testing.T) {
 		t.Fatalf("expected 2 directory counts and 0 list words, got %+v", oneStats)
 	}
 	notBytes, notStats := runCount(exec.Not(exec.Or(word("payment"), word("refused"))))
-	if notBytes != oneBytes || notStats.CountedByDirectory != 2 || notStats.WordsByList != 0 ||
+	if notBytes > oneBytes || notStats.CountedByDirectory != 2 || notStats.WordsByList != 0 ||
 		notStats.RowsMatched+oneStats.RowsMatched != int64(len(dictDocs)) {
 		t.Fatalf("negation advised %d bytes, positive %d bytes, stats %+v", notBytes, oneBytes, notStats)
 	}

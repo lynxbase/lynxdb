@@ -167,6 +167,20 @@ type Part struct {
 	timeSlicesZstd   bool
 	timeSlices       atomic.Pointer[timeSlicesDir]
 	timeSlicesErr    error
+	// SEC_PART_WORD_COUNTS stays compressed until the first part-wide word count lookup.
+	wordCountsOnce   sync.Once
+	wordCountsRaw    []byte
+	wordCountsRawLen uint32
+	wordCountsZstd   bool
+	wordCounts       map[uint32]*PartWordCounts
+	wordCountsErr    error
+	// SEC_PART_INT_SUMS stays compressed until the first part/block integer sum lookup.
+	intSumsOnce   sync.Once
+	intSumsRaw    []byte
+	intSumsRawLen uint32
+	intSumsZstd   bool
+	intSums       map[uint32]*PartIntSums
+	intSumsErr    error
 
 	// Cold blob tier metadata (SEC_BLOB_TIER) and lazy sidecar/verification state.
 	// Remains nil on non-blob parts (0 bytes allocated).
@@ -402,15 +416,15 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 		return nil, ErrCorrupt
 	}
 
-	var descBuf [16]sectionDesc
+	var descBuf [24]sectionDesc
 	descs, err := parseSectionTable(footer, descBuf[:0])
 	if err != nil {
 		return nil, err
 	}
-	var sec [secBM25Stats + 1]sectionDesc
-	var has [secBM25Stats + 1]bool
+	var sec [secPartIntSums + 1]sectionDesc
+	var has [secPartIntSums + 1]bool
 	for _, d := range descs {
-		if d.id >= secPaths && d.id <= secBM25Stats {
+		if d.id >= secPaths && d.id <= secPartIntSums {
 			sec[d.id] = d
 			has[d.id] = true
 		}
@@ -789,6 +803,22 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 		p.timeSlicesRaw = footer[ts.off : ts.off+ts.storedLen]
 		p.timeSlicesRawLen = ts.rawLen
 		p.timeSlicesZstd = ts.flags&secZstd != 0
+	}
+
+	// 7c. SEC_PART_WORD_COUNTS (optional; stays Zstd-compressed until first use).
+	if has[secPartWordCounts] {
+		wc := sec[secPartWordCounts]
+		p.wordCountsRaw = footer[wc.off : wc.off+wc.storedLen]
+		p.wordCountsRawLen = wc.rawLen
+		p.wordCountsZstd = wc.flags&secZstd != 0
+	}
+
+	// 7d. SEC_PART_INT_SUMS (optional; stays Zstd-compressed until first use).
+	if has[secPartIntSums] {
+		is := sec[secPartIntSums]
+		p.intSumsRaw = footer[is.off : is.off+is.storedLen]
+		p.intSumsRawLen = is.rawLen
+		p.intSumsZstd = is.flags&secZstd != 0
 	}
 
 	// 8. SEC_DICTIONARIES (required if IncompatPartDict, optional for tried).
@@ -1221,6 +1251,12 @@ func (p *Part) Detach() {
 	}
 	if p.timeSlicesRaw != nil {
 		p.timeSlicesRaw = bytes.Clone(p.timeSlicesRaw)
+	}
+	if p.wordCountsRaw != nil {
+		p.wordCountsRaw = bytes.Clone(p.wordCountsRaw)
+	}
+	if p.intSumsRaw != nil {
+		p.intSumsRaw = bytes.Clone(p.intSumsRaw)
 	}
 	size := len(p.lastKey)
 	for _, k := range p.firstKeys {
@@ -2118,6 +2154,9 @@ func (b *Block) releaseGroupPins() {
 // predicted-taken branch with zero allocations.
 func (b *Block) Release() {
 	b.ReleaseBlock()
+	if b.d != nil {
+		b.d.clearPageCache()
+	}
 	if b.nGroupPins > 0 || b.groupPart != nil {
 		b.releaseGroupPins()
 	}
@@ -2542,6 +2581,9 @@ func (p *Part) OpenBlock(i int, b *Block) error {
 	b.timesRead, b.depth = false, 0
 	if b.d == nil {
 		b.d = &b.ownD
+	}
+	if b.d.pageCachePart != nil && (b.d.pageCachePart != p || b.d.pageCacheBlk != i) {
+		b.d.clearPageCache()
 	}
 	if space := b.anchorSpace(); space.owner == b {
 		space.anchors = space.anchors[:0]
@@ -5653,6 +5695,26 @@ func (b *Block) readDictCodes(src []byte, size uint64, count int, sparse bool, r
 	return nil
 }
 
+// nextUvarintFast decodes an unsigned varint with inline 1-byte and 2-byte
+// fast paths (covering codes and runs up to 16,383).
+func nextUvarintFast(src []byte) (uint64, int) {
+	if len(src) == 0 {
+		return 0, 0
+	}
+	b0 := src[0]
+	if b0 < 0x80 {
+		return uint64(b0), 1
+	}
+	if len(src) > 1 {
+		b1 := src[1]
+		if b1 < 0x80 {
+			return uint64(b0&0x7f) | uint64(b1)<<7, 2
+		}
+	}
+
+	return binary.Uvarint(src)
+}
+
 // readCodes fills dst from a codes section and reports whether the section
 // holds exactly len(dst) codes, all below size.
 func readCodes[T uint8 | uint16](dst []T, src []byte, mode uint8, width uint, size int,
@@ -5661,19 +5723,27 @@ func readCodes[T uint8 | uint16](dst []T, src []byte, mode uint8, width uint, si
 		return unpack(dst, src, width, size)
 	}
 	n := 0
+	limit := uint64(size)
 	for len(src) > 0 {
-		code, a := binary.Uvarint(src)
+		code, a := nextUvarintFast(src)
 		if a <= 0 {
 			return false
 		}
-		run, c := binary.Uvarint(src[a:])
-		if c <= 0 || code >= uint64(size) || run == 0 || run > uint64(len(dst)-n) {
+		run, c := nextUvarintFast(src[a:])
+		if c <= 0 || code >= limit || run == 0 || run > uint64(len(dst)-n) {
 			return false
 		}
 		src = src[a+c:]
+		if run == 1 {
+			dst[n] = T(code)
+			n++
+
+			continue
+		}
 		fill := dst[n : n+int(run)]
+		tc := T(code)
 		for i := range fill {
-			fill[i] = T(code)
+			fill[i] = tc
 		}
 		n += int(run)
 	}
@@ -5973,49 +6043,37 @@ func (b *Block) findCode(dst []uint32, src []byte, code uint32, size, count int)
 	width := uint(bits.Len(uint(size - 1)))
 	switch {
 	case mode == codesRuns:
+		start := len(dst)
 		at := 0
+		limit := uint64(size)
+		want := uint64(code)
 		for len(codes) > 0 {
-			c, a := binary.Uvarint(codes)
+			c, a := nextUvarintFast(codes)
 			if a <= 0 {
-				return dst, false
+				return dst[:start], false
 			}
-			run, r := binary.Uvarint(codes[a:])
-			if r <= 0 || c >= uint64(size) || run == 0 || run > uint64(count-at) {
-				return dst, false
+			run, r := nextUvarintFast(codes[a:])
+			if r <= 0 || c >= limit || run == 0 || run > uint64(count-at) {
+				return dst[:start], false
 			}
 			codes = codes[a+r:]
-			if c == uint64(code) {
+			if c == want {
 				for i := at; i < at+int(run); i++ {
 					dst = append(dst, uint32(i))
 				}
 			}
 			at += int(run)
 		}
+		if at != count {
+			return dst[:start], false
+		}
 
-		return dst, at == count
+		return dst, true
 	case mode != codesPacked || len(codes) != packedSize(count, width):
 		return dst, false
 	case size <= 256:
-		b.d.codes8 = grow(b.d.codes8, count)
-		if !unpack8(b.d.codes8, codes, width, size) {
-			return dst, false
-		}
-		for i, c := range b.d.codes8 {
-			if uint32(c) == code {
-				dst = append(dst, uint32(i))
-			}
-		}
+		return findPacked8(dst, codes, count, width, size, code)
 	default:
-		b.d.codes16 = grow(b.d.codes16, count)
-		if !unpack16(b.d.codes16, codes, width, size) {
-			return dst, false
-		}
-		for i, c := range b.d.codes16 {
-			if uint32(c) == code {
-				dst = append(dst, uint32(i))
-			}
-		}
+		return findPacked16(dst, codes, count, width, size, code)
 	}
-
-	return dst, true
 }
