@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -297,57 +296,57 @@ func TestNVMeConcurrentRecycleRaceSafety(t *testing.T) {
 		keys[i] = NewBlockKey(uint64(i+1), 99, uint64(i)*65536, size, cls)
 	}
 
-	ctx := context.Background()
-	var stop atomic.Bool
-	var wg sync.WaitGroup
-
-	// 4 writers continuously cycling through keys and forcing segment recycling.
-	for w := range 4 {
-		wg.Add(1)
-		go func(worker int) {
-			defer wg.Done()
-			buf := make([]byte, 64<<10)
-			for iter := range 120 {
-				k := keys[(worker*64+iter)%keyUniverse]
-				payload := buf[:k.Length]
-				stampBlockPayload(payload, k, uint64(iter+1))
-				c.Admit(k, payload)
-			}
-		}(w)
-	}
-
-	// 12 concurrent readers pounding Get across recycling segments.
+	// Advance readers and writers together. On a slow filesystem, a timed
+	// read loop can finish before the first block becomes visible.
+	const writers, readers, perWave = 4, 12, 15
+	var buffers [writers + readers][64 << 10]byte
 	var verifiedHits atomic.Int64
-	for r := range 12 {
-		wg.Add(1)
-		go func(reader int) {
-			defer wg.Done()
-			dst := make([]byte, 64<<10)
-			rng := rand.New(rand.NewPCG(uint64(reader+1), 0xdeadbeef))
-			for !stop.Load() {
-				k := keys[rng.IntN(keyUniverse)]
-				n, hit, err := c.Get(ctx, k, dst[:k.Length])
-				if err != nil {
-					t.Errorf("unexpected Get error: %v", err)
-					return
+	ctx := t.Context()
+	for first := 0; first < 120; first += perWave {
+		var wg sync.WaitGroup
+		for worker := range writers {
+			wg.Go(func() {
+				buf := buffers[worker][:]
+				for iter := first; iter < first+perWave; iter++ {
+					k := keys[(worker*(keyUniverse/writers)+iter)%keyUniverse]
+					payload := buf[:k.Length]
+					stampBlockPayload(payload, k, uint64(iter+1))
+					c.Admit(k, payload)
 				}
-				if hit {
-					verifyBlockPayload(t, dst[:n], k)
-					verifiedHits.Add(1)
+			})
+		}
+		// Probe every key once per wave, including the previous wave's
+		// blocks. A recycled block may miss, but a hit must be intact.
+		for reader := range readers {
+			wg.Go(func() {
+				dst := buffers[writers+reader][:]
+				for i := reader; i < keyUniverse; i += readers {
+					k := keys[(first+i)%keyUniverse]
+					n, hit, err := c.Get(ctx, k, dst[:k.Length])
+					if err != nil {
+						t.Errorf("unexpected Get error: %v", err)
+						return
+					}
+					if hit {
+						if err := checkBlockPayload(dst[:n], k); err != nil {
+							t.Error(err)
+							return
+						}
+						verifiedHits.Add(1)
+					}
 				}
-			}
-		}(r)
+			})
+		}
+		wg.Wait()
 	}
-
-	// Wait for writers first, then stop readers.
-	time.Sleep(150 * time.Millisecond)
-	stop.Store(true)
-	wg.Wait()
 
 	st := c.Stats()
 	if st.CorruptTotal != 0 {
 		t.Fatalf("CorruptTotal = %d during concurrent generation rollover, want 0 (RaceMisses=%d)",
 			st.CorruptTotal, st.RaceMisses)
+	}
+	if st.Evictions == ([numNVMeStreams][2]int64{}) {
+		t.Fatal("expected segment recycling to evict blocks")
 	}
 	if verifiedHits.Load() == 0 {
 		t.Fatal("expected verified concurrent hits > 0")
