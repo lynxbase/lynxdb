@@ -108,6 +108,8 @@ type StoreOptions struct {
 	// IngestActivity optionally tracks server-wide active and recent flushes
 	// across all stores for dynamic query and merge worker pacing.
 	IngestActivity *IngestActivity
+	// Admission tracks committed debt across the open stores of a database.
+	Admission *IngestAdmission
 	// MergeBlocks limits the width of merge groups. When neither byte
 	// setting is supplied, each unit also contributes 8 MiB to the budget.
 	MergeBlocks int
@@ -239,8 +241,10 @@ type Store struct {
 	appending sync.RWMutex
 	// flushWrites counts the flushes of the buffers that are writing, and
 	// due the runs in the table that merges are to take.
-	flushWrites atomic.Int32
-	due         atomic.Int32
+	flushWrites    atomic.Int32
+	due            atomic.Int64
+	committedParts atomic.Int64
+	scheduled      atomic.Int64 // eligible tiered runs, before admission boosts
 	// full asks the flusher to write buffers that hold their budget or were
 	// selected by shared IngestBudget pressure. roomCh broadcasts to callers
 	// waiting for room when buffers are taken, a flush ends, or the store
@@ -680,7 +684,7 @@ func (s *Store) WriteFailed() bool {
 // MergesBehind reports whether the runs due for merging have reached
 // the threshold at which merges stop yielding to ingest.
 func (s *Store) MergesBehind() bool {
-	return s.opts.MergeBacklog > 0 && int(s.due.Load()) >= s.opts.MergeBacklog
+	return s.opts.MergeBacklog > 0 && int(s.scheduled.Load()) >= s.opts.MergeBacklog
 }
 
 // RunsDue returns the number of sorted runs currently waiting to merge
@@ -689,13 +693,16 @@ func (s *Store) RunsDue() int {
 	return int(s.due.Load())
 }
 
+// CommittedParts excludes buffered rows and outputs awaiting publication.
+func (s *Store) CommittedParts() int { return int(s.committedParts.Load()) }
+
 // HasMergeBacklog reports whether pending merge runs have reached half of
 // MergeBacklog, signaling adaptive merge worker boost under contention.
 func (s *Store) HasMergeBacklog() bool {
 	if s.opts.MergeBacklog <= 0 {
 		return false
 	}
-	return int(s.due.Load()) >= max(1, s.opts.MergeBacklog/2)
+	return int(s.scheduled.Load()) >= max(1, s.opts.MergeBacklog/2)
 }
 
 // IsCompacting reports whether an explicit Compact() request is active.
@@ -752,6 +759,11 @@ func (s *Store) Delete(detach func() error) (events uint64, bytes int64, err err
 func (s *Store) close(discard bool) error {
 	s.closing.Do(func() {
 		s.closed.Store(true)
+		defer func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			s.publishDebt(0, 0)
+		}()
 		s.closeNotifyOnce.Do(func() { close(s.closingCh) })
 		s.broadcastRoom()
 		s.stopMerges()
@@ -1786,6 +1798,10 @@ func (s *Store) flushBuffers(age time.Duration, full bool) (*flushRecord, error)
 		}
 		s.takeMu.Unlock()
 	} else {
+		if len(taken) > 0 {
+			s.countRuns()
+			s.kick()
+		}
 		// Clear batch rows and release the in-flight reservation before
 		// keeping spare batches so TryReserveSpare sees post-flush occupancy
 		// and waiters never see premature release before slabs clear.
@@ -1799,9 +1815,6 @@ func (s *Store) flushBuffers(age time.Duration, full bool) (*flushRecord, error)
 		for _, b := range taken {
 			s.spare.keep(b, s.maxShards, s.opts.IngestBudget)
 		}
-		if len(taken) > 0 {
-			s.kick()
-		}
 	}
 	s.endFlush(rec, covers, err, size, again)
 	if len(taken) > 0 {
@@ -1813,7 +1826,6 @@ func (s *Store) flushBuffers(age time.Duration, full bool) (*flushRecord, error)
 			}
 			s.emitPartHandles("flush", flushedHandles, nil, elapsed, reserved, err)
 		}
-		s.countRuns()
 	}
 	return rec, err
 }
@@ -2269,6 +2281,13 @@ func (s *Store) MergeState() (running, due int) {
 			free = append(free, h)
 		}
 	}
+	due, _ = s.runCounts(free)
+	return s.running, due
+}
+
+// runCounts distinguishes all merge debt from tiered jobs eligible under
+// leaveToWhole. Hold s.mu for the cold partition quiet timestamps.
+func (s *Store) runCounts(free []*Handle) (due, scheduled int) {
 	now := timeNow().UnixNano()
 	var coldBase map[int64]uint64
 	var coldDue map[int64]int
@@ -2287,7 +2306,7 @@ func (s *Store) MergeState() (running, due int) {
 			nonColdBase = append(nonColdBase, h)
 		}
 	}
-	whole, _ := s.wholeDue(free)
+	whole, settled := s.wholeDue(free)
 	// Only the count is needed here. Avoid materializing and sorting
 	// merge plans, including their per-run part lists, for every stats read.
 	type group struct {
@@ -2301,19 +2320,31 @@ func (s *Store) MergeState() (running, due int) {
 			continue
 		}
 		seen[h.Run] = true
-		p := h.Partition
-		if coldParts[p] {
-			if _, ok := coldDue[p]; ok {
-				continue
-			}
-		} else if _, ok := whole[p]; ok {
-			continue
-		}
-		groups[group{p, h.Tier}]++
+		groups[group{h.Partition, h.Tier}]++
 	}
 	if fan := s.opts.MergeFanIn; fan >= 2 {
-		for _, n := range groups {
-			due += n / fan * fan
+		var kept map[int64]bool
+		for g, n := range groups {
+			if n < fan {
+				continue
+			}
+			p := g.partition
+			count := n / fan * fan
+			_, cold := coldDue[p]
+			w, closed := whole[p]
+			if !cold && (!closed || coldParts[p]) {
+				due += count
+			}
+			switch {
+			case !closed || settled[p] || coldBase[p] != 0:
+				scheduled += count
+			case w >= s.closedTieredThreshold() && !kept[p]:
+				if kept == nil {
+					kept = make(map[int64]bool)
+				}
+				kept[p] = true
+				scheduled += fan
+			}
 		}
 	}
 	for p, runs := range whole {
@@ -2326,7 +2357,7 @@ func (s *Store) MergeState() (running, due int) {
 		due += runs
 	}
 
-	return s.running, due
+	return due, scheduled
 }
 
 // Compact merges the runs of every partition into one and waits for it.
@@ -2624,6 +2655,10 @@ func wholeRuns(parts []*Handle) (map[partRun]bool, map[int64]bool) {
 	return taken, settled
 }
 
+func (s *Store) closedTieredThreshold() int {
+	return max(s.opts.MergeFanIn, min(maxClosedTieredRuns, s.opts.MergeBlocks/runtime.GOMAXPROCS(0)))
+}
+
 // leaveToWhole drops the merges by tier in the partitions that are due to
 // be merged whole, which would write their rows twice. A partition that
 // holds more runs than its whole merge can take on every core under the
@@ -2636,7 +2671,7 @@ func (s *Store) leaveToWhole(sets [][]sortedRun, parts []*Handle, merging map[in
 	if len(due) == 0 {
 		return sets
 	}
-	most := max(s.opts.MergeFanIn, min(maxClosedTieredRuns, s.opts.MergeBlocks/runtime.GOMAXPROCS(0)))
+	most := s.closedTieredThreshold()
 	out, kept := sets[:0], map[int64]bool{}
 	for _, set := range sets {
 		p := set[0].partition
@@ -3119,6 +3154,9 @@ func (s *Store) mergeRuns(runs []sortedRun, intermediate, lone bool) (err error)
 	files := rm.files
 	rm.files = nil
 	added, err := s.dir.Commit(files, inputs)
+	if err == nil {
+		s.countRuns()
+	}
 	if s.opts.WriteObserver != nil {
 		elapsed := time.Since(started)
 		if err == nil {
@@ -3133,7 +3171,6 @@ func (s *Store) mergeRuns(runs []sortedRun, intermediate, lone bool) (err error)
 		}
 		s.emitPartHandles("merge", added, inputs, elapsed, 0, err)
 	}
-	s.countRuns()
 
 	return err
 }
@@ -3531,31 +3568,28 @@ func (rm *rangeMerges) steal() *mergeRange {
 
 // countRuns notes the number of runs in the table that merges are to take.
 func (s *Store) countRuns() {
-	snap := s.dir.Table().Snapshot()
+	// Serialize the snapshot with publication so concurrent flushes cannot
+	// restore stale counts after a later merge or partition drop.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed.Load() {
+		return
+	}
+	snap := s.Table().Snapshot()
 	defer snap.Release()
-	parts := snap.Parts()
-	var coldBase map[int64]uint64
-	if s.mayHaveColdParts() {
-		now := timeNow().UnixNano()
-		if coldBase = s.closedColdBaseRuns(parts, now); len(coldBase) > 0 {
-			nonColdBase := make([]*Handle, 0, len(parts))
-			for _, h := range parts {
-				if baseRun, ok := coldBase[h.Partition]; ok && h.Run == baseRun {
-					continue
-				}
-				nonColdBase = append(nonColdBase, h)
-			}
-			parts = nonColdBase
-		}
-	}
-	due := 0
-	for _, set := range s.leaveToWhole(pickMerges(parts, s.opts.MergeFanIn, false), snap.Parts(), nil, coldBase) {
-		due += len(set)
-	}
-	s.due.Store(int32(due))
+	due, scheduled := s.runCounts(snap.Parts())
+	s.scheduled.Store(int64(scheduled))
+	s.publishDebt(len(snap.Parts()), due)
 	if s.workerPool != nil && s.HasMergeBacklog() {
 		s.workerPool.Notify()
 	}
+}
+
+func (s *Store) publishDebt(parts, runs int) {
+	previousParts, previousRuns := s.CommittedParts(), s.RunsDue()
+	s.committedParts.Store(int64(parts))
+	s.due.Store(int64(runs))
+	s.opts.Admission.change(parts-previousParts, runs-previousRuns)
 }
 
 // pressingBytes is the input in Append's buffers from which a flush is
@@ -3570,7 +3604,7 @@ var errStopped = errors.New("colstore: merge stopped by Close")
 // runs are due to be merged than the backlog that merges may not let grow,
 // and it stops the merge once the store closes.
 func (s *Store) giveWay() error {
-	for (s.flushWrites.Load() > 0 || s.buffered.Load() >= pressingBytes) && int(s.due.Load()) < s.opts.MergeBacklog && !s.closed.Load() && s.opts.MergeBudget.draining.Load() == 0 {
+	for (s.flushWrites.Load() > 0 || s.buffered.Load() >= pressingBytes) && int(s.scheduled.Load()) < s.opts.MergeBacklog && !s.opts.Admission.Active() && !s.closed.Load() && s.opts.MergeBudget.draining.Load() == 0 {
 		time.Sleep(2 * time.Millisecond)
 	}
 	if s.closed.Load() {

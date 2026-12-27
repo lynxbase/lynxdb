@@ -56,7 +56,9 @@ type Config struct {
 	MaxIndexes int
 	// MergeWorkers sets the explicit server-wide background merge worker cap
 	// across all stores; zero enables automatic adaptive pacing.
-	MergeWorkers int
+	MergeWorkers         int
+	Backpressure         colstore.BackpressureConfig
+	BackpressureObserver colstore.BackpressureObserver
 	// MaxQueryWorkers caps per-query scan parallelism; zero uses GOMAXPROCS
 	// when idle and 3/4 of GOMAXPROCS under active ingest pressure.
 	MaxQueryWorkers int
@@ -205,6 +207,7 @@ func Open(cfg Config) (*DB, error) {
 	} else if mergeWorkers != nil && cfg.Store.MergeWorkers == nil {
 		cfg.Store.MergeWorkers = mergeWorkers.Channel()
 	}
+	cfg.Store.Admission = colstore.NewIngestAdmission(cfg.Backpressure, mergeWorkers, cfg.BackpressureObserver)
 	db := &DB{
 		cfg:            cfg,
 		mergeWorkers:   mergeWorkers,
@@ -1097,15 +1100,15 @@ func (db *DB) MergeWorkersLimit() int {
 	return max(1, runtime.GOMAXPROCS(0))
 }
 
-// MergeRunsBacklog returns the total number of sorted runs waiting to merge
-// across all open indexes using O(1) atomic reads per index.
-func (db *DB) MergeRunsBacklog() int {
-	total := 0
-	for _, s := range db.all() {
-		total += s.RunsDue()
-	}
-	return total
-}
+// MergeRunsBacklog includes inputs of in-flight jobs until commit.
+func (db *DB) MergeRunsBacklog() int { return db.cfg.Store.Admission.RunsDue() }
+
+// SetBackpressure replaces the admission thresholds for all indexes.
+func (db *DB) SetBackpressure(c colstore.BackpressureConfig) { db.cfg.Store.Admission.Configure(c) }
+
+// AdmitIngest checks pressure before a durable write enters the WAL.
+// Replay and application of admitted records must not reject them again.
+func (db *DB) AdmitIngest(ctx context.Context) error { return db.cfg.Store.Admission.Admit(ctx) }
 
 func (db *DB) hasMergeBacklog() bool {
 	for _, s := range db.all() {
@@ -1119,6 +1122,9 @@ func (db *DB) hasMergeBacklog() bool {
 func (db *DB) mergeBusy() bool {
 	if fn := db.queryBusy.Load(); fn != nil && (*fn)() {
 		return true
+	}
+	if db.cfg.Store.Admission.Active() {
+		return false
 	}
 	if db.ingestActivity != nil && db.ingestActivity.ActiveFlushes() > 0 {
 		return true
@@ -1217,6 +1223,13 @@ func (db *DB) AppendRowsContext(ctx context.Context, index string, lines []byte,
 // AppendRowsWithSeq is AppendRowsContext with an explicit arrival timestamp at
 // (0 uses current time) and WAL sequence tag walSeq (0 disables WAL tracking).
 func (db *DB) AppendRowsWithSeq(ctx context.Context, index string, lines []byte, at int64, in colstore.Intake, walSeq uint64) (colstore.Appended, error) {
+	if walSeq == 0 {
+		if err := db.cfg.Store.Admission.Admit(ctx); err != nil {
+			done := colstore.Appended{Unprocessed: colstore.UnprocessedLines(lines)}
+			db.RecordIngest(index, done.IngestTotals(len(lines)))
+			return done, err
+		}
+	}
 	s, retention, err := db.forWrite(ctx, index)
 	if err != nil {
 		return colstore.Appended{Unprocessed: colstore.UnprocessedLines(lines)}, err
@@ -1267,6 +1280,13 @@ func (db *DB) AppendBatchContext(ctx context.Context, index string, b *shred.Bat
 func (db *DB) AppendBatchWithSeq(ctx context.Context, index string, b *shred.Batch, since int64, walSeq uint64) (colstore.Appended, error) {
 	if b == nil || b.Rows == 0 {
 		return colstore.Appended{}, nil
+	}
+	if walSeq == 0 {
+		if err := db.cfg.Store.Admission.Admit(ctx); err != nil {
+			done := colstore.Appended{Unprocessed: int64(b.Rows)}
+			db.RecordIngest(index, done.IngestTotals(b.Bytes))
+			return done, err
+		}
 	}
 	s, retention, err := db.forWrite(ctx, index)
 	if err != nil {
@@ -1434,6 +1454,9 @@ func (db *DB) LoadWithStats(ctx context.Context, index string, since int64, core
 // (when non-nil with a non-empty URI) alongside the produced parts in one
 // LXMF v1 manifest record.
 func (db *DB) LoadWithStatsAndLedger(ctx context.Context, index string, since int64, cores int, entry *manifest.LoadLedgerEntry, fill func(*colstore.Loader) (colstore.IngestTotals, error)) error {
+	if err := db.cfg.Store.Admission.Admit(ctx); err != nil {
+		return err
+	}
 	s, retention, err := db.forWrite(ctx, index)
 	if err != nil {
 		return err
@@ -1464,6 +1487,7 @@ func (db *DB) LoadWithStatsAndLedger(ctx context.Context, index string, since in
 	}
 	hasLedger := entry != nil && entry.URI != ""
 	s, settings, indexID, err = db.create(index, settings, func(dir string) (bool, error) {
+		opts.Admission = nil // Only the published store contributes committed debt.
 		staged, err := colstore.OpenStore(dir, opts)
 		if err != nil {
 			return false, err
@@ -2236,6 +2260,7 @@ func (db *DB) Close() error {
 		return nil
 	}
 	db.closed = true
+	db.cfg.Store.Admission.Close()
 	// No more names can be reserved. Let the first writes publish their
 	// stores before closing them or removing the temporary directory.
 	for len(db.creating) > 0 {

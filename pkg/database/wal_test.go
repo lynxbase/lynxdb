@@ -174,3 +174,31 @@ func copyDir(t *testing.T, src, dst string) {
 		t.Fatal(err)
 	}
 }
+
+func TestBackpressurePrecedesWAL(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Config{Dir: filepath.Join(dir, "indexes"), DataDir: dir, Backpressure: colstore.BackpressureConfig{MaxParts: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	lines := []byte("{\"a\":1}\n")
+	if _, err := db.AppendObjects("a", lines); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	done, seq, err := db.AppendWithDurability(t.Context(), "b", lines, colstore.Intake{}, wal.DurabilityLocalWAL)
+	if colstore.IngestRetryAfter(err) == 0 || seq != 0 || done.Unprocessed != 1 {
+		t.Fatalf("rows: %+v %d %v", done, seq, err)
+	}
+	_, seq, err = db.AppendMultiWithDurability(t.Context(), []DurableIndexInput{{Index: "a", Lines: lines}, {Index: "b", Lines: lines}}, wal.DurabilityLocalWAL)
+	if colstore.IngestRetryAfter(err) == 0 || seq != 0 {
+		t.Fatalf("multi: %d %v", seq, err)
+	}
+	_, seq, err = db.AppendBatchWithDurability(t.Context(), "a", &shred.Batch{Rows: 1}, wal.DurabilityLocalWAL)
+	if colstore.IngestRetryAfter(err) == 0 || seq != 0 {
+		t.Fatalf("batch: %d %v", seq, err)
+	}
+}
