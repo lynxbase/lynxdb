@@ -1904,7 +1904,7 @@ func (c *Client) Get(ctx context.Context, key string, opts objstore.GetOptions) 
 	waitStart := c.now()
 	c.metrics.BeginOp(objstore.StoreOpGetRange)
 
-	body, respHdr, err := c.doBufferedRequest(ctx, http.MethodGet, fullKey, "", hdrs, nil, c.emptyPayloadHash())
+	body, respHdr, err := c.doBufferedRequestWithLimit(ctx, http.MethodGet, fullKey, "", hdrs, nil, c.emptyPayloadHash(), 0)
 	if err != nil {
 		c.endOp(objstore.StoreOpGetRange, objstore.SizeClassLE256K, waitStart)
 		c.metrics.RecordGet(opts.Class, getStatusForErr(err), 0)
@@ -2178,6 +2178,22 @@ func (c *Client) doBufferedRequest(
 	bodyBytes []byte,
 	payloadHash string,
 ) (respBody []byte, respHeader http.Header, err error) {
+	return c.doBufferedRequestWithLimit(ctx, method, fullKey, rawQuery, extraHeaders, bodyBytes, payloadHash, 32<<20)
+}
+
+// doBufferedRequestWithLimit retains the response cap for control requests.
+// A zero limit is reserved for Get, whose contract is to return an entire
+// object. Never report a truncated response as a successful read.
+func (c *Client) doBufferedRequestWithLimit(
+	ctx context.Context,
+	method string,
+	fullKey string,
+	rawQuery string,
+	extraHeaders http.Header,
+	bodyBytes []byte,
+	payloadHash string,
+	responseLimit int64,
+) (respBody []byte, respHeader http.Header, err error) {
 	waitStart := c.now()
 	ql, err := c.sched.acquire(ctx)
 	if err != nil {
@@ -2275,7 +2291,14 @@ func (c *Client) doBufferedRequest(
 			var out []byte
 			var rerr error
 			if method != http.MethodHead && resp.Body != nil {
-				out, rerr = io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+				if responseLimit == 0 {
+					out, rerr = io.ReadAll(resp.Body)
+				} else {
+					out, rerr = io.ReadAll(io.LimitReader(resp.Body, responseLimit+1))
+					if rerr == nil && int64(len(out)) > responseLimit {
+						rerr = fmt.Errorf("s3 response exceeds %d-byte buffer limit", responseLimit)
+					}
+				}
 			}
 			drainAndClose(resp.Body)
 			ct.release(c.now().UnixNano())
