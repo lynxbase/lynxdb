@@ -529,6 +529,7 @@ type Matcher struct {
 	p       Pattern
 	st      *states
 	lowered *[]byte
+	near    *nearScratch
 }
 
 // Matcher returns a reusable matcher for repeated evaluations of p on one
@@ -537,7 +538,14 @@ func (p Pattern) Matcher() Matcher {
 	m := Matcher{p: p}
 	if p.re != nil {
 		m.st = p.states()
-	} else if p.phrase == nil && p.token == nil && p.fold && p.foldMask == nil {
+	} else if p.phrase != nil {
+		if p.phrase.lower {
+			m.lowered = lowered.Get().(*[]byte)
+		}
+		if p.phrase.slop != 0 && !p.phrase.fastTwo() {
+			m.near = nearScratches.Get().(*nearScratch)
+		}
+	} else if p.token == nil && p.fold && p.foldMask == nil {
 		m.lowered = lowered.Get().(*[]byte)
 	}
 
@@ -554,13 +562,17 @@ func (m *Matcher) Close() {
 		lowered.Put(m.lowered)
 		m.lowered = nil
 	}
+	if m.near != nil {
+		nearScratches.Put(m.near)
+		m.near = nil
+	}
 }
 
 // Match reports whether text holds the pattern, reusing m's scratch state.
 func (m *Matcher) Match(text []byte) bool {
 	p := &m.p
 	if p.phrase != nil {
-		return p.phrase.match(text)
+		return p.phrase.matchWith(text, m.lowered, m.near)
 	}
 	if p.token != nil {
 		return p.token.match(text)
