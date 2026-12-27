@@ -125,15 +125,14 @@ func (t *tokenTest) initWordPattern() {
 		if t.lower && bytes.ContainsAny(f.word, "ik") {
 			return
 		}
-		var pfx []byte
-		if len(f.head) > 0 && tokenRunes(string(f.head)) {
-			pfx = f.head
+		if len(f.head) > 0 && !tokenRunes(string(f.head)) {
+			return
 		}
 		t.wp = WordPatternInfo{
 			Kind:          WordPatFuzzy,
 			Literal:       f.word,
-			Prefix:        pfx,
-			SummaryPrefix: pfx,
+			Prefix:        f.head,
+			SummaryPrefix: f.head,
 			MinBytes:      max(t.shortest, 1),
 			MaxBytes:      t.longest,
 			Edits:         f.edits,

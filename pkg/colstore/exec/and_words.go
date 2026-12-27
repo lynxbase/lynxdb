@@ -37,7 +37,7 @@ func guaranteedPresentOnPath(p *pred, path int) bool {
 	}
 	switch p.kind {
 	case predStr:
-		return p.path == path
+		return p.path == path && !(p.lowerFallback != nil && p.lowerAnyKind)
 	case predAnd:
 		for _, a := range p.args {
 			if guaranteedPresentOnPath(a, path) {
@@ -700,7 +700,7 @@ func (w *worker) andWords(p *pred, depth int, have bool) (uint64, error) {
 		// A field negation excludes missing and non-string values. It can
 		// subtract the list alone if every surviving row has a string.
 		if within && w.ref(a.path, vec.KindString).Count < w.rows && !slices.ContainsFunc(p.args, func(q *pred) bool {
-			return q.kind == predStr && q.path == a.path && q.exact
+			return q.kind == predStr && q.path == a.path && q.exact && !(q.lowerFallback != nil && q.lowerAnyKind)
 		}) {
 			continue
 		}

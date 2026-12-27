@@ -853,3 +853,146 @@ func TestTopBoundHighBytesEmptyNullsAndMixedLexical(t *testing.T) {
 		}
 	}
 }
+
+func TestFuzzyNonTokenPrefixExactness(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	st, err := colstore.OpenStore(filepath.Join(t.TempDir(), "store"), colstore.StoreOptions{
+		BlockRows:     512,
+		BufferBytes:   4 << 20,
+		MergeFanIn:    8,
+		FlushInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	var ts int64 = 1_700_000_000_000_000_000
+	err = st.Load(ctx, 0, 0, func(l *colstore.Loader) error {
+		for blk := range 4 {
+			b := l.Batch()
+			nbytes := 0
+			for r := range 512 {
+				h := uint64(blk*512+r)*0x9e3779b97f4a7c15 + 3
+				doc := fmt.Sprintf(`{"ts":%d,"msg":"azbc service request %016x %016x"}`, ts, h, h^0x55aa)
+				if err := b.AddJSON([]byte(doc), ts); err != nil {
+					return err
+				}
+				ts += 1000
+				nbytes += len(doc) + 1
+			}
+			b.Bytes = nbytes
+			if err := l.Put(b); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := st.ReadSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(snap.Release)
+
+	for _, pat := range []tokenfilter.Pattern{
+		tokenfilter.Fuzzy("a_bc", 1, 2, true),
+		tokenfilter.Fuzzy("é_b", 2, 2, true),
+	} {
+		plan := &exec.Aggregate{
+			Input: &exec.Scan{Filter: exec.Match(anyOf("msg"), pat)},
+			Aggs:  []exec.Agg{{Name: "c", Func: exec.Count}},
+		}
+		gotIdx, err := exec.Run(ctx, snap, plan, exec.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotRaw, err := exec.Run(ctx, snap, plan, exec.Options{ScanText: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotIdx.Value(0, 0).Int != gotRaw.Value(0, 0).Int {
+			t.Fatalf("pat=%v: indexed=%d, raw=%d", pat, gotIdx.Value(0, 0).Int, gotRaw.Value(0, 0).Int)
+		}
+	}
+}
+
+func TestAndWordsLowerFallbackVariantWithinNotExactness(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	st, err := colstore.OpenStore(filepath.Join(t.TempDir(), "store"), colstore.StoreOptions{
+		BlockRows:     1024,
+		BufferBytes:   4 << 20,
+		MergeFanIn:    8,
+		FlushInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	var ts int64 = 1_700_000_000_000_000_000
+	err = st.Load(ctx, 0, 0, func(l *colstore.Loader) error {
+		b := l.Batch()
+		nbytes := 0
+		for r := range 1024 {
+			h := uint64(r)*0x9e3779b97f4a7c15 + 11
+			var doc string
+			switch {
+			case r == 0:
+				// KindVariant array row: matches contains(lower(msg), "hello") via
+				// lowerFallback, but must be rejected by field within-negation!
+				doc = fmt.Sprintf(`{"ts":%d,"host":"web %016x %016x","msg":["HELLO","world"]}`, ts, h, h+1)
+			case r%2 == 0:
+				doc = fmt.Sprintf(`{"ts":%d,"host":"web %016x %016x","msg":"alpha beta service template trace=%016x"}`, ts, h, h+1, h)
+			default:
+				doc = fmt.Sprintf(`{"ts":%d,"host":"web %016x %016x","msg":"alpha baz service template trace=%016x"}`, ts, h, h+1, h)
+			}
+			if err := b.AddJSON([]byte(doc), ts); err != nil {
+				return err
+			}
+			ts += 1000
+			nbytes += len(doc) + 1
+		}
+		b.Bytes = nbytes
+		return l.Put(b)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := st.ReadSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(snap.Release)
+
+	msgCol := anyOf("msg")
+	hostCol := anyOf("host")
+	flt := exec.And(
+		exec.Match(hostCol, tokenfilter.Word("web").IgnoreCase()),
+		exec.And(
+			exec.Eq(exec.Match(msgCol, tokenfilter.Word("baz").IgnoreCase()), exec.Bool(false)),
+			exec.Match(exec.Lower(msgCol), tokenfilter.Substring("hello")),
+		),
+	)
+	plan := &exec.Aggregate{
+		Input: &exec.Scan{Filter: flt},
+		Aggs:  []exec.Agg{{Name: "c", Func: exec.Count}},
+	}
+	gotIdx, err := exec.Run(ctx, snap, plan, exec.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotRaw, err := exec.Run(ctx, snap, plan, exec.Options{ScanText: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotIdx.Value(0, 0).Int != gotRaw.Value(0, 0).Int {
+		t.Fatalf("indexed=%d, raw=%d (expected 0)", gotIdx.Value(0, 0).Int, gotRaw.Value(0, 0).Int)
+	}
+}
