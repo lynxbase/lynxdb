@@ -5692,6 +5692,26 @@ func (b *Block) readDictCodes(src []byte, size uint64, count int, sparse bool, r
 	return nil
 }
 
+// nextUvarintFast decodes an unsigned varint with inline 1-byte and 2-byte
+// fast paths (covering codes and runs up to 16,383).
+func nextUvarintFast(src []byte) (uint64, int) {
+	if len(src) == 0 {
+		return 0, 0
+	}
+	b0 := src[0]
+	if b0 < 0x80 {
+		return uint64(b0), 1
+	}
+	if len(src) > 1 {
+		b1 := src[1]
+		if b1 < 0x80 {
+			return uint64(b0&0x7f) | uint64(b1)<<7, 2
+		}
+	}
+
+	return binary.Uvarint(src)
+}
+
 // readCodes fills dst from a codes section and reports whether the section
 // holds exactly len(dst) codes, all below size.
 func readCodes[T uint8 | uint16](dst []T, src []byte, mode uint8, width uint, size int,
@@ -5700,19 +5720,27 @@ func readCodes[T uint8 | uint16](dst []T, src []byte, mode uint8, width uint, si
 		return unpack(dst, src, width, size)
 	}
 	n := 0
+	limit := uint64(size)
 	for len(src) > 0 {
-		code, a := binary.Uvarint(src)
+		code, a := nextUvarintFast(src)
 		if a <= 0 {
 			return false
 		}
-		run, c := binary.Uvarint(src[a:])
-		if c <= 0 || code >= uint64(size) || run == 0 || run > uint64(len(dst)-n) {
+		run, c := nextUvarintFast(src[a:])
+		if c <= 0 || code >= limit || run == 0 || run > uint64(len(dst)-n) {
 			return false
 		}
 		src = src[a+c:]
+		if run == 1 {
+			dst[n] = T(code)
+			n++
+
+			continue
+		}
 		fill := dst[n : n+int(run)]
+		tc := T(code)
 		for i := range fill {
-			fill[i] = T(code)
+			fill[i] = tc
 		}
 		n += int(run)
 	}
@@ -6012,49 +6040,37 @@ func (b *Block) findCode(dst []uint32, src []byte, code uint32, size, count int)
 	width := uint(bits.Len(uint(size - 1)))
 	switch {
 	case mode == codesRuns:
+		start := len(dst)
 		at := 0
+		limit := uint64(size)
+		want := uint64(code)
 		for len(codes) > 0 {
-			c, a := binary.Uvarint(codes)
+			c, a := nextUvarintFast(codes)
 			if a <= 0 {
-				return dst, false
+				return dst[:start], false
 			}
-			run, r := binary.Uvarint(codes[a:])
-			if r <= 0 || c >= uint64(size) || run == 0 || run > uint64(count-at) {
-				return dst, false
+			run, r := nextUvarintFast(codes[a:])
+			if r <= 0 || c >= limit || run == 0 || run > uint64(count-at) {
+				return dst[:start], false
 			}
 			codes = codes[a+r:]
-			if c == uint64(code) {
+			if c == want {
 				for i := at; i < at+int(run); i++ {
 					dst = append(dst, uint32(i))
 				}
 			}
 			at += int(run)
 		}
+		if at != count {
+			return dst[:start], false
+		}
 
-		return dst, at == count
+		return dst, true
 	case mode != codesPacked || len(codes) != packedSize(count, width):
 		return dst, false
 	case size <= 256:
-		b.d.codes8 = grow(b.d.codes8, count)
-		if !unpack8(b.d.codes8, codes, width, size) {
-			return dst, false
-		}
-		for i, c := range b.d.codes8 {
-			if uint32(c) == code {
-				dst = append(dst, uint32(i))
-			}
-		}
+		return findPacked8(dst, codes, count, width, size, code)
 	default:
-		b.d.codes16 = grow(b.d.codes16, count)
-		if !unpack16(b.d.codes16, codes, width, size) {
-			return dst, false
-		}
-		for i, c := range b.d.codes16 {
-			if uint32(c) == code {
-				dst = append(dst, uint32(i))
-			}
-		}
+		return findPacked16(dst, codes, count, width, size, code)
 	}
-
-	return dst, true
 }
