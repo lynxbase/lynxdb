@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
@@ -361,6 +362,46 @@ func isNonEmptyColPred(e ir.Expr, col string) bool {
 	return false
 }
 
+func overlapsColPath(a, b string) bool {
+	return a == b || hasDotPrefix(a, b) || hasDotPrefix(b, a)
+}
+
+func projectKeepsCol(x *ir.Project, col string) bool {
+	if x.Drop {
+		return !slices.ContainsFunc(x.Names, func(name string) bool {
+			return ir.IsNamePattern(name) || overlapsColPath(name, col)
+		})
+	}
+	return slices.Contains(x.Names, col)
+}
+
+func hideKeepsCol(x *ir.Hide, col string) bool {
+	if x.Fields.Hides(col) {
+		return false
+	}
+	for _, h := range x.Fields {
+		if overlapsColPath(h, col) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *run) isColstoreSnapshotScan(scan *ir.Scan) bool {
+	if scan == nil || scan.TableFunc != nil {
+		return false
+	}
+	for _, src := range scan.Sources {
+		if strings.HasPrefix(src.Name, pushedSource) || r.ran[src.Name] != nil || strings.HasPrefix(src.Name, "system.") {
+			return false
+		}
+	}
+	if _, isExt, err := r.externalSource(scan); err != nil || isExt {
+		return false
+	}
+	return true
+}
+
 // nodeHasNonEmptyFilter reports whether any filter along the linear chain of n
 // already contains a col != "" conjunct.
 func nodeHasNonEmptyFilter(n ir.Node, col string) bool {
@@ -374,15 +415,19 @@ func nodeHasNonEmptyFilter(n ir.Node, col string) bool {
 				}
 			}
 			cur = x.Input
-		case *ir.Project, *ir.Hide:
-			ins := cur.Inputs()
-			if len(ins) != 1 {
+		case *ir.Project:
+			if !projectKeepsCol(x, col) {
 				return false
 			}
-			cur = ins[0]
+			cur = x.Input
+		case *ir.Hide:
+			if !hideKeepsCol(x, col) {
+				return false
+			}
+			cur = x.Input
 		case *ir.Compute:
 			for _, a := range x.Assigns {
-				if a.Name == col {
+				if overlapsColPath(a.Name, col) {
 					return false
 				}
 			}
@@ -437,22 +482,18 @@ func isDirectScanColumn(n ir.Node, col string) bool {
 			}
 			cur = x.Input
 		case *ir.Project:
-			if x.Drop {
-				if slices.Contains(x.Names, col) || slices.ContainsFunc(x.Names, ir.IsNamePattern) {
-					return false
-				}
-			} else if !slices.Contains(x.Names, col) {
+			if !projectKeepsCol(x, col) {
 				return false
 			}
 			cur = x.Input
 		case *ir.Hide:
-			if x.Fields.Hides(col) {
+			if !hideKeepsCol(x, col) {
 				return false
 			}
 			cur = x.Input
 		case *ir.Compute:
 			for _, a := range x.Assigns {
-				if a.Name == col || hasSubquery(a.Expr) {
+				if overlapsColPath(a.Name, col) || hasSubquery(a.Expr) {
 					return false
 				}
 			}
@@ -547,8 +588,15 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 		return nil, nil, false, nil
 	}
 	m, ok := matchSymmetricSemiJoinDC(agg)
-	if !ok {
+	if !ok || !r.isColstoreSnapshotScan(m.outerScan) || !r.isColstoreSnapshotScan(m.innerScan) {
 		return nil, nil, false, nil
+	}
+	wrapInnerErr := func(err error) error {
+		err = r.budget.Check(err)
+		if m.op == "subquery" {
+			return fmt.Errorf("subquery: %w", err)
+		}
+		return err
 	}
 
 	outerSnap, err := r.prepareScanSnapshot(m.outerScan)
@@ -561,7 +609,7 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 		var err error
 		innerSnap, err = r.prepareScanSnapshot(m.innerScan)
 		if err != nil {
-			return nil, nil, true, fmt.Errorf("subquery: %w", err)
+			return nil, nil, true, wrapInnerErr(err)
 		}
 		defer innerSnap.Release()
 	}
@@ -601,7 +649,7 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 		_ = r.acct.Set(before)
 		var le *mem.LimitError
 		if errors.As(err, &le) || r.budget.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, nil, true, fmt.Errorf("subquery: %w", r.budget.Check(err))
+			return nil, nil, true, wrapInnerErr(err)
 		}
 
 		return nil, nil, false, nil
@@ -624,7 +672,7 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 			return nil, nil, false, nil
 		}
 
-		return nil, nil, true, fmt.Errorf("subquery: %w", r.budget.Check(err))
+		return nil, nil, true, wrapInnerErr(err)
 	}
 
 	aggNames := make([]string, len(agg.Aggs))
@@ -691,15 +739,6 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 		Budget:     r.budget,
 		DropNulls:  true,
 		Op:         m.op,
-	}
-
-	wrapInnerErr := func(err error) error {
-		err = r.budget.Check(err)
-		if m.op == "subquery" {
-			return fmt.Errorf("subquery: %w", err)
-		}
-
-		return err
 	}
 
 	runPartitioned := func() (ir.Node, []string, bool, error) {
@@ -1199,6 +1238,12 @@ func (r *run) resolveValueSet(
 	op string,
 	allowSpillFallback bool,
 ) (*exec.ValueSet, []string, bool, error) {
+	if !r.isColstoreSnapshotScan(innerScan) {
+		return nil, nil, false, nil
+	}
+	if canProbeOuter && !r.isColstoreSnapshotScan(outerScan) {
+		canProbeOuter = false
+	}
 	before := r.acct.Held()
 	innerExecPlan, err := irplan.Plan(&ir.Plan{Root: streamPlan}, irplan.Options{Now: r.opts.Now, Ctx: r.ctx, Account: &r.acct})
 	if err != nil {
@@ -1442,7 +1487,7 @@ func tryFusedSemiJoinDC(r *run, root ir.Node) (*Result, bool, error) {
 	}
 
 	streamPlan, innerScan, extractedDropNulls, ok := extractValueSetSubquery(innerRaw)
-	if !ok {
+	if !ok || !r.isColstoreSnapshotScan(outerScan) || !r.isColstoreSnapshotScan(innerScan) {
 		return nil, false, nil
 	}
 	// Let resolveSymmetricSemiJoinDC handle positive direct-column IN, EXISTS,
@@ -1702,14 +1747,7 @@ func extractValueSetSubquery(root ir.Node) (streamPlan ir.Node, scan *ir.Scan, d
 func unwrapPassthroughProjects(n ir.Node, col string) ir.Node {
 	for {
 		p, ok := n.(*ir.Project)
-		if !ok {
-			return n
-		}
-		if p.Drop {
-			if slices.Contains(p.Names, col) || slices.ContainsFunc(p.Names, ir.IsNamePattern) {
-				return n
-			}
-		} else if !slices.Contains(p.Names, col) {
+		if !ok || !projectKeepsCol(p, col) {
 			return n
 		}
 		n = p.Input
@@ -1736,6 +1774,14 @@ func linearScanOf(n ir.Node) (*ir.Scan, bool) {
 	for cur := n; cur != nil; {
 		switch x := cur.(type) {
 		case *ir.Scan:
+			if x.TableFunc != nil {
+				return nil, false
+			}
+			for _, src := range x.Sources {
+				if strings.HasPrefix(src.Name, pushedSource) {
+					return nil, false
+				}
+			}
 			return x, true
 		case *ir.Filter, *ir.Compute, *ir.Project, *ir.RenameColumns, *ir.Extract, *ir.FillNull, *ir.Hide:
 			ins := cur.Inputs()
