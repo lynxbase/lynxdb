@@ -623,3 +623,20 @@ func TestIngestBackpressureFlags(t *testing.T) {
 		t.Fatalf("overrides: %+v", overrides)
 	}
 }
+
+func TestMergeFlags(t *testing.T) {
+	resetConfigFlags(t)
+	cmd := newServerCmd(nil)
+	if err := cmd.ParseFlags([]string{"--storage-merge-workers=3", "--storage-merge-memory=4gb", "--storage-merge-fan-in=8", "--storage-merge-max-concurrent=5", "--storage-merge-backlog=48", "--storage-merge-boost-workers=7", "--storage-lone-rewrite-workers=6", "--storage-merge-defer-word-index-tier=2"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultConfig()
+	overrides, _, err := applyCLIOverrides(cmd, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := cfg.Storage
+	if len(overrides) != 8 || s.MergeWorkers != 3 || s.MergeMemory != 4*config.GB || s.MergeFanIn != 8 || s.MergeMaxConcurrent != 5 || s.MergeBacklog != 48 || s.MergeBoostWorkers != 7 || s.LoneRewriteWorkers != 6 || s.MergeDeferWordIndexTier != 2 {
+		t.Fatalf("overrides %v", overrides)
+	}
+}

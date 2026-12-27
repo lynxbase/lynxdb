@@ -302,7 +302,12 @@ func TestLiveMergeWorkers(t *testing.T) {
 		t.Fatal("initial permit")
 	}
 	p.Configure(3, 0)
-	if !p.TryAcquire() || !p.TryAcquire() || p.TryAcquire() {
+	for range 2 {
+		if !p.TryAcquire() {
+			t.Fatal("growth blocked")
+		}
+	}
+	if p.TryAcquire() {
 		t.Fatal("growth")
 	}
 	p.Configure(1, 0)

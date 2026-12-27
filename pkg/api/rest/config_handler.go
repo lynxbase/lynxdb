@@ -145,6 +145,9 @@ func (s *Server) ReloadConfig(updated *config.Config) ([]string, error) {
 	}
 	if s.db != nil {
 		s.db.SetMaxMemory(int64(applied.Query.MaxMemory))
+		if c := mergePolicy(applied.Storage); c != mergePolicy(old.Storage) || applied.Storage.MergeMemory != old.Storage.MergeMemory || applied.Storage.MergeWorkers != old.Storage.MergeWorkers {
+			s.db.SetMergePolicy(c, applied.Storage.MergeWorkers, applied.Storage.MergeMemory.Int64())
+		}
 		s.db.SetMaxQueryWorkers(applied.Query.MaxWorkers)
 		s.db.SetResultCacheBytes(int64(applied.Query.ResultCacheBytes))
 		s.db.SetQueryTimeout(applied.Query.Timeout.Duration())

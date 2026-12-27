@@ -57,6 +57,7 @@ type Config struct {
 	// MergeWorkers sets the explicit server-wide background merge worker cap
 	// across all stores; zero enables automatic adaptive pacing.
 	MergeWorkers         int
+	MergePolicy          colstore.MergePolicy
 	Backpressure         colstore.BackpressureConfig
 	BackpressureObserver colstore.BackpressureObserver
 	// MaxQueryWorkers caps per-query scan parallelism; zero uses GOMAXPROCS
@@ -196,12 +197,18 @@ func Open(cfg Config) (*DB, error) {
 		return nil, errors.New("columnar: max query workers must not be negative")
 	}
 	cfg.Store.MergeBudget = cfg.Store.MergeMemoryBudget()
+	if cfg.MergePolicy != (colstore.MergePolicy{}) {
+		cfg.Store.MergeBudget.SetPolicy(cfg.MergePolicy)
+	}
 	if cfg.Store.IngestActivity == nil {
 		cfg.Store.IngestActivity = &colstore.IngestActivity{}
 	}
 	mergeWorkers := cfg.Store.MergeWorkerPool
 	if mergeWorkers == nil && cfg.Store.MergeWorkers == nil {
 		mergeWorkers = colstore.NewMergeWorkerPool(cfg.MergeWorkers)
+		if cfg.MergePolicy.BoostWorkers != 0 {
+			mergeWorkers.Configure(cfg.MergeWorkers, cfg.MergePolicy.BoostWorkers)
+		}
 		cfg.Store.MergeWorkerPool = mergeWorkers
 		cfg.Store.MergeWorkers = mergeWorkers.Channel()
 	} else if mergeWorkers != nil && cfg.Store.MergeWorkers == nil {
@@ -1105,6 +1112,15 @@ func (db *DB) MergeRunsBacklog() int { return db.cfg.Store.Admission.RunsDue() }
 
 // SetBackpressure replaces the admission thresholds for all indexes.
 func (db *DB) SetBackpressure(c colstore.BackpressureConfig) { db.cfg.Store.Admission.Configure(c) }
+
+// SetMergePolicy applies scheduling changes to open and future indexes.
+func (db *DB) SetMergePolicy(policy colstore.MergePolicy, workers int) {
+	db.cfg.Store.MergeBudget.SetPolicy(policy)
+	db.mergeWorkers.Configure(workers, policy.BoostWorkers)
+	for _, store := range db.all() {
+		store.RefreshMerges()
+	}
+}
 
 // AdmitIngest checks pressure before a durable write enters the WAL.
 // Replay and application of admitted records must not reject them again.

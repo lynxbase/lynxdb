@@ -293,10 +293,34 @@ func applyCLIOverrides(cmd *cobra.Command, cfg *config.Config) ([]config.CLIOver
 		cli = append(cli, config.CLIOverride{Key: "ingest.max_indexes", Value: strconv.Itoa(flagIngestMaxIndexes), Flag: "--ingest-max-indexes"})
 		flags = append(flags, "--ingest-max-indexes")
 	}
-	if cmd.Flags().Changed("storage-merge-workers") {
-		cfg.Storage.MergeWorkers = flagStorageMergeWorkers
-		cli = append(cli, config.CLIOverride{Key: "storage.merge_workers", Value: strconv.Itoa(flagStorageMergeWorkers), Flag: "--storage-merge-workers"})
-		flags = append(flags, "--storage-merge-workers")
+	if cmd.Flags().Changed("storage-merge-memory") {
+		b, err := config.ParseByteSize(flagStorageMergeMemory)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid --storage-merge-memory: %w", err)
+		}
+		cfg.Storage.MergeMemory = b
+		cli = append(cli, config.CLIOverride{Key: "storage.merge_memory", Value: b.String(), Flag: "--storage-merge-memory"})
+		flags = append(flags, "--storage-merge-memory")
+	}
+	for _, v := range []struct {
+		key   string
+		dst   *int
+		value int
+	}{
+		{"merge_workers", &cfg.Storage.MergeWorkers, flagStorageMergeWorkers},
+		{"merge_fan_in", &cfg.Storage.MergeFanIn, flagStorageMergeFanIn},
+		{"merge_max_concurrent", &cfg.Storage.MergeMaxConcurrent, flagStorageMergeMaxConcurrent},
+		{"merge_backlog", &cfg.Storage.MergeBacklog, flagStorageMergeBacklog},
+		{"merge_boost_workers", &cfg.Storage.MergeBoostWorkers, flagStorageMergeBoostWorkers},
+		{"lone_rewrite_workers", &cfg.Storage.LoneRewriteWorkers, flagStorageLoneRewriteWorkers},
+		{"merge_defer_word_index_tier", &cfg.Storage.MergeDeferWordIndexTier, flagStorageMergeDeferWordIndexTier},
+	} {
+		name := "storage-" + strings.ReplaceAll(v.key, "_", "-")
+		if cmd.Flags().Changed(name) {
+			*v.dst = v.value
+			cli = append(cli, config.CLIOverride{Key: "storage." + v.key, Value: strconv.Itoa(v.value), Flag: "--" + name})
+			flags = append(flags, "--"+name)
+		}
 	}
 	if cmd.Flags().Changed("storage-spill-dir") {
 		cfg.Storage.SpillDir = flagStorageSpillDir

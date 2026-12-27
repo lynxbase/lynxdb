@@ -79,9 +79,15 @@ func TestResourcePacingMetricsStatusAndReload(t *testing.T) {
 	// Hot-reload query.max_workers live.
 	updated := *srv.runtimeCfg
 	updated.Query.MaxWorkers = 1
+	updated.Storage.MergeWorkers = 5
+	updated.Storage.MergeMemory = 16 * config.MB
+	updated.Storage.MergeFanIn = 8
 	restartRequired, err := srv.ReloadConfig(&updated)
 	if err != nil {
 		t.Fatalf("ReloadConfig: %v", err)
+	}
+	if srv.db.MergeWorkersLimit() != 5 || root.Merge.Limit() != 16<<20 || srv.db.MergeBudget().Limit() != 16<<20 {
+		t.Fatal("live merge limits unchanged")
 	}
 	if slices.Contains(restartRequired, "query.max_workers") {
 		t.Fatalf("query.max_workers should hot-reload, got restartRequired=%v", restartRequired)

@@ -185,8 +185,27 @@ func (s *StorageConfig) validate(dataDir string, queryTimeout time.Duration) err
 	if s.MergeMemory < 0 {
 		return validationErr("storage", "merge_memory", s.MergeMemory.String(), "must not be negative")
 	}
-	if s.MergeWorkers < 0 {
-		return validationErr("storage", "merge_workers", fmt.Sprintf("%d", s.MergeWorkers), "must not be negative (0 = automatic)")
+	if s.MergeFanIn == 1 || s.MergeFanIn < 0 || s.MergeFanIn > 64 {
+		return validationErr("storage", "merge_fan_in", fmt.Sprint(s.MergeFanIn), "must be 0 or between 2 and 64")
+	}
+	if s.MergeBacklog < 0 {
+		return validationErr("storage", "merge_backlog", fmt.Sprint(s.MergeBacklog), "must not be negative")
+	}
+	if s.MergeDeferWordIndexTier < 0 || s.MergeDeferWordIndexTier > 64 {
+		return validationErr("storage", "merge_defer_word_index_tier", fmt.Sprint(s.MergeDeferWordIndexTier), "must be between 0 and 64")
+	}
+	for _, v := range []struct {
+		name string
+		n    int
+	}{
+		{"merge_workers", s.MergeWorkers},
+		{"merge_max_concurrent", s.MergeMaxConcurrent},
+		{"merge_boost_workers", s.MergeBoostWorkers},
+		{"lone_rewrite_workers", s.LoneRewriteWorkers},
+	} {
+		if v.n < 0 || v.n > 65536 {
+			return validationErr("storage", v.name, fmt.Sprint(v.n), "must be between 0 and 65536")
+		}
 	}
 	if s.MaxSpillBytes < 0 {
 		return validationErr("storage", "max_spill_bytes", s.MaxSpillBytes.String(), "must not be negative (0 = automatic)")

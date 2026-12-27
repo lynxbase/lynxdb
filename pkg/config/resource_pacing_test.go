@@ -60,10 +60,45 @@ func TestResourcePacingConfigLoadValidateReload(t *testing.T) {
 		t.Fatalf("ValidateWarnings(64 GiB) = %v, want none", warns)
 	}
 
-	// Reload classification: query.max_workers hot-reloads; storage.* require restart.
+	// Worker limits reload independently of spill configuration.
 	changes := ClassifyReloadChanges(DefaultConfig(), cfg)
 	assertContains(t, changes.HotReloaded, "query.max_workers")
-	for _, key := range []string{"storage.merge_workers", "storage.spill_dir", "storage.max_spill_bytes"} {
+	assertContains(t, changes.HotReloaded, "storage.merge_workers")
+	for _, key := range []string{"storage.spill_dir", "storage.max_spill_bytes"} {
 		assertContains(t, changes.RestartRequired, key)
+	}
+}
+
+func TestMergePolicyReload(t *testing.T) {
+	t.Setenv(LYNXDB_STORAGE_MERGE_MEMORY, "8gb")
+	t.Setenv(LYNXDB_STORAGE_MERGE_WORKERS, "5")
+	t.Setenv(LYNXDB_STORAGE_MERGE_FAN_IN, "8")
+	t.Setenv(LYNXDB_STORAGE_MERGE_MAX_CONCURRENT, "4")
+	t.Setenv(LYNXDB_STORAGE_MERGE_BACKLOG, "32")
+	t.Setenv(LYNXDB_STORAGE_MERGE_BOOST_WORKERS, "6")
+	t.Setenv(LYNXDB_STORAGE_LONE_REWRITE_WORKERS, "3")
+	t.Setenv(LYNXDB_STORAGE_MERGE_DEFER_WORD_INDEX_TIER, "2")
+	cfg, _, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	applied, c := Reload(DefaultConfig(), cfg)
+	s := applied.Storage
+	if s.MergeMemory != 8*GB || s.MergeWorkers != 5 || s.MergeFanIn != 8 || s.MergeMaxConcurrent != 4 || s.MergeBacklog != 32 || s.MergeBoostWorkers != 6 || s.LoneRewriteWorkers != 3 || s.MergeDeferWordIndexTier != 2 {
+		t.Fatalf("reload %+v", c)
+	}
+	for _, field := range []*int{&s.MergeWorkers, &s.MergeFanIn, &s.MergeMaxConcurrent, &s.MergeBacklog, &s.MergeBoostWorkers, &s.LoneRewriteWorkers, &s.MergeDeferWordIndexTier} {
+		old := *field
+		*field = -1
+		applied.Storage = s
+		if applied.Validate() == nil {
+			t.Fatal("accepted negative setting")
+		}
+		*field = old
+	}
+	applied.Storage = s
+	applied.Storage.MergeFanIn = 1
+	if applied.Validate() == nil {
+		t.Fatal("accepted non-progressing fan-in")
 	}
 }

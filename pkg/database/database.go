@@ -89,6 +89,7 @@ type Config struct {
 	// MergeWorkers sets the explicit server-wide background merge worker cap
 	// across all indexes. Zero enables automatic adaptive pacing.
 	MergeWorkers int
+	MergePolicy  colstore.MergePolicy
 	// Catalog optionally binds index creation, deletion, and settings updates
 	// to an S3 CAS catalog assigning immutable ULID index_id directories.
 	Catalog *manifest.S3Catalog
@@ -372,6 +373,7 @@ func Open(cfg Config) (*DB, error) {
 		Retention:             cfg.Retention,
 		MaxIndexes:            cfg.MaxIndexes,
 		MergeWorkers:          cfg.MergeWorkers,
+		MergePolicy:           cfg.MergePolicy,
 		MaxQueryWorkers:       cfg.MaxQueryWorkers,
 		Catalog:               cfg.Catalog,
 		StorageMode:           cfg.StorageMode,
@@ -632,6 +634,12 @@ func (db *DB) MergeRunsBacklog() int { return db.core.MergeRunsBacklog() }
 
 // SetBackpressure replaces the live compaction admission thresholds.
 func (db *DB) SetBackpressure(c colstore.BackpressureConfig) { db.core.SetBackpressure(c) }
+
+// SetMergePolicy updates the shared merge pools and retries blocked work.
+func (db *DB) SetMergePolicy(policy colstore.MergePolicy, workers int, memory int64) {
+	db.cfg.RootPool.ConfigureMergeLimit(memory)
+	db.core.SetMergePolicy(policy, workers)
+}
 
 // SetIngestBufferWaitTimeout updates the maximum wait when the shared ingest
 // buffer pool is full. Values <= 0 reject immediately.
