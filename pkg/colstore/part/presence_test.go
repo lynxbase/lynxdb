@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"slices"
@@ -83,12 +84,23 @@ func presenceFormatDocs() []string {
 // sharedDictDocs returns events whose sparse did column repeats across blocks
 // so a Dictionary writer writes an LXPT v1 part with encShared.
 func sharedDictDocs() []string {
+	// format1_dict.part was written with math/rand's original generator.
+	// Keep its identifiers independent of the synthetic workload generator.
+	var accounts [800]string
+	for i := range accounts {
+		r := rand.New(rand.NewSource(int64(i)))
+		var id [24]byte
+		for j := range id {
+			id[j] = testBase32[r.Intn(len(testBase32))]
+		}
+		accounts[i] = "did:plc:" + string(id[:])
+	}
 	docs := make([]string, 8000)
 	for i := range docs {
 		if i%4 == 0 {
 			docs[i] = fmt.Sprintf(`{"seq":%d}`, i)
 		} else {
-			docs[i] = fmt.Sprintf(`{"seq":%d,"did":"%s"}`, i, account((i*7)%800))
+			docs[i] = fmt.Sprintf(`{"seq":%d,"did":"%s"}`, i, accounts[(i*7)%len(accounts)])
 		}
 	}
 

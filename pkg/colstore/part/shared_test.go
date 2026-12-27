@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"math/rand"
+	randv2 "math/rand/v2"
 	"slices"
 	"sort"
 	"strings"
@@ -64,13 +65,15 @@ const testBase32 = "abcdefghijklmnopqrstuvwxyz234567"
 
 // account returns the identifier of account n, 32 bytes of which 24 differ.
 func account(n int) string {
-	r := rand.New(rand.NewSource(int64(n)))
-	id := make([]byte, 24)
+	// Each account needs an independent seed. PCG has only two words
+	// of state to initialize for each of the millions of fixture IDs.
+	r := randv2.New(randv2.NewPCG(uint64(n), 7))
+	var id [24]byte
 	for i := range id {
-		id[i] = testBase32[r.Intn(32)]
+		id[i] = testBase32[r.IntN(len(testBase32))]
 	}
 
-	return "did:plc:" + string(id)
+	return "did:plc:" + string(id[:])
 }
 
 // accountDocs returns n events of accounts drawn from users, one in odd of
