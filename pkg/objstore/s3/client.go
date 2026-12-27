@@ -1242,7 +1242,12 @@ func (c *Client) doGetRangeAttempt(
 	if availContentLen == r.Length && !winConn.closeAfter {
 		recycleConn = true
 	}
-	c.metrics.RecordGet(cls, objstore.GetStatusOK, int64(readN))
+	fetchedN := int64(readN)
+	if status == http.StatusOK && r.Offset > 0 {
+		fetchedN += r.Offset
+		objstore.IOStatsFrom(ctx).AddFetchedBytes(r.Offset)
+	}
+	c.metrics.RecordGet(cls, objstore.GetStatusOK, fetchedN)
 
 	return readN, false, "", 0, nil
 }
@@ -1332,7 +1337,12 @@ func (c *Client) doGetRangeViaHTTPTransport(
 		return 0, ctx.Err() == nil, "", classifyRetryReason(0, readErr), fmt.Errorf("s3 get %s: %w", userKey, readErr)
 	}
 	clean = true
-	c.metrics.RecordGet(cls, objstore.GetStatusOK, int64(readN))
+	fetchedN := int64(readN)
+	if resp.StatusCode == http.StatusOK && r.Offset > 0 {
+		fetchedN += r.Offset
+		objstore.IOStatsFrom(ctx).AddFetchedBytes(r.Offset)
+	}
+	c.metrics.RecordGet(cls, objstore.GetStatusOK, fetchedN)
 
 	return readN, false, "", 0, nil
 }

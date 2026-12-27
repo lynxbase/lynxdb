@@ -104,11 +104,17 @@ func (s *IOStats) RecordGet(bytes, waitNS int64) {
 		return
 	}
 	s.S3GetsTotal.Add(1)
-	if bytes > 0 {
-		s.S3BytesFetched.Add(bytes)
-	}
+	s.AddFetchedBytes(bytes)
 	if waitNS > 0 {
 		s.S3WaitNS.Add(waitNS)
+	}
+}
+
+// AddFetchedBytes records additional response-body bytes read by a successful
+// GET without incrementing its request count (for example, a discarded prefix).
+func (s *IOStats) AddFetchedBytes(bytes int64) {
+	if s != nil && bytes > 0 {
+		s.S3BytesFetched.Add(bytes)
 	}
 }
 
