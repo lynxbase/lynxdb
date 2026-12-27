@@ -662,21 +662,9 @@ func (c *MetadataCache) putPosDeleteMap(uri string, m map[string]*roaring64.Bitm
 // keyed by canonicalURI. Checks L1Cache -> NVMeCache (using 64 KiB
 // ClassMetadata framed blocks) before falling back to store.GetObject, and
 // admits fetched bytes into L1 + NVMe so warm queries incur 0 S3 GETs.
-// Cold budgeted reads reserve before allocating the object body, using HEAD
-// only when its immutable size is not already known.
+// A positive knownSize (manifest_length) avoids a HEAD. On success the
+// caller must release len(raw) bytes after decoding the returned buffer.
 func (c *MetadataCache) getImmutableObject(
-	ctx context.Context,
-	store objstore.Store,
-	canonicalURI string,
-	key string,
-	budget *mem.Budget,
-) ([]byte, bool, error) {
-	return c.getImmutableObjectWithSize(ctx, store, canonicalURI, key, budget, 0)
-}
-
-// getImmutableObjectWithSize lets callers reuse a known immutable object size
-// (for example manifest_length from an Iceberg manifest list) without a HEAD.
-func (c *MetadataCache) getImmutableObjectWithSize(
 	ctx context.Context,
 	store objstore.Store,
 	canonicalURI string,
@@ -689,19 +677,11 @@ func (c *MetadataCache) getImmutableObjectWithSize(
 	if c != nil {
 		l1, l2 = c.l1, c.l2
 	}
-	var acct mem.Account
-	acct.Init(budget, "iceberg.metadata")
-	defer acct.ReleaseAll()
 	if l1 != nil || l2 != nil {
-		raw, ok, err := readCachedFramedObject(ctx, l1, l2, canonicalURI, &acct)
-		if err != nil {
-			return nil, false, budget.Check(err)
+		raw, ok, err := readCachedFramedObject(ctx, l1, l2, canonicalURI, budget)
+		if err != nil || ok {
+			return raw, ok, err
 		}
-		if ok {
-			return raw, true, nil
-		}
-		// A partial cache hit may have reserved the output buffer.
-		acct.ReleaseAll()
 	}
 	opts := objstore.GetOptions{Class: objstore.ClassMetadata}
 	var size int64
@@ -724,21 +704,24 @@ func (c *MetadataCache) getImmutableObjectWithSize(
 		if size > math.MaxInt64-max(0, budget.Used()) {
 			return nil, false, fmt.Errorf("catalog: oversized metadata object %q: %w", key, objstore.ErrObjectTooLarge)
 		}
-		if err := acct.ReserveNow(size); err != nil {
+		if err := budget.Reserve(size, "iceberg.metadata"); err != nil {
 			return nil, false, budget.Check(err)
 		}
 		opts.MaxBytes = size
 	}
 	raw, _, err := objstore.GetObject(ctx, store, key, opts)
 	if err != nil {
+		budget.Release(size)
 		return nil, false, err
 	}
-	if size > 0 {
-		if int64(len(raw)) != size {
-			return nil, false, fmt.Errorf("catalog: metadata object %q changed size: %w", key, objstore.ErrShortRead)
+	if size > 0 && int64(len(raw)) != size {
+		budget.Release(size)
+		return nil, false, fmt.Errorf("catalog: metadata object %q changed size: %w", key, objstore.ErrShortRead)
+	}
+	if size == 0 {
+		if err := budget.Reserve(int64(len(raw)), "iceberg.metadata"); err != nil {
+			return nil, false, budget.Check(err)
 		}
-	} else if err := acct.ReserveNow(int64(len(raw))); err != nil {
-		return nil, false, budget.Check(err)
 	}
 	if (l1 != nil || l2 != nil) && len(raw) > 0 && len(raw) <= maxCachedMeta {
 		writeCachedFramedObject(l1, l2, canonicalURI, raw)
@@ -788,7 +771,7 @@ func (c *MetadataCache) getImmutableRange(
 	return raw, false, nil
 }
 
-func readCachedFramedObject(ctx context.Context, l1 *cache.L1Cache, l2 *cache.NVMeCache, canonicalURI string, acct *mem.Account) ([]byte, bool, error) {
+func readCachedFramedObject(ctx context.Context, l1 *cache.L1Cache, l2 *cache.NVMeCache, canonicalURI string, budget *mem.Budget) ([]byte, bool, error) {
 	lo, hi := cache.ComputeObjID("iceberg", canonicalURI, "immutable")
 	slot := uint32(cache.MetaSlotBytes)
 	blk0, ok := readCachedBlock(ctx, l1, l2, cache.NewBlockKey(lo, hi, 0, slot, objstore.ClassMetadata))
@@ -802,10 +785,8 @@ func readCachedFramedObject(ctx context.Context, l1 *cache.L1Cache, l2 *cache.NV
 	if totalLen < 0 || totalLen > maxCachedMeta {
 		return nil, false, nil
 	}
-	if acct != nil {
-		if err := acct.ReserveNow(int64(totalLen)); err != nil {
-			return nil, false, err
-		}
+	if err := budget.Reserve(int64(totalLen), "iceberg.metadata"); err != nil {
+		return nil, false, budget.Check(err)
 	}
 	out := make([]byte, totalLen)
 	firstCap := len(blk0) - icbgHeaderBytes
@@ -815,6 +796,7 @@ func readCachedFramedObject(ctx context.Context, l1 *cache.L1Cache, l2 *cache.NV
 		off := blkIdx * uint64(slot)
 		blk, ok := readCachedBlock(ctx, l1, l2, cache.NewBlockKey(lo, hi, off, slot, objstore.ClassMetadata))
 		if !ok || len(blk) == 0 {
+			budget.Release(int64(totalLen))
 			return nil, false, nil
 		}
 		n := copy(out[copied:], blk)

@@ -406,10 +406,11 @@ func loadManifestList(
 	if err != nil {
 		return nil, false, err
 	}
-	raw, hit, err := metaCache.getImmutableObject(ctx, store, canonURI, key, opts.Budget)
+	raw, hit, err := metaCache.getImmutableObject(ctx, store, canonURI, key, opts.Budget, 0)
 	if err != nil {
 		return nil, false, fmt.Errorf("catalog: read manifest list %q: %w", manifestListURI, err)
 	}
+	defer opts.Budget.Release(int64(len(raw)))
 	_, recs, err := decodeAvroOCF(raw)
 	if err != nil {
 		return nil, false, fmt.Errorf("catalog: decode manifest list %q: %w", manifestListURI, err)
@@ -478,10 +479,11 @@ func loadManifestFile(
 	if err != nil {
 		return nil, false, err
 	}
-	raw, hit, err := metaCache.getImmutableObjectWithSize(ctx, store, canonURI, key, opts.Budget, ml.ManifestLength)
+	raw, hit, err := metaCache.getImmutableObject(ctx, store, canonURI, key, opts.Budget, ml.ManifestLength)
 	if err != nil {
 		return nil, false, fmt.Errorf("catalog: read manifest %q: %w", ml.ManifestPath, err)
 	}
+	defer opts.Budget.Release(int64(len(raw)))
 	_, entries, err := decodeAvroOCF(raw)
 	if err != nil {
 		return nil, false, fmt.Errorf("catalog: decode manifest %q: %w", ml.ManifestPath, err)

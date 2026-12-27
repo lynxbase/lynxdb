@@ -198,10 +198,11 @@ func loadPosDeleteParquetMap(
 	if err != nil {
 		return nil, err
 	}
-	raw, _, err := metaCache.getImmutableObject(ctx, store, canonURI, key, budget)
+	raw, _, err := metaCache.getImmutableObject(ctx, store, canonURI, key, budget, 0)
 	if err != nil {
 		return nil, fmt.Errorf("catalog: read positional delete file %q: %w", delPath, err)
 	}
+	defer budget.Release(int64(len(raw)))
 	fileMeta, schema, err := parseParquetBytes(raw)
 	if err != nil {
 		return nil, fmt.Errorf("catalog: parse positional delete parquet %q: %w", delPath, err)
@@ -354,10 +355,11 @@ func loadEqualityDeleteFilter(
 	if err != nil {
 		return nil, err
 	}
-	raw, _, err := metaCache.getImmutableObject(ctx, store, canonURI, key, budget)
+	raw, _, err := metaCache.getImmutableObject(ctx, store, canonURI, key, budget, 0)
 	if err != nil {
 		return nil, fmt.Errorf("catalog: read equality delete file %q: %w", del.FilePath, err)
 	}
+	defer budget.Release(int64(len(raw)))
 	fileMeta, schema, err := parseParquetBytes(raw)
 	if err != nil {
 		return nil, fmt.Errorf("catalog: parse equality delete parquet %q: %w", del.FilePath, err)

@@ -225,7 +225,7 @@ func (c *DirectS3Catalog) LoadTable(ctx context.Context, ident TableIdent, opts 
 		}
 	}
 
-	raw, _, err := c.Cache.getImmutableObject(ctx, c.Store, metaURI, metaKey, opts.Budget)
+	raw, _, err := c.Cache.getImmutableObject(ctx, c.Store, metaURI, metaKey, opts.Budget, 0)
 	if err != nil {
 		if errors.Is(err, objstore.ErrNotFound) {
 			return nil, fmt.Errorf("%w: %q", ErrTableNotFound, metaURI)
@@ -233,6 +233,7 @@ func (c *DirectS3Catalog) LoadTable(ctx context.Context, ident TableIdent, opts 
 
 		return nil, fmt.Errorf("catalog: read iceberg metadata %q: %w", metaURI, err)
 	}
+	defer opts.Budget.Release(int64(len(raw)))
 
 	var doc icebergTableMetadataFull
 	if err := json.Unmarshal(raw, &doc); err != nil {
