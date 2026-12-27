@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -403,14 +404,14 @@ func TestQueryPool32ConcurrentBudgets(t *testing.T) {
 	}))
 
 	// 1. Dynamic SoftLimit shrinks as activeSpillable rises.
-	qLimit := root.Query.Limit() // 45 MiB
+	qElastic := root.Query.ElasticLimit() // 60 MiB (45 MiB base + 15 MiB evictable cache)
 	b0 := NewBudgetWithPool(36<<20, root.Query, nil)
 	b0.RegisterSpillable()
 	b0.RegisterSpillable() // nested registration on same Budget counts once
 	if got := root.Query.ActiveSpillable(); got != 1 {
 		t.Fatalf("ActiveSpillable after nested register = %d, want 1", got)
 	}
-	want1 := min(pctOf(36<<20, 70), pctOf(qLimit, 75))
+	want1 := min(pctOf(36<<20, 80), pctOf(qElastic, 75))
 	if got := b0.SoftLimit(); got != want1 {
 		t.Fatalf("SoftLimit(active=1) = %d, want %d", got, want1)
 	}
@@ -420,7 +421,7 @@ func TestQueryPool32ConcurrentBudgets(t *testing.T) {
 		extra[i] = NewBudgetWithPool(36<<20, root.Query, nil)
 		extra[i].RegisterSpillable()
 	}
-	want4 := min(pctOf(36<<20, 70), pctOf(qLimit, 75)/4)
+	want4 := min(pctOf(36<<20, 80), pctOf(qElastic, 75)/4)
 	if got := b0.SoftLimit(); got != want4 {
 		t.Fatalf("SoftLimit(active=4) = %d, want %d", got, want4)
 	}
@@ -443,21 +444,25 @@ func TestQueryPool32ConcurrentBudgets(t *testing.T) {
 	}
 	evictBudget := NewBudgetWithPool(60<<20, root.Query, nil)
 	evictBudget.RegisterSpillable()
-	// 34 MiB > QueryPool.SoftLimit() (33.75 MiB), triggers proactive cache eviction before 80% (36 MiB).
+	// 34 MiB > QueryPool.SoftLimit() (33.75 MiB) triggers proactive cache eviction;
+	// adding 12 MiB reaches 46 MiB > 75% of ElasticLimit (45 MiB) to enter PressureSoft.
 	if err := evictBudget.Reserve(34<<20, "stats"); err != nil {
 		t.Fatalf("Reserve 34 MiB: %v", err)
 	}
 	if evictCalls.Load() == 0 || root.EvictedForQueryBytes() == 0 {
 		t.Fatalf("expected CachePool.EvictBytes before LimitError: calls=%d bytes=%d", evictCalls.Load(), root.EvictedForQueryBytes())
 	}
+	if err := evictBudget.Reserve(12<<20, "stats"); err != nil {
+		t.Fatalf("Reserve +12 MiB: %v", err)
+	}
 	if !evictBudget.ShouldSpill() || evictBudget.Pressure() != PressureSoft {
-		t.Fatalf("expected ShouldSpill=true Pressure=soft at 34 MiB, got spill=%v pressure=%s", evictBudget.ShouldSpill(), evictBudget.Pressure())
+		t.Fatalf("expected ShouldSpill=true Pressure=soft at 46 MiB, got spill=%v pressure=%s", evictBudget.ShouldSpill(), evictBudget.Pressure())
 	}
 	evictBudget.AddSpilled(2 << 20)
 	if got := evictBudget.SpilledBytes(); got != 2<<20 {
 		t.Fatalf("SpilledBytes = %d, want %d", got, int64(2<<20))
 	}
-	evictBudget.Release(34 << 20)
+	evictBudget.Release(46 << 20)
 	evictBudget.Close()
 
 	// 3. LimitError distinguishes per-query vs total pool limits.
@@ -538,7 +543,7 @@ func TestQueryPool32ConcurrentBudgets(t *testing.T) {
 			acct := NewAccount(b, "stats")
 			defer acct.ReleaseAll()
 
-			if b.SoftLimit() < pctOf(qLimit, 75) {
+			if b.SoftLimit() < pctOf(qElastic, 75) {
 				sawShrunkSoft.Store(true)
 			}
 			for step := range 40 {
@@ -665,6 +670,79 @@ func TestRootPoolConfigureQueryLimitAndAutoMaxMemory(t *testing.T) {
 	}
 }
 
+func TestRootPoolDisableCachePool(t *testing.T) {
+	const eff = 100 << 20
+	root := NewRootPool(eff)
+	if root.CachePoolDisabled() {
+		t.Fatal("expected CachePoolDisabled=false initially")
+	}
+	if got, want := root.Query.Limit(), int64(45<<20); got != want {
+		t.Fatalf("initial Query.Limit = %d, want %d", got, want)
+	}
+	if got, want := root.Query.ElasticLimit(), int64(60<<20); got != want {
+		t.Fatalf("initial Query.ElasticLimit = %d, want %d", got, want)
+	}
+
+	// Disabling cache in local mode shifts its 20% share into Query (45% -> 65%).
+	root.DisableCachePool()
+	if !root.CachePoolDisabled() {
+		t.Fatal("expected CachePoolDisabled=true")
+	}
+	if root.Cache.Limit() != 0 || root.Cache.Floor() != 0 {
+		t.Fatalf("Cache after disable: limit=%d floor=%d, want 0, 0", root.Cache.Limit(), root.Cache.Floor())
+	}
+	if got, want := root.Query.Limit(), int64(65<<20); got != want {
+		t.Fatalf("local-mode Query.Limit = %d, want %d", got, want)
+	}
+	if got, want := root.Query.ElasticLimit(), int64(65<<20); got != want {
+		t.Fatalf("local-mode Query.ElasticLimit = %d, want %d", got, want)
+	}
+	if got, want := root.Ingest.Limit()+root.Merge.Limit()+root.Query.Limit(), int64(eff); got != want {
+		t.Fatalf("pool sum = %d, want %d", got, want)
+	}
+
+	// Explicit query.max_total_memory overrides and reverts cleanly to 65%.
+	root.ConfigureQueryLimit(30 << 20)
+	if got := root.Query.ElasticLimit(); got != 30<<20 {
+		t.Fatalf("explicit Query.ElasticLimit = %d, want 30 MiB", got)
+	}
+	root.ConfigureQueryLimit(0)
+	if got := root.Query.Limit(); got != 65<<20 {
+		t.Fatalf("reverted local-mode Query.Limit = %d, want 65 MiB", got)
+	}
+
+	// Verify 32 concurrent spillable queries divide 75% of 65% fairly within cap.
+	b := NewBudgetWithPool(AutoQueryMaxMemory(root.Query.ElasticLimit()), root.Query, nil)
+	b.RegisterSpillable()
+	defer b.Close()
+	for range 31 {
+		root.Query.AddActiveSpillable(1)
+	}
+	defer root.Query.AddActiveSpillable(-31)
+	if got, want := b.SoftLimit(), pctOf(65<<20, 75)/32; got != want {
+		t.Fatalf("32-query SoftLimit = %d, want %d", got, want)
+	}
+	if 32*b.SoftLimit() > root.Query.Limit() {
+		t.Fatalf("32 * SoftLimit (%d) exceeds Query.Limit (%d)", 32*b.SoftLimit(), root.Query.Limit())
+	}
+
+	// Guard: DisableCachePool is a no-op if Cache already has reservations or an Evictor.
+	active := NewRootPool(eff)
+	if err := active.Cache.Reserve(1 << 20); err != nil {
+		t.Fatal(err)
+	}
+	active.DisableCachePool()
+	if active.CachePoolDisabled() || active.Query.Limit() != 45<<20 {
+		t.Fatalf("DisableCachePool must not fire while Cache.Used > 0")
+	}
+	active.Cache.Release(1 << 20)
+	active.Cache.SetEvictor(EvictorFunc(func(int64) int64 { return 0 }))
+	active.DisableCachePool()
+	if active.CachePoolDisabled() || active.Query.Limit() != 45<<20 {
+		t.Fatalf("DisableCachePool must not fire while Cache has an Evictor")
+	}
+}
+
 func BenchmarkBytePoolReserveRelease(b *testing.B) {
 	root := NewRootPool(64 << 30)
 	q := root.Query
@@ -672,6 +750,220 @@ func BenchmarkBytePoolReserveRelease(b *testing.B) {
 	for b.Loop() {
 		_ = q.Reserve(64 << 10)
 		q.Release(64 << 10)
+	}
+}
+
+func TestMergePoolElasticBorrowingAndQueryContention(t *testing.T) {
+	const total = 100 << 20 // 100 MiB
+	root := NewRootPool(total)
+	// Base: Ingest=15, Merge=20, Cache=20 (floor=5), Query=45 (floor=20).
+	// Elastic: Merge=45 (20 base + 25 idle Query), Query=60 (45 base + 15 evictable Cache).
+	if got, want := root.Merge.Limit(), int64(20<<20); got != want {
+		t.Fatalf("Merge.Limit = %d, want %d", got, want)
+	}
+	if got, want := root.Merge.ElasticLimit(), int64(45<<20); got != want {
+		t.Fatalf("Merge.ElasticLimit = %d, want %d", got, want)
+	}
+
+	ev := &testCacheEvictor{pool: root.Cache}
+	root.Cache.SetEvictor(ev)
+	if err := root.Cache.Reserve(20 << 20); err != nil {
+		t.Fatalf("Cache.Reserve: %v", err)
+	}
+
+	// Idle Query lets Merge borrow up to 45 MiB without touching Cache.
+	if err := root.Merge.Reserve(45 << 20); err != nil {
+		t.Fatalf("Merge.Reserve 45 MiB elastic: %v", err)
+	}
+	if root.EvictedForQueryBytes() != 0 {
+		t.Fatalf("Merge borrow must not evict Cache, evicted=%d", root.EvictedForQueryBytes())
+	}
+	if root.Merge.TryReserve(1 << 20) {
+		t.Fatal("Merge exceeded ElasticLimit (45 MiB)")
+	}
+
+	// While Merge holds 45 MiB (25 MiB borrowed from Query), Query still has its
+	// 20 MiB guaranteed floor + 15 MiB evictable Cache = 35 MiB available.
+	if err := root.Query.Reserve(35 << 20); err != nil {
+		t.Fatalf("Query.Reserve 35 MiB under full Merge elastic borrow: %v", err)
+	}
+	if got := root.Used(); got > total {
+		t.Fatalf("RootPool.Used = %d > EffectiveLimit = %d", got, total)
+	}
+	if root.Query.TryReserve(1 << 20) {
+		t.Fatal("Query exceeded remaining RootPool headroom")
+	}
+
+	// Release Merge BEFORE Query: Query's Cache loan (15 MiB) must be repaid
+	// automatically as Merge repays Query and claimed drops back <= Query.Limit.
+	root.Merge.Release(45 << 20)
+	if got := root.Query.loaned.Load(); got != 0 {
+		t.Fatalf("Query.loaned after Merge release = %d, want 0", got)
+	}
+	if got := root.Cache.loaned.Load(); got != 0 {
+		t.Fatalf("Cache.loaned after Merge release (Query.Used=35 <= 45) = %d, want 0", got)
+	}
+	root.Query.Release(35 << 20)
+	if root.Query.claimed.Load() != 0 || root.Cache.loaned.Load() != 0 {
+		t.Fatalf("leaked claims: query.claimed=%d cache.loaned=%d", root.Query.claimed.Load(), root.Cache.loaned.Load())
+	}
+
+	// Reverse order: Query releases BEFORE Merge while both hold elastic loans.
+	if err := root.Merge.Reserve(30 << 20); err != nil { // 10 MiB loan from Query
+		t.Fatalf("Merge.Reserve 30 MiB: %v", err)
+	}
+	if err := root.Query.Reserve(40 << 20); err != nil { // claimed=50 -> 5 MiB loan from Cache
+		t.Fatalf("Query.Reserve 40 MiB: %v", err)
+	}
+	root.Query.Release(40 << 20)
+	if got := root.Cache.loaned.Load(); got != 0 {
+		t.Fatalf("Cache.loaned after Query release = %d, want 0", got)
+	}
+	root.Merge.Release(30 << 20)
+	if root.Query.claimed.Load() != 0 || root.Query.loaned.Load() != 0 || root.Cache.loaned.Load() != 0 {
+		t.Fatalf("leaked claims: query.claimed=%d query.loaned=%d cache.loaned=%d",
+			root.Query.claimed.Load(), root.Query.loaned.Load(), root.Cache.loaned.Load())
+	}
+
+	// Explicit ConfigureMergeLimit disables elastic borrowing; 0 restores it.
+	root.ConfigureMergeLimit(20 << 20)
+	if got := root.Merge.ElasticLimit(); got != 20<<20 {
+		t.Fatalf("fixed Merge.ElasticLimit = %d, want 20 MiB", got)
+	}
+	if root.Merge.TryReserve(21 << 20) {
+		t.Fatal("fixed MergePool borrowed past explicit limit")
+	}
+	root.ConfigureMergeLimit(0)
+	if got := root.Merge.ElasticLimit(); got != 45<<20 {
+		t.Fatalf("restored Merge.ElasticLimit = %d, want 45 MiB", got)
+	}
+
+	// Explicit ConfigureQueryLimit protects capped Query from Merge borrowing.
+	root.ConfigureQueryLimit(15 << 20)
+	if got := root.Merge.ElasticLimit(); got != 20<<20 {
+		t.Fatalf("Merge.ElasticLimit with fixed Query = %d, want 20 MiB", got)
+	}
+	root.ConfigureQueryLimit(0)
+	if got := root.Merge.ElasticLimit(); got != 45<<20 {
+		t.Fatalf("Merge.ElasticLimit after Query auto restore = %d, want 45 MiB", got)
+	}
+
+	// Local mode (DisableCachePool): Query grows to 65 MiB (floor 40 MiB),
+	// Merge keeps 45 MiB elastic limit consistently.
+	root.Cache.Release(root.Cache.Used())
+	root.Cache.SetEvictor(nil)
+	root.DisableCachePool()
+	if got, want := root.Query.Limit(), int64(65<<20); got != want {
+		t.Fatalf("local Query.Limit = %d, want %d", got, want)
+	}
+	if got, want := root.Merge.ElasticLimit(), int64(45<<20); got != want {
+		t.Fatalf("local Merge.ElasticLimit = %d, want %d", got, want)
+	}
+}
+
+func TestRootPoolConcurrentMergeQueryCacheIngest64Goroutines(t *testing.T) {
+	const total = 128 << 20
+	root := NewRootPool(total)
+
+	var evictMu sync.Mutex
+	root.Cache.SetEvictor(EvictorFunc(func(target int64) int64 {
+		evictMu.Lock()
+		defer evictMu.Unlock()
+		avail := root.Cache.Used() - root.Cache.Floor()
+		if avail <= 0 {
+			return 0
+		}
+		drop := min(target, avail)
+		root.Cache.Release(drop)
+		return drop
+	}))
+
+	var wg sync.WaitGroup
+	var violation atomic.Pointer[string]
+	setViolation := func(msg string) {
+		violation.CompareAndSwap(nil, &msg)
+	}
+
+	const goroutines = 64
+	const iters = 400
+	for g := range goroutines {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			chunk := int64(((id % 7) + 1) << 19) // 512 KiB .. 3.5 MiB
+			switch id % 4 {
+			case 0: // Merge (elastic borrower from Query)
+				for range iters {
+					if root.Merge.TryReserve(chunk) {
+						if root.Merge.Used() > root.Merge.ElasticLimit() {
+							setViolation("Merge.Used exceeded Merge.ElasticLimit")
+						}
+						if root.Used() > total {
+							setViolation("RootPool.Used exceeded EffectiveLimit during Merge")
+						}
+						runtime.Gosched()
+						root.Merge.Release(chunk)
+					}
+				}
+			case 1: // Query (elastic borrower from Cache AND donor to Merge)
+				for range iters {
+					if root.Query.TryReserve(chunk) {
+						if root.Query.Used() > root.Query.ElasticLimit() {
+							setViolation("Query.Used exceeded Query.ElasticLimit")
+						}
+						if root.Used() > total {
+							setViolation("RootPool.Used exceeded EffectiveLimit during Query")
+						}
+						runtime.Gosched()
+						root.Query.Release(chunk)
+					}
+				}
+			case 2: // Cache (donor to Query with Evictor)
+				for range iters {
+					evictMu.Lock()
+					ok := root.Cache.TryReserve(chunk)
+					evictMu.Unlock()
+					if ok {
+						if root.Cache.Used() > root.Cache.Limit() {
+							setViolation("Cache.Used exceeded Cache.Limit")
+						}
+						runtime.Gosched()
+						evictMu.Lock()
+						if u := root.Cache.Used(); u > 0 {
+							root.Cache.Release(min(chunk, u))
+						}
+						evictMu.Unlock()
+					}
+				}
+			case 3: // Ingest
+				for range iters {
+					if root.Ingest.TryReserve(chunk) {
+						if root.Used() > total {
+							setViolation("RootPool.Used exceeded EffectiveLimit during Ingest")
+						}
+						runtime.Gosched()
+						root.Ingest.Release(chunk)
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	if v := violation.Load(); v != nil {
+		t.Fatalf("invariant violation: %s", *v)
+	}
+	// Drain any remaining cache bytes held after concurrent evictions.
+	if u := root.Cache.Used(); u > 0 {
+		root.Cache.Release(u)
+	}
+	if root.Used() != 0 {
+		t.Fatalf("RootPool.Used after drain = %d, want 0 (ingest=%d merge=%d cache=%d query=%d)",
+			root.Used(), root.Ingest.Used(), root.Merge.Used(), root.Cache.Used(), root.Query.Used())
+	}
+	if root.Query.claimed.Load() != 0 || root.Query.loaned.Load() != 0 || root.Cache.claimed.Load() != 0 || root.Cache.loaned.Load() != 0 {
+		t.Fatalf("leaked internal accounting: query=(claimed=%d,loaned=%d) cache=(claimed=%d,loaned=%d)",
+			root.Query.claimed.Load(), root.Query.loaned.Load(), root.Cache.claimed.Load(), root.Cache.loaned.Load())
 	}
 }
 

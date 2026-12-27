@@ -195,6 +195,7 @@ func substituteCTERefs(root ir.Node, cteScans map[string]*ir.Scan) ir.Node {
 type symmetricSemiJoinDC struct {
 	outerCol    string
 	innerCol    string
+	outerKey    ir.Expr
 	outerFilter *ir.Filter
 	outerBase   ir.Node
 	outerScan   *ir.Scan
@@ -202,11 +203,13 @@ type symmetricSemiJoinDC struct {
 	innerScan   *ir.Scan
 	sq          *ir.Subquery
 	keepConjs   []ir.Expr
+	inSetMode   ir.InSetMode
+	op          string
 }
 
 // matchSymmetricSemiJoinDC recognizes an ungrouped distinct_count(X) over a
-// positive single-column IN subquery on X where both sides scan direct columns
-// without nested subqueries.
+// positive single-column IN subquery, correlated EXISTS subquery, or left semi
+// join on X where both sides scan direct columns without nested subqueries.
 func matchSymmetricSemiJoinDC(agg *ir.Aggregate) (symmetricSemiJoinDC, bool) {
 	var zero symmetricSemiJoinDC
 	if agg == nil || len(agg.Groups) != 0 || len(agg.Aggs) == 0 {
@@ -229,69 +232,192 @@ func matchSymmetricSemiJoinDC(agg *ir.Aggregate) (symmetricSemiJoinDC, bool) {
 		}
 	}
 	in := unwrapPassthroughProjects(agg.Input, outerCol)
-	outerFilter, ok := in.(*ir.Filter)
-	if !ok {
-		return zero, false
-	}
-	var conjBuf [8]ir.Expr
-	conjs := ir.AppendConjuncts(conjBuf[:0], outerFilter.Cond)
-	var sq *ir.Subquery
-	var keep []ir.Expr
-	for _, c := range conjs {
-		if cand, isSQ := c.(*ir.Subquery); isSQ {
-			if sq != nil || cand.Mode != ir.SubqueryIn || cand.Not || len(cand.Args) != 1 {
-				return zero, false
-			}
-			ref, ok := cand.Args[0].(*ir.FieldRef)
-			if !ok || ref.Name != outerCol {
-				return zero, false
-			}
-			sq = cand
+	switch node := in.(type) {
+	case *ir.Filter:
+		var conjBuf [8]ir.Expr
+		conjs := ir.AppendConjuncts(conjBuf[:0], node.Cond)
+		var sq *ir.Subquery
+		var keep []ir.Expr
+		for _, c := range conjs {
+			if cand, isSQ := c.(*ir.Subquery); isSQ {
+				if sq != nil || (cand.Mode != ir.SubqueryIn && cand.Mode != ir.SubqueryExists) || cand.Not || len(cand.Args) != 1 {
+					return zero, false
+				}
+				ref, ok := cand.Args[0].(*ir.FieldRef)
+				if !ok || ref.Name != outerCol {
+					return zero, false
+				}
+				sq = cand
 
-			continue
+				continue
+			}
+			if hasSubquery(c) {
+				return zero, false
+			}
+			keep = append(keep, c)
 		}
-		if hasSubquery(c) {
+		if sq == nil {
 			return zero, false
 		}
-		keep = append(keep, c)
-	}
-	if sq == nil {
-		return zero, false
-	}
-	outerBase := outerFilter.Input
-	if len(keep) > 0 {
-		outerBase = &ir.Filter{Input: outerBase, Cond: ir.And(keep...)}
-	}
-	outerScan, ok := linearScanOf(outerBase)
-	if !ok || !isDirectScanColumn(outerBase, outerCol) {
-		return zero, false
-	}
+		outerBase := node.Input
+		if len(keep) > 0 {
+			outerBase = &ir.Filter{Input: outerBase, Cond: ir.And(keep...)}
+		}
+		outerScan, ok := linearScanOf(outerBase)
+		if !ok || !isDirectScanColumn(outerBase, outerCol) {
+			return zero, false
+		}
 
-	streamPlan, innerScan, _, ok := extractValueSetSubquery(sq.Plan)
-	if !ok {
-		return zero, false
-	}
-	innerProj, ok := streamPlan.(*ir.Project)
-	if !ok || innerProj.Drop || len(innerProj.Names) != 1 {
-		return zero, false
-	}
-	innerCol := innerProj.Names[0]
-	innerBase := innerProj.Input
-	if !isDirectScanColumn(innerBase, innerCol) {
-		return zero, false
-	}
+		streamPlan, innerScan, _, ok := extractValueSetSubquery(sq.Plan)
+		if !ok {
+			return zero, false
+		}
+		innerProj, ok := streamPlan.(*ir.Project)
+		if !ok || innerProj.Drop || len(innerProj.Names) != 1 {
+			return zero, false
+		}
+		innerCol := innerProj.Names[0]
+		innerBase := innerProj.Input
+		if !isDirectScanColumn(innerBase, innerCol) {
+			return zero, false
+		}
 
-	return symmetricSemiJoinDC{
-		outerCol:    outerCol,
-		innerCol:    innerCol,
-		outerFilter: outerFilter,
-		outerBase:   outerBase,
-		outerScan:   outerScan,
-		innerBase:   innerBase,
-		innerScan:   innerScan,
-		sq:          sq,
-		keepConjs:   keep,
-	}, true
+		inSetMode := ir.InSetSQL
+		if sq.Mode == ir.SubqueryExists {
+			inSetMode = ir.InSetExists
+		}
+
+		return symmetricSemiJoinDC{
+			outerCol:    outerCol,
+			innerCol:    innerCol,
+			outerKey:    sq.Args[0],
+			outerFilter: node,
+			outerBase:   outerBase,
+			outerScan:   outerScan,
+			innerBase:   innerBase,
+			innerScan:   innerScan,
+			sq:          sq,
+			keepConjs:   keep,
+			inSetMode:   inSetMode,
+			op:          "subquery",
+		}, true
+
+	case *ir.Join:
+		if node.Kind != ir.JoinSemi || node.Cond != nil || len(node.LeftKeys) != 1 || len(node.RightKeys) != 1 {
+			return zero, false
+		}
+		leftRef, ok := node.LeftKeys[0].(*ir.FieldRef)
+		if !ok || leftRef.Name != outerCol {
+			return zero, false
+		}
+		rightRef, ok := node.RightKeys[0].(*ir.FieldRef)
+		if !ok || rightRef.Name == "" {
+			return zero, false
+		}
+		outerScan, ok := linearScanOf(node.Left)
+		if !ok || !isDirectScanColumn(node.Left, outerCol) {
+			return zero, false
+		}
+		innerScan, ok := linearScanOf(node.Right)
+		if !ok || !isDirectScanColumn(node.Right, rightRef.Name) {
+			return zero, false
+		}
+
+		return symmetricSemiJoinDC{
+			outerCol:  outerCol,
+			innerCol:  rightRef.Name,
+			outerKey:  leftRef,
+			outerBase: node.Left,
+			outerScan: outerScan,
+			innerBase: node.Right,
+			innerScan: innerScan,
+			inSetMode: ir.InSetKey,
+			op:        "join",
+		}, true
+
+	default:
+		return zero, false
+	}
+}
+
+// isNonEmptyColPred reports whether e is a direct col != "" predicate on col.
+func isNonEmptyColPred(e ir.Expr, col string) bool {
+	x, ok := e.(*ir.Binary)
+	if !ok || x.Op != ir.OpNe {
+		return false
+	}
+	if ref, ok := x.L.(*ir.FieldRef); ok && ref.Name == col {
+		if lit, ok := x.R.(*ir.Literal); ok {
+			s, isStr := lit.V.(string)
+			return isStr && s == ""
+		}
+	}
+	if ref, ok := x.R.(*ir.FieldRef); ok && ref.Name == col {
+		if lit, ok := x.L.(*ir.Literal); ok {
+			s, isStr := lit.V.(string)
+			return isStr && s == ""
+		}
+	}
+	return false
+}
+
+// nodeHasNonEmptyFilter reports whether any filter along the linear chain of n
+// already contains a col != "" conjunct.
+func nodeHasNonEmptyFilter(n ir.Node, col string) bool {
+	var buf [8]ir.Expr
+	for cur := n; cur != nil; {
+		switch x := cur.(type) {
+		case *ir.Filter:
+			for _, c := range ir.AppendConjuncts(buf[:0], x.Cond) {
+				if isNonEmptyColPred(c, col) {
+					return true
+				}
+			}
+			cur = x.Input
+		case *ir.Project, *ir.Hide:
+			ins := cur.Inputs()
+			if len(ins) != 1 {
+				return false
+			}
+			cur = ins[0]
+		case *ir.Compute:
+			for _, a := range x.Assigns {
+				if a.Name == col {
+					return false
+				}
+			}
+			cur = x.Input
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// addColFilter attaches cond to the nearest Filter above Scan (or directly
+// above Scan) along a direct-column linear chain, avoiding filters above Hide.
+func addColFilter(n ir.Node, cond ir.Expr) ir.Node {
+	switch x := n.(type) {
+	case *ir.Filter:
+		return &ir.Filter{Input: x.Input, Cond: ir.And(x.Cond, cond)}
+	case *ir.Scan:
+		return &ir.Filter{Input: x, Cond: cond}
+	case *ir.Project, *ir.Hide, *ir.Compute:
+		ins := n.Inputs()
+		if len(ins) == 1 {
+			return n.WithInputs([]ir.Node{addColFilter(ins[0], cond)})
+		}
+	}
+	return &ir.Filter{Input: n, Cond: cond}
+}
+
+func nonEmptyColExpr(col string) ir.Expr {
+	return &ir.Binary{
+		Op: ir.OpNe,
+		L:  &ir.FieldRef{Name: col, T: ir.Any},
+		R:  ir.StringLit(""),
+		T:  ir.Bool,
+	}
 }
 
 func isDirectScanColumn(n ir.Node, col string) bool {
@@ -430,6 +556,19 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 		return nil, nil, false, nil
 	}
 
+	// Propagate col != "" across the equi-join key so empty-key rows and
+	// all-empty blocks are skipped before row estimation, ValueSet build,
+	// and partitioned intersection.
+	outerNonEmpty := nodeHasNonEmptyFilter(m.outerBase, m.outerCol)
+	innerNonEmpty := nodeHasNonEmptyFilter(m.innerBase, m.innerCol)
+	if outerNonEmpty && !innerNonEmpty {
+		m.innerBase = addColFilter(m.innerBase, nonEmptyColExpr(m.innerCol))
+	} else if innerNonEmpty && !outerNonEmpty {
+		pred := nonEmptyColExpr(m.outerCol)
+		m.outerBase = addColFilter(m.outerBase, pred)
+		m.keepConjs = append(slices.Clone(m.keepConjs), pred)
+	}
+
 	before := r.acct.Held()
 	outerProjIR := &ir.Project{Input: irplan.BindScanTime(m.outerBase, r.opts.Now), Names: []string{m.outerCol}}
 	innerProjIR := &ir.Project{Input: irplan.BindScanTime(m.innerBase, r.opts.Now), Names: []string{m.innerCol}}
@@ -480,8 +619,12 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 	}
 	makeScalarNode := func(count int64) (ir.Node, []string, bool, error) {
 		r.recordColdWarnings(agg)
-		r.recordColdWarnings(m.sq.Plan)
-		warnings := append(r.absentFields(m.sq.Plan), r.absentFields(agg)...)
+		var warnings []string
+		if m.sq != nil {
+			r.recordColdWarnings(m.sq.Plan)
+			warnings = append(warnings, r.absentFields(m.sq.Plan)...)
+		}
+		warnings = append(warnings, r.absentFields(agg)...)
 		res := exec.NewScalarIntResult(aggNames, count)
 
 		return r.registerPushed(res, agg.Schema()), warnings, true, nil
@@ -492,7 +635,7 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 		warnings := r.absentFields(agg)
 		swappedFilter := &ir.Filter{
 			Input: m.innerBase,
-			Cond:  &ir.InSet{X: &ir.FieldRef{Name: m.innerCol, T: ir.Any}, Set: vs},
+			Cond:  &ir.InSet{X: &ir.FieldRef{Name: m.innerCol, T: ir.Any}, Set: vs, Mode: m.inSetMode},
 		}
 		swappedAggs := make([]ir.NamedAgg, len(agg.Aggs))
 		for i, ag := range agg.Aggs {
@@ -505,13 +648,21 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 	}
 	makeDirectNode := func(vs *exec.ValueSet) (ir.Node, []string, bool, error) {
 		r.sets = append(r.sets, vs)
-		warnings := r.absentFields(m.sq.Plan)
-		inSet := &ir.InSet{X: m.sq.Args[0], Set: vs}
-		var cond ir.Expr = inSet
-		if len(m.keepConjs) > 0 {
-			cond = ir.And(append(slices.Clone(m.keepConjs), inSet)...)
+		var warnings []string
+		if m.sq != nil {
+			warnings = r.absentFields(m.sq.Plan)
 		}
-		outFilter := &ir.Filter{Input: m.outerFilter.Input, Cond: cond}
+		inSet := &ir.InSet{X: m.outerKey, Set: vs, Mode: m.inSetMode}
+		var outFilter ir.Node
+		if m.outerFilter != nil {
+			var cond ir.Expr = inSet
+			if len(m.keepConjs) > 0 {
+				cond = ir.And(append(slices.Clone(m.keepConjs), inSet)...)
+			}
+			outFilter = &ir.Filter{Input: m.outerFilter.Input, Cond: cond}
+		} else {
+			outFilter = &ir.Filter{Input: m.outerBase, Cond: inSet}
+		}
 		cp := *agg
 		cp.Input = outFilter
 
@@ -525,7 +676,16 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 		MaxWorkers: r.opts.MaxWorkers,
 		Budget:     r.budget,
 		DropNulls:  true,
-		Op:         "subquery",
+		Op:         m.op,
+	}
+
+	wrapInnerErr := func(err error) error {
+		err = r.budget.Check(err)
+		if m.op == "subquery" {
+			return fmt.Errorf("subquery: %w", err)
+		}
+
+		return err
 	}
 
 	runPartitioned := func() (ir.Node, []string, bool, error) {
@@ -536,7 +696,7 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 			return nil, nil, false, nil
 		}
 		if ierr != nil {
-			return nil, nil, true, fmt.Errorf("subquery: %w", r.budget.Check(ierr))
+			return nil, nil, true, wrapInnerErr(ierr)
 		}
 
 		return makeScalarNode(cnt)
@@ -561,7 +721,7 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 		case errors.Is(cerr, exec.ErrValueSetTooLarge):
 			return runPartitioned()
 		case cerr != nil:
-			return nil, nil, true, fmt.Errorf("subquery: %w", r.budget.Check(cerr))
+			return nil, nil, true, wrapInnerErr(cerr)
 		}
 		if vs.IsEmpty() {
 			vs.Release()
@@ -599,10 +759,10 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 
 			return nil, nil, false, nil
 		default:
-			return nil, nil, true, fmt.Errorf("subquery: %w", r.budget.Check(oerr))
+			return nil, nil, true, wrapInnerErr(oerr)
 		}
 	case cerr != nil:
-		return nil, nil, true, fmt.Errorf("subquery: %w", r.budget.Check(cerr))
+		return nil, nil, true, wrapInnerErr(cerr)
 	}
 	if vs.IsEmpty() {
 		vs.Release()
@@ -1271,10 +1431,11 @@ func tryFusedSemiJoinDC(r *run, root ir.Node) (*Result, bool, error) {
 	if !ok {
 		return nil, false, nil
 	}
-	// Let resolveSymmetricSemiJoinDC handle positive direct-column IN semi-joins
-	// so they use sub-ms EstimateRows, 64-partition IntersectDistinct above the
-	// threshold, and fusedDC with deferred unindexed post-filters (match_phrase).
-	if !not && mode == ir.InSetSQL {
+	// Let resolveSymmetricSemiJoinDC handle positive direct-column IN, EXISTS,
+	// and left semi joins so they use sub-ms EstimateRows, non-empty predicate
+	// pushdown, 64-partition IntersectDistinct above the threshold, and fusedDC
+	// with deferred unindexed post-filters (match_phrase).
+	if !not {
 		if _, sym := matchSymmetricSemiJoinDC(agg); sym {
 			return nil, false, nil
 		}

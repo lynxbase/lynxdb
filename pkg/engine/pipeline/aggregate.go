@@ -418,7 +418,7 @@ func (a *AggregateIterator) Next(ctx context.Context) (*Batch, error) {
 				break
 			}
 			for i := 0; i < batch.Len; i++ {
-				if i&1023 == 0 {
+				if i&63 == 0 {
 					if err := budget.Check(ctx.Err()); err != nil {
 						return nil, err
 					}

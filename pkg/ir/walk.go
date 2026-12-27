@@ -406,7 +406,7 @@ func RewriteNodeExprs(n Node, rewrite func(Expr) Expr) Node {
 	keys := func(ks []SortKey) []SortKey {
 		out := make([]SortKey, len(ks))
 		for i, k := range ks {
-			out[i] = SortKey{Expr: f(k.Expr), Desc: k.Desc, NullsFirst: k.NullsFirst}
+			out[i] = SortKey{Expr: f(k.Expr), Desc: k.Desc, NullsFirst: k.NullsFirst, Lexical: k.Lexical}
 		}
 		return out
 	}

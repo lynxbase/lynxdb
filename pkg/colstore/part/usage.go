@@ -354,7 +354,7 @@ func (p *Part) addFooter(u *Usage) int {
 		return int(p.footerLen)
 	}
 	size := len(footer)
-	var descBuf [16]sectionDesc
+	var descBuf [24]sectionDesc
 	descs, err := parseSectionTable(footer, descBuf[:0])
 	if err != nil {
 		u.Regions["footer.unparsed"] += int64(size)
@@ -422,8 +422,9 @@ func (p *Part) walkGroupWordIndex(c *ColumnUsage, blockIdx int, ref *ColumnRef) 
 		wordSecBytes := (words + 1) / 2
 		bucketsBytes := ((words + wordBucket - 1) / wordBucket) * 4
 		secTableStart := wordBytes + words*wordEntry + wordSecBytes + bucketsBytes
-		summaryBytes := summaryBytesForFlags(flags)
-		secTable := dirBuf[secTableStart : len(dirBuf)-indexTrailer-summaryBytes]
+		universe := int(binary.LittleEndian.Uint32(tr[12:]))
+		tailBytes := dirTailBytesForFlags(flags, int(groups), universe)
+		secTable := dirBuf[secTableStart : len(dirBuf)-tailBytes]
 		nListSecs := int(secTable[0])
 		totalSecs := nListSecs
 		if groups != 0 {

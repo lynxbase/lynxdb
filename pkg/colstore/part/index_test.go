@@ -440,8 +440,33 @@ func TestMergesKeepIndexesOverGroups(t *testing.T) {
 			lOff, lEnd := testWordIndexListsSpan(p, &b, ref)
 			out = append(out, p.data[lOff:lEnd]...)
 		}
-		// Directory bytes (mask out secTable offsets when comparing across groups).
-		out = append(out, p.data[dirStart:dirEnd]...)
+		// Directory bytes (mask out secTable offsets and CRCs that depend on
+		// GroupWordLists layout when comparing across different filter groups).
+		dirCopy := slices.Clone(p.data[dirStart:dirEnd])
+		if x.Sections() >= 2 {
+			tr := dirCopy[len(dirCopy)-indexTrailer:]
+			words := int(binary.LittleEndian.Uint32(tr[0:]))
+			wordBytes := int(binary.LittleEndian.Uint32(tr[8:]))
+			rawGroups := binary.LittleEndian.Uint32(tr[16:])
+			flags := rawGroups &^ indexGroupsMask
+			groups := int(rawGroups & indexGroupsMask)
+			universe := int(binary.LittleEndian.Uint32(tr[12:]))
+			wordSecBytes := (words + 1) / 2
+			bucketsBytes := ((words + wordBucket - 1) / wordBucket) * 4
+			secTableStart := wordBytes + words*wordEntry + wordSecBytes + bucketsBytes
+			secTableEnd := len(dirCopy) - dirTailBytesForFlags(flags, groups, universe)
+			secTable := dirCopy[secTableStart:secTableEnd]
+			totalSecs := int(secTable[0])
+			if groups > 0 {
+				totalSecs++
+			}
+			for k := range totalSecs {
+				binary.LittleEndian.PutUint32(secTable[1+k*12:], 0)
+			}
+			binary.LittleEndian.PutUint32(tr[20:], 0)
+			binary.LittleEndian.PutUint32(tr[24:], 0)
+		}
+		out = append(out, dirCopy...)
 
 		return out, x.groups > 0
 	}
@@ -583,19 +608,27 @@ func TestUnlistedSummary(t *testing.T) {
 	for _, w := range words {
 		s.Add([]byte(w))
 	}
-	var raw [unlistedSummaryFullSize]byte
+	var raw [unlistedSummaryV2Total]byte
 	s.put(raw[:])
 	var rt UnlistedSummary
 	rt.readFrom(raw[:])
 	if rt != s {
-		t.Fatal("UnlistedSummary roundtrip mismatch")
+		t.Fatal("UnlistedSummary v2 roundtrip mismatch")
+	}
+	// Legacy 120-byte summary reads back base+ext fields and disables v2.
+	var v1Raw [unlistedSummaryFullSize]byte
+	s.put(v1Raw[:])
+	var v1RT UnlistedSummary
+	v1RT.readFrom(v1Raw[:])
+	if v1RT.lenMask != s.lenMask || v1RT.trigram3 != s.trigram3 || v1RT.hasV2 {
+		t.Fatal("legacy 120-byte UnlistedSummary read mismatch")
 	}
 	// Legacy 80-byte summary reads back base fields and saturates extended fields.
 	var legacyRaw [unlistedSummarySize]byte
 	s.put(legacyRaw[:])
 	var legacyRT UnlistedSummary
 	legacyRT.readFrom(legacyRaw[:])
-	if legacyRT.lenMask != s.lenMask || legacyRT.anyChar != s.anyChar || legacyRT.lastChar != ^uint64(0) {
+	if legacyRT.lenMask != s.lenMask || legacyRT.anyChar != s.anyChar || legacyRT.lastChar != ^uint64(0) || legacyRT.hasV2 {
 		t.Fatal("legacy 80-byte UnlistedSummary read mismatch")
 	}
 	// Every prefix of every added word must match (zero false negatives).
@@ -1807,8 +1840,10 @@ func convertToLegacyInlinePart(t *testing.T, raw []byte, keepCompatIndexDirLen b
 				wordSecBytes := (words + 1) / 2
 				bucketsBytes := ((words + wordBucket - 1) / wordBucket) * 4
 				secTableStart := wordBytes + words*wordEntry + wordSecBytes + bucketsBytes
-				summaryBytes := summaryBytesForFlags(flags)
-				secTableEnd := len(origDir) - indexTrailer - summaryBytes
+				universe := int(binary.LittleEndian.Uint32(tr[12:]))
+				groups := int(rawGroups & indexGroupsMask)
+				tailBytes := dirTailBytesForFlags(flags, groups, universe)
+				secTableEnd := len(origDir) - tailBytes
 				legacyDir = append(legacyDir, origDir[:secTableStart]...)
 				legacySecStart := len(legacyDir)
 				legacyDir = append(legacyDir, byte(x.secCount))
@@ -1906,8 +1941,8 @@ func convertToLegacyInlinePart(t *testing.T, raw []byte, keepCompatIndexDirLen b
 			totals = binary.AppendUvarint(totals, newDirsOff)
 			totals = binary.AppendUvarint(totals, uint64(len(newDirs)))
 			fb.addRaw(secTotals, secRequired, totals)
-		case secTimeSlices, secBM25Stats:
-			// Legacy parts precede SEC_TIME_SLICES and BM25 suffixes.
+		case secTimeSlices, secBM25Stats, secPartWordCounts:
+			// Legacy parts precede SEC_TIME_SLICES, BM25 suffixes, and SEC_PART_WORD_COUNTS.
 			continue
 		default:
 			payload := oldFooter[d.off : d.off+d.storedLen]

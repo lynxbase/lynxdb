@@ -265,6 +265,7 @@ type Store struct {
 	// buffered counts the input bytes in the buffers and in unwritten, and
 	// inflight those that flushes write.
 	slots              chan struct{}
+	flushSlots         int
 	launched           atomic.Int32
 	loopFlushes        sync.WaitGroup
 	takeMu             sync.Mutex
@@ -329,6 +330,11 @@ type Store struct {
 	running int
 	// arrived holds, by partition, when rows were last flushed to it.
 	arrived map[int64]int64
+	// openedAt and startupQuiet defer automatic background merges (both tiered
+	// and whole-partition) on pre-existing partitions for closedQuiet after
+	// OpenStore so cold restarts do not contend with immediate queries.
+	openedAt     int64
+	startupQuiet map[int64]bool
 	// coldQuietSince tracks first observation time for cold partitions that
 	// had pre-existing deltas on startup (when arrived[p] == 0).
 	coldQuietSince map[int64]int64
@@ -465,10 +471,27 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 	s.idle = sync.NewCond(&s.mu)
 	s.busy = map[uint64]int64{}
 	s.arrived = map[int64]int64{}
+	s.startupQuiet = map[int64]bool{}
 	s.countRuns()
+	// Seed existing partitions with the startup timestamp so a cold restart
+	// observes the closedQuiet grace window before starting automatic tiered or
+	// whole-partition background compactions; new flushes and Compact() bypass it.
+	if s.opts.Partition > 0 {
+		snap := s.Table().Snapshot()
+		if len(snap.Parts()) > 0 {
+			now := timeNow().UnixNano()
+			s.openedAt = now
+			for _, h := range snap.Parts() {
+				s.arrived[h.Partition] = now
+				s.startupQuiet[h.Partition] = true
+			}
+		}
+		snap.Release()
+	}
 	s.synced = sync.NewCond(&s.syncMu)
 	s.ended = sync.NewCond(&s.pendingMu)
-	s.slots = make(chan struct{}, flushSlots)
+	s.flushSlots = defaultFlushSlots()
+	s.slots = make(chan struct{}, s.flushSlots)
 	s.full = make(chan struct{}, 1)
 	s.flushing = make(chan struct{})
 	go s.mergeLoop()
@@ -1038,7 +1061,7 @@ func (s *Store) AppendBatchWithSeq(ctx context.Context, src *shred.Batch, since 
 		maxPiece := int64(appendPiece)
 		if budget != nil {
 			if lim := budget.Limit(); lim > 0 {
-				maxPiece = min(maxPiece, max(int64(1), lim/(2*ingestMemoryFactor)))
+				maxPiece = min(maxPiece, max(int64(1), lim/(int64(s.flushSlots)*ingestMemoryFactor)))
 			}
 		}
 		limit := min(room, maxPiece)
@@ -1240,7 +1263,7 @@ func (s *Store) AppendRowsWithSeq(ctx context.Context, lines []byte, at int64, i
 		maxPiece := int64(appendPiece)
 		if budget != nil {
 			if lim := budget.Limit(); lim > 0 {
-				maxPiece = min(maxPiece, max(int64(1), lim/(2*ingestMemoryFactor)))
+				maxPiece = min(maxPiece, max(int64(1), lim/(int64(s.flushSlots)*ingestMemoryFactor)))
 			}
 		}
 		piece := lines
@@ -1339,7 +1362,7 @@ func (s *Store) effectiveBufferBytes() int64 {
 	budget := int64(s.opts.BufferBytes)
 	if b := s.opts.IngestBudget; b != nil {
 		if limit := b.Limit(); limit > 0 {
-			if capInput := max(int64(1), limit/(2*ingestMemoryFactor)); capInput < budget {
+			if capInput := max(int64(1), limit/(int64(s.flushSlots)*ingestMemoryFactor)); capInput < budget {
 				budget = capInput
 			}
 		}
@@ -1348,11 +1371,11 @@ func (s *Store) effectiveBufferBytes() int64 {
 }
 
 // room returns the input the buffers take before Append waits: up to their
-// budget, and up to twice that together with the runs being written.
+// budget, and up to flushSlots times that together with the runs being written.
 func (s *Store) room() int64 {
 	budget, buffered := s.effectiveBufferBytes(), s.buffered.Load()
 
-	return min(budget-buffered, 2*budget-buffered-s.inflight.Load())
+	return min(budget-buffered, int64(s.flushSlots)*budget-buffered-s.inflight.Load())
 }
 
 // flushDue reports whether the buffers are full: they hold their budget,
@@ -1665,8 +1688,16 @@ func (s *Store) Sync() error {
 	return s.syncErr
 }
 
-// flushSlots is the number of flushes of the buffers that write at once.
-const flushSlots = 2
+// defaultFlushSlots returns the number of concurrent buffer flushes for the
+// host CPU count, scaling from 2 on <=16 cores up to 4 on >=32 cores while
+// remaining bounded by IngestPool.
+func defaultFlushSlots() int {
+	return defaultFlushSlotsFor(runtime.GOMAXPROCS(0))
+}
+
+func defaultFlushSlotsFor(cpus int) int {
+	return min(4, max(2, cpus/8))
+}
 
 // flushRecord follows a flush of the buffers until its rows are durable:
 // found is the count of the calls of Append whose rows it or a flush before
@@ -2054,7 +2085,7 @@ func (s *Store) flushLoop() {
 // run already: one that ends asks for another while the buffers are full,
 // and the next tick brings the timed one again.
 func (s *Store) launch(flush func()) {
-	if s.launched.Load() >= flushSlots {
+	if int(s.launched.Load()) >= s.flushSlots {
 		return
 	}
 	s.launched.Add(1)
@@ -2166,6 +2197,7 @@ func (s *Store) DropStoredBefore(cutoff time.Time) ([]PartitionStats, error) {
 	s.mu.Lock()
 	for _, h := range old {
 		delete(s.arrived, h.Partition)
+		delete(s.startupQuiet, h.Partition)
 		delete(s.coldQuietSince, h.Partition)
 		s.removed.Events += h.MetaRows()
 		s.removed.Bytes += int64(h.MetaSize())
@@ -2457,10 +2489,19 @@ func (s *Store) runWordIndexMismatch(run sortedRun) bool {
 	return false
 }
 
+// maxMergeWidth caps the default run fan-in derived from MergeBlocks/GOMAXPROCS
+// so wide hosts merge in bounded batches rather than deferring compaction into
+// hundred-run merges.
+const maxMergeWidth = 32
+
+// maxClosedTieredRuns caps how many runs a closed partition accumulates while
+// rows are still arriving before incremental tiered merges run.
+const maxClosedTieredRuns = 16
+
 // widest sets the target width before the range planner accounts for the
 // actual blocks the merge reads.
 func (s *Store) widest() int {
-	return max(s.opts.MergeFanIn, 4, s.opts.MergeBlocks/runtime.GOMAXPROCS(0))
+	return max(s.opts.MergeFanIn, 4, min(maxMergeWidth, s.opts.MergeBlocks/runtime.GOMAXPROCS(0)))
 }
 
 // maxLoadFanIn caps how many staged Tier-0 runs a single-hop load merge takes
@@ -2518,6 +2559,7 @@ func (s *Store) noteArrival(files []*PartFile) {
 	defer s.mu.Unlock()
 	for _, f := range files {
 		s.arrived[f.Meta.Partition] = now
+		delete(s.startupQuiet, f.Meta.Partition)
 		delete(s.coldQuietSince, f.Meta.Partition)
 	}
 }
@@ -2594,7 +2636,7 @@ func (s *Store) leaveToWhole(sets [][]sortedRun, parts []*Handle, merging map[in
 	if len(due) == 0 {
 		return sets
 	}
-	most := max(s.opts.MergeFanIn, s.opts.MergeBlocks/runtime.GOMAXPROCS(0))
+	most := max(s.opts.MergeFanIn, min(maxClosedTieredRuns, s.opts.MergeBlocks/runtime.GOMAXPROCS(0)))
 	out, kept := sets[:0], map[int64]bool{}
 	for _, set := range sets {
 		p := set[0].partition
@@ -2788,6 +2830,19 @@ func (s *Store) startMerges(compact bool) (started, deferred bool) {
 			}
 		}
 		now := timeNow().UnixNano()
+		if len(s.startupQuiet) > 0 {
+			if now-s.openedAt >= int64(closedQuiet) {
+				clear(s.startupQuiet)
+			} else {
+				filtered := free[:0:0]
+				for _, h := range free {
+					if !s.startupQuiet[h.Partition] {
+						filtered = append(filtered, h)
+					}
+				}
+				free = filtered
+			}
+		}
 		var coldBase map[int64]uint64
 		nonColdBase := free
 		if s.mayHaveColdParts() {
@@ -3145,9 +3200,35 @@ func (rm *rangeMerges) plan(ctx context.Context, n int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	var acquire func(context.Context) (func(), error)
+	planWorkers := runtime.GOMAXPROCS(0)
+	if rm.workerPool != nil {
+		planWorkers = max(1, rm.workerPool.MaxCap())
+		acquire = func(ctx context.Context) (func(), error) {
+			if err := rm.workerPool.Acquire(ctx); err != nil {
+				return nil, err
+			}
+			return rm.workerPool.Release, nil
+		}
+	} else if rm.s.opts.MergeWorkers != nil {
+		ch := rm.s.opts.MergeWorkers
+		planWorkers = max(1, cap(ch))
+		acquire = func(ctx context.Context) (func(), error) {
+			select {
+			case ch <- struct{}{}:
+				return func() { <-ch }, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+	}
 	var cuts []part.Bound
 	if n > 1 {
-		rm.samples = part.SampleMergeKeys(rm.srcs, n, rm.s.opts.MergeBudget)
+		rm.samples = part.SampleMergeKeysWithOptions(ctx, rm.srcs, n, part.SampleOptions{
+			Budget:  rm.s.opts.MergeBudget,
+			Workers: planWorkers,
+			Acquire: acquire,
+		})
 		if err := rm.samples.Err(); err != nil {
 			return err
 		}
@@ -3167,33 +3248,38 @@ func (rm *rangeMerges) plan(ctx context.Context, n int) error {
 	if rm.samples != nil && len(rm.ranges) > 0 {
 		rm.minPartRows = (rm.samples.Total() / len(rm.ranges)) / 3
 	}
-	planWorkers := runtime.GOMAXPROCS(0)
-	if rm.workerPool != nil {
-		planWorkers = max(1, rm.workerPool.Limit())
-	} else if rm.s.opts.MergeWorkers != nil {
-		planWorkers = max(1, cap(rm.s.opts.MergeWorkers))
-	}
 	estimates := make([]part.MergeEstimate, len(rm.ranges))
 	err := sideBySide(len(rm.ranges), planWorkers, func(i int) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if acquire != nil {
+			release, aerr := acquire(ctx)
+			if aerr != nil {
+				return aerr
+			}
+			defer release()
+		}
 		var e error
-		estimates[i], e = part.EstimateMergeBounds(rm.srcs, rm.ranges[i].lo, rm.ranges[i].hi, rm.opts.Dictionary)
+		estimates[i], e = part.EstimateMergeBoundsWithContext(ctx, rm.srcs, rm.ranges[i].lo, rm.ranges[i].hi, rm.opts.Dictionary)
 
 		return e
 	})
 	if err != nil {
 		return err
 	}
+	rangeCap := budget.BaseLimit()
+	if rangeCap <= 0 {
+		rangeCap = budget.Limit()
+	}
 	for i, r := range rm.ranges {
 		if rm.runs <= 2 {
-			r.blockRows, r.bytes = estimates[i].Fit(r.blockRows, budget.Limit())
+			r.blockRows, r.bytes = estimates[i].Fit(r.blockRows, rangeCap)
 		} else {
 			r.bytes = estimates[i].Bytes(r.blockRows)
 		}
-		if r.bytes > budget.Limit() {
-			return &MergeMemoryError{Need: r.bytes, Limit: budget.Limit()}
+		if r.bytes > rangeCap {
+			return &MergeMemoryError{Need: r.bytes, Limit: rangeCap}
 		}
 	}
 

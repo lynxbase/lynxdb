@@ -924,6 +924,9 @@ func (s *Server) initRemoteStorage() error {
 		s.dbCfg.WALObjStore = s.walObjStore
 	}
 	if uri == "" && s.objStore == nil {
+		if s.rootPool != nil {
+			s.rootPool.DisableCachePool()
+		}
 		return nil
 	}
 	mode, err := colstore.ParseStorageMode(s.storageCfg.EffectiveMode())

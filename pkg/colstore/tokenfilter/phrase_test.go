@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -510,4 +511,160 @@ func mustRegexp(tb testing.TB, expr string) Pattern {
 	}
 
 	return p
+}
+
+func TestPhraseSloppyMatcherZeroAllocsAndConcurrent(t *testing.T) {
+	cases := []struct {
+		name string
+		pat  Pattern
+		hits [][]byte
+		miss [][]byte
+	}{
+		{
+			name: "two_word_slop2",
+			pat:  Phrase("failed order", 2),
+			hits: [][]byte{
+				[]byte("service failed to place order in queue"),
+				[]byte("service order failed in queue"),
+				[]byte("retry failed order immediately"),
+			},
+			miss: [][]byte{
+				[]byte("service failed a b c order in queue"),
+				[]byte("order retry failed immediately"),
+				[]byte("prefix failedx order"),
+			},
+		},
+		{
+			name: "two_word_anchor_second_slop3",
+			pat:  Phrase("err connection", 3),
+			hits: [][]byte{
+				[]byte("err during pool connection reset"),
+				[]byte("connection timeout err detected"),
+			},
+			miss: [][]byte{
+				[]byte("err a b c d connection"),
+				[]byte("connection a b c err"),
+			},
+		},
+		{
+			name: "two_word_prefix_slop2",
+			pat:  PhrasePrefix("failed ord", 2),
+			hits: [][]byte{
+				[]byte("failed to process ordering"),
+				[]byte("orders failed now"),
+			},
+			miss: [][]byte{
+				[]byte("failed a b c orders"),
+				[]byte("orders x failed"),
+			},
+		},
+		{
+			name: "three_word_slop2",
+			pat:  Phrase("alpha beta gamma", 2),
+			hits: [][]byte{
+				[]byte("alpha x beta y gamma"),
+				[]byte("alpha gamma beta"),
+			},
+			miss: [][]byte{
+				[]byte("gamma beta alpha"),
+				[]byte("alpha x y z beta gamma"),
+			},
+		},
+		{
+			name: "shared_word_slop2",
+			pat:  Phrase("retry retry", 2),
+			hits: [][]byte{
+				[]byte("retry backoff retry"),
+				[]byte("retry a b retry"),
+			},
+			miss: [][]byte{
+				[]byte("single retry only"),
+				[]byte("retry a b c retry"),
+			},
+		},
+	}
+
+	// Verify Matcher parity across concurrent workers under -race.
+	for _, tc := range cases {
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				m := tc.pat.Matcher()
+				defer m.Close()
+				for range 64 {
+					for _, text := range tc.hits {
+						if !m.Match(text) {
+							t.Errorf("%s: Matcher missed %q", tc.name, text)
+						}
+					}
+					for _, text := range tc.miss {
+						if m.Match(text) {
+							t.Errorf("%s: Matcher false positive on %q", tc.name, text)
+						}
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	// Verify zero heap allocations per candidate on warmed Matcher for both
+	// 2-word fast path and 3-word / shared general paths.
+	for _, tc := range cases {
+		m := tc.pat.Matcher()
+		sample := tc.miss[0]
+		_ = m.Match(sample)
+		allocs := testing.AllocsPerRun(100, func() {
+			_ = m.Match(sample)
+		})
+		m.Close()
+		if allocs != 0 {
+			t.Errorf("%s: Matcher.Match allocs/run = %.1f, want 0", tc.name, allocs)
+		}
+	}
+}
+
+func BenchmarkPhraseSloppyNear(b *testing.B) {
+	candidates := [][]byte{
+		[]byte("2025-09-23T10:15:00Z service=checkout worker=12 failed to commit payment transaction before order timeout"),
+		[]byte("2025-09-23T10:15:01Z service=checkout worker=13 failed to place order in shard 4"),
+		[]byte("2025-09-23T10:15:02Z service=checkout worker=14 order failed after retry budget exhausted"),
+		[]byte("2025-09-23T10:15:03Z service=checkout worker=15 batch order queued without failure then failed later after five words"),
+	}
+	benches := []struct {
+		name string
+		pat  Pattern
+	}{
+		{"two_word_slop2_match", Phrase("failed order", 2)},
+		{"two_word_slop2_matcher", Phrase("failed order", 2)},
+		{"three_word_slop2_matcher", Phrase("failed payment order", 2)},
+		{"shared_word_slop2_matcher", Phrase("failed failed", 2)},
+	}
+	for _, tc := range benches {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			useMatcher := strings.HasSuffix(tc.name, "_matcher")
+			var m Matcher
+			if useMatcher {
+				m = tc.pat.Matcher()
+				defer m.Close()
+			}
+			hits := 0
+			for i := 0; b.Loop(); i++ {
+				txt := candidates[i&3]
+				if useMatcher {
+					if m.Match(txt) {
+						hits++
+					}
+				} else if tc.pat.Match(txt) {
+					hits++
+				}
+			}
+			if hits < 0 {
+				b.Fatal("unreachable")
+			}
+		})
+	}
 }

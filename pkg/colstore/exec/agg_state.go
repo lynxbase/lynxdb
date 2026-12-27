@@ -173,49 +173,134 @@ func columnBytes(c *vec.Column, r int) []byte {
 // feedStrings offers the strings of c in the n rows listed in rows, or the
 // first n rows when it is nil, to the extremes of an argument; a string
 // that holds a number is a number to them.
-func (a *aggWorker) feedStrings(arg *aggArg, t *target, c *vec.Column, gid, rows []uint32, n int) {
+func (a *aggWorker) feedStrings(arg *aggArg, t *target, c *vec.Column, gid, rows []uint32, n int, nonNumeric bool) {
+	if n == 0 {
+		return
+	}
+	checkNum := !nonNumeric && arg.numbers
 	for _, i := range arg.states {
 		st := &a.plan.states[i]
 		if st.op != stateMinBytes && st.op != stateMaxBytes {
 			continue
 		}
 		greatest := st.op == stateMaxBytes
-		lastG := -1
-		var last []byte
-		for j := 0; j < n; j++ {
-			g, r := t.one, j
-			if t.gid != nil {
-				g = int(gid[j])
-			}
-			if rows != nil {
-				r = int(rows[j])
-			}
-			v := columnBytes(c, r)
-			if _, number := numberText(v); number && arg.numbers {
-				// The words of numbers hold it.
-				continue
-			}
-			word := &t.words[g*a.stride+st.word]
-			// Rows of one group in a row compare with the string kept
-			// without looking the state up again.
-			if g != lastG {
-				lastG, last = g, nil
-				if cur := a.heap.get(stateRef(*word)); len(cur) != 0 {
-					last = cur[1:]
+		stride := a.stride
+		stateWord := st.word
+		words := t.words
+		heap := &a.heap
+		hasGID := t.gid != nil
+		oneG := t.one
+
+		offer := func(g int, v []byte, lastG *int, last *[]byte) {
+			word := &words[g*stride+stateWord]
+			if g != *lastG {
+				ref := stateRef(*word)
+				if ref == 0 {
+					*lastG, *last = -1, nil
 				} else {
-					lastG = -1
+					ch := heap.chunks[int(ref>>32&0xffffff)-1]
+					off := int(uint32(ref))
+					ln := int(binary.LittleEndian.Uint32(ch[off:]))
+					*lastG = g
+					*last = ch[off+heapHeader+1 : off+heapHeader+ln]
 				}
 			}
-			if lastG == g {
-				if cmp := bytes.Compare(v, last); cmp == 0 || (cmp > 0) != greatest {
+			if *lastG == g {
+				cur := *last
+				if len(v) > 0 && len(cur) > 0 && v[0] != cur[0] {
+					if (v[0] > cur[0]) != greatest {
+						return
+					}
+				} else if cmp := bytes.Compare(v, cur); cmp == 0 || (cmp > 0) != greatest {
+					return
+				}
+			}
+			ref, stored := heap.setTagged(stateRef(*word), tagString, v)
+			*word = int64(ref)
+			*lastG, *last = g, stored
+		}
+
+		lastG := -1
+		var last []byte
+		switch c.Layout {
+		case vec.Const:
+			v := c.DictValue(0)
+			if checkNum {
+				if _, number := numberText(v); number {
 					continue
 				}
 			}
-			ref, b := a.heap.resize(stateRef(*word), 1+len(v))
-			b[0] = tagString
-			copy(b[1:], v)
-			*word = int64(ref)
-			lastG, last = g, b[1:]
+			if !hasGID {
+				offer(oneG, v, &lastG, &last)
+
+				continue
+			}
+			for j := 0; j < n; j++ {
+				g := int(gid[j])
+				if g == lastG {
+					continue
+				}
+				offer(g, v, &lastG, &last)
+			}
+		case vec.Flat:
+			data, offs := c.Data, c.Offsets
+			for j := 0; j < n; j++ {
+				g, r := oneG, j
+				if hasGID {
+					g = int(gid[j])
+				}
+				if rows != nil {
+					r = int(rows[j])
+				}
+				v := data[offs[r]:offs[r+1]]
+				if checkNum {
+					if _, number := numberText(v); number {
+						continue
+					}
+				}
+				offer(g, v, &lastG, &last)
+			}
+		case vec.Dict:
+			data, offs := c.Data, c.Offsets
+			if len(c.Codes16) != 0 {
+				codes := c.Codes16
+				for j := 0; j < n; j++ {
+					g, r := oneG, j
+					if hasGID {
+						g = int(gid[j])
+					}
+					if rows != nil {
+						r = int(rows[j])
+					}
+					cd := int(codes[r])
+					v := data[offs[cd]:offs[cd+1]]
+					if checkNum {
+						if _, number := numberText(v); number {
+							continue
+						}
+					}
+					offer(g, v, &lastG, &last)
+				}
+			} else {
+				codes := c.Codes8
+				for j := 0; j < n; j++ {
+					g, r := oneG, j
+					if hasGID {
+						g = int(gid[j])
+					}
+					if rows != nil {
+						r = int(rows[j])
+					}
+					cd := int(codes[r])
+					v := data[offs[cd]:offs[cd+1]]
+					if checkNum {
+						if _, number := numberText(v); number {
+							continue
+						}
+					}
+					offer(g, v, &lastG, &last)
+				}
+			}
 		}
 	}
 }

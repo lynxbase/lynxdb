@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"hash/crc32"
+	"math"
 	"math/bits"
 	"slices"
 	"unsafe"
@@ -41,8 +42,11 @@ import (
 //	buckets    per bucket: u32 where it starts among the words
 //	secTable   only when flagIndexSections is set: u8 S followed by M entries
 //	           (M = S, or S+1 when groups > 0) of (u32 storedLen, u32 crc32c)
+//	groupCounts optional per-group row counts when flagIndexGroupCounts is set
+//	           (groups * u16 when universe <= 65535, else groups * u32)
 //	summary    optional UnlistedSummary when flagIndexSummary is set (80 bytes
-//	           base; 120 bytes when flagIndexSummaryExt is also set)
+//	           base; 120 bytes when flagIndexSummaryExt is also set; 1200 bytes
+//	           when flagIndexSummaryV2 is also set)
 //	trailer    u32 words, u32 bytes of the lists region, u32 bytes of the
 //	           words, u32 values the lists range over, u32 flags | groups of
 //	           rows that they range over in their place, or 0 (groups.go), u32
@@ -60,16 +64,24 @@ const (
 	unlistedSummarySize     = 80
 	unlistedSummaryExtSize  = 40
 	unlistedSummaryFullSize = unlistedSummarySize + unlistedSummaryExtSize
+	// unlistedSummaryV2Size holds the non-hex UnlistedSummary v2 extension:
+	// 6 structural masks + prefix2 (56B), 1024-bit prefix3/prefix4/suffix3/suffix4
+	// 2-hash blooms (512B), and 4096-bit 3-gram bloom (512B) = 1080 bytes.
+	unlistedSummaryV2Size  = 1080
+	unlistedSummaryV2Total = unlistedSummaryFullSize + unlistedSummaryV2Size
 	// High bits of the groups word in the index trailer record whether the
 	// directory lists every distinct word of the column, carries an
 	// UnlistedSummary of omitted words (with optional lastChar + 3-gram bloom
-	// extension), or splits lists into independently compressed mini-sections.
-	// Older parts leave these bits clear.
-	flagIndexComplete   uint32 = 1 << 31
-	flagIndexSummary    uint32 = 1 << 30
-	flagIndexSections   uint32 = 1 << 29
-	flagIndexSummaryExt uint32 = 1 << 28
-	indexGroupsMask     uint32 = 1<<28 - 1
+	// extension and optional v2 non-hex high-selectivity extension), or splits
+	// lists into independently compressed mini-sections. Older parts leave
+	// these bits clear.
+	flagIndexComplete    uint32 = 1 << 31
+	flagIndexSummary     uint32 = 1 << 30
+	flagIndexSections    uint32 = 1 << 29
+	flagIndexSummaryExt  uint32 = 1 << 28
+	flagIndexSummaryV2   uint32 = 1 << 27
+	flagIndexGroupCounts uint32 = 1 << 26
+	indexGroupsMask      uint32 = 1<<26 - 1
 	// maxListSections caps the number of independently compressed posting-list
 	// mini-sections (4-bit nibble per word -> 0..15).
 	maxListSections = 16
@@ -122,6 +134,9 @@ func summaryBytesForFlags(flags uint32) int {
 	if flags&flagIndexSummary == 0 {
 		return 0
 	}
+	if flags&flagIndexSummaryV2 != 0 {
+		return unlistedSummaryV2Total
+	}
 	if flags&flagIndexSummaryExt != 0 {
 		return unlistedSummaryFullSize
 	}
@@ -129,10 +144,36 @@ func summaryBytesForFlags(flags uint32) int {
 	return unlistedSummarySize
 }
 
+// groupCountsBytesForFlags returns the serialized per-group row-count array
+// byte size in a WordIndex directory for (flags, groups, universe).
+func groupCountsBytesForFlags(flags uint32, groups, universe int) int {
+	if flags&flagIndexGroupCounts == 0 || groups <= 0 {
+		return 0
+	}
+	if universe <= math.MaxUint16 {
+		return groups * 2
+	}
+
+	return groups * 4
+}
+
+// dirTailBytesForFlags returns the trailing bytes after buckets/secTable in a
+// WordIndex directory: optional groupCounts + optional summary + trailer.
+func dirTailBytesForFlags(flags uint32, groups, universe int) int {
+	return groupCountsBytesForFlags(flags, groups, universe) + summaryBytesForFlags(flags) + indexTrailer
+}
+
+// hexCharMask covers ASCII '0'..'9' (bits 0..9) and 'a'..'f' (bits 10..15).
+const hexCharMask uint64 = (1 << 16) - 1
+
 // UnlistedSummary summarizes the words a column's WordIndex omitted for budget
 // or length over 255 bytes. The base 80 bytes cover length, first three byte
 // positions, character set, and 2..4-byte prefixes; the 40-byte extension
-// (flagIndexSummaryExt) adds last-byte and 256-bit 3-gram bloom filters.
+// (flagIndexSummaryExt) adds last-byte and 256-bit 3-gram bloom filters; the
+// optional 1080-byte v2 extension (flagIndexSummaryV2) summarizes only omitted
+// words containing at least one byte outside [0-9a-f] with 1024-bit 2-hash
+// prefix/suffix blooms and a 4096-bit 3-gram bloom so high-cardinality hex IDs
+// cannot saturate pattern settlement.
 // MayMatch* methods never return false for a pattern matching an omitted word.
 type UnlistedSummary struct {
 	lenMask  uint64
@@ -145,12 +186,97 @@ type UnlistedSummary struct {
 	prefix4  [2]uint64
 	lastChar uint64
 	trigram3 [4]uint64
+
+	hasV2      bool
+	saturated  bool
+	nhLenMask  uint64
+	nhPos0     uint64
+	nhPos1     uint64
+	nhPos2     uint64
+	nhLastChar uint64
+	nhAnyChar  uint64
+	nhPrefix2  uint64
+	nhPrefix3  [16]uint64
+	nhPrefix4  [16]uint64
+	nhSuffix3  [16]uint64
+	nhSuffix4  [16]uint64
+	nhTrigram3 [64]uint64
+}
+
+func (s *UnlistedSummary) hasNonHex() bool {
+	return !s.saturated && s.hasV2 && s.nhLenMask != 0
+}
+
+// v1Crowded reports whether the legacy 256-bit 3-gram or 128-bit prefix3/4
+// bloom filters are at least 25% saturated, where the v2 non-hex extension
+// meaningfully reduces false-positive text scans.
+func (s *UnlistedSummary) v1Crowded() bool {
+	triBits := bits.OnesCount64(s.trigram3[0]) + bits.OnesCount64(s.trigram3[1]) +
+		bits.OnesCount64(s.trigram3[2]) + bits.OnesCount64(s.trigram3[3])
+	if triBits >= 64 {
+		return true
+	}
+	if bits.OnesCount64(s.prefix3[0])+bits.OnesCount64(s.prefix3[1]) >= 32 {
+		return true
+	}
+
+	return bits.OnesCount64(s.prefix4[0])+bits.OnesCount64(s.prefix4[1]) >= 32
+}
+
+func bloomSet1024(bits *[16]uint64, v uint64) {
+	b1 := ((v * 0x9e3779b97f4a7c15) >> 32) & 1023
+	bits[b1>>6] |= uint64(1) << (b1 & 63)
+	b2 := (((v ^ (v >> 13)) * 0xbf58476d1ce4e5b9) >> 32) & 1023
+	bits[b2>>6] |= uint64(1) << (b2 & 63)
+}
+
+func bloomHas1024(bits *[16]uint64, v uint64) bool {
+	b1 := ((v * 0x9e3779b97f4a7c15) >> 32) & 1023
+	if bits[b1>>6]&(uint64(1)<<(b1&63)) == 0 {
+		return false
+	}
+	b2 := (((v ^ (v >> 13)) * 0xbf58476d1ce4e5b9) >> 32) & 1023
+
+	return bits[b2>>6]&(uint64(1)<<(b2&63)) != 0
+}
+
+func (s *UnlistedSummary) addNonHex(word []byte, wordChars uint64) {
+	n := len(word)
+	s.hasV2 = true
+	s.nhLenMask |= 1 << uint(min(n-1, 63))
+	s.nhPos0 |= summaryCharMask[word[0]]
+	s.nhLastChar |= summaryCharMask[word[n-1]]
+	s.nhAnyChar |= wordChars
+	if n >= 2 {
+		s.nhPos1 |= summaryCharMask[word[1]]
+		s.nhPrefix2 |= 1 << summaryPrefix2Bit(word)
+	}
+	if n >= 3 {
+		s.nhPos2 |= summaryCharMask[word[2]]
+		p3 := uint64(word[0]) | uint64(word[1])<<8 | uint64(word[2])<<16
+		bloomSet1024(&s.nhPrefix3, p3)
+		s3 := uint64(word[n-3]) | uint64(word[n-2])<<8 | uint64(word[n-1])<<16
+		bloomSet1024(&s.nhSuffix3, s3)
+		v := uint64(word[0]) | uint64(word[1])<<8
+		for i := 2; i < n; i++ {
+			v = (v | uint64(word[i])<<16) & 0xffffff
+			b := ((v * 0x9e3779b97f4a7c15) >> 32) & 4095
+			s.nhTrigram3[b>>6] |= uint64(1) << (b & 63)
+			v >>= 8
+		}
+	}
+	if n >= 4 {
+		p4 := uint64(word[0]) | uint64(word[1])<<8 | uint64(word[2])<<16 | uint64(word[3])<<24
+		bloomSet1024(&s.nhPrefix4, p4)
+		s4 := uint64(word[n-4]) | uint64(word[n-3])<<8 | uint64(word[n-2])<<16 | uint64(word[n-1])<<24
+		bloomSet1024(&s.nhSuffix4, s4)
+	}
 }
 
 // Add records a folded word in the summary.
 func (s *UnlistedSummary) Add(word []byte) {
 	n := len(word)
-	if n == 0 {
+	if n == 0 || s.saturated {
 		return
 	}
 	s.lenMask |= 1 << uint(min(n-1, 63))
@@ -169,11 +295,11 @@ func (s *UnlistedSummary) Add(word []byte) {
 		b := summaryPrefix4Bit(word)
 		s.prefix4[b>>6] |= 1 << (b & 63)
 	}
-	anyChar := s.anyChar
+	var wordChars uint64
 	for _, c := range word {
-		anyChar |= summaryCharMask[c]
+		wordChars |= summaryCharMask[c]
 	}
-	s.anyChar = anyChar
+	s.anyChar |= wordChars
 	if n >= 3 {
 		v := uint64(word[0]) | uint64(word[1])<<8
 		for i := 2; i < n; i++ {
@@ -183,16 +309,26 @@ func (s *UnlistedSummary) Add(word []byte) {
 			v >>= 8
 		}
 	}
+	if wordChars&^hexCharMask != 0 {
+		s.addNonHex(word, wordChars)
+	}
 }
 
 // AddAll saturates the summary so MayMatch* returns true for every pattern.
 func (s *UnlistedSummary) AddAll() {
 	const all = ^uint64(0)
-	*s = UnlistedSummary{
-		lenMask: all, pos0: all, pos1: all, pos2: all, anyChar: all,
-		prefix2: all, prefix3: [2]uint64{all, all}, prefix4: [2]uint64{all, all},
-		lastChar: all, trigram3: [4]uint64{all, all, all, all},
-	}
+	s.lenMask = all
+	s.pos0 = all
+	s.pos1 = all
+	s.pos2 = all
+	s.anyChar = all
+	s.prefix2 = all
+	s.prefix3 = [2]uint64{all, all}
+	s.prefix4 = [2]uint64{all, all}
+	s.lastChar = all
+	s.trigram3 = [4]uint64{all, all, all, all}
+	s.hasV2 = false
+	s.saturated = true
 }
 
 // MayMatchPrefix reports whether any unlisted word summarized by s may start
@@ -228,10 +364,18 @@ func (s *UnlistedSummary) MayMatchPrefix(prefix []byte) bool {
 		}
 	}
 	anyChar := s.anyChar
+	nonHex := false
 	for _, c := range prefix {
-		if anyChar&summaryCharMask[c] == 0 {
+		m := summaryCharMask[c]
+		if anyChar&m == 0 {
 			return false
 		}
+		if m&^hexCharMask != 0 {
+			nonHex = true
+		}
+	}
+	if nonHex && s.hasV2 && !s.nhMayMatchPrefix(prefix) {
+		return false
 	}
 
 	return true
@@ -255,9 +399,40 @@ func (s *UnlistedSummary) put(dst []byte) {
 		binary.LittleEndian.PutUint64(dst[104:], s.trigram3[2])
 		binary.LittleEndian.PutUint64(dst[112:], s.trigram3[3])
 	}
+	if len(dst) >= unlistedSummaryV2Total {
+		off := unlistedSummaryFullSize
+		binary.LittleEndian.PutUint64(dst[off:], s.nhLenMask)
+		binary.LittleEndian.PutUint64(dst[off+8:], s.nhPos0)
+		binary.LittleEndian.PutUint64(dst[off+16:], s.nhPos1)
+		binary.LittleEndian.PutUint64(dst[off+24:], s.nhPos2)
+		binary.LittleEndian.PutUint64(dst[off+32:], s.nhLastChar)
+		binary.LittleEndian.PutUint64(dst[off+40:], s.nhAnyChar)
+		binary.LittleEndian.PutUint64(dst[off+48:], s.nhPrefix2)
+		off += 56
+		for i := range s.nhPrefix3 {
+			binary.LittleEndian.PutUint64(dst[off+i*8:], s.nhPrefix3[i])
+		}
+		off += len(s.nhPrefix3) * 8
+		for i := range s.nhPrefix4 {
+			binary.LittleEndian.PutUint64(dst[off+i*8:], s.nhPrefix4[i])
+		}
+		off += len(s.nhPrefix4) * 8
+		for i := range s.nhSuffix3 {
+			binary.LittleEndian.PutUint64(dst[off+i*8:], s.nhSuffix3[i])
+		}
+		off += len(s.nhSuffix3) * 8
+		for i := range s.nhSuffix4 {
+			binary.LittleEndian.PutUint64(dst[off+i*8:], s.nhSuffix4[i])
+		}
+		off += len(s.nhSuffix4) * 8
+		for i := range s.nhTrigram3 {
+			binary.LittleEndian.PutUint64(dst[off+i*8:], s.nhTrigram3[i])
+		}
+	}
 }
 
 func (s *UnlistedSummary) readFrom(src []byte) {
+	s.saturated = false
 	s.lenMask = binary.LittleEndian.Uint64(src[0:])
 	s.pos0 = binary.LittleEndian.Uint64(src[8:])
 	s.pos1 = binary.LittleEndian.Uint64(src[16:])
@@ -278,6 +453,39 @@ func (s *UnlistedSummary) readFrom(src []byte) {
 		const all = ^uint64(0)
 		s.lastChar = all
 		s.trigram3 = [4]uint64{all, all, all, all}
+	}
+	if len(src) >= unlistedSummaryV2Total {
+		s.hasV2 = true
+		off := unlistedSummaryFullSize
+		s.nhLenMask = binary.LittleEndian.Uint64(src[off:])
+		s.nhPos0 = binary.LittleEndian.Uint64(src[off+8:])
+		s.nhPos1 = binary.LittleEndian.Uint64(src[off+16:])
+		s.nhPos2 = binary.LittleEndian.Uint64(src[off+24:])
+		s.nhLastChar = binary.LittleEndian.Uint64(src[off+32:])
+		s.nhAnyChar = binary.LittleEndian.Uint64(src[off+40:])
+		s.nhPrefix2 = binary.LittleEndian.Uint64(src[off+48:])
+		off += 56
+		for i := range s.nhPrefix3 {
+			s.nhPrefix3[i] = binary.LittleEndian.Uint64(src[off+i*8:])
+		}
+		off += len(s.nhPrefix3) * 8
+		for i := range s.nhPrefix4 {
+			s.nhPrefix4[i] = binary.LittleEndian.Uint64(src[off+i*8:])
+		}
+		off += len(s.nhPrefix4) * 8
+		for i := range s.nhSuffix3 {
+			s.nhSuffix3[i] = binary.LittleEndian.Uint64(src[off+i*8:])
+		}
+		off += len(s.nhSuffix3) * 8
+		for i := range s.nhSuffix4 {
+			s.nhSuffix4[i] = binary.LittleEndian.Uint64(src[off+i*8:])
+		}
+		off += len(s.nhSuffix4) * 8
+		for i := range s.nhTrigram3 {
+			s.nhTrigram3[i] = binary.LittleEndian.Uint64(src[off+i*8:])
+		}
+	} else {
+		s.hasV2 = false
 	}
 }
 
@@ -462,7 +670,7 @@ func (ix *indexBuffers) held() int {
 		cap(ix.secOf) + cap(ix.wordSec) +
 		8*cap(ix.listed) + int(unsafe.Sizeof(indexColumn{}))*cap(ix.cols)
 	g := &ix.groups
-	n += 4*(cap(g.valAt)+cap(g.valWords)+cap(g.fill)+cap(g.slots)+cap(g.rep)+cap(g.valGroup)+cap(g.listAt)+cap(g.lists)) +
+	n += 4*(cap(g.valAt)+cap(g.valWords)+cap(g.fill)+cap(g.slots)+cap(g.rep)+cap(g.valGroup)+cap(g.listAt)+cap(g.lists)+cap(g.groupCounts)) +
 		2*(cap(g.forms)+cap(g.sizes)) + cap(g.codesBuf) + cap(g.tail)
 
 	return n
@@ -847,6 +1055,7 @@ func (w *Writer) stageWordIndexBytes(pathID uint32, kind vec.Kind, dirBytes, lis
 	words := binary.LittleEndian.Uint32(tr[0:])
 	trLists := binary.LittleEndian.Uint32(tr[4:])
 	wordBytes := binary.LittleEndian.Uint32(tr[8:])
+	universe := binary.LittleEndian.Uint32(tr[12:])
 	rawGroups := binary.LittleEndian.Uint32(tr[16:])
 	flags := rawGroups &^ indexGroupsMask
 	groups := rawGroups & indexGroupsMask
@@ -855,6 +1064,12 @@ func (w *Writer) stageWordIndexBytes(pathID uint32, kind vec.Kind, dirBytes, lis
 	}
 	if flags&flagIndexSummaryExt != 0 {
 		w.hasWordSummaryExt = true
+	}
+	if flags&flagIndexSummaryV2 != 0 {
+		w.hasWordSummaryV2 = true
+	}
+	if flags&flagIndexGroupCounts != 0 {
+		w.hasWordGroupCounts = true
 	}
 	dirFrom := len(w.blockWordDirBuf)
 	listsFrom := len(w.blockWordListBuf)
@@ -870,8 +1085,8 @@ func (w *Writer) stageWordIndexBytes(pathID uint32, kind vec.Kind, dirBytes, lis
 		wordSecBytes := (words + 1) / 2
 		bucketsBytes := ((words + wordBucket - 1) / wordBucket) * 4
 		secTableStart := int(wordBytes) + int(words)*wordEntry + int(wordSecBytes) + int(bucketsBytes)
-		summaryBytes := summaryBytesForFlags(flags)
-		secTableEnd := len(dirBytes) - indexTrailer - summaryBytes
+		tailBytes := dirTailBytesForFlags(flags, int(groups), int(universe))
+		secTableEnd := len(dirBytes) - tailBytes
 		if secTableStart < 0 || secTableStart+1 > secTableEnd {
 			return 0, 0, 0, ErrCorrupt
 		}
@@ -1037,8 +1252,9 @@ func (w *Writer) copyWordIndex(src *Part, blockIdx int, ref *ColumnRef, blockDat
 	wordSecBytes := (words + 1) / 2
 	bucketsBytes := ((words + wordBucket - 1) / wordBucket) * 4
 	secTableStart := wordBytes + words*wordEntry + wordSecBytes + bucketsBytes
-	summaryBytes := summaryBytesForFlags(flags)
-	secTable := dirBytes[secTableStart : len(dirBytes)-indexTrailer-summaryBytes]
+	universe := int(binary.LittleEndian.Uint32(tr[12:]))
+	tailBytes := dirTailBytesForFlags(flags, int(groups), universe)
+	secTable := dirBytes[secTableStart : len(dirBytes)-tailBytes]
 	if crc32.Checksum(secTable, castagnoli) != listsOrTableCRC {
 		return 0, 0, 0, ErrCorrupt
 	}
@@ -1113,8 +1329,9 @@ func verifyWordIndexDirAndLists(src *Part, slot uint32, dirBytes, listsBytes []b
 	wordSecBytes := (words + 1) / 2
 	bucketsBytes := ((words + wordBucket - 1) / wordBucket) * 4
 	secTableStart := wordBytes + words*wordEntry + wordSecBytes + bucketsBytes
-	summaryBytes := summaryBytesForFlags(flags)
-	secTable := dirBytes[secTableStart : len(dirBytes)-indexTrailer-summaryBytes]
+	universe := int(binary.LittleEndian.Uint32(tr[12:]))
+	tailBytes := dirTailBytesForFlags(flags, int(groups), universe)
+	secTable := dirBytes[secTableStart : len(dirBytes)-tailBytes]
 	if crc32.Checksum(secTable, castagnoli) != listsOrTableCRC {
 		return ErrCorrupt
 	}
@@ -1300,9 +1517,12 @@ func (w *Writer) writeGroupWordIndexes(cg *closedGroupEntry) {
 		if e.secCount >= 2 {
 			dirBuf := w.groupWordDirBuf[e.dirFrom:e.dirTo]
 			tr := dirBuf[len(dirBuf)-indexTrailer:]
-			flags := binary.LittleEndian.Uint32(tr[16:]) &^ indexGroupsMask
-			summaryBytes := summaryBytesForFlags(flags)
-			secTable := dirBuf[e.secTableOff : len(dirBuf)-indexTrailer-summaryBytes]
+			rawGroups := binary.LittleEndian.Uint32(tr[16:])
+			flags := rawGroups &^ indexGroupsMask
+			groups := int(rawGroups & indexGroupsMask)
+			universe := int(binary.LittleEndian.Uint32(tr[12:]))
+			tailBytes := dirTailBytesForFlags(flags, groups, universe)
+			secTable := dirBuf[e.secTableOff : len(dirBuf)-tailBytes]
 			binary.LittleEndian.PutUint32(tr[20:], crc32.Checksum(secTable, castagnoli))
 			binary.LittleEndian.PutUint32(tr[24:], crc32.Checksum(dirBuf[:len(dirBuf)-4], castagnoli))
 		}
@@ -1425,6 +1645,9 @@ func (w *Writer) resetIndexes() {
 func (w *Writer) columnIndex(c *indexColumn, budget int) (out, pf []byte) {
 	ix := &w.ix
 	w.countTokens(c)
+	if ent := &w.ents[c.ent]; ent.kind == vec.KindString {
+		w.observeFreshWordCounts(ent.pathID, c)
+	}
 	universe := c.values
 	if !c.dict {
 		universe = w.blockRows
@@ -1505,7 +1728,7 @@ func (w *Writer) columnIndex(c *indexColumn, budget int) (out, pf []byte) {
 	var listed vec.Bitmap
 	hasUnlisted := len(out) == 0 || c.hasOverflow || finalKeep < c.keysTo-c.keysFrom
 	if len(out) > 0 && hasUnlisted {
-		listed = w.fillUnlistedSummary(c, out, ix.order[:finalKeep])
+		out, listed = w.fillUnlistedSummary(c, out, ix.order[:finalKeep], budget)
 	}
 	if hasUnlisted && c.cutsTo-c.cutsFrom >= 2 {
 		pf = w.buildPageFilter(c, listed, ix.pageFilter[:0])
@@ -1520,10 +1743,12 @@ func (w *Writer) columnIndex(c *indexColumn, budget int) (out, pf []byte) {
 	return out, pf
 }
 
-// fillUnlistedSummary populates the 80-byte summary reserved before the
-// trailer of out with every word of column c not in keptOrder, updates the
-// directory checksum, and returns the listed-token bitmap.
-func (w *Writer) fillUnlistedSummary(c *indexColumn, out []byte, keptOrder []int32) vec.Bitmap {
+// fillUnlistedSummary populates the summary reserved before the trailer of out
+// with every word of column c not in keptOrder (appending the v2 non-hex
+// extension when any non-hex word is omitted, v1 is crowded, and budget permits),
+// updates the directory checksum, and returns the updated slice and listed-token
+// bitmap.
+func (w *Writer) fillUnlistedSummary(c *indexColumn, out []byte, keptOrder []int32, budget int) ([]byte, vec.Bitmap) {
 	ix := &w.ix
 	n := c.keysTo - c.keysFrom
 	listed := vec.Bitmap(grow(ix.listed, vec.BitmapWords(n)))
@@ -1543,13 +1768,24 @@ func (w *Writer) fillUnlistedSummary(c *indexColumn, out []byte, keptOrder []int
 		}
 	}
 	trAt := len(out) - indexTrailer
-	flags := binary.LittleEndian.Uint32(out[trAt+16:]) &^ indexGroupsMask
+	rawGroups := binary.LittleEndian.Uint32(out[trAt+16:])
+	flags := rawGroups &^ indexGroupsMask
 	sumSize := summaryBytesForFlags(flags)
-	summary.put(out[trAt-sumSize : trAt])
+	sumStart := trAt - sumSize
 	lists := int(binary.LittleEndian.Uint32(out[trAt+4:]))
+	if summary.hasNonHex() && summary.v1Crowded() && w.blockRows >= 4096 && budget >= unlistedSummaryV2Size && flags&flagIndexSummaryV2 == 0 {
+		var tr [indexTrailer]byte
+		copy(tr[:], out[trAt:])
+		binary.LittleEndian.PutUint32(tr[16:], rawGroups|flagIndexSummaryV2)
+		out = slices.Grow(out, unlistedSummaryV2Size)[:len(out)+unlistedSummaryV2Size]
+		summary.put(out[sumStart : sumStart+unlistedSummaryV2Total])
+		copy(out[len(out)-indexTrailer:], tr[:])
+	} else {
+		summary.put(out[sumStart:trAt])
+	}
 	binary.LittleEndian.PutUint32(out[len(out)-4:], crc32.Checksum(out[lists:len(out)-4], castagnoli))
 
-	return listed
+	return out, listed
 }
 
 // searchLists returns the most of the priced words, more than lo, whose
@@ -1990,7 +2226,7 @@ func (w *Writer) encodeIndex(c *indexColumn, order []int32, universe int) (index
 		}
 		ix.section = section
 
-		return w.appendWordDirectory(c, section, byWord, nil, nil, universe, 0, wordSec, secDescs[:secCount], secCount), len(section)
+		return w.appendWordDirectory(c, section, byWord, nil, nil, universe, 0, nil, wordSec, secDescs[:secCount], secCount), len(section)
 	}
 	data := ix.lists[:0]
 	for _, i := range byWord {
@@ -2008,7 +2244,7 @@ func (w *Writer) encodeIndex(c *indexColumn, order []int32, universe int) (index
 	section := w.blobs.appendBlob(ix.section[:0], data, &w.e.zbuf)
 	ix.section = section
 
-	return w.appendWordDirectory(c, section, byWord, nil, nil, universe, 0, nil, nil, 0), len(section)
+	return w.appendWordDirectory(c, section, byWord, nil, nil, universe, 0, nil, nil, nil, 0), len(section)
 }
 
 // countTokens sets ix.tokens to the distinct tokens of column c, each with
@@ -2272,22 +2508,38 @@ func parseWordDirShape(dirBuf []byte, secMode int, groupWordListsLen uint64) (wo
 	if l == 0 || (w == 0 && b != 0) || w > uint64(len(dirBuf))/wordEntry || b > uint64(len(dirBuf)) {
 		return 0, 0, 0, 0, false
 	}
+	u := uint64(binary.LittleEndian.Uint32(tr[12:]))
 	rawGroups := binary.LittleEndian.Uint32(tr[16:])
 	flags := rawGroups &^ indexGroupsMask
 	groups := rawGroups & indexGroupsMask
-	if flags&^(flagIndexComplete|flagIndexSummary|flagIndexSections|flagIndexSummaryExt) != 0 ||
+	if flags&^(flagIndexComplete|flagIndexSummary|flagIndexSections|flagIndexSummaryExt|flagIndexSummaryV2|flagIndexGroupCounts) != 0 ||
 		flags&(flagIndexComplete|flagIndexSummary) == flagIndexComplete|flagIndexSummary ||
-		(flags&flagIndexSummaryExt != 0 && flags&flagIndexSummary == 0) {
+		(flags&flagIndexSummaryExt != 0 && flags&flagIndexSummary == 0) ||
+		(flags&flagIndexSummaryV2 != 0 && flags&(flagIndexSummary|flagIndexSummaryExt) != flagIndexSummary|flagIndexSummaryExt) {
 		return 0, 0, 0, 0, false
 	}
+	var gcBytes uint64
+	if flags&flagIndexGroupCounts != 0 {
+		if groups == 0 || u == 0 || uint64(groups) > u+1 {
+			return 0, 0, 0, 0, false
+		}
+		elemSize := uint64(2)
+		if u > math.MaxUint16 {
+			elemSize = 4
+		}
+		gcBytes = uint64(groups) * elemSize
+		if gcBytes > uint64(len(dirBuf)) {
+			return 0, 0, 0, 0, false
+		}
+	}
 	summary := uint64(summaryBytesForFlags(flags))
+	tailBytes := gcBytes + summary + indexTrailer
 	buckets := (w + wordBucket - 1) / wordBucket
 	if flags&flagIndexSections == 0 {
-		return int(w), int(l), int(b), 0, b+w*wordEntry+buckets*4+summary+indexTrailer == uint64(len(dirBuf))
+		return int(w), int(l), int(b), 0, b+w*wordEntry+buckets*4+tailBytes == uint64(len(dirBuf))
 	}
 	wordSecBytes := (w + 1) / 2
 	secTableOff := b + w*wordEntry + wordSecBytes + buckets*4
-	tailBytes := summary + indexTrailer
 	if secTableOff+1+tailBytes > uint64(len(dirBuf)) {
 		return 0, 0, 0, 0, false
 	}
@@ -2388,23 +2640,29 @@ func (c *ColumnRef) indexShape(chunk []byte) (words, lists, wordBytes int, ok bo
 // WordIndex is the index of the words of one column of a block.
 type WordIndex struct {
 	b        *Block
+	p        *Part
+	ctx      context.Context
 	slot     uint32
 	listsCRC uint32
 	entries  bool
 	// complete is set when every distinct word of the column has a list.
 	// When complete is false and hasSummary is true, summary covers all
-	// omitted words.
-	complete   bool
-	hasSummary bool
-	summary    UnlistedSummary
+	// omitted words (parsed lazily from summaryBuf when verified == true).
+	complete      bool
+	hasSummary    bool
+	summaryParsed bool
+	summaryBuf    []byte
+	summary       UnlistedSummary
 	// groups, when not 0, is the number of groups of rows that the lists
-	// range over; codes holds the group of each row once read, and member
-	// marks the groups of a list.
-	groups int
-	codes  []uint32
-	member []uint64
-	glist  []uint32
-	union  vec.Bitmap
+	// range over; groupCounts is a zero-copy slice of dirBuf holding per-group
+	// row counts when flagIndexGroupCounts is set; codes holds the group of
+	// each row once read, and member marks the groups of a list.
+	groups      int
+	groupCounts []byte
+	codes       []uint32
+	member      []uint64
+	glist       []uint32
+	union       vec.Bitmap
 	// words, meta, wordSec and buckets are the words of the directory, their
 	// rows and lists, optional packed 4-bit section indices, and where their
 	// buckets start; n is the number of words, and cur holds the word that a
@@ -2421,6 +2679,7 @@ type WordIndex struct {
 	// Single-section (secCount == 0) decoded lists and offsets.
 	decoded       []byte
 	offs          []uint32
+	codesOff      int
 	read          bool
 	listsVerified bool
 	// Multi-section (secCount >= 2) lazy section state.
@@ -2442,6 +2701,14 @@ type WordIndex struct {
 // universe/groups bounds, and monotonic bucket offsets, and resets list decode
 // state while preserving x's reusable scratch buffers.
 func bindWordDir(dirBuf []byte, words, lists, wordBytes, stride, universe int, entries bool, x *WordIndex) error {
+	return bindWordDirChecked(dirBuf, words, lists, wordBytes, stride, universe, entries, false, x)
+}
+
+// bindWordDirChecked populates x's directory metadata. When verified is true
+// (soundIndex already confirmed dirBuf's CRC and structural invariants on an
+// earlier read), it skips redundant secTable CRC, bucket monotonicity checks,
+// and eager UnlistedSummary unpacking.
+func bindWordDirChecked(dirBuf []byte, words, lists, wordBytes, stride, universe int, entries, verified bool, x *WordIndex) error {
 	tr := dirBuf[len(dirBuf)-indexTrailer:]
 	rawGroups := binary.LittleEndian.Uint32(tr[16:])
 	flags := rawGroups &^ indexGroupsMask
@@ -2449,8 +2716,16 @@ func bindWordDir(dirBuf []byte, words, lists, wordBytes, stride, universe int, e
 	x.complete = flags&flagIndexComplete != 0
 	x.hasSummary = flags&flagIndexSummary != 0
 	if x.hasSummary {
-		x.summary.readFrom(dirBuf[len(dirBuf)-indexTrailer-summaryBytes : len(dirBuf)-indexTrailer])
+		x.summaryBuf = dirBuf[len(dirBuf)-indexTrailer-summaryBytes : len(dirBuf)-indexTrailer]
+		if verified {
+			x.summaryParsed = false
+		} else {
+			x.summary.readFrom(x.summaryBuf)
+			x.summaryParsed = true
+		}
 	} else {
+		x.summaryBuf = nil
+		x.summaryParsed = true
 		x.summary = UnlistedSummary{}
 	}
 	x.listsCRC = binary.LittleEndian.Uint32(tr[20:])
@@ -2460,6 +2735,14 @@ func bindWordDir(dirBuf []byte, words, lists, wordBytes, stride, universe int, e
 	entriesEnd := wordBytes + words*wordEntry
 	x.meta = dirBuf[wordBytes:entriesEnd]
 	x.universe, x.groups = int(binary.LittleEndian.Uint32(tr[12:])), int(rawGroups&indexGroupsMask)
+	gcBytes := groupCountsBytesForFlags(flags, x.groups, x.universe)
+	tailBytes := gcBytes + summaryBytes + indexTrailer
+	if gcBytes > 0 {
+		gcEnd := len(dirBuf) - indexTrailer - summaryBytes
+		x.groupCounts = dirBuf[gcEnd-gcBytes : gcEnd]
+	} else {
+		x.groupCounts = nil
+	}
 	if flags&flagIndexSections != 0 {
 		wordSecBytes := (words + 1) / 2
 		bucketsBytes := ((words + wordBucket - 1) / wordBucket) * 4
@@ -2467,8 +2750,8 @@ func bindWordDir(dirBuf []byte, words, lists, wordBytes, stride, universe int, e
 		bucketsEnd := wordSecEnd + bucketsBytes
 		x.wordSec = dirBuf[entriesEnd:wordSecEnd]
 		x.buckets = dirBuf[wordSecEnd:bucketsEnd]
-		secTable := dirBuf[bucketsEnd : len(dirBuf)-indexTrailer-summaryBytes]
-		if crc32.Checksum(secTable, castagnoli) != x.listsCRC {
+		secTable := dirBuf[bucketsEnd : len(dirBuf)-tailBytes]
+		if !verified && crc32.Checksum(secTable, castagnoli) != x.listsCRC {
 			return ErrCorrupt
 		}
 		nListSecs := int(secTable[0])
@@ -2498,29 +2781,55 @@ func bindWordDir(dirBuf []byte, words, lists, wordBytes, stride, universe int, e
 		x.wordSec = nil
 		x.secCount = 0
 		x.hasCodesSec = false
-		x.buckets = dirBuf[entriesEnd : len(dirBuf)-indexTrailer-summaryBytes]
+		x.buckets = dirBuf[entriesEnd : len(dirBuf)-tailBytes]
 	}
-	// The lists range over the rows of the block, or over the entries of a
-	// dictionary, which are no more than its values.
-	if x.entries && (x.universe < 1 || x.universe > universe) || !x.entries && x.universe != universe {
-		return ErrCorrupt
-	}
-	if x.groups != 0 && (x.entries || x.groups > x.universe+1) {
-		return ErrCorrupt
-	}
-	// A bucket starts with a whole word, the first at 0; the rest ascend.
-	last := -1
-	for k := 0; k < len(x.buckets); k += 4 {
-		at := int(binary.LittleEndian.Uint32(x.buckets[k:]))
-		if at <= last || at >= len(x.words) || k == 0 && at != 0 {
+	if !verified {
+		// The lists range over the rows of the block, or over the entries of a
+		// dictionary, which are no more than its values.
+		if x.entries && (x.universe < 1 || x.universe > universe) || !x.entries && x.universe != universe {
 			return ErrCorrupt
 		}
-		last = at
+		if x.groups != 0 && (x.entries || x.groups > x.universe+1) {
+			return ErrCorrupt
+		}
+		if len(x.groupCounts) > 0 {
+			var sum uint64
+			if x.universe <= math.MaxUint16 {
+				for g := range x.groups {
+					sum += uint64(binary.LittleEndian.Uint16(x.groupCounts[g*2:]))
+				}
+			} else {
+				for g := range x.groups {
+					sum += uint64(binary.LittleEndian.Uint32(x.groupCounts[g*4:]))
+				}
+			}
+			if sum != uint64(x.universe) {
+				return ErrCorrupt
+			}
+		}
+		// A bucket starts with a whole word, the first at 0; the rest ascend.
+		last := -1
+		for k := 0; k < len(x.buckets); k += 4 {
+			at := int(binary.LittleEndian.Uint32(x.buckets[k:]))
+			if at <= last || at >= len(x.words) || k == 0 && at != 0 {
+				return ErrCorrupt
+			}
+			last = at
+		}
 	}
 	x.read, x.listsVerified, x.offsReady, x.codesLoaded, x.secLoaded, x.offs = false, false, false, false, 0, x.offs[:0]
 	x.secRaw = [maxListSections + 1][]byte{}
 
 	return nil
+}
+
+func (x *WordIndex) ensureSummary() {
+	if !x.summaryParsed {
+		if len(x.summaryBuf) > 0 {
+			x.summary.readFrom(x.summaryBuf)
+		}
+		x.summaryParsed = true
+	}
 }
 
 // WordIndex points x at the index of the words of the column of ref, and
@@ -2541,6 +2850,8 @@ func (b *Block) WordIndex(ref *ColumnRef, x *WordIndex) (bool, error) {
 	var ok bool
 	var listsOff uint32
 	var groupListsOff uint64
+	soundWord, soundBitMask := soundBit(b.part.soundIndex, ref.slot)
+	wasVerified := groupWI && b.data != nil && soundWord.Load()&soundBitMask != 0
 	if groupWI {
 		g := &b.part.groups[b.part.groupOf(b.index)]
 		dirAbsOff := g.wordDirsOff + uint64(ref.wordDirOff)
@@ -2549,16 +2860,21 @@ func (b *Block) WordIndex(ref *ColumnRef, x *WordIndex) (bool, error) {
 		if b.data != nil {
 			b.aheadGroupWordDirs(ref)
 			dirBuf = b.part.blocks[dirAbsOff : dirAbsOff+uint64(ref.indexDir)]
-			words, lists, wordBytes, ok = ref.indexDirShape(dirBuf, true, g.wordListsLen)
-			if !ok {
-				return false, ErrCorrupt
-			}
-			tr := dirBuf[len(dirBuf)-indexTrailer:]
-			if word, bit := soundBit(b.part.soundIndex, ref.slot); word.Load()&bit == 0 {
+			if wasVerified {
+				tr := dirBuf[len(dirBuf)-indexTrailer:]
+				words = int(binary.LittleEndian.Uint32(tr[0:]))
+				lists = int(binary.LittleEndian.Uint32(tr[4:]))
+				wordBytes = int(binary.LittleEndian.Uint32(tr[8:]))
+				ok = true
+			} else {
+				words, lists, wordBytes, ok = ref.indexDirShape(dirBuf, true, g.wordListsLen)
+				if !ok {
+					return false, ErrCorrupt
+				}
+				tr := dirBuf[len(dirBuf)-indexTrailer:]
 				if crc32.Checksum(dirBuf[:len(dirBuf)-4], castagnoli) != binary.LittleEndian.Uint32(tr[24:]) {
 					return false, ErrCorrupt
 				}
-				word.Or(bit)
 			}
 		} else {
 			for attempt := range 2 {
@@ -2695,10 +3011,13 @@ func (b *Block) WordIndex(ref *ColumnRef, x *WordIndex) (bool, error) {
 	if ref.enc == encDict {
 		universe = ref.Count
 	}
-	if err := bindWordDir(dirBuf, words, lists, wordBytes, stride, universe, ref.enc == encDict, x); err != nil {
+	if err := bindWordDirChecked(dirBuf, words, lists, wordBytes, stride, universe, ref.enc == encDict, wasVerified, x); err != nil {
 		return false, err
 	}
-	x.b, x.slot = b, ref.slot
+	if !wasVerified && b.data != nil && groupWI {
+		soundWord.Or(soundBitMask)
+	}
+	x.b, x.p, x.ctx, x.slot = b, nil, nil, ref.slot
 	x.groupLists, x.groupListsOff = groupWI, groupListsOff
 	x.lists, x.listsOff = listsBuf, listsOff
 	if x.secCount == 0 && groupWI && b.data != nil {
@@ -2821,7 +3140,15 @@ func (x *WordIndex) Complete() bool { return x.complete }
 // search for the folded bytes of prefix: either every word is listed, or the
 // unlisted-word summary rules out prefix among omitted words.
 func (x *WordIndex) CanSettlePrefix(prefix []byte) bool {
-	return x.complete || (x.hasSummary && !x.summary.MayMatchPrefix(prefix))
+	if x.complete {
+		return true
+	}
+	if !x.hasSummary {
+		return false
+	}
+	x.ensureSummary()
+
+	return !x.summary.MayMatchPrefix(prefix)
 }
 
 // ListsSize returns the encoded byte size of the lists section.
@@ -3095,7 +3422,12 @@ func (x *WordIndex) Sections() int {
 
 // Release releases any memory-budget reservations held by x's decompressed
 // scratch buffers.
-func (x *WordIndex) Release() { x.releaseMem() }
+func (x *WordIndex) Release() {
+	x.releaseMem()
+	x.b, x.p, x.ctx = nil, nil, nil
+	x.words, x.meta, x.wordSec, x.buckets, x.lists, x.summaryBuf = nil, nil, nil, nil, nil, nil
+	x.secRaw = [maxListSections + 1][]byte{}
+}
 
 func (x *WordIndex) releaseMem() {
 	if x.secBudget != nil {
@@ -3105,14 +3437,21 @@ func (x *WordIndex) releaseMem() {
 }
 
 func (x *WordIndex) activeBudget() *mem.Budget {
-	if x.b == nil {
+	if x.b != nil {
+		if b := mem.BudgetFrom(x.b.ctx); b != nil {
+			return b
+		}
+		if x.b.part != nil {
+			return x.b.part.memBudget
+		}
+
 		return nil
 	}
-	if b := mem.BudgetFrom(x.b.ctx); b != nil {
+	if b := mem.BudgetFrom(x.ctx); b != nil {
 		return b
 	}
-	if x.b.part != nil {
-		return x.b.part.memBudget
+	if x.p != nil {
+		return x.p.memBudget
 	}
 
 	return nil
@@ -3257,7 +3596,8 @@ func (x *WordIndex) adviseSections(needMask uint16, needCodes bool) {
 func (x *WordIndex) readSectionBlob(k, wantRaw int, dst *[]byte) error {
 	d := &x.secDescs[k]
 	var secRaw []byte
-	if x.b == nil {
+	var releaseView func()
+	if x.b == nil && x.p == nil {
 		if raw := x.secRaw[k]; raw != nil {
 			secRaw = raw
 		} else if x.lists != nil && uint64(d.off) <= uint64(len(x.lists)) && uint64(d.storedLen) <= uint64(len(x.lists))-uint64(d.off) {
@@ -3267,6 +3607,43 @@ func (x *WordIndex) readSectionBlob(k, wantRaw int, dst *[]byte) error {
 		}
 		if crc32.Checksum(secRaw, castagnoli) != d.crc {
 			return ErrCorrupt
+		}
+	} else if x.b == nil {
+		word := &x.p.soundListSecs[x.slot]
+		bit := uint32(1) << uint(k)
+		absOff := x.groupListsOff + uint64(d.off)
+		if x.p.blocks != nil {
+			secRaw = x.p.blocks[absOff : absOff+uint64(d.storedLen)]
+			if word.Load()&bit == 0 {
+				if crc32.Checksum(secRaw, castagnoli) != d.crc {
+					return ErrCorrupt
+				}
+				word.Or(bit)
+			}
+		} else {
+			ctx := x.ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			view, err := x.p.source.PinRange(ctx, int64(absOff), int64(d.storedLen))
+			if err != nil {
+				return err
+			}
+			if len(view.Data) != int(d.storedLen) {
+				view.Release()
+
+				return ErrCorrupt
+			}
+			if word.Load()&bit == 0 {
+				if crc32.Checksum(view.Data, castagnoli) != d.crc {
+					view.Release()
+
+					return ErrCorrupt
+				}
+				word.Or(bit)
+			}
+			secRaw = view.Data
+			releaseView = view.Release
 		}
 	} else {
 		word := &x.b.part.soundListSecs[x.slot]
@@ -3309,16 +3686,31 @@ func (x *WordIndex) readSectionBlob(k, wantRaw int, dst *[]byte) error {
 	}
 	_, blobLen, declaredRaw, ok := blobSpan(secRaw)
 	if !ok || blobLen != len(secRaw) || declaredRaw != uint64(wantRaw) {
+		if releaseView != nil {
+			releaseView()
+		}
+
 		return ErrCorrupt
 	}
 	if cap(*dst) < wantRaw {
 		if budget := x.activeBudget(); budget != nil {
 			if err := x.reserveScratchGrowth(budget, wantRaw-cap(*dst)); err != nil {
+				if releaseView != nil {
+					releaseView()
+				}
+
 				return err
 			}
 		}
 	}
 	payload, rest, stored, err := readBlob(secRaw, dst)
+	if releaseView != nil {
+		if err == nil && stored {
+			*dst = append((*dst)[:0], payload...)
+			stored = false
+		}
+		releaseView()
+	}
 	if err != nil || len(rest) != 0 || len(payload) != wantRaw {
 		return ErrCorrupt
 	}
@@ -3382,7 +3774,8 @@ func (x *WordIndex) loadLists() error {
 		return nil
 	}
 	lists := x.lists
-	if x.b == nil {
+	var releaseView func()
+	if x.b == nil && x.p == nil {
 		if lists == nil || uint64(len(lists)) != uint64(x.listsLen) {
 			return ErrCorrupt
 		}
@@ -3391,6 +3784,45 @@ func (x *WordIndex) loadLists() error {
 				return ErrCorrupt
 			}
 			x.listsVerified = true
+		}
+	} else if x.b == nil {
+		word, bit := soundBit(x.p.soundLists, x.slot)
+		absOff := x.groupListsOff + uint64(x.listsOff)
+		if x.p.blocks != nil {
+			if lists == nil && x.listsLen > 0 {
+				lists = x.p.blocks[absOff : absOff+uint64(x.listsLen)]
+				x.lists = lists
+			}
+			if word.Load()&bit == 0 {
+				if crc32.Checksum(lists, castagnoli) != x.listsCRC {
+					return ErrCorrupt
+				}
+				word.Or(bit)
+			}
+		} else {
+			ctx := x.ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			view, err := x.p.source.PinRange(ctx, int64(absOff), int64(x.listsLen))
+			if err != nil {
+				return err
+			}
+			if len(view.Data) != int(x.listsLen) {
+				view.Release()
+
+				return ErrCorrupt
+			}
+			if word.Load()&bit == 0 {
+				if crc32.Checksum(view.Data, castagnoli) != x.listsCRC {
+					view.Release()
+
+					return ErrCorrupt
+				}
+				word.Or(bit)
+			}
+			lists = view.Data
+			releaseView = view.Release
 		}
 	} else {
 		word, bit := soundBit(x.b.part.soundLists, x.slot)
@@ -3443,6 +3875,13 @@ func (x *WordIndex) loadLists() error {
 		}
 	}
 	payload, _, stored, err := readBlob(lists, &x.decoded)
+	if releaseView != nil {
+		if err == nil && stored {
+			x.decoded = append(x.decoded[:0], payload...)
+			stored = false
+		}
+		releaseView()
+	}
 	if err != nil {
 		return err
 	}
@@ -3462,9 +3901,11 @@ func (x *WordIndex) loadLists() error {
 		return ErrCorrupt
 	}
 	if x.groups != 0 {
-		if err := x.readCodes(int(at)); err != nil {
-			return err
+		width := groupWidth(x.groups)
+		if len(x.decoded)-int(at) != (x.universe*int(width)+7)/8 {
+			return ErrCorrupt
 		}
+		x.codesOff = int(at)
 	}
 	x.read = true
 
@@ -3490,14 +3931,8 @@ func (x *WordIndex) AppendList(i int, dst []uint32) ([]uint32, error) {
 		if int(id) >= x.groups {
 			return dst, ErrCorrupt
 		}
-		if x.secCount == 0 {
-			if err := x.loadLists(); err != nil {
-				return dst, err
-			}
-		} else if !x.codesLoaded {
-			if err := x.loadGroupCodes(); err != nil {
-				return dst, err
-			}
+		if err := x.ensureGroupCodes(); err != nil {
+			return dst, err
 		}
 		for r, k := range x.codes {
 			if k == id {
@@ -3536,6 +3971,9 @@ func (x *WordIndex) AppendList(i int, dst []uint32) ([]uint32, error) {
 	}
 	if x.groups == 0 {
 		return readList(dst, list, uint16(meta>>14), x.universe)
+	}
+	if err := x.ensureGroupCodes(); err != nil {
+		return dst, err
 	}
 	var err error
 	if x.glist, err = readList(x.glist[:0], list, uint16(meta>>14), x.groups); err != nil {
@@ -3602,6 +4040,9 @@ func (x *WordIndex) AppendRange(lo, hi int, dst []uint32) ([]uint32, error) {
 		}
 	}
 	if x.groups != 0 {
+		if err := x.ensureGroupCodes(); err != nil {
+			return dst, err
+		}
 		member := grow(x.member, (x.groups+63)/64)
 		clear(member)
 		x.member = member
@@ -3717,6 +4158,9 @@ func (x *WordIndex) OrWords(ids []int, dst vec.Bitmap) error {
 		}
 	}
 	if x.groups != 0 {
+		if err := x.ensureGroupCodes(); err != nil {
+			return err
+		}
 		member := grow(x.member, (x.groups+63)/64)
 		clear(member)
 		x.member = member
@@ -3805,9 +4249,7 @@ func orListBitmap(dst []uint64, list []byte, form uint16, universe int) error {
 				return ErrCorrupt
 			}
 			list = list[n+m:]
-			for v := end + gap; v <= end+gap+length; v++ {
-				dst[v>>6] |= 1 << (v & 63)
-			}
+			setBitRun(dst, end+gap, end+gap+length)
 			end += gap + length + 1
 		}
 	case listEF:
@@ -3821,24 +4263,55 @@ func orListBitmap(dst []uint64, list []byte, form uint16, universe int) error {
 		if len(list)*8 < high+int(count)+universe>>low+1 {
 			return ErrCorrupt
 		}
-		i, bucket, last := 0, 0, int64(-1)
-		for at := high; i < int(count) && at < len(list)*8; at++ {
-			if list[at>>3]>>(at&7)&1 == 0 {
-				bucket++
-
-				continue
+		lowMask := (uint64(1) << low) - 1
+		i, last := 0, int64(-1)
+		byteOff := high >> 3
+		firstShift := uint(high & 7)
+		for i < int(count) && byteOff < len(list) {
+			var w uint64
+			if byteOff+8 <= len(list) {
+				w = binary.LittleEndian.Uint64(list[byteOff:])
+			} else {
+				for k := byteOff; k < len(list); k++ {
+					w |= uint64(list[k]) << (8 * uint(k-byteOff))
+				}
 			}
-			v := uint32(bucket) << low
-			for k := uint(0); k < low; k++ {
-				b := i*int(low) + int(k)
-				v |= uint32(list[b>>3]>>(b&7)&1) << k
+			if firstShift != 0 {
+				w &= ^uint64(0) << firstShift
+				firstShift = 0
 			}
-			if int(v) >= universe || int64(v) <= last {
-				return ErrCorrupt
+			wordBitBase := byteOff << 3
+			for w != 0 && i < int(count) {
+				tz := bits.TrailingZeros64(w)
+				w &= w - 1
+				bucket := (wordBitBase + tz - high) - i
+				if bucket > universe>>low {
+					return ErrCorrupt
+				}
+				var lowVal uint32
+				if low != 0 {
+					b := i * int(low)
+					bo := b >> 3
+					bs := uint(b & 7)
+					if bo+8 <= len(list) {
+						lowVal = uint32((binary.LittleEndian.Uint64(list[bo:]) >> bs) & lowMask)
+					} else {
+						var u uint64
+						for k := bo; k < len(list); k++ {
+							u |= uint64(list[k]) << (8 * uint(k-bo))
+						}
+						lowVal = uint32((u >> bs) & lowMask)
+					}
+				}
+				v := uint32(bucket)<<low | lowVal
+				if int(v) >= universe || int64(v) <= last {
+					return ErrCorrupt
+				}
+				dst[v>>6] |= 1 << (v & 63)
+				last = int64(v)
+				i++
 			}
-			dst[v>>6] |= 1 << (v & 63)
-			last = int64(v)
-			i++
+			byteOff += 8
 		}
 		if i != int(count) {
 			return ErrCorrupt
@@ -3902,24 +4375,55 @@ func readList(dst []uint32, list []byte, form uint16, universe int) ([]uint32, e
 		if len(list)*8 < high+int(count)+universe>>low+1 {
 			return dst, ErrCorrupt
 		}
-		i, bucket, last := 0, 0, int64(-1)
-		for at := high; i < int(count) && at < len(list)*8; at++ {
-			if list[at>>3]>>(at&7)&1 == 0 {
-				bucket++
-
-				continue
+		lowMask := (uint64(1) << low) - 1
+		i, last := 0, int64(-1)
+		byteOff := high >> 3
+		firstShift := uint(high & 7)
+		for i < int(count) && byteOff < len(list) {
+			var w uint64
+			if byteOff+8 <= len(list) {
+				w = binary.LittleEndian.Uint64(list[byteOff:])
+			} else {
+				for k := byteOff; k < len(list); k++ {
+					w |= uint64(list[k]) << (8 * uint(k-byteOff))
+				}
 			}
-			v := uint32(bucket) << low
-			for k := uint(0); k < low; k++ {
-				b := i*int(low) + int(k)
-				v |= uint32(list[b>>3]>>(b&7)&1) << k
+			if firstShift != 0 {
+				w &= ^uint64(0) << firstShift
+				firstShift = 0
 			}
-			// The values ascend: low bits that do not order a bucket are corrupt.
-			if int(v) >= universe || int64(v) <= last {
-				return dst, ErrCorrupt
+			wordBitBase := byteOff << 3
+			for w != 0 && i < int(count) {
+				tz := bits.TrailingZeros64(w)
+				w &= w - 1
+				bucket := (wordBitBase + tz - high) - i
+				if bucket > universe>>low {
+					return dst, ErrCorrupt
+				}
+				var lowVal uint32
+				if low != 0 {
+					b := i * int(low)
+					bo := b >> 3
+					bs := uint(b & 7)
+					if bo+8 <= len(list) {
+						lowVal = uint32((binary.LittleEndian.Uint64(list[bo:]) >> bs) & lowMask)
+					} else {
+						var u uint64
+						for k := bo; k < len(list); k++ {
+							u |= uint64(list[k]) << (8 * uint(k-bo))
+						}
+						lowVal = uint32((u >> bs) & lowMask)
+					}
+				}
+				v := uint32(bucket)<<low | lowVal
+				// The values ascend: low bits that do not order a bucket are corrupt.
+				if int(v) >= universe || int64(v) <= last {
+					return dst, ErrCorrupt
+				}
+				dst, last = append(dst, v), int64(v)
+				i++
 			}
-			dst, last = append(dst, v), int64(v)
-			i++
+			byteOff += 8
 		}
 		if i != int(count) {
 			return dst, ErrCorrupt
@@ -3929,4 +4433,21 @@ func readList(dst []uint32, list []byte, form uint16, universe int) ([]uint32, e
 	}
 
 	return dst, nil
+}
+
+// setBitRun sets inclusive bits [lo, hi] in dst one 64-bit word at a time.
+func setBitRun(dst []uint64, lo, hi uint64) {
+	wLo, wHi := lo>>6, hi>>6
+	loMask := ^uint64(0) << (lo & 63)
+	hiMask := ^uint64(0) >> (63 - (hi & 63))
+	if wLo == wHi {
+		dst[wLo] |= loMask & hiMask
+
+		return
+	}
+	dst[wLo] |= loMask
+	for w := wLo + 1; w < wHi; w++ {
+		dst[w] = ^uint64(0)
+	}
+	dst[wHi] |= hiMask
 }

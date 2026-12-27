@@ -26,7 +26,8 @@ type streamQueryRequest struct {
 }
 
 // QueryStream executes a streaming query via POST /query/stream.
-// Each NDJSON line is delivered to fn. Returns the final stream metadata.
+// Each NDJSON row is delivered to fn. Success requires terminal metadata;
+// on error, any rows already delivered are a partial result.
 func (c *Client) QueryStream(ctx context.Context, req QueryRequest, fn func(json.RawMessage) error) (*StreamMeta, error) {
 	body, err := marshalReader(c, streamQueryRequest{
 		Restrict: req.Restrict,
@@ -86,7 +87,10 @@ func readNDJSON(r io.Reader, fn func(json.RawMessage) error) (*StreamMeta, error
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, ndjsonInitBufSize), ndjsonScanBufSize)
 
-	var meta *StreamMeta
+	var (
+		meta *StreamMeta
+		rows int
+	)
 
 	for scanner.Scan() {
 		line := scanner.Bytes()
@@ -94,16 +98,27 @@ func readNDJSON(r io.Reader, fn func(json.RawMessage) error) (*StreamMeta, error
 			continue
 		}
 
+		if meta != nil {
+			return meta, fmt.Errorf("lynxdb: unexpected data after terminal __meta")
+		}
+
 		// Fast-path: check for __meta prefix.
 		if bytes.HasPrefix(line, []byte(`{"__meta":`)) {
 			var wrapper struct {
-				Meta StreamMeta `json:"__meta"`
+				Meta *StreamMeta `json:"__meta"`
 			}
-			if json.Unmarshal(line, &wrapper) == nil {
-				meta = &wrapper.Meta
-				if meta.Error != nil {
-					return meta, fmt.Errorf("lynxdb: stream error: %s: %s", meta.Error.Code, meta.Error.Message)
-				}
+			if err := json.Unmarshal(line, &wrapper); err != nil {
+				return nil, fmt.Errorf("lynxdb: decode stream metadata: %w", err)
+			}
+			meta = wrapper.Meta
+			if meta == nil {
+				return nil, fmt.Errorf("lynxdb: missing stream metadata")
+			}
+			if meta.Error != nil {
+				return meta, fmt.Errorf("lynxdb: stream error: %s: %s", meta.Error.Code, meta.Error.Message)
+			}
+			if meta.Total != rows {
+				return meta, fmt.Errorf("lynxdb: stream row count mismatch: received %d, expected %d", rows, meta.Total)
 			}
 
 			continue
@@ -117,11 +132,10 @@ func readNDJSON(r io.Reader, fn func(json.RawMessage) error) (*StreamMeta, error
 					Message string `json:"message"`
 				} `json:"__error"`
 			}
-			if json.Unmarshal(line, &wrapper) == nil {
-				return meta, fmt.Errorf("lynxdb: stream error: %s: %s", wrapper.Error.Code, wrapper.Error.Message)
+			if err := json.Unmarshal(line, &wrapper); err != nil {
+				return meta, fmt.Errorf("lynxdb: decode stream error: %w", err)
 			}
-
-			continue
+			return meta, fmt.Errorf("lynxdb: stream error: %s: %s", wrapper.Error.Code, wrapper.Error.Message)
 		}
 
 		// Copy line bytes before callback (scanner reuses buffer).
@@ -131,12 +145,16 @@ func readNDJSON(r io.Reader, fn func(json.RawMessage) error) (*StreamMeta, error
 		if err := fn(lineCopy); err != nil {
 			return meta, err
 		}
+		rows++
 	}
 
 	if err := scanner.Err(); err != nil {
 		return meta, fmt.Errorf("lynxdb: read NDJSON stream: %w", err)
 	}
 
+	if meta == nil {
+		return nil, fmt.Errorf("lynxdb: incomplete stream: missing terminal __meta: %w", io.ErrUnexpectedEOF)
+	}
 	return meta, nil
 }
 

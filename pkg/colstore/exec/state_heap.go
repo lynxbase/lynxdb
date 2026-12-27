@@ -155,6 +155,29 @@ func (h *stateHeap) set(ref stateRef, v []byte) stateRef {
 	return ref
 }
 
+// setTagged replaces the content of ref with tag followed by v, reusing the
+// existing block when large enough and avoiding the copy-old + 2x over-alloc
+// of resize.
+func (h *stateHeap) setTagged(ref stateRef, tag byte, v []byte) (stateRef, []byte) {
+	n := 1 + len(v)
+	if ref != 0 {
+		if b, size := h.block(ref); n+heapHeader <= size {
+			binary.LittleEndian.PutUint32(b, uint32(n))
+			out := b[heapHeader : heapHeader+n]
+			out[0] = tag
+			copy(out[1:], v)
+
+			return ref, out[1:]
+		}
+		h.release(ref)
+	}
+	ref, out := h.alloc(n)
+	out[0] = tag
+	copy(out[1:], v)
+
+	return ref, out[1:]
+}
+
 // release hands the block of a state to the next one of its size.
 func (h *stateHeap) release(ref stateRef) {
 	if ref == 0 {

@@ -95,7 +95,10 @@ func planResultReuse(snap *colstore.Snapshot, sig resultReuseSig, counted *count
 			rp.outOfRangeTimeSkips += int64(numBlocks)
 			continue
 		}
-		if counted != nil && counted.skip(h.Part, 0) {
+		if counted != nil && counted.hasBlocks(h.Part) {
+			if !counted.skipPart(h.Part) {
+				rp.hasUncacheable = true
+			}
 			continue
 		}
 		partID := h.CacheID()

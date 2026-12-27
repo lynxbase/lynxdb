@@ -702,6 +702,9 @@ func (w *worker) evalAtLeast(p *pred, depth int) (verdict, error) {
 	if v, ok, err := w.evalDictEntry(p, depth); ok || err != nil {
 		return v, err
 	}
+	if v, ok, err := w.evalGroupWords(p, depth); ok || err != nil {
+		return v, err
+	}
 	counts := w.mask(depth)
 	clear(counts)
 	next := &w.sels[depth+1]
@@ -785,6 +788,9 @@ func (w *worker) evalWithin(p *pred, depth int) (verdict, error) {
 		return none, nil
 	}
 	if v, ok, err := w.evalDictEntry(p, depth); ok || err != nil {
+		return v, err
+	}
+	if v, ok, err := w.evalGroupWords(p, depth); ok || err != nil {
 		return v, err
 	}
 	v, err := w.settle(p.args[0], depth)
@@ -1510,6 +1516,9 @@ func (w *worker) eval(p *pred, depth int) (verdict, error) {
 		if p.within {
 			return w.evalWithin(p, depth)
 		}
+		if v, ok, err := w.evalGroupWords(p, depth); ok || err != nil {
+			return v, err
+		}
 		v, err := w.settle(p.args[0], depth)
 		switch {
 		case err != nil:
@@ -1564,6 +1573,9 @@ func (w *worker) evalAnd(p *pred, depth int, have bool) (verdict, error) {
 	}
 	if !have {
 		if v, ok, err := w.evalDictEntry(p, depth); ok || err != nil {
+			return v, err
+		}
+		if v, ok, err := w.evalGroupWords(p, depth); ok || err != nil {
 			return v, err
 		}
 	}
@@ -3208,6 +3220,9 @@ func (w *worker) evalOr(p *pred, depth int) (verdict, error) {
 	if v, ok, err := w.evalDictEntry(p, depth); ok || err != nil {
 		return v, err
 	}
+	if v, ok, err := w.evalGroupWords(p, depth); ok || err != nil {
+		return v, err
+	}
 	acc, next := &w.sels[depth], &w.sels[depth+1]
 	have := false
 	// done marks the arguments evaluated with their group of words.
@@ -4009,6 +4024,15 @@ func (w *worker) evalStr(p *pred, depth int) (verdict, error) {
 			}
 		}
 	}
+	if p.op == OpMatch && w.shared == nil && w.ext == nil && w.b != nil {
+		if s := p.path*kindSlots + int(vec.KindString) - 1; w.state[s] != slotDecoded {
+			if ref := w.ref(p.path, vec.KindString); ref != nil && ref.Dict() {
+				if v, ok, err := w.evalMatchDict(p, ref, depth); ok || err != nil {
+					return v, err
+				}
+			}
+		}
+	}
 	c, err := w.column(p.path, vec.KindString)
 	if err != nil || c == nil {
 		return none, err
@@ -4088,6 +4112,52 @@ func (w *worker) evalStr(p *pred, depth int) (verdict, error) {
 	}
 
 	return some, nil
+}
+
+// evalMatchDict evaluates a single OpMatch against an undecoded block-local
+// encDict string column by testing unique dictionary entries first, skipping
+// code and presence decoding whenever zero or all entries match.
+func (w *worker) evalMatchDict(p *pred, ref *part.ColumnRef, depth int) (verdict, bool, error) {
+	ok, err := w.b.DecodeEntries(ref, &w.candText)
+	if err != nil || !ok {
+		return none, true, cmp.Or(err, part.ErrCorrupt)
+	}
+	if p.lowerFallback != nil && !p.lowerASCIISafe && hasHighBit(w.candText.Data) {
+		v, err := w.eval(p.lowerFallback, depth)
+
+		return v, true, err
+	}
+	w.decoded = true
+	w.wordsByText++
+	n := w.candText.Rows
+	if n == 0 {
+		return none, true, nil
+	}
+	w.idx = p.pat.AppendMatches(w.idx[:0], w.candText.Offsets[:n+1], w.candText.Data)
+	switch len(w.idx) {
+	case 0:
+		return none, true, nil
+	case n:
+		if ref.Count == w.rows {
+			return all, true, nil
+		}
+		valid, err := w.presence(p.path, vec.KindString)
+		if err != nil {
+			return none, true, err
+		}
+		if valid == nil {
+			return all, true, nil
+		}
+		vec.MaskFromBitmap(w.mask(depth), valid)
+
+		return some, true, nil
+	}
+	col, err := w.entryCodes(p.path)
+	if err != nil {
+		return none, true, err
+	}
+
+	return w.entryRows(col, n, w.idx, depth), true, nil
 }
 
 // isBinarySearchStr reports whether p compares strings directly against a

@@ -2394,7 +2394,7 @@ func makeSortKey(e ir.Expr, desc bool, nullsFirst *bool) ir.SortKey {
 	if nullsFirst != nil {
 		nf = *nullsFirst
 	}
-	return ir.SortKey{Expr: e, Desc: desc, NullsFirst: nf}
+	return ir.SortKey{Expr: e, Desc: desc, NullsFirst: nf, Lexical: true}
 }
 
 func targetsHaveAgg(items []ast.SelectItem) bool {

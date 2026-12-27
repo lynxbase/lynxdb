@@ -3,6 +3,7 @@ package part
 import (
 	"encoding/binary"
 	"hash/crc32"
+	"math"
 	"math/bits"
 	"slices"
 )
@@ -26,9 +27,62 @@ type groupBuffers struct {
 	rep, valGroup []uint32
 	// listAt bounds the groups of each word in lists.
 	listAt, lists []uint32
+	groupCounts   []uint32
 	forms, sizes  []uint16
 	codesBuf      []byte
 	tail          []byte
+}
+
+// minGroupedCodesSectionBytes is the minimum raw group-codes size for which a
+// factorized WordIndex splits its posting lists into multi-section layout so
+// group codes occupy an isolated trailing section and stay unloaded on
+// group-count or empty-intersection queries.
+const minGroupedCodesSectionBytes = 4096
+
+// partitionGroupedListSections partitions frequency-ordered tokens of a grouped
+// WordIndex into 2..maxListSections mini-sections when either the posting lists
+// exceed listSectionMinRaw or the trailing group codes warrant isolation.
+func partitionGroupedListSections(order []int32, secOf *[]uint8, numTokens, codesBytes int, secRaw *[maxListSections]uint32, sizeOf func(tok int32) uint16) int {
+	if secCount := partitionListSectionsCore(order, secOf, numTokens, secRaw, sizeOf); secCount >= 2 {
+		return secCount
+	}
+	if codesBytes < minGroupedCodesSectionBytes || len(order) < 2 {
+		return 1
+	}
+	totalRaw, nonEmpty := 0, 0
+	for _, tok := range order {
+		if sz := int(sizeOf(tok)); sz > 0 {
+			totalRaw += sz
+			nonEmpty++
+		}
+	}
+	if totalRaw < 2 || nonEmpty < 2 {
+		return 1
+	}
+	so := grow(*secOf, numTokens)
+	*secRaw = [maxListSections]uint32{}
+	half := totalRaw / 2
+	k, curRaw := 0, 0
+	remNonEmpty := nonEmpty
+	for _, tok := range order {
+		sz := int(sizeOf(tok))
+		if k == 0 && sz > 0 && curRaw > 0 && (curRaw >= half || remNonEmpty == 1) {
+			k = 1
+			curRaw = 0
+		}
+		so[tok] = uint8(k)
+		if sz > 0 {
+			curRaw += sz
+			secRaw[k] += uint32(sz)
+			remNonEmpty--
+		}
+	}
+	*secOf = so
+	if secRaw[0] == 0 || secRaw[1] == 0 {
+		return 1
+	}
+
+	return 2
 }
 
 // encodeGroups returns the index of the words of order, of the flat column
@@ -179,11 +233,17 @@ func (w *Writer) encodeGroups(c *indexColumn, order []int32, most int) (index []
 	}
 	width := groupWidth(groups)
 	codesBytes := (w.blockRows*int(width) + 7) / 8
+	groupCounts := grow(g.groupCounts, groups)
+	clear(groupCounts)
+	groupCounts[0] = uint32(w.blockRows - values)
+	for _, grp := range groupOf[:values] {
+		groupCounts[grp]++
+	}
 	g.valAt, g.valWords, g.fill, g.slots, g.rep, g.valGroup = at, words, fill, slots, rep, groupOf
-	g.listAt, g.lists, g.forms, g.sizes = listAt, glists, forms, sizes
+	g.listAt, g.lists, g.groupCounts, g.forms, g.sizes = listAt, glists, groupCounts, forms, sizes
 
-	if totalListsRaw > listSectionMinRaw && len(byWord) >= 2 {
-		// Map token ID -> lexicographic index j in byWord so partitionListSections
+	if (totalListsRaw > listSectionMinRaw || (codesBytes >= minGroupedCodesSectionBytes && totalListsRaw >= 2)) && len(byWord) >= 2 {
+		// Map token ID -> lexicographic index j in byWord so partitionGroupedListSections
 		// can look up each token's grouped list size while walking order (freq desc).
 		tokPos := grow(ix.last, len(ix.tokens))
 		for j, tok := range byWord {
@@ -191,7 +251,7 @@ func (w *Writer) encodeGroups(c *indexColumn, order []int32, most int) (index []
 		}
 		ix.last = tokPos
 		var secRaw [maxListSections]uint32
-		secCount := w.partitionListSections(order, &secRaw, func(tok int32) uint16 {
+		secCount := partitionGroupedListSections(order, &ix.secOf, len(ix.tokens), codesBytes, &secRaw, func(tok int32) uint16 {
 			return sizes[tokPos[tok]]
 		})
 		if secCount >= 2 {
@@ -243,7 +303,7 @@ func (w *Writer) encodeGroups(c *indexColumn, order []int32, most int) (index []
 			}
 			ix.section = section
 
-			return w.appendWordDirectory(c, section, byWord, forms, sizes, w.blockRows, groups, wordSec, secDescs[:secCount+1], secCount), len(section), true
+			return w.appendWordDirectory(c, section, byWord, forms, sizes, w.blockRows, groups, groupCounts, wordSec, secDescs[:secCount+1], secCount), len(section), true
 		}
 	}
 
@@ -265,7 +325,7 @@ func (w *Writer) encodeGroups(c *indexColumn, order []int32, most int) (index []
 	section := w.blobs.appendBlob(ix.section[:0], data, &w.e.zbuf)
 	ix.section = section
 
-	return w.appendWordDirectory(c, section, byWord, forms, sizes, w.blockRows, groups, nil, nil, 0), len(section), true
+	return w.appendWordDirectory(c, section, byWord, forms, sizes, w.blockRows, groups, groupCounts, nil, nil, 0), len(section), true
 }
 
 // groupWidth returns the bits of the code of a group among groups.
@@ -285,9 +345,9 @@ func appendFrontCodedWord(dst, prev, word []byte, bucketStart bool) []byte {
 }
 
 // appendWordDirTail appends wordSec, bucket offsets, optional secTable,
-// optional UnlistedSummary, and the 28-byte CRC-sealed trailer to out starting
-// from directory base dirBase.
-func appendWordDirTail(out []byte, dirBase int, listsSection []byte, wordsBytes, numWords, universe, groups int, complete bool, summary *UnlistedSummary, wordSec []byte, buckets []uint32, secDescs []listSectionDesc, numListSecs int) []byte {
+// optional groupCounts, optional UnlistedSummary, and the 28-byte CRC-sealed
+// trailer to out starting from directory base dirBase.
+func appendWordDirTail(out []byte, dirBase int, listsSection []byte, wordsBytes, numWords, universe, groups int, groupCounts []uint32, complete bool, summary *UnlistedSummary, wordSec []byte, buckets []uint32, secDescs []listSectionDesc, numListSecs int) []byte {
 	if numListSecs >= 2 {
 		out = append(out, wordSec...)
 	}
@@ -309,8 +369,25 @@ func appendWordDirTail(out []byte, dirBase int, listsSection []byte, wordsBytes,
 	} else {
 		listsOrTableCRC = crc32.Checksum(listsSection, castagnoli)
 	}
+	if groups > 0 && len(groupCounts) == groups {
+		if universe <= math.MaxUint16 {
+			for _, cnt := range groupCounts {
+				out = binary.LittleEndian.AppendUint16(out, uint16(cnt))
+			}
+		} else {
+			for _, cnt := range groupCounts {
+				out = binary.LittleEndian.AppendUint32(out, cnt)
+			}
+		}
+		groupsWord |= flagIndexGroupCounts
+	}
 	if complete {
 		groupsWord |= flagIndexComplete
+	} else if summary != nil && summary.hasNonHex() {
+		var sumBuf [unlistedSummaryV2Total]byte
+		summary.put(sumBuf[:])
+		out = append(out, sumBuf[:]...)
+		groupsWord |= flagIndexSummary | flagIndexSummaryExt | flagIndexSummaryV2
 	} else {
 		var sumBuf [unlistedSummaryFullSize]byte
 		if summary != nil {
@@ -336,7 +413,7 @@ func appendWordDirTail(out []byte, dirBase int, listsSection []byte, wordsBytes,
 // When numListSecs >= 2, wordSec holds packed 4-bit section indices per word
 // and secDescs holds numListSecs (or numListSecs+1 when groups > 0) section
 // descriptors written as secTable after buckets.
-func (w *Writer) appendWordDirectory(c *indexColumn, section []byte, byWord []int32, forms, sizes []uint16, universe, groups int, wordSec []byte, secDescs []listSectionDesc, numListSecs int) []byte {
+func (w *Writer) appendWordDirectory(c *indexColumn, section []byte, byWord []int32, forms, sizes []uint16, universe, groups int, groupCounts []uint32, wordSec []byte, secDescs []listSectionDesc, numListSecs int) []byte {
 	ix := &w.ix
 	out := append(ix.index[:0], section...)
 	from := len(out)
@@ -370,7 +447,7 @@ func (w *Writer) appendWordDirectory(c *indexColumn, section []byte, byWord []in
 	complete := !c.hasOverflow && len(byWord) == c.keysTo-c.keysFrom
 	// When !complete, passing nil summary reserves 120 zero bytes that
 	// fillUnlistedSummary populates once the winning index is chosen.
-	out = appendWordDirTail(out, from, section, words, len(byWord), universe, groups, complete, nil, wordSec, buckets, secDescs, numListSecs)
+	out = appendWordDirTail(out, from, section, words, len(byWord), universe, groups, groupCounts, complete, nil, wordSec, buckets, secDescs, numListSecs)
 	ix.index = out
 
 	return out

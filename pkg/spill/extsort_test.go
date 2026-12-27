@@ -115,6 +115,78 @@ func TestSortKeyEncodingEdgeCases(t *testing.T) {
 	}
 }
 
+func TestSortKeyLexicalEncodingEdgeCases(t *testing.T) {
+	type sample struct {
+		name string
+		kind vec.Kind
+		iv   int64
+		fv   float64
+		bv   bool
+		raw  []byte
+		rank int
+	}
+	ordered := []sample{
+		{name: "false", kind: vec.KindBool, bv: false, rank: 1},
+		{name: "true", kind: vec.KindBool, bv: true, rank: 2},
+		{name: "int_0", kind: vec.KindInt, iv: 0, rank: 3},
+		{name: "int_42", kind: vec.KindInt, iv: 42, rank: 4},
+		{name: "str_empty", kind: vec.KindString, raw: []byte(""), rank: 5},
+		{name: "str_exis", kind: vec.KindString, raw: []byte("'exis"), rank: 6},
+		{name: "str_plus100", kind: vec.KindString, raw: []byte("+100"), rank: 7},
+		{name: "str_neg5", kind: vec.KindString, raw: []byte("-5"), rank: 8},
+		{name: "str_100", kind: vec.KindString, raw: []byte("100"), rank: 9},
+		{name: "str_2013", kind: vec.KindString, raw: []byte("2013"), rank: 10},
+		{name: "str_alpha", kind: vec.KindString, raw: []byte("alpha"), rank: 11},
+		{name: "variant", kind: vec.KindVariant, raw: []byte{1, 2}, rank: 12},
+		{name: "null", kind: vec.KindNull, rank: 13},
+	}
+	for _, desc := range []bool{false, true} {
+		for _, nullsFirst := range []bool{false, true} {
+			keys := make([][]byte, len(ordered))
+			for i, s := range ordered {
+				keys[i] = AppendSortKeyWithLexical(nil, s.kind, s.iv, s.fv, s.bv, s.raw, desc, nullsFirst, true)
+			}
+			for i := range ordered {
+				for j := range ordered {
+					got := bytes.Compare(keys[i], keys[j])
+					var want int
+					iNull := ordered[i].kind == vec.KindNull
+					jNull := ordered[j].kind == vec.KindNull
+					switch {
+					case iNull && jNull:
+						want = 0
+					case iNull:
+						if nullsFirst {
+							want = -1
+						} else {
+							want = 1
+						}
+					case jNull:
+						if nullsFirst {
+							want = 1
+						} else {
+							want = -1
+						}
+					default:
+						if ordered[i].rank < ordered[j].rank {
+							want = -1
+						} else if ordered[i].rank > ordered[j].rank {
+							want = 1
+						}
+						if desc {
+							want = -want
+						}
+					}
+					if (got < 0 && want >= 0) || (got > 0 && want <= 0) || (got == 0 && want != 0) {
+						t.Fatalf("lexical desc=%v nullsFirst=%v: %s vs %s: got=%d want=%d",
+							desc, nullsFirst, ordered[i].name, ordered[j].name, got, want)
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestExtSorterInMemoryAndMultiPassExternal(t *testing.T) {
 	const totalRows = 45000
 	rng := rand.New(rand.NewPCG(42, 99))

@@ -265,9 +265,10 @@ func TestRemoteAggSettledFilterCoalescesAndUnsettledDoesNotRefetch(t *testing.T)
 	}
 
 	// Settled leaf: n >= 0 holds for all rows, so n and m coalesce into one PinRange
-	// matching the unfiltered aggregate.
-	unfiltGets, unfiltBytes, wantRows := runRemote(t, `source=x | stats avg(n), sum(m)`)
-	settledGets, settledBytes, gotRows := runRemote(t, `source=x | where n >= 0 | stats avg(n), sum(m)`)
+	// matching the unfiltered aggregate. Use stddev_samp/var_samp so both integer
+	// chunks are read (avg/sum settle directly from SEC_PART_INT_SUMS with zero chunk reads).
+	unfiltGets, unfiltBytes, wantRows := runRemote(t, `source=x | stats stddev_samp(n), var_samp(m)`)
+	settledGets, settledBytes, gotRows := runRemote(t, `source=x | where n >= 0 | stats stddev_samp(n), var_samp(m)`)
 	if !slices.Equal(gotRows, wantRows) {
 		t.Fatalf("settled rows = %v, want %v", gotRows, wantRows)
 	}
@@ -279,7 +280,7 @@ func TestRemoteAggSettledFilterCoalescesAndUnsettledDoesNotRefetch(t *testing.T)
 	// Unsettled leaf: n >= 50 pins n in aheadOpen, then post-filter read-ahead
 	// pins only m without re-fetching n (total bytes <= unfiltered coalesced span,
 	// since gap bytes between n and m are not even fetched when pinned separately).
-	unsettledGets, unsettledBytes, _ := runRemote(t, `source=x | where n >= 50 | stats avg(n), sum(m)`)
+	unsettledGets, unsettledBytes, _ := runRemote(t, `source=x | where n >= 50 | stats stddev_samp(n), var_samp(m)`)
 	// 1 dir open + 1 pin for n + 1 pin for m = 3 gets (never re-pinning n+m together).
 	if unsettledBytes > unfiltBytes {
 		t.Errorf("unsettled remote agg fetched %d bytes (%d gets), exceeding single coalesced span %d bytes",

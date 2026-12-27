@@ -291,22 +291,42 @@ func tokenStart(text []byte, i int) int {
 	return 0
 }
 
+// fastTwo reports whether ph is a 2-word distinct-token sloppy phrase whose
+// bounded window fits in nearTokens, eligible for register-only matching.
+func (ph *phrase) fastTwo() bool {
+	return len(ph.words) == 2 && !ph.shared && ph.before+ph.after != 0
+}
+
 // match reports whether text holds the phrase.
 func (ph *phrase) match(text []byte) bool {
+	return ph.matchWith(text, nil, nil)
+}
+
+// matchWith reports whether text holds the phrase, reusing optional caller
+// scratch buffers when non-nil.
+func (ph *phrase) matchWith(text []byte, low *[]byte, s *nearScratch) bool {
 	if ph.lower {
 		// Lowering keeps token runes token runes, so the tokens of the
 		// lowered text are those of the original, lowered.
-		buf := lowered.Get().(*[]byte)
-		defer lowered.Put(buf)
-		*buf = appendLower((*buf)[:0], text)
-		text = *buf
+		if low == nil {
+			low = lowered.Get().(*[]byte)
+			defer lowered.Put(low)
+		}
+		*low = appendLower((*low)[:0], text)
+		text = *low
+	}
+	var ownedNear *nearScratch
+	if ph.slop != 0 && s == nil && !ph.fastTwo() {
+		ownedNear = nearScratches.Get().(*nearScratch)
+		s = ownedNear
+		defer nearScratches.Put(ownedNear)
 	}
 	for at := 0; ; at++ {
 		if at = ph.anchor.index(text, at); at < 0 {
 			return false
 		}
 		if ph.slop != 0 {
-			if found, final := ph.nearAnchor(text, at); found || final {
+			if found, final := ph.nearAnchor(text, at, s); found || final {
 				return found
 			}
 
@@ -388,13 +408,61 @@ type nearScratch struct {
 
 var nearScratches = sync.Pool{New: func() any { return new(nearScratch) }}
 
+// nearTwoAnchor handles 2-word distinct-token sloppy phrases with zero
+// allocations by stepping directly up to slop+1 tokens in the forward order
+// direction and slop-1 tokens in the transposed direction around the anchor.
+func (ph *phrase) nearTwoAnchor(text []byte, at int) bool {
+	if !ph.anchor.bounded(text, at) {
+		return false
+	}
+	anchorEnd := at + len(ph.words[ph.at].text)
+	if ph.prefix && ph.at == 1 {
+		anchorEnd = tokenEnd(text, at)
+	}
+	other := &ph.words[1-ph.at]
+	otherPrefix := ph.prefix && ph.at == 0
+	fwd, bwd := ph.slop+1, ph.slop-1
+	if ph.at == 1 {
+		fwd, bwd = ph.slop-1, ph.slop+1
+	}
+	for step, i := 0, tokenStartAfter(text, anchorEnd); step < fwd && i < len(text); step++ {
+		end := tokenEnd(text, i)
+		tok := text[i:end]
+		if otherPrefix {
+			if other.starts(tok) {
+				return true
+			}
+		} else if other.is(tok) {
+			return true
+		}
+		i = tokenStartAfter(text, end)
+	}
+	for step, end := 0, tokenEndBefore(text, at); step < bwd && end > 0; step++ {
+		start := tokenStart(text, end)
+		tok := text[start:end]
+		if otherPrefix {
+			if other.starts(tok) {
+				return true
+			}
+		} else if other.is(tok) {
+			return true
+		}
+		end = tokenEndBefore(text, start)
+	}
+
+	return false
+}
+
 // nearAnchor reports whether text holds the words of the phrase within its
 // slop, in a match that takes the anchor found at text[at:], and whether
 // that answers for every other anchor of the text too, as it does when it
 // read the whole text.
-func (ph *phrase) nearAnchor(text []byte, at int) (found, final bool) {
+func (ph *phrase) nearAnchor(text []byte, at int, s *nearScratch) (found, final bool) {
+	if ph.fastTwo() {
+		return ph.nearTwoAnchor(text, at), false
+	}
 	if ph.before+ph.after == 0 {
-		return ph.near(text, math.MaxInt), true
+		return ph.near(text, math.MaxInt, s), true
 	}
 	if !ph.anchor.bounded(text, at) {
 		return false, false
@@ -411,14 +479,16 @@ func (ph *phrase) nearAnchor(text []byte, at int) (found, final bool) {
 		tokens++
 	}
 
-	return ph.near(text[at:], tokens), false
+	return ph.near(text[at:], tokens, s), false
 }
 
 // near reports whether the first limit tokens of text hold the words of
 // the phrase within its slop.
-func (ph *phrase) near(text []byte, limit int) bool {
-	s := nearScratches.Get().(*nearScratch)
-	defer nearScratches.Put(s)
+func (ph *phrase) near(text []byte, limit int, s *nearScratch) bool {
+	if s == nil {
+		s = nearScratches.Get().(*nearScratch)
+		defer nearScratches.Put(s)
+	}
 	if cap(s.occ) < len(ph.heads) {
 		s.occ = make([][]uint32, len(ph.heads))
 	}
@@ -449,7 +519,12 @@ func (ph *phrase) near(text []byte, limit int) bool {
 	// sets the base, and when the others are within the slop of it the
 	// phrase is found. If not, no later token of the others brings them
 	// nearer to that base, so the word moves on to its next token.
-	s.at = append(s.at[:0], make([]int, len(ph.words))...)
+	if cap(s.at) < len(ph.words) {
+		s.at = make([]int, len(ph.words))
+	} else {
+		s.at = s.at[:len(ph.words)]
+		clear(s.at)
+	}
 	for {
 		base, far, behind := math.MaxInt, math.MinInt, 0
 		for j := range ph.words {
@@ -535,9 +610,16 @@ func (ph *phrase) appendMatches(dst, offsets []uint32, data []byte) []uint32 {
 	if n <= 0 {
 		return dst
 	}
+	var near *nearScratch
+	if ph.slop != 0 && !ph.fastTwo() {
+		near = nearScratches.Get().(*nearScratch)
+		defer nearScratches.Put(near)
+	}
 	if ph.lower {
+		low := lowered.Get().(*[]byte)
+		defer lowered.Put(low)
 		for i := 0; i < n; i++ {
-			if ph.match(data[offsets[i]:offsets[i+1]]) {
+			if ph.matchWith(data[offsets[i]:offsets[i+1]], low, near) {
 				dst = append(dst, uint32(i))
 			}
 		}
@@ -568,7 +650,7 @@ func (ph *phrase) appendMatches(dst, offsets []uint32, data []byte) []uint32 {
 		final := false
 		switch {
 		case ph.slop != 0:
-			ok, final = ph.nearAnchor(value, at-lo)
+			ok, final = ph.nearAnchor(value, at-lo, near)
 		case inRun:
 			ok = from >= lo && to <= hi && ph.whole(value, from-lo, to-lo)
 		default:

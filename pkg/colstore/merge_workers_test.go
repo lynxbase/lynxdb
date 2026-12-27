@@ -280,8 +280,8 @@ func TestMultiStoreContentionMergeWorkersCap(t *testing.T) {
 	if got := maxChan.Load(); got > maxWorkers {
 		t.Fatalf("peak channel merge workers = %d, exceeded cap %d", got, maxWorkers)
 	}
-	if got := maxMem.Load(); got > root.Merge.Limit() {
-		t.Fatalf("peak MergePool usage = %d, exceeded limit %d", got, root.Merge.Limit())
+	if got := maxMem.Load(); got > root.Merge.ElasticLimit() {
+		t.Fatalf("peak MergePool usage = %d, exceeded elastic limit %d", got, root.Merge.ElasticLimit())
 	}
 	if got := workerPool.Active(); got != 0 {
 		t.Fatalf("active merge workers after completion = %d, want 0", got)

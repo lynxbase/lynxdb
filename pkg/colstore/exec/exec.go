@@ -194,6 +194,15 @@ type execution struct {
 	parts     []groupPartition
 	partBits  int
 	partsOnce sync.Once
+	// twoIntParts holds flat [2]int64 partitions when q.twoInt is active.
+	twoIntParts     []twoIntPartition
+	twoIntPartsOnce sync.Once
+	twoIntDisabled  atomic.Bool
+	twoIntSpilling  atomic.Bool
+	// oneIntParts holds flat int64 partitions when q.oneInt is active.
+	oneIntParts     []oneIntPartition
+	oneIntPartsOnce sync.Once
+	oneIntDisabled  atomic.Bool
 	// unstaged counts the workers that merged groups into the partitions
 	// while they scanned.
 	unstaged atomic.Int32
@@ -237,6 +246,7 @@ type execution struct {
 	rowTop *rowTopState
 	// least holds the groups that a leastPlan found so far.
 	least        *leastScan
+	seeded       *seededLimitState
 	dedup        *dedupScan
 	fusedDC      *fusedDCState
 	skippedByKey atomic.Int64
@@ -793,7 +803,7 @@ func EachParallel(ctx context.Context, snap *colstore.Snapshot, plan Node, opts 
 
 // Run executes plan over snap and returns its rows.
 func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) (*Result, error) {
-	return run(ctx, snap, plan, opts, true, defaultLimits())
+	return run(ctx, snap, plan, opts, true, true, true, defaultLimits())
 }
 
 // RunLake executes plan over an external LakeSource (Tier 0 metadata fast paths
@@ -803,7 +813,7 @@ func RunLake(ctx context.Context, src LakeSource, plan Node, opts Options) (*Res
 	return runLake(ctx, src, plan, opts)
 }
 
-func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, allowRowTop bool, limits aggLimits) (*Result, error) {
+func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, allowRowTop, allowSeeded, allowTwoInt bool, limits aggLimits) (*Result, error) {
 	if snap.NeedsPrepare() {
 		minT, maxT := scanTimeBounds(plan)
 		prepared, owned, err := snap.PrepareTimeRange(ctx, minT, maxT)
@@ -821,6 +831,13 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 	}
 	if !allowRowTop {
 		q.rowTop = nil
+	}
+	if !allowSeeded {
+		q.seeded = nil
+	}
+	if !allowTwoInt {
+		q.twoInt = false
+		q.oneInt = false
 	}
 	n, tracked := resolveWorkers(opts.Workers, opts.MaxWorkers)
 	if tracked {
@@ -957,54 +974,95 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 		if err := budget.Err(); err != nil {
 			return nil, err
 		}
-	} else if q.agg == nil || !q.agg.chartDrop {
-		counted = x.countParts(snap)
-		var rp *reusePlan
-		if len(q.scores) == 0 && opts.ResultCache.Enabled() && !opts.NoResultReuse && !opts.Forgetful && !opts.ScanText {
-			if sig, ok := buildResultSig(q, findScanNode(plan), opts.ResultScope); ok {
-				rp = planResultReuse(snap, sig, counted, opts.ResultCache)
-			}
-		}
-		sliced, err = x.countByTimeSlices(ctx, snap, counted, rp, n)
-		if err != nil {
+	} else if q.seeded != nil {
+		x.seeded = newSeededLimitState(q, budget, op)
+		scanStats, err := x.runSeededLimit(ctx, snap, scan, n)
+		addScanStats(&stats, scanStats)
+		if err != nil && !errors.Is(err, errEnough) {
 			return nil, budget.Check(err)
 		}
-		if rp != nil && (len(rp.hits) > 0 || len(rp.missed) > 0) {
-			reusedBlocks = rp.reusedBlocks
-			stats, err = x.runWithResultReuse(ctx, snap, scan, counted, sliced, rp, opts.ResultCache, n)
-			if err != nil && !errors.Is(err, errEnough) {
+		if err := budget.Err(); err != nil {
+			return nil, err
+		}
+	} else if q.agg == nil || !q.agg.chartDrop {
+		counted = x.countParts(snap)
+		if counted == nil {
+			counted, err = x.countPartWords(snap)
+			if err != nil {
 				return nil, budget.Check(err)
 			}
-			if err := budget.Err(); err != nil {
-				return nil, err
+		}
+		if counted == nil {
+			counted, err = x.sumPartInts(snap)
+			if err != nil {
+				return nil, budget.Check(err)
 			}
-		} else if sliced != nil && sliced.allDone {
-			stats.SkippedByTime += sliced.skippedByTime
+		}
+		if counted != nil && counted.allDone {
+			stats.SkippedByTime += counted.skippedByTime
 		} else {
-			if sliced != nil {
-				stats.SkippedByTime += sliced.skippedByTime
-			}
-			switch {
-			case counted != nil && sliced != nil:
-				scan.Skip = func(p *part.Part, blk int) bool {
-					return counted.skip(p, blk) || sliced.skip(p, blk)
+			var rp *reusePlan
+			if len(q.scores) == 0 && opts.ResultCache.Enabled() && !opts.NoResultReuse && !opts.Forgetful && !opts.ScanText {
+				if sig, ok := buildResultSig(q, findScanNode(plan), opts.ResultScope); ok {
+					rp = planResultReuse(snap, sig, counted, opts.ResultCache)
 				}
-			case counted != nil:
-				scan.Skip = counted.skip
-			case sliced != nil:
-				scan.Skip = sliced.skip
-			case (q.firstRowSkip != nil || (q.dedup != nil && q.dedup.skipBySortKey)) &&
-				slices.ContainsFunc(snap.Parts(), func(h *colstore.Handle) bool { return h.Ordered() }):
-				scan.Skip = x.skipKeyBoundary
 			}
-			var scanStats colstore.ScanStats
-			scanStats, err = snap.Scan(ctx, scan, x.block)
-			addScanStats(&stats, scanStats)
-			if err != nil && !errors.Is(err, errEnough) {
+			sliced, err = x.countByTimeSlices(ctx, snap, counted, rp, n)
+			if err != nil {
 				return nil, budget.Check(err)
 			}
-			if err := budget.Err(); err != nil {
-				return nil, err
+			var grouped *groupWordParts
+			if sliced == nil || !sliced.allDone {
+				grouped, err = x.countGroupWords(ctx, snap, counted, rp, n)
+				if err != nil {
+					return nil, budget.Check(err)
+				}
+				if grouped != nil {
+					stats.Blocks += grouped.blocks
+					stats.SkippedByTime += grouped.skippedByTime
+					stats.SkippedByToken += grouped.skippedByToken
+					stats.SkippedAsEmpty += grouped.skippedAsEmpty
+				}
+			}
+			if rp != nil && (len(rp.hits) > 0 || len(rp.missed) > 0) {
+				q.twoInt = false
+				q.oneInt = false
+				reusedBlocks = rp.reusedBlocks
+				stats, err = x.runWithResultReuse(ctx, snap, scan, counted, sliced, rp, opts.ResultCache, n)
+				if err != nil && !errors.Is(err, errEnough) {
+					return nil, budget.Check(err)
+				}
+				if err := budget.Err(); err != nil {
+					return nil, err
+				}
+			} else if grouped != nil && grouped.allDone {
+				// All remaining blocks settled directly from GroupWordDirs / GroupWordLists.
+			} else if sliced != nil && sliced.allDone {
+				stats.SkippedByTime += sliced.skippedByTime
+			} else {
+				if sliced != nil {
+					stats.SkippedByTime += sliced.skippedByTime
+				}
+				switch {
+				case counted != nil || sliced != nil || grouped != nil:
+					scan.Skip = func(p *part.Part, blk int) bool {
+						return (counted != nil && counted.skip(p, blk)) ||
+							(sliced != nil && sliced.skip(p, blk)) ||
+							(grouped != nil && grouped.skip(p, blk))
+					}
+				case (q.firstRowSkip != nil || (q.dedup != nil && q.dedup.skipBySortKey)) &&
+					slices.ContainsFunc(snap.Parts(), func(h *colstore.Handle) bool { return h.Ordered() }):
+					scan.Skip = x.skipKeyBoundary
+				}
+				var scanStats colstore.ScanStats
+				scanStats, err = snap.Scan(ctx, scan, x.block)
+				addScanStats(&stats, scanStats)
+				if err != nil && !errors.Is(err, errEnough) {
+					return nil, budget.Check(err)
+				}
+				if err := budget.Err(); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -1098,6 +1156,9 @@ func (x *execution) held() int64 {
 	if x.fusedDC != nil {
 		n += x.fusedDC.held()
 	}
+	if x.seeded != nil {
+		n += x.seeded.held()
+	}
 	if x.shared != nil {
 		n += x.shared.held()
 	}
@@ -1112,6 +1173,13 @@ func (x *execution) held() int64 {
 			}
 			if w.agg.table != nil {
 				n += w.agg.table.Retained() + 8*cap(w.agg.words)
+			}
+			n += 8 * cap(w.agg.seededWords)
+			if w.agg.twoIntTable != nil {
+				n += w.agg.twoIntTable.Retained() + 8*cap(w.agg.twoIntWords)
+			}
+			if w.agg.oneIntTable != nil {
+				n += w.agg.oneIntTable.Retained() + 8*cap(w.agg.oneIntWords)
 			}
 			for _, users := range w.agg.users {
 				n += 8 * cap(users)
@@ -1152,6 +1220,9 @@ func (x *execution) release() {
 	if x.fusedDC != nil {
 		x.fusedDC.release()
 	}
+	if x.seeded != nil {
+		x.seeded.release()
+	}
 	if x.shared != nil {
 		x.shared.release()
 		x.budget.Release(sharedGroupBytes)
@@ -1167,6 +1238,12 @@ func (x *execution) release() {
 	for i := range x.parts {
 		x.parts[i].release()
 	}
+	for i := range x.twoIntParts {
+		x.twoIntParts[i].release()
+	}
+	for i := range x.oneIntParts {
+		x.oneIntParts[i].release()
+	}
 	for i := range x.dparts {
 		if set := x.dparts[i].set; set != nil {
 			set.Release()
@@ -1177,9 +1254,15 @@ func (x *execution) release() {
 	for i := range x.mergers {
 		if m := &x.mergers[i]; m.arena != nil {
 			m.own.release()
+			m.twoIntOwn.release()
+			m.oneIntOwn.release()
 			if m.set != nil {
 				m.set.Release()
 			}
+			for d := range m.users {
+				wordPool.Put(m.users[d])
+			}
+			m.users = nil
 			m.setAcct.ReleaseAll()
 			m.usersAcct.ReleaseAll()
 			m.sink.release()
@@ -1204,7 +1287,9 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 		x.workers[n] = w
 	}
 	w.open(p, b)
-	if x.skipByTopBound(w) {
+	if skip, err := x.skipByTopBound(w); err != nil {
+		return err
+	} else if skip {
 		return nil
 	}
 	q := x.q
@@ -1233,6 +1318,7 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 		}
 	}
 	count, idx := w.rows, []uint32(nil)
+	var sel *selection
 	if q.filter != nil {
 		singleGroup := q.agg != nil && q.agg.rowsOnly && (len(q.agg.keys) == 0 || constOK)
 		if !w.blockHasRest && singleGroup {
@@ -1266,6 +1352,13 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 			if ok {
 				return x.finishSingleGroup(w, n, constKey, constDrop, miss, cut || q.timeGranule != 0)
 			}
+			n, ok, err = w.groupWordCount(q.filter)
+			if err = w.faulted(err); err != nil {
+				return err
+			}
+			if ok {
+				return x.finishSingleGroup(w, n, constKey, constDrop, miss, cut || q.timeGranule != 0)
+			}
 		}
 		v, floor, err := w.evalBlock()
 		if err != nil {
@@ -1292,6 +1385,13 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 		case singleGroup:
 			// A count of rows in one group needs their number alone.
 			return x.finishSingleGroup(w, w.count(s), constKey, constDrop, miss, cut || q.timeGranule != 0)
+		case s.kind == selBits && q.agg != nil && q.agg.rowsOnly && len(q.agg.keys) > 0 &&
+			q.dedup == nil && x.rowTop == nil && x.streamProject == nil && x.least == nil &&
+			x.seeded == nil && w.pageMisses == nil && w.ext == nil && w.agg.canHistogramSel():
+			count = w.count(s)
+			if count > 0 && count < w.rows {
+				sel = s
+			}
 		default:
 			idx = w.toIndexes(s)
 			count = len(idx)
@@ -1303,6 +1403,7 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 			return nil
 		case w.rows:
 			idx = nil
+			sel = nil
 		default:
 			// A moving cutoff can exclude older matches from this visit.
 			if w.pageMisses != nil && floor == math.MinInt64 {
@@ -1315,7 +1416,7 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 	// Without a time key only the blocks that the range cuts are counted
 	// from their records: one inside the range has cheaper ways.
 	if q.timeKeys != nil && (cut || q.timeGranule != 0) {
-		if idx == nil && !cut {
+		if idx == nil && sel == nil && !cut {
 			_, why, decodedTime, err := w.agg.byTime(p, b.Index(), math.MinInt64, math.MaxInt64)
 			if err != nil {
 				return err
@@ -1382,6 +1483,10 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 		return x.leastBlock(w, n, count, idx)
 	}
 	if q.agg != nil {
+		if sel != nil {
+			return w.agg.blockSel(count, sel)
+		}
+
 		return w.agg.block(count, idx)
 	}
 

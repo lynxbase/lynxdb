@@ -875,13 +875,15 @@ func (c *compiler) sortKeys(keys []ast.SortField, s ir.Schema) ([]ir.SortKey, er
 			return nil, err
 		}
 		var e ir.Expr = ref
+		lexical := false
 		switch k.Cast {
 		case "num":
 			e = &ir.Cast{X: ref, To: ir.Float}
 		case "str", "ip":
 			e = &ir.Cast{X: ref, To: ir.String}
+			lexical = true
 		}
-		out = append(out, ir.SortKey{Expr: e, Desc: k.Desc, NullsFirst: !k.Desc})
+		out = append(out, ir.SortKey{Expr: e, Desc: k.Desc, NullsFirst: !k.Desc, Lexical: lexical})
 	}
 	return out, nil
 }

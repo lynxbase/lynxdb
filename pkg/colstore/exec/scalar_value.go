@@ -51,6 +51,14 @@ func compareScalar(a, b Value) (c int, ok bool) {
 // numberText reads text that holds a number, with white space around it: an
 // integer when it is one, else a float.
 func numberText(s []byte) (Value, bool) {
+	if len(s) == 0 {
+		return Value{}, false
+	}
+	c := s[0]
+	if (c < '0' || c > '9') && c != '-' && c != '+' && c != '.' &&
+		c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+		return Value{}, false
+	}
 	for len(s) > 0 && (s[0] == ' ' || s[0] == '\t' || s[0] == '\n' || s[0] == '\r') {
 		s = s[1:]
 	}
@@ -264,12 +272,12 @@ func scalarValue(op Op, pat *tokenfilter.Pattern, args []Value, buf []byte) (Val
 		return arith(op, a, b), buf
 	case OpMod:
 		return arith(op, a, b), buf
-	case OpHourOfDay:
+	case OpHourOfDay, OpMinuteOfHour, OpSecondOfMinute, OpDayOfMonth, OpMonthOfYear, OpYear:
 		if a.Kind != vec.KindInt {
 			return Value{}, buf
 		}
 
-		return Value{Kind: vec.KindInt, Int: hourOfDay(a.Int)}, buf
+		return Value{Kind: vec.KindInt, Int: evalTimePart(op, a.Int)}, buf
 	case OpBin:
 		if x, ok := numeric(a); ok {
 			a = x

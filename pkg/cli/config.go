@@ -453,6 +453,9 @@ func runConfigShow(cmd *cobra.Command, args []string) error {
 		fmt.Printf("  %-40s %-25s %s\n", e.Key+":", e.Value, t.Dim.Render(fmt.Sprintf("(%s)", e.Source)))
 	}
 	rootPool := mem.NewRootPool(mem.EffectiveMemoryLimit())
+	if strings.TrimSpace(cfg.Storage.EffectiveObjectStore().URI) == "" {
+		rootPool.DisableCachePool()
+	}
 	if cfg.Query.MaxTotalMemory > 0 {
 		rootPool.ConfigureQueryLimit(int64(cfg.Query.MaxTotalMemory))
 	}
@@ -496,9 +499,16 @@ func runConfigShow(cmd *cobra.Command, args []string) error {
 			printMemRow("memory.pool.merge", formatBytes(rootPool.Merge.Limit()), mergePoolSrc)
 		}
 		if rootPool.EffectiveLimit > 0 {
-			printMemRow("memory.pool.cache", formatBytes(rootPool.Cache.Limit()), "20%, 5% floor")
+			if rootPool.CachePoolDisabled() {
+				printMemRow("memory.pool.cache", "0", "disabled (local mode)")
+			} else {
+				printMemRow("memory.pool.cache", formatBytes(rootPool.Cache.Limit()), "20%, 5% floor")
+			}
 		}
 		queryPoolSrc := "45%, elastic 60%"
+		if rootPool.CachePoolDisabled() {
+			queryPoolSrc = "65% (local mode)"
+		}
 		if cfg.Query.MaxTotalMemory > 0 {
 			queryPoolSrc = "query.max_total_memory"
 		}
@@ -514,7 +524,7 @@ func runConfigShow(cmd *cobra.Command, args []string) error {
 				perQuerySrc = "capped by query pool"
 			}
 		} else {
-			effPerQuery = mem.AutoQueryMaxMemory(rootPool.Query.Limit())
+			effPerQuery = mem.AutoQueryMaxMemory(rootPool.Query.ElasticLimit())
 		}
 		if effPerQuery > 0 {
 			printMemRow("memory.query.max_memory", formatBytes(effPerQuery), perQuerySrc)

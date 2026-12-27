@@ -29,6 +29,48 @@ type rowTopPlan struct {
 	// newestFirst scans blocks latest-first when the lead column's bounds
 	// show a monotonic trend toward the newest blocks (such as sort - time_us).
 	newestFirst bool
+	// excludeEmpty marks that q.filter rejects empty strings at path.
+	excludeEmpty bool
+	// excludeNull marks that q.filter rejects null and missing values at path.
+	excludeNull bool
+	// onlyString marks that q.filter matches only vec.KindString rows at path.
+	onlyString bool
+}
+
+// filterStringExclusions inspects top-level conjunctive predicates of f to
+// detect whether rows with empty, null/missing, or non-string values at path
+// are guaranteed to be rejected by the scan filter.
+func filterStringExclusions(f *pred, path int) (excludeEmpty, excludeNull, onlyString bool) {
+	if f == nil {
+		return false, false, false
+	}
+	switch f.kind {
+	case predAnd:
+		for _, a := range f.args {
+			ee, en, os := filterStringExclusions(a, path)
+			excludeEmpty = excludeEmpty || ee
+			excludeNull = excludeNull || en
+			onlyString = onlyString || os
+		}
+	case predStr:
+		if f.path == path && f.lowerFallback == nil && f.lit.Kind == vec.KindString {
+			if (len(f.lit.Bytes) == 0 && (f.op == OpNe || f.op == OpGt)) ||
+				(len(f.lit.Bytes) > 0 && (f.op == OpGt || f.op == OpGe)) {
+				return true, true, true
+			}
+		}
+	case predStrEq:
+		if f.path == path && f.lowerFallback == nil && len(f.lit.Bytes) > 0 {
+			return true, true, true
+		}
+	case predNot:
+		if len(f.args) == 1 && f.args[0].kind == predStrEq && f.args[0].path == path &&
+			f.args[0].lowerFallback == nil && len(f.args[0].lit.Bytes) == 0 {
+			return true, false, false
+		}
+	}
+
+	return excludeEmpty, excludeNull, onlyString
 }
 
 // planRowTop enables dynamic N-th bound pruning on row-level top-N plans
@@ -71,13 +113,20 @@ func (q *query) planRowTop() {
 	if len(q.order) == 2 && q.rowExprs[q.order[1].col].op == opPlace && !q.order[1].desc {
 		placeCol = q.order[1].col
 	}
+	var excludeEmpty, excludeNull, onlyString bool
+	if castKind == 0 && (wantKind == KindAny || wantKind == vec.KindString) {
+		excludeEmpty, excludeNull, onlyString = filterStringExclusions(q.filter, path)
+	}
 	q.rowTop = &rowTopPlan{
-		path:        path,
-		wantKind:    wantKind,
-		castKind:    castKind,
-		order:       q.order[0],
-		placeCol:    placeCol,
-		newestFirst: newestFirst,
+		path:         path,
+		wantKind:     wantKind,
+		castKind:     castKind,
+		order:        q.order[0],
+		placeCol:     placeCol,
+		newestFirst:  newestFirst,
+		excludeEmpty: excludeEmpty,
+		excludeNull:  excludeNull,
+		onlyString:   onlyString,
 	}
 }
 
@@ -146,7 +195,11 @@ func (q *query) probeLeadColumn(path int, wantKind, castKind vec.Kind, o orderSp
 		for i := range earlyRefs {
 			switch earlyRefs[i].Kind {
 			case vec.KindString:
-				if !earlyRefs[i].Const() && !earlyRefs[i].NonNumeric() {
+				ref := &earlyRefs[i]
+				bounded := ref.Const() || ref.NonNumeric() || ref.Dict() ||
+					(o.lexical && ref.HasStringBounds()) ||
+					(o.desc && ref.HasStringBounds())
+				if !bounded {
 					hasUnboundedStr = true
 				} else {
 					hasBounded = true
@@ -161,7 +214,7 @@ func (q *query) probeLeadColumn(path int, wantKind, castKind vec.Kind, o orderSp
 			return true, false
 		}
 	}
-	earlyRef, ok := singleBoundRef(earlyRefs, wantKind, castKind, o.desc)
+	earlyRef, ok := singleBoundRef(earlyRefs, wantKind, castKind, o)
 	if !ok || (newest == earliest && newest.NumBlocks() <= 1) {
 		return false, false
 	}
@@ -176,7 +229,7 @@ func (q *query) probeLeadColumn(path int, wantKind, castKind vec.Kind, o orderSp
 		}
 		newRefs = blk.Path(newID)
 	}
-	newRef, ok := singleBoundRef(newRefs, wantKind, castKind, o.desc)
+	newRef, ok := singleBoundRef(newRefs, wantKind, castKind, o)
 	if !ok {
 		return false, false
 	}
@@ -184,7 +237,7 @@ func (q *query) probeLeadColumn(path int, wantKind, castKind vec.Kind, o orderSp
 	return false, disjointBetter(earlyRef, newRef, castKind, o.desc)
 }
 
-func singleBoundRef(refs []part.ColumnRef, wantKind, castKind vec.Kind, desc bool) (part.ColumnRef, bool) {
+func singleBoundRef(refs []part.ColumnRef, wantKind, castKind vec.Kind, o orderSpec) (part.ColumnRef, bool) {
 	var found part.ColumnRef
 	seen := false
 	for i := range refs {
@@ -204,11 +257,11 @@ func singleBoundRef(refs []part.ColumnRef, wantKind, castKind vec.Kind, desc boo
 		switch ref.Kind {
 		case vec.KindInt:
 		case vec.KindFloat:
-			if castKind == vec.KindInt || math.IsNaN(ref.MinFloat) || math.IsNaN(ref.MaxFloat) || ref.MinFloat > ref.MaxFloat || (desc && !ref.NoNaN()) {
+			if castKind == vec.KindInt || math.IsNaN(ref.MinFloat) || math.IsNaN(ref.MaxFloat) || ref.MinFloat > ref.MaxFloat || (o.desc && !ref.NoNaN()) {
 				return part.ColumnRef{}, false
 			}
 		case vec.KindString:
-			if castKind != 0 || !ref.NonNumeric() {
+			if castKind != 0 || (!ref.NonNumeric() && !(o.lexical && ref.HasStringBounds())) {
 				return part.ColumnRef{}, false
 			}
 		default:
@@ -265,11 +318,11 @@ type topBoundSnap struct {
 	worstPrefix    part.StrPrefix
 }
 
-func newTopBoundSnap(worst Value, worstPlace int64) *topBoundSnap {
+func newTopBoundSnap(worst Value, worstPlace int64, lexical bool) *topBoundSnap {
 	s := &topBoundSnap{worst: worst, worstPlace: worstPlace}
 	if worst.Kind == vec.KindString {
 		s.worstPrefix = part.MakeStrPrefix(worst.Bytes)
-		s.worstStrNonNum = !part.IsNumericText(worst.Bytes)
+		s.worstStrNonNum = lexical || !part.IsNumericText(worst.Bytes)
 	}
 
 	return s
@@ -503,7 +556,7 @@ func (rt *rowTopState) finishPublishLocked(h []topBoundEntry, changed bool) {
 			pub.Bytes = []byte{}
 		}
 	}
-	rt.snap.Store(newTopBoundSnap(pub, root.place))
+	rt.snap.Store(newTopBoundSnap(pub, root.place, rt.plan.order.lexical))
 }
 
 func (rt *rowTopState) up(h []topBoundEntry, i int) {
@@ -537,20 +590,23 @@ func (rt *rowTopState) down(h []topBoundEntry, i int) {
 // skipByTopBound reports whether the open block's column statistics prove that
 // no row of w can enter the global top-K result. Called right after w.open,
 // before b.Ahead and w.evalBlock.
-func (x *execution) skipByTopBound(w *worker) bool {
+func (x *execution) skipByTopBound(w *worker) (bool, error) {
 	rt := x.rowTop
 	if rt == nil || w.shared != nil {
-		return false
+		return false, nil
 	}
 	snap := rt.snap.Load()
 	if snap == nil {
-		return false
+		return false, nil
 	}
 	plan := rt.plan
 	o := plan.order
 	exactTie := plan.placeCol >= 0
 	minPlace := w.place
 	path, wantKind := plan.path, plan.wantKind
+	if plan.onlyString && wantKind == KindAny {
+		wantKind = vec.KindString
+	}
 
 	var refs []part.ColumnRef
 	if w.pathOK[path] {
@@ -559,22 +615,22 @@ func (x *execution) skipByTopBound(w *worker) bool {
 
 	if plan.castKind != 0 {
 		if !skipCastRefs(refs, w.rows, wantKind, plan.castKind, minPlace, snap, o, exactTie) {
-			return false
+			return false, nil
 		}
 		w.undecoded++
 		w.partialCount = true
 
-		return true
+		return true, nil
 	}
 
 	if wantKind == vec.KindNull {
 		if beatsTopSnap(Value{Kind: vec.KindNull}, minPlace, snap, o, exactTie) {
-			return false
+			return false, nil
 		}
 		w.undecoded++
 		w.partialCount = true
 
-		return true
+		return true, nil
 	}
 
 	if len(refs) == 1 && refs[0].Kind == vec.KindInt && refs[0].Count == w.rows &&
@@ -585,25 +641,26 @@ func (x *execution) skipByTopBound(w *worker) bool {
 		}
 		if v != snap.worst.Int {
 			if (v > snap.worst.Int) == o.desc {
-				return false
+				return false, nil
 			}
 		} else if !exactTie || minPlace < snap.worstPlace {
-			return false
+			return false, nil
 		}
 		w.undecoded++
 		w.partialCount = true
 
-		return true
+		return true, nil
 	}
-	if len(refs) == 1 && refs[0].Kind == vec.KindString && refs[0].Count == w.rows &&
-		(wantKind == KindAny || wantKind == vec.KindString) && refs[0].NonNumeric() && snap.worstStrNonNum {
-		if strRefBeats(&refs[0], minPlace, snap, o, exactTie) {
-			return false
+	if len(refs) == 1 && refs[0].Kind == vec.KindString && (refs[0].Count == w.rows || plan.excludeNull) &&
+		(wantKind == KindAny || wantKind == vec.KindString) && !snap.worst.IsNull() {
+		beats, err := w.stringRefBeats(&refs[0], minPlace, snap, plan, exactTie)
+		if err != nil || beats {
+			return false, err
 		}
 		w.undecoded++
 		w.partialCount = true
 
-		return true
+		return true, nil
 	}
 
 	hasFullNonNull := false
@@ -611,7 +668,7 @@ func (x *execution) skipByTopBound(w *worker) bool {
 	for i := range refs {
 		ref := &refs[i]
 		if ref.Count == 0 {
-			return false
+			return false, nil
 		}
 		if wantKind != KindAny && ref.Kind != wantKind {
 			continue
@@ -625,9 +682,9 @@ func (x *execution) skipByTopBound(w *worker) bool {
 			hasFullNonNull = true
 		}
 	}
-	mayNull := !hasFullNonNull || (wantKind == KindAny && hasExplicitNull)
+	mayNull := !plan.excludeNull && (!hasFullNonNull || (wantKind == KindAny && hasExplicitNull))
 	if mayNull && beatsTopSnap(Value{}, minPlace, snap, o, exactTie) {
-		return false
+		return false, nil
 	}
 
 	for i := range refs {
@@ -637,7 +694,7 @@ func (x *execution) skipByTopBound(w *worker) bool {
 		}
 		if snap.worst.IsNull() {
 			if !o.nullsFirst {
-				return false
+				return false, nil
 			}
 
 			continue
@@ -645,7 +702,7 @@ func (x *execution) skipByTopBound(w *worker) bool {
 		switch ref.Kind {
 		case vec.KindBool:
 			if beatsTopSnap(Value{Kind: vec.KindBool, Bool: o.desc}, minPlace, snap, o, exactTie) {
-				return false
+				return false, nil
 			}
 		case vec.KindInt:
 			v := ref.MinInt
@@ -653,55 +710,21 @@ func (x *execution) skipByTopBound(w *worker) bool {
 				v = ref.MaxInt
 			}
 			if beatsTopSnap(Value{Kind: vec.KindInt, Int: v}, minPlace, snap, o, exactTie) {
-				return false
+				return false, nil
 			}
 		case vec.KindFloat:
 			if floatRefBeats(ref, minPlace, snap, o, exactTie) {
-				return false
+				return false, nil
 			}
 		case vec.KindString:
-			if ref.Const() {
-				if beatsTopSnap(Value{Kind: vec.KindString, Bytes: ref.ConstBytes()}, minPlace, snap, o, exactTie) {
-					return false
-				}
-
-				continue
+			beats, err := w.stringRefBeats(ref, minPlace, snap, plan, exactTie)
+			if err != nil || beats {
+				return false, err
 			}
-			if ref.NonNumeric() {
-				if snap.worstStrNonNum {
-					if strRefBeats(ref, minPlace, snap, o, exactTie) {
-						return false
-					}
-
-					continue
-				}
-				if snap.worst.Kind == vec.KindVariant {
-					if o.desc {
-						continue
-					}
-
-					return false
-				}
-				if !o.desc {
-					continue
-				}
-
-				return false
-			}
-			// Non-constant strings that may hold numeric strings (rank 2) or text
-			// strings (rank 3), so never skip unless snap.worst is outside both.
-			if !o.desc && snap.worst.Kind == vec.KindBool {
-				continue
-			}
-			if o.desc && snap.worst.Kind == vec.KindVariant {
-				continue
-			}
-
-			return false
 		case vec.KindVariant:
 			if ref.Const() {
 				if beatsTopSnap(Value{Kind: vec.KindVariant, Bytes: ref.ConstBytes()}, minPlace, snap, o, exactTie) {
-					return false
+					return false, nil
 				}
 
 				continue
@@ -710,14 +733,119 @@ func (x *execution) skipByTopBound(w *worker) bool {
 				continue
 			}
 
-			return false
+			return false, nil
 		}
 	}
 
 	w.undecoded++
 	w.partialCount = true
 
-	return true
+	return true, nil
+}
+
+// stringRefBeats reports whether any string in ref (excluding empty strings
+// when plan.excludeEmpty is set) may beat snap.
+func (w *worker) stringRefBeats(ref *part.ColumnRef, minPlace int64, snap *topBoundSnap, plan *rowTopPlan, exactTie bool) (bool, error) {
+	o := plan.order
+	if ref.Const() {
+		if plan.excludeEmpty && len(ref.ConstBytes()) == 0 {
+			return false, nil
+		}
+
+		return beatsTopSnap(Value{Kind: vec.KindString, Bytes: ref.ConstBytes()}, minPlace, snap, o, exactTie), nil
+	}
+	if o.lexical || ref.NonNumeric() {
+		if snap.worstStrNonNum {
+			if ref.HasStringBounds() && !strRefBeats(ref, minPlace, snap, o, exactTie) {
+				return false, nil
+			}
+			if ref.Dict() && (!ref.HasStringBounds() || (plan.excludeEmpty && !o.desc && ref.MinStrPrefix().Tag == 0)) {
+				return w.dictRefBeats(ref, minPlace, snap, o, exactTie, plan.excludeEmpty, true)
+			}
+
+			return true, nil
+		}
+		if snap.worst.Kind == vec.KindVariant {
+			return !o.desc, nil
+		}
+
+		return o.desc, nil
+	}
+	// Non-lexical block that may hold numeric strings (rank 2) and text
+	// strings (rank 3).
+	if !o.desc && snap.worst.Kind == vec.KindBool {
+		return false, nil
+	}
+	if o.desc && snap.worst.Kind == vec.KindVariant {
+		return false, nil
+	}
+	if o.desc && snap.worstStrNonNum && ref.HasStringBounds() && !strRefBeats(ref, minPlace, snap, o, exactTie) {
+		return false, nil
+	}
+	if ref.Dict() {
+		return w.dictRefBeats(ref, minPlace, snap, o, exactTie, plan.excludeEmpty, false)
+	}
+
+	return true, nil
+}
+
+// dictRefBeats reads only the sorted dictionary entries of ref (without
+// decoding row codes) and reports whether any non-excluded entry can beat snap.
+func (w *worker) dictRefBeats(ref *part.ColumnRef, minPlace int64, snap *topBoundSnap, o orderSpec, exactTie, excludeEmpty, byteOrdered bool) (bool, error) {
+	ok, err := w.b.DecodeEntries(ref, &w.topDict)
+	if err != nil || !ok {
+		return true, err
+	}
+	n := w.topDict.Rows
+	start := 0
+	if excludeEmpty && n > 0 && len(w.topDict.Bytes(0)) == 0 {
+		start = 1
+	}
+	if start >= n {
+		return false, nil
+	}
+	if byteOrdered {
+		idx := start
+		if o.desc {
+			idx = n - 1
+		}
+
+		return beatsTopSnap(Value{Kind: vec.KindString, Bytes: w.topDict.Bytes(idx)}, minPlace, snap, o, exactTie), nil
+	}
+	if o.desc {
+		if snap.worstStrNonNum {
+			strict := exactTie && minPlace >= snap.worstPlace
+			for i := n - 1; i >= start; i-- {
+				s := w.topDict.Bytes(i)
+				if !bytesBeatBound(s, snap.worst.Bytes, true, strict) {
+					return false, nil
+				}
+				if !part.IsNumericText(s) {
+					return true, nil
+				}
+			}
+
+			return false, nil
+		}
+		for i := n - 1; i >= start; i-- {
+			if beatsTopSnap(Value{Kind: vec.KindString, Bytes: w.topDict.Bytes(i)}, minPlace, snap, o, exactTie) {
+				return true, nil
+			}
+		}
+
+		return false, nil
+	}
+	for i := start; i < n; i++ {
+		s := w.topDict.Bytes(i)
+		if len(s) > 0 && s[0] > '9' {
+			return beatsTopSnap(Value{Kind: vec.KindString, Bytes: s}, minPlace, snap, o, exactTie), nil
+		}
+		if beatsTopSnap(Value{Kind: vec.KindString, Bytes: s}, minPlace, snap, o, exactTie) {
+			return true, nil
+		}
+	}
+
+	return false, nil
 }
 
 // strRefBeats reports whether any string in a non-numeric ref may beat a
@@ -903,21 +1031,30 @@ func floatToInt(f float64) int64 {
 }
 
 // leadUnboundedString reports whether the open block's lead sort column holds a
-// non-constant string column that cannot be bounded by prefix stats (legacy
-// parts without string bounds or blocks containing numeric strings).
+// non-constant string column that cannot be bounded by prefix stats or
+// dictionary entries.
 func (w *worker) leadUnboundedString() bool {
 	plan := w.q.rowTop
 	if plan == nil || plan.castKind != 0 {
 		return false
 	}
 	ref := w.ref(plan.path, vec.KindString)
+	if ref == nil || ref.Const() {
+		return false
+	}
+	if plan.order.lexical {
+		return !ref.HasStringBounds() && !ref.Dict()
+	}
+	if ref.NonNumeric() {
+		return false
+	}
 
-	return ref != nil && !ref.Const() && !ref.NonNumeric()
+	return !ref.Dict() && !(plan.order.desc && ref.HasStringBounds())
 }
 
 // leadNonNumericString reports whether the open block's lead sort column is a
-// single non-numeric string column, allowing topK.offer to compare raw bytes
-// without calling numberText per row.
+// single string column that compares purely by byte order, allowing topK.offer
+// to avoid calling numberText per row.
 func (w *worker) leadNonNumericString() bool {
 	if w.shared != nil || len(w.q.order) == 0 {
 		return false
@@ -936,10 +1073,10 @@ func (w *worker) leadNonNumericString() bool {
 	}
 	ref := w.ref(lead.path, vec.KindString)
 
-	return ref != nil && ref.NonNumeric()
+	return ref != nil && (w.q.order[0].lexical || ref.NonNumeric())
 }
 
-// filterByTopBound masks the decoded lead numeric column of a surviving block
+// filterByTopBound masks the decoded lead column of a surviving block
 // against the shared bound before worker.gather and topK.offer run.
 func (w *worker) filterByTopBound(n int, idx []uint32) (int, []uint32, bool, error) {
 	rt := w.x.rowTop
@@ -957,10 +1094,14 @@ func (w *worker) filterByTopBound(n int, idx []uint32) (int, []uint32, bool, err
 		return n, idx, false, nil
 	}
 	strict := exactTie && w.place >= snap.worstPlace
+	nullsFirst := o.nullsFirst && !plan.excludeNull
 	path, wantKind := plan.path, plan.wantKind
+	if plan.onlyString && wantKind == KindAny {
+		wantKind = vec.KindString
+	}
 
 	if !w.pathOK[path] {
-		if !o.nullsFirst {
+		if !nullsFirst {
 			return 0, nil, true, nil
 		}
 
@@ -968,10 +1109,10 @@ func (w *worker) filterByTopBound(n int, idx []uint32) (int, []uint32, bool, err
 	}
 
 	refs := w.b.Path(w.pathID[path])
-	only, kinds := singleKind(refs, wantKind, !o.nullsFirst)
+	only, kinds := singleKind(refs, wantKind, !nullsFirst)
 	switch {
 	case kinds == 0:
-		if !o.nullsFirst {
+		if !nullsFirst {
 			return 0, nil, true, nil
 		}
 
@@ -987,7 +1128,7 @@ func (w *worker) filterByTopBound(n int, idx []uint32) (int, []uint32, bool, err
 			lo, hi, ok = intRangeForFloatBound(snap.worst.Float, o.desc, strict)
 		}
 		if !ok {
-			if !o.nullsFirst {
+			if !nullsFirst {
 				return 0, nil, true, nil
 			}
 			// With nullsFirst, null rows in a sparse column can still beat snap.
@@ -998,26 +1139,33 @@ func (w *worker) filterByTopBound(n int, idx []uint32) (int, []uint32, bool, err
 			return n, idx, false, nil
 		}
 
-		return w.filterIntTopBound(path, n, idx, lo, hi, o.nullsFirst)
+		return w.filterIntTopBound(path, n, idx, lo, hi, nullsFirst)
 	case only == vec.KindFloat && plan.castKind != vec.KindInt && (snap.worst.Kind == vec.KindFloat || snap.worst.Kind == vec.KindInt):
 		worst := snap.worst.Float
 		if snap.worst.Kind == vec.KindInt {
 			worst = float64(snap.worst.Int)
 		}
 
-		return w.filterFloatTopBound(path, n, idx, worst, o.desc, strict, o.nullsFirst)
+		return w.filterFloatTopBound(path, n, idx, worst, o.desc, strict, nullsFirst)
 	case only == vec.KindString && plan.castKind == 0:
 		ref := w.ref(path, vec.KindString)
-		if ref == nil || !ref.NonNumeric() {
+		if ref == nil {
 			return n, idx, false, nil
 		}
-		if snap.worstStrNonNum {
-			return w.filterStringTopBound(path, n, idx, snap.worst.Bytes, o.desc, strict, o.nullsFirst)
+		if o.lexical || ref.NonNumeric() {
+			if snap.worstStrNonNum {
+				return w.filterStringTopBound(path, n, idx, snap.worst.Bytes, o.desc, strict, nullsFirst, plan.excludeEmpty)
+			}
+			// Rank-3 strings vs non-rank-3 snap.worst.
+			loses := (snap.worst.Kind == vec.KindVariant && o.desc) || (snap.worst.Kind != vec.KindVariant && !o.desc)
+			if loses && (!nullsFirst || ref.Count == w.rows) {
+				return 0, nil, true, nil
+			}
+
+			return n, idx, false, nil
 		}
-		// Non-numeric strings (rank 3) vs non-rank-3 snap.worst.
-		loses := (snap.worst.Kind == vec.KindVariant && o.desc) || (snap.worst.Kind != vec.KindVariant && !o.desc)
-		if loses && (!o.nullsFirst || ref.Count == w.rows) {
-			return 0, nil, true, nil
+		if ref.Dict() {
+			return w.filterStringMixedDictTopBound(path, n, idx, snap, o, strict, nullsFirst, plan.excludeEmpty)
 		}
 	}
 
@@ -1279,7 +1427,7 @@ func (w *worker) filterFloatTopBound(path, n int, idx []uint32, worst float64, d
 	return len(out), out, true, nil
 }
 
-func (w *worker) filterStringTopBound(path, n int, idx []uint32, worst []byte, desc, strict, nullsFirst bool) (int, []uint32, bool, error) {
+func (w *worker) filterStringTopBound(path, n int, idx []uint32, worst []byte, desc, strict, nullsFirst, excludeEmpty bool) (int, []uint32, bool, error) {
 	c, err := w.column(path, vec.KindString)
 	if err != nil {
 		return 0, nil, true, err
@@ -1296,7 +1444,7 @@ func (w *worker) filterStringTopBound(path, n int, idx []uint32, worst []byte, d
 	}
 	switch c.Layout {
 	case vec.Const:
-		if !bytesBeatBound(c.DictValue(0), worst, desc, strict) {
+		if (excludeEmpty && len(c.DictValue(0)) == 0) || !bytesBeatBound(c.DictValue(0), worst, desc, strict) {
 			return 0, nil, true, nil
 		}
 		if c.Valid == nil {
@@ -1314,8 +1462,14 @@ func (w *worker) filterStringTopBound(path, n int, idx []uint32, worst []byte, d
 				loCode = pos + 1
 			}
 			hiCode = dictLen - 1
+			if excludeEmpty && loCode == 0 && dictLen > 0 && len(c.DictValue(0)) == 0 {
+				loCode = 1
+			}
 		} else {
 			loCode = 0
+			if excludeEmpty && dictLen > 0 && len(c.DictValue(0)) == 0 {
+				loCode = 1
+			}
 			hiCode = pos - 1
 			if exact && !strict {
 				hiCode = pos
@@ -1425,6 +1579,150 @@ func (w *worker) filterStringTopBound(path, n int, idx []uint32, worst []byte, d
 		for _, row := range idx[:n] {
 			if c.Valid.Get(int(row)) && bytesBeatBound(data[offs[row]:offs[row+1]], worst, desc, strict) {
 				out = append(out, row)
+			}
+		}
+	}
+	w.row.topIdx = out
+
+	return len(out), out, true, nil
+}
+
+func valueBeatsBound(v Value, snap *topBoundSnap, o orderSpec, strict bool) bool {
+	c := compareOrdered(v, snap.worst, o)
+	if c != 0 {
+		return c < 0
+	}
+
+	return !strict
+}
+
+// filterStringMixedDictTopBound filters a non-lexical dictionary-encoded string
+// column that may contain numeric strings by evaluating the bound once per
+// distinct dictionary entry rather than per row.
+func (w *worker) filterStringMixedDictTopBound(path, n int, idx []uint32, snap *topBoundSnap, o orderSpec, strict, nullsFirst, excludeEmpty bool) (int, []uint32, bool, error) {
+	c, err := w.column(path, vec.KindString)
+	if err != nil {
+		return 0, nil, true, err
+	}
+	if c == nil {
+		if !nullsFirst {
+			return 0, nil, true, nil
+		}
+
+		return n, idx, false, nil
+	}
+	if nullsFirst && c.Valid != nil {
+		return n, idx, false, nil
+	}
+	if c.Layout != vec.Dict {
+		return n, idx, false, nil
+	}
+	dictLen := c.DictLen()
+	start := 0
+	if excludeEmpty && dictLen > 0 && len(c.DictValue(0)) == 0 {
+		start = 1
+	}
+	if start >= dictLen {
+		return 0, nil, true, nil
+	}
+	w.entryBits = sized(w.entryBits, vec.BitmapWords(dictLen))
+	clear(w.entryBits)
+	matched := 0
+	for code := start; code < dictLen; code++ {
+		s := c.DictValue(code)
+		if !o.desc && len(s) > 0 && s[0] > '9' {
+			// Every remaining entry is non-numeric (rank 3) in byte order.
+			if snap.worstStrNonNum {
+				pos, exact := c.DictFind(snap.worst.Bytes)
+				hi := pos - 1
+				if exact && !strict {
+					hi = pos
+				}
+				for j := code; j <= hi && j < dictLen; j++ {
+					w.entryBits.Set(j)
+					matched++
+				}
+			} else if snap.worst.Kind == vec.KindVariant {
+				for j := code; j < dictLen; j++ {
+					w.entryBits.Set(j)
+					matched++
+				}
+			}
+
+			break
+		}
+		if valueBeatsBound(Value{Kind: vec.KindString, Bytes: s}, snap, o, strict) {
+			w.entryBits.Set(code)
+			matched++
+		}
+	}
+	if matched == 0 {
+		return 0, nil, true, nil
+	}
+	if matched == dictLen {
+		if c.Valid == nil {
+			return n, idx, false, nil
+		}
+
+		return w.keepValidRows(c.Valid, n, idx), w.row.topIdx, true, nil
+	}
+	out := w.row.topIdx[:0]
+	if len(c.Codes8) != 0 {
+		codes := c.Codes8
+		if idx == nil {
+			if c.Valid == nil {
+				for row := 0; row < n; row++ {
+					if w.entryBits.Get(int(codes[row])) {
+						out = append(out, uint32(row))
+					}
+				}
+			} else {
+				for row := 0; row < n; row++ {
+					if c.Valid.Get(row) && w.entryBits.Get(int(codes[row])) {
+						out = append(out, uint32(row))
+					}
+				}
+			}
+		} else if c.Valid == nil {
+			for _, row := range idx[:n] {
+				if w.entryBits.Get(int(codes[row])) {
+					out = append(out, row)
+				}
+			}
+		} else {
+			for _, row := range idx[:n] {
+				if c.Valid.Get(int(row)) && w.entryBits.Get(int(codes[row])) {
+					out = append(out, row)
+				}
+			}
+		}
+	} else {
+		codes := c.Codes16
+		if idx == nil {
+			if c.Valid == nil {
+				for row := 0; row < n; row++ {
+					if w.entryBits.Get(int(codes[row])) {
+						out = append(out, uint32(row))
+					}
+				}
+			} else {
+				for row := 0; row < n; row++ {
+					if c.Valid.Get(row) && w.entryBits.Get(int(codes[row])) {
+						out = append(out, uint32(row))
+					}
+				}
+			}
+		} else if c.Valid == nil {
+			for _, row := range idx[:n] {
+				if w.entryBits.Get(int(codes[row])) {
+					out = append(out, row)
+				}
+			}
+		} else {
+			for _, row := range idx[:n] {
+				if c.Valid.Get(int(row)) && w.entryBits.Get(int(codes[row])) {
+					out = append(out, row)
+				}
 			}
 		}
 	}

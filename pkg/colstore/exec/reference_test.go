@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
@@ -515,13 +516,38 @@ func refApply(e *exec.Expr, args []exec.Value) exec.Value {
 		if a.Kind != vec.KindInt {
 			return null
 		}
-		const hour = 3_600_000_000_000
-		hours := a.Int / hour
-		if a.Int%hour < 0 {
-			hours--
+
+		return exec.Value{Kind: vec.KindInt, Int: int64(time.Unix(0, a.Int).UTC().Hour())}
+	case exec.OpMinuteOfHour:
+		if a.Kind != vec.KindInt {
+			return null
 		}
 
-		return exec.Value{Kind: vec.KindInt, Int: (hours%24 + 24) % 24}
+		return exec.Value{Kind: vec.KindInt, Int: int64(time.Unix(0, a.Int).UTC().Minute())}
+	case exec.OpSecondOfMinute:
+		if a.Kind != vec.KindInt {
+			return null
+		}
+
+		return exec.Value{Kind: vec.KindInt, Int: int64(time.Unix(0, a.Int).UTC().Second())}
+	case exec.OpDayOfMonth:
+		if a.Kind != vec.KindInt {
+			return null
+		}
+
+		return exec.Value{Kind: vec.KindInt, Int: int64(time.Unix(0, a.Int).UTC().Day())}
+	case exec.OpMonthOfYear:
+		if a.Kind != vec.KindInt {
+			return null
+		}
+
+		return exec.Value{Kind: vec.KindInt, Int: int64(time.Unix(0, a.Int).UTC().Month())}
+	case exec.OpYear:
+		if a.Kind != vec.KindInt {
+			return null
+		}
+
+		return exec.Value{Kind: vec.KindInt, Int: int64(time.Unix(0, a.Int).UTC().Year())}
 	case exec.OpAdd:
 		if isString(a) && isString(b) {
 			return refText(string(a.Bytes) + string(b.Bytes))

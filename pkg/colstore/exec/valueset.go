@@ -118,6 +118,12 @@ type ValueSet struct {
 	minKey, maxKey    []byte
 	tokenHashes       []uint64
 	tokenBuilt        atomic.Bool
+	// Register-blocked 64-bit bloom filter for packed hex16 keys, built in
+	// Freeze when hexCount >= hexBloomMinKeys to reject misses in L2/L3 cache.
+	hexBloom     []uint64
+	hexBloomMask uint
+	bloomCharged int64
+	bloomBytes   int64
 
 	released atomic.Bool
 }
@@ -1141,7 +1147,89 @@ func (s *ValueSet) Freeze(ctx context.Context) error {
 	} else if s.strCount == 0 || s.strCount > maxTokenFilterKeys {
 		s.tokenBuilt.Store(true)
 	}
+	if err := s.buildHexBloom(ctx); err != nil {
+		return err
+	}
 	s.frozen = true
+
+	return nil
+}
+
+// hexBloomMinKeys is the minimum distinct packed hex16 key count at which
+// Freeze builds a single-word register-blocked bloom filter.
+const hexBloomMinKeys = 256
+
+func hasOptionalHeadroom(b *mem.Budget, need int64) bool {
+	if b == nil {
+		return true
+	}
+	if b.Err() != nil {
+		return false
+	}
+	if lim := b.Limit(); lim > 0 && b.Used()+need > lim*3/4 {
+		return false
+	}
+
+	return true
+}
+
+func (s *ValueSet) buildHexBloom(ctx context.Context) error {
+	if s.hexCount < hexBloomMinKeys {
+		return nil
+	}
+	// Target 4..8 bits/key (0.5..1.0 B/key, 3 bits per 64-bit register block ->
+	// ~3%..14% FP, keeping multi-million-key filters inside L2/L3 cache).
+	wantWords := max(64, s.hexCount/16)
+	nWords := 1
+	for nWords < wantWords {
+		nWords <<= 1
+	}
+	need := int64(nWords) * 8
+	if !hasOptionalHeadroom(s.budget, need) {
+		return nil
+	}
+	bloom := valueSetEntries64.Get(nWords)
+	actualBytes := int64(cap(bloom)) * 8
+	if !hasOptionalHeadroom(s.budget, actualBytes) {
+		valueSetEntries64.Put(bloom)
+
+		return nil
+	}
+	if s.budget != nil {
+		if err := s.budget.Reserve(actualBytes, s.op); err != nil {
+			valueSetEntries64.Put(bloom)
+
+			return err
+		}
+		s.bloomCharged = actualBytes
+	}
+	s.bloomBytes = actualBytes
+	clear(bloom)
+	mask := uint(nWords - 1)
+	checked := 0
+	for i := range s.hexShards {
+		sh := &s.hexShards[i]
+		for localID := uint32(0); localID < sh.count; localID++ {
+			if checked&1023 == 0 && ctx != nil {
+				if err := ctx.Err(); err != nil {
+					valueSetEntries64.Put(bloom)
+					if s.budget != nil && s.bloomCharged > 0 {
+						s.budget.Release(s.bloomCharged)
+						s.bloomCharged = 0
+					}
+					s.bloomBytes = 0
+
+					return s.budget.Check(err)
+				}
+			}
+			checked++
+			lo, hi := sh.keyAt(localID)
+			h := hashHex16(lo, hi)
+			bloom[uint(h>>18)&mask] |= uint64(1)<<(h&63) | uint64(1)<<((h>>6)&63) | uint64(1)<<((h>>12)&63)
+		}
+	}
+	s.hexBloom = bloom
+	s.hexBloomMask = mask
 
 	return nil
 }
@@ -1209,6 +1297,12 @@ func (s *ValueSet) buildTokenHashes(ctx context.Context) error {
 // Freeze.
 func (s *ValueSet) LookupHex16(lo, hi uint64) (uint32, bool) {
 	h := hashHex16(lo, hi)
+	if bloom := s.hexBloom; len(bloom) > 0 {
+		bitsMask := uint64(1)<<(h&63) | uint64(1)<<((h>>6)&63) | uint64(1)<<((h>>12)&63)
+		if bloom[uint(h>>18)&s.hexBloomMask]&bitsMask != bitsMask {
+			return 0, false
+		}
+	}
 	sh := &s.hexShards[h&valueSetMask]
 	slots := sh.slots
 	if len(slots) == 0 {
@@ -1236,9 +1330,114 @@ func (s *ValueSet) LookupHex16(lo, hi uint64) (uint32, bool) {
 	}
 }
 
+// LookupHex16Batch probes all packed hex keys in vals in 16-key batches so
+// Bloom filter and shard slot cache misses overlap in parallel, appending the
+// dense ID of every matching key to dst.
+func (s *ValueSet) LookupHex16Batch(vals [][2]uint64, dst []uint32) []uint32 {
+	const batch = 16
+	bloom := s.hexBloom
+	bloomMask := s.hexBloomMask
+	hasBloom := len(bloom) > 0
+	var hs [batch]uint64
+	var pass [batch]int
+	var slots [batch]uint32
+	for off := 0; off < len(vals); off += batch {
+		chunk := vals[off:min(off+batch, len(vals))]
+		n := len(chunk)
+		for j := 0; j < n; j++ {
+			hs[j] = hashHex16(chunk[j][0], chunk[j][1])
+		}
+		m := 0
+		if hasBloom {
+			for j := 0; j < n; j++ {
+				h := hs[j]
+				bitsMask := uint64(1)<<(h&63) | uint64(1)<<((h>>6)&63) | uint64(1)<<((h>>12)&63)
+				if bloom[uint(h>>18)&bloomMask]&bitsMask == bitsMask {
+					pass[m] = j
+					m++
+				}
+			}
+			if m == 0 {
+				continue
+			}
+		} else {
+			for j := 0; j < n; j++ {
+				pass[j] = j
+			}
+			m = n
+		}
+		// Load primary shard slot for every surviving key in parallel before
+		// dereferencing key pages.
+		for k := 0; k < m; k++ {
+			h := hs[pass[k]]
+			sh := &s.hexShards[h&valueSetMask]
+			shSlots := sh.slots
+			if len(shSlots) == 0 {
+				slots[k] = 0
+
+				continue
+			}
+			slots[k] = shSlots[uint(h>>6)&uint(len(shSlots)-1)]
+		}
+		for k := 0; k < m; k++ {
+			slot := slots[k]
+			if slot == 0 {
+				continue
+			}
+			j := pass[k]
+			h := hs[j]
+			lo, hi := chunk[j][0], chunk[j][1]
+			sh := &s.hexShards[h&valueSetMask]
+			fp := uint32(h>>56) << 24
+			if slot&slotFPMask == fp {
+				localID := (slot & slotIDMask) - 1
+				p := sh.pages[localID>>hexPageShift]
+				po := (localID & hexPageMask) << 1
+				_ = p[po+1]
+				if p[po] == lo && p[po+1] == hi {
+					dst = append(dst, sh.baseID+localID)
+
+					continue
+				}
+			}
+			// Primary slot collided; continue linear probe from next slot.
+			shSlots := sh.slots
+			mask := uint(len(shSlots) - 1)
+			idx := (uint(h>>6) + 1) & mask
+			pages := sh.pages
+			for {
+				sl := shSlots[idx&mask]
+				if sl == 0 {
+					break
+				}
+				if sl&slotFPMask == fp {
+					localID := (sl & slotIDMask) - 1
+					p := pages[localID>>hexPageShift]
+					po := (localID & hexPageMask) << 1
+					_ = p[po+1]
+					if p[po] == lo && p[po+1] == hi {
+						dst = append(dst, sh.baseID+localID)
+
+						break
+					}
+				}
+				idx++
+			}
+		}
+	}
+
+	return dst
+}
+
 // ContainsHex16 reports whether packed hex key (lo, hi) is in s.
 func (s *ValueSet) ContainsHex16(lo, hi uint64) bool {
 	h := hashHex16(lo, hi)
+	if bloom := s.hexBloom; len(bloom) > 0 {
+		bitsMask := uint64(1)<<(h&63) | uint64(1)<<((h>>6)&63) | uint64(1)<<((h>>12)&63)
+		if bloom[uint(h>>18)&s.hexBloomMask]&bitsMask != bitsMask {
+			return false
+		}
+	}
 	sh := &s.hexShards[h&valueSetMask]
 	slots := sh.slots
 	if len(slots) == 0 {
@@ -1616,7 +1815,7 @@ func (s *ValueSet) RetainedBytes() int64 {
 	if s == nil || s.released.Load() {
 		return 0
 	}
-	total := s.arenaBytes + s.extraBytes
+	total := s.arenaBytes + s.extraBytes + s.bloomBytes
 	for i := range s.hexShards {
 		total += s.hexShards[i].bytes
 	}
@@ -1668,14 +1867,19 @@ func (s *ValueSet) Release() {
 		s.arena = nil
 	}
 	if s.budget != nil {
-		releaseTotal += s.arenaBytes + s.metaCharged + s.tokenCharged
+		releaseTotal += s.arenaBytes + s.metaCharged + s.tokenCharged + s.bloomCharged
 		s.budget.Release(releaseTotal)
 	}
 	if s.tokenHashes != nil {
 		valueSetEntries64.Put(s.tokenHashes)
 		s.tokenHashes = nil
 	}
+	if s.hexBloom != nil {
+		valueSetEntries64.Put(s.hexBloom)
+		s.hexBloom = nil
+		s.hexBloomMask = 0
+	}
 	s.arenaBytes = 0
-	s.metaCharged, s.tokenCharged, s.extraBytes = 0, 0, 0
+	s.metaCharged, s.tokenCharged, s.bloomCharged, s.bloomBytes, s.extraBytes = 0, 0, 0, 0, 0
 	s.texts, s.numbers = nil, nil
 }

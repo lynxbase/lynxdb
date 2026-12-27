@@ -623,6 +623,12 @@ func Compare(a, b Value, desc, nullsFirst bool) int {
 	return compareOrdered(a, b, orderSpec{desc: desc, nullsFirst: nullsFirst})
 }
 
+// CompareLexical orders two values like Compare, except string values compare
+// purely by byte order without parsing numeric text as numbers.
+func CompareLexical(a, b Value, desc, nullsFirst bool) int {
+	return compareOrdered(a, b, orderSpec{desc: desc, nullsFirst: nullsFirst, lexical: true})
+}
+
 // AppendKey appends v as one part of a key whose values are equal exactly
 // where they form one group: a number is one key whether it is an integer
 // or a float, a string and a number are two, and a null and a missing value
