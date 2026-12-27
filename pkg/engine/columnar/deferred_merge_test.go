@@ -1,8 +1,12 @@
 package columnar
 
 import (
-	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 )
 
 func TestDeferredMergeQueryParity(t *testing.T) {
@@ -66,6 +70,49 @@ func TestDeferredMergeQueryParity(t *testing.T) {
 			if actual, want := ask(t, got, q), ask(t, ref, q); actual != want {
 				t.Fatalf("%s: %s want %s", q, actual, want)
 			}
+		}
+	}
+}
+
+func TestLivePolicyDuringHistoricalIngest(t *testing.T) {
+	cfg := testConfig(t.TempDir())
+	root := mem.NewRootPool(2 << 30)
+	cfg.Store.MergeBudget = colstore.NewMergeBudgetWithPool(root.Merge)
+	db, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	done := make(chan error, 1)
+	go func() {
+		for range 12 {
+			if _, e := appendTo(db, "logs", wordLines(0, 512)); e != nil {
+				done <- e
+				return
+			}
+			if e := db.Sync(); e != nil {
+				done <- e
+				return
+			}
+		}
+		done <- nil
+	}()
+	for i := 0; ; i++ {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := db.Compact("logs"); err != nil {
+				t.Fatal(err)
+			}
+			if got := ask(t, db, "source=logs | stats count() as n"); !strings.Contains(got, "6144") {
+				t.Fatalf("count after reload: %s", got)
+			}
+			return
+		case <-time.After(time.Millisecond):
+			root.ConfigureMergeLimit(int64(i%2) << 29)
+			db.SetMergePolicy(colstore.MergePolicy{FanIn: 2 + i%2, MaxConcurrent: 1 + i%3, Backlog: 4, BoostWorkers: 6, LoneRewriteWorkers: 1, DeferWordIndexTier: 2}, i%4)
 		}
 	}
 }

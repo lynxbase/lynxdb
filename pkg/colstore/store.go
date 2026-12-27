@@ -2976,6 +2976,7 @@ func (s *Store) startMerges(compact bool) (started, deferred bool) {
 			s.busy[r.id] = r.partition
 		}
 	}
+	policy := s.opts.MergeBudget.policy.Load()
 	s.running += len(jobs)
 	s.mu.Unlock()
 	for _, job := range jobs {
@@ -2994,20 +2995,7 @@ func (s *Store) startMerges(compact bool) (started, deferred bool) {
 					delete(s.busy, r.id)
 				}
 				s.running--
-				memory, tooLarge := errors.AsType[*MergeMemoryError](err)
-				_, panicked := errors.AsType[*panicerr.Error](err)
-				if tooLarge || panicked {
-					if s.blocked == nil {
-						s.blocked = make(map[int64]blockedMerge)
-					}
-					run := cj.baseRun
-					if tooLarge {
-						run = memory.run
-					}
-					s.blocked[cj.partition] = blockedMerge{run, err}
-				} else if err != nil && !errors.Is(err, errStopped) && s.err == nil {
-					s.err = err
-				}
+				s.recordMergeError(cj.partition, cj.baseRun, policy, err)
 				s.idle.Broadcast()
 				s.mu.Unlock()
 				if err != nil && s.opts.OnDiskFull != nil && IsDiskFull(err) {
@@ -3040,21 +3028,7 @@ func (s *Store) startMerges(compact bool) (started, deferred bool) {
 				delete(s.busy, r.id)
 			}
 			s.running--
-			memory, tooLarge := errors.AsType[*MergeMemoryError](err)
-			_, panicked := errors.AsType[*panicerr.Error](err)
-			if tooLarge || panicked {
-				if s.blocked == nil {
-					s.blocked = make(map[int64]blockedMerge)
-				}
-				run := runs[0].id
-				if tooLarge {
-					run = memory.run
-				}
-				s.blocked[runs[0].partition] = blockedMerge{run, err}
-			} else if err != nil && !errors.Is(err, errStopped) && s.err == nil {
-				s.err = err
-			}
-			// A drop may wait for this merge.
+			s.recordMergeError(runs[0].partition, runs[0].id, policy, err)
 			s.idle.Broadcast()
 			s.mu.Unlock()
 			if err != nil && s.opts.OnDiskFull != nil && IsDiskFull(err) {
@@ -3064,6 +3038,35 @@ func (s *Store) startMerges(compact bool) (started, deferred bool) {
 	}
 
 	return len(jobs) > 0, deferred
+}
+
+// recordMergeError runs under s.mu. A resize can invalidate a reservation
+// after planning. Keep a real input run blocked until the next reload, unless
+// that reload already raced past this job and its completion should retry.
+func (s *Store) recordMergeError(partition int64, run uint64, policy *MergePolicy, err error) {
+	if err == nil || errors.Is(err, errStopped) {
+		return
+	}
+	memory, tooLarge := errors.AsType[*MergeMemoryError](err)
+	_, panicked := errors.AsType[*panicerr.Error](err)
+	if !tooLarge && !panicked {
+		if s.err == nil {
+			s.err = err
+		}
+		return
+	}
+	if tooLarge {
+		if policy != s.opts.MergeBudget.policy.Load() {
+			return
+		}
+		if memory.run != 0 {
+			run = memory.run
+		}
+	}
+	if s.blocked == nil {
+		s.blocked = make(map[int64]blockedMerge)
+	}
+	s.blocked[partition] = blockedMerge{run, err}
 }
 
 func mergeRangeCount(rows uint64, cores, runs, blockRows int) int {
