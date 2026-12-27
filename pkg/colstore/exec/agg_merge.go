@@ -36,6 +36,7 @@ type mergeScratch struct {
 	post           postEval
 	having         havingEval
 	twoIntWinWords []int64
+	topWinWords    []int64
 }
 
 var mergeScratchPool mem.Pool[mergeScratch]
@@ -44,7 +45,7 @@ func (m *merger) held() int {
 	if m.arena == nil {
 		return 0
 	}
-	n := m.post.held() + m.having.held() + m.sink.held() + m.arena.Size() + m.own.held() + m.twoIntOwn.held() + m.lookup.held() + 8*cap(m.twoIntWinWords)
+	n := m.post.held() + m.having.held() + m.sink.held() + m.arena.Size() + m.own.held() + m.twoIntOwn.held() + m.lookup.held() + 8*(cap(m.twoIntWinWords)+cap(m.topWinWords))
 	if m.set != nil {
 		n += m.set.Retained()
 	}
@@ -359,10 +360,74 @@ func (ap *aggPlan) mergeRecord(dst []int64, state []byte) {
 	}
 }
 
+// genericTopKFilter describes an exact integer-valued primary sort column
+// (COUNT(*), COUNT(col), or COUNT(DISTINCT col)) for register pre-filtering
+// before materializing output columns or offering rows to the top-K heap.
+type genericTopKFilter struct {
+	outCol      int
+	sortWord    int
+	distinctIdx int
+	groupWord   int
+	desc        bool
+}
+
+func resolveGenericTopKFilter(q *query) (genericTopKFilter, bool) {
+	ap := q.agg
+	if ap == nil || q.having != nil || q.early || q.limit <= 0 || len(q.ranked) == 0 || len(ap.keys) == 0 {
+		return genericTopKFilter{}, false
+	}
+	if q.post != nil && !q.postAfterTop {
+		return genericTopKFilter{}, false
+	}
+	first := q.ranked[0]
+	src := first.col - len(ap.keyCols)
+	if src < 0 || src >= len(ap.outs) {
+		return genericTopKFilter{}, false
+	}
+	out := &ap.outs[src]
+	switch out.fn {
+	case Count:
+		w := out.rows
+		if w < 0 {
+			w = out.count
+		}
+		if w < 0 {
+			return genericTopKFilter{}, false
+		}
+
+		return genericTopKFilter{
+			outCol:      first.col,
+			sortWord:    w,
+			distinctIdx: -1,
+			groupWord:   -1,
+			desc:        first.desc,
+		}, true
+	case CountDistinct:
+		if out.distinct < 0 || ap.group < 0 {
+			return genericTopKFilter{}, false
+		}
+
+		return genericTopKFilter{
+			outCol:      first.col,
+			sortWord:    -1,
+			distinctIdx: out.distinct,
+			groupWord:   ap.group,
+			desc:        first.desc,
+		}, true
+	default:
+		return genericTopKFilter{}, false
+	}
+}
+
 // emit computes the plan's columns for n groups, whose keys table numbers
 // and whose states are in words and in h, and hands them to the merger's
 // sink.
 func (m *merger) emit(x *execution, table *vec.ByteTable, words []int64, h *stateHeap, base, n int, floats []bool, distinct [][]int64) error {
+	if table != nil && m.sink.top.k > 0 && n > 64 {
+		if spec, ok := resolveGenericTopKFilter(x.q); ok {
+			return m.emitTopKFiltered(x, table, words, h, base, n, floats, distinct, spec)
+		}
+	}
 	plan := x.q.agg
 	// Keep decoding, post-projection and sink insertion bounded even for
 	// a partition containing most of the groups.
@@ -419,6 +484,133 @@ func (m *merger) emit(x *execution, table *vec.ByteTable, words []int64, h *stat
 	}
 
 	err := m.sink.add(out)
+	for i := range m.batch[:keyCols] {
+		m.batch[i].keys, m.batch[i].isConst, m.batch[i].constVal = nil, false, Value{}
+	}
+
+	return err
+}
+
+// emitTopKFiltered pre-filters groups in registers using the primary integer
+// sort column (COUNT or COUNT(DISTINCT)) against the current top-K heap root
+// so losing groups skip column materialization, key decoding, and heap probing.
+func (m *merger) emitTopKFiltered(x *execution, table *vec.ByteTable, words []int64, h *stateHeap, base, n int, floats []bool, distinct [][]int64, spec genericTopKFilter) error {
+	plan := x.q.agg
+	stride := len(plan.words)
+	top := &m.sink.top
+	kLimit := top.k
+
+	var winIdx [64]int
+	winWords := m.topWinWords[:0]
+	if need := 64 * stride; cap(winWords) < need {
+		winWords = make([]int64, 0, need)
+		m.topWinWords = winWords
+	}
+	winN := 0
+
+	var rootVal int64
+	full := false
+	refreshRoot := func() {
+		if len(top.rows) == kLimit && top.rows[0][spec.outCol].Kind == vec.KindInt {
+			full = true
+			rootVal = top.rows[0][spec.outCol].Int
+		} else {
+			full = false
+		}
+	}
+	refreshRoot()
+
+	flush := func() error {
+		if winN == 0 {
+			return nil
+		}
+		err := m.emitIndexed(x, table, winIdx[:winN], winWords, h, floats, distinct)
+		winN = 0
+		winWords = winWords[:0]
+		refreshRoot()
+
+		return err
+	}
+
+	desc := spec.desc
+	if spec.distinctIdx < 0 {
+		sw := spec.sortWord
+		for g := 0; g < n; g++ {
+			if g&4095 == 0 {
+				if err := x.check(); err != nil {
+					return err
+				}
+			}
+			v := words[g*stride+sw]
+			if full && v != rootVal && (v > rootVal) != desc {
+				continue
+			}
+			winIdx[winN] = base + g
+			winN++
+			if stride > 0 {
+				winWords = append(winWords, words[g*stride:(g+1)*stride]...)
+			}
+			if winN == len(winIdx) || (!full && len(top.rows)+winN == kLimit) {
+				if err := flush(); err != nil {
+					return err
+				}
+			}
+		}
+	} else {
+		counts := distinct[spec.distinctIdx]
+		gw := spec.groupWord
+		for g := 0; g < n; g++ {
+			if g&4095 == 0 {
+				if err := x.check(); err != nil {
+					return err
+				}
+			}
+			v := counts[words[g*stride+gw]]
+			if full && v != rootVal && (v > rootVal) != desc {
+				continue
+			}
+			winIdx[winN] = base + g
+			winN++
+			if stride > 0 {
+				winWords = append(winWords, words[g*stride:(g+1)*stride]...)
+			}
+			if winN == len(winIdx) || (!full && len(top.rows)+winN == kLimit) {
+				if err := flush(); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	return flush()
+}
+
+func (m *merger) emitIndexed(x *execution, table *vec.ByteTable, idxs []int, words []int64, h *stateHeap, floats []bool, distinct [][]int64) error {
+	plan := x.q.agg
+	n := len(idxs)
+	keyCols := len(plan.keyCols)
+	varKeys := len(plan.keys)
+	m.batch = fit(m.batch, len(plan.names))
+	for i, kc := range plan.keyCols {
+		if kc.varIdx < 0 {
+			m.batch[i].viewConst(kc.val, n)
+		} else {
+			m.batch[i].reset()
+		}
+	}
+	if varKeys == keyCols {
+		for _, id := range idxs {
+			decodeKey(table.Key(id), m.batch[:varKeys])
+		}
+	} else {
+		for _, id := range idxs {
+			decodeKeyAt(table.Key(id), m.batch, plan.varCol)
+		}
+	}
+	for i := range plan.outs {
+		plan.column(&plan.outs[i], words, h, n, floats, distinct, &m.batch[keyCols+i])
+	}
+	err := m.sink.add(m.batch)
 	for i := range m.batch[:keyCols] {
 		m.batch[i].keys, m.batch[i].isConst, m.batch[i].constVal = nil, false, Value{}
 	}

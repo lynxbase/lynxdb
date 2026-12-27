@@ -176,6 +176,7 @@ func (gp *groupPartition) merge(plan *aggPlan, chunk []byte, a *mem.Arena, l *lo
 	// What follows the key of a record: the words, and for a plan with
 	// states of variable size those and their length.
 	fixed, states := 8*stride, len(plan.states) != 0
+	rowsCountOnly := plan.rowsOnly && stride == 1 && !states
 	warm := 0
 	for at := 0; at < len(chunk); {
 		if !cold && gp.n <= warmGroups {
@@ -185,7 +186,18 @@ func (gp *groupPartition) merge(plan *aggPlan, chunk []byte, a *mem.Arena, l *lo
 				end -= 4 + int(binary.LittleEndian.Uint32(chunk[end-4:]))
 			}
 			end -= fixed
-			gp.fold(plan, gp.table.IDHashed(chunk[start:end], h), chunk[end:])
+			if rowsCountOnly {
+				id := gp.table.IDHashed(chunk[start:end], h)
+				cnt := int64(binary.LittleEndian.Uint64(chunk[end:]))
+				if id != gp.n {
+					gp.words[id] += cnt
+				} else {
+					gp.n++
+					gp.words = append(wordPool.Grow(gp.words, 1), cnt)
+				}
+			} else {
+				gp.fold(plan, gp.table.IDHashed(chunk[start:end], h), chunk[end:])
+			}
 			if warm++; warm&4095 == 0 {
 				if x.budget != nil {
 					if err := gp.acct.Set(int64(gp.held())); err != nil {
@@ -215,8 +227,21 @@ func (gp *groupPartition) merge(plan *aggPlan, chunk []byte, a *mem.Arena, l *lo
 			warm = gp.words
 		}
 		gp.table.IDs(ids, l.hashes[:n], &vec.Keys{Data: chunk, Offsets: l.bounds, Rows: evenRows[:n]}, warm, stride)
-		for j, id := range ids {
-			gp.fold(plan, int(id), chunk[l.bounds[2*j+1]:])
+		if rowsCountOnly {
+			for j, id := range ids {
+				g := int(id)
+				cnt := int64(binary.LittleEndian.Uint64(chunk[l.bounds[2*j+1]:]))
+				if g != gp.n {
+					gp.words[g] += cnt
+				} else {
+					gp.n++
+					gp.words = append(wordPool.Grow(gp.words, 1), cnt)
+				}
+			}
+		} else {
+			for j, id := range ids {
+				gp.fold(plan, int(id), chunk[l.bounds[2*j+1]:])
+			}
 		}
 		if err := x.check(); err != nil {
 			return err

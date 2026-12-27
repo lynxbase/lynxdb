@@ -264,6 +264,10 @@ type aggWorker struct {
 	twoIntWords  []int64
 	twoIntStaged *vec.Int2Partitions
 	usedGeneric  bool
+	// highCard marks that block-dictionary folding observed low cross-block
+	// key reuse, so subsequent high-cardinality dictionary blocks stream
+	// pre-aggregated entries directly to KeyPartitions without ByteTable churn.
+	highCard bool
 	// err is what kept a string of a dictionary from being read where
 	// nothing returns an error.
 	err  error
@@ -540,6 +544,9 @@ func (a *aggWorker) blockClassified(n int, idx []uint32, codes bool, domain int)
 		err = a.feed(&target{words: a.words, one: g, global: a.global, fromTable: true}, n, idx)
 	case a.plan.rowsOnly:
 		a.histogram(n, idx, domain)
+	case len(a.s.parts) == 1 && a.s.parts[0].mode == partDict && a.plan.distinct == 0 &&
+		len(a.plan.states) == 0 && !a.plan.picks && a.stride > 0 && a.plan.rows >= 0 && domain > 64:
+		err = a.blockDictWords(n, idx, domain)
 	default:
 		s := a.s
 		lc := a.codes(n, idx)
@@ -1112,8 +1119,78 @@ func (a *aggWorker) appendCode(key []byte, p *keyPart, c int, last bool) []byte 
 	return appendKeyInt(key, p.lo+int64(c)*p.step)
 }
 
-// emitHistogram folds non-zero code counts into the worker group table.
+// emitHistogram folds non-zero code counts into the worker group table, or
+// streams pre-aggregated dictionary entries directly to KeyPartitions once
+// cross-block cardinality is high.
 func (a *aggWorker) emitHistogram(hist []uint32) {
+	p := &a.s.parts[0]
+	singleDict := len(a.s.parts) == 1 && p.mode == partDict
+	if singleDict && a.plan.distinct == 0 {
+		nonZero := 0
+		for _, count := range hist {
+			if count != 0 {
+				nonZero++
+			}
+		}
+		if nonZero == 0 {
+			return
+		}
+		directStage := nonZero >= 512 && (a.highCard || a.staged != nil || a.groups >= min(warmGroups, a.w.x.limits.TableGroups))
+		tag := bytesTag(p.kind)
+		seed := tagSeeds[tag]
+		c := p.col
+		nullCode := -1
+		if p.nullable {
+			nullCode = p.card - 1
+		}
+		if directStage {
+			var state [1]int64
+			for code, count := range hist {
+				if count == 0 {
+					continue
+				}
+				var words []int64
+				if a.stride == 1 {
+					state[0] = int64(count)
+					words = state[:]
+				}
+				if code == nullCode {
+					a.stage(keyHash([]byte{p.absent}), p.absent, true, nil, words)
+				} else {
+					v := c.DictValue(code)
+					a.stage(vec.Hash(v)^seed, tag, true, v, words)
+				}
+			}
+
+			return
+		}
+		before := a.groups
+		for code, count := range hist {
+			if count == 0 {
+				continue
+			}
+			var key []byte
+			var h uint64
+			if code == nullCode {
+				key = append(a.s.key[:0], p.absent)
+				h = keyHash(key)
+			} else {
+				v := c.DictValue(code)
+				key = append(append(a.s.key[:0], tag), v...)
+				h = vec.Hash(v) ^ seed
+			}
+			a.s.key = key
+			g := a.group(key, h)
+			if a.plan.rows >= 0 {
+				a.words[g*a.stride+a.plan.rows] += int64(count)
+			}
+		}
+		if nonZero >= 512 && a.groups >= 4096 && (a.groups-before)*4 > nonZero*3 {
+			a.highCard = true
+		}
+
+		return
+	}
 	for code, count := range hist {
 		if count != 0 {
 			g := a.group(a.codeKey(code))
@@ -1122,6 +1199,129 @@ func (a *aggWorker) emitHistogram(hist []uint32) {
 			}
 		}
 	}
+}
+
+// blockDictWords pre-aggregates fixed-width numeric words (COUNT/SUM/AVG/MIN/MAX)
+// directly in dictionary-code space before folding or streaming each non-zero
+// dictionary entry once, avoiding per-row ByteTable lookups and L3 cache misses.
+func (a *aggWorker) blockDictWords(n int, idx []uint32, domain int) error {
+	s := a.s
+	p := &s.parts[0]
+	c := p.col
+	stride := a.stride
+
+	need := domain * stride
+	s.lwords = sized(s.lwords, need)
+	lwords := s.lwords[:need]
+	allZero := true
+	for _, v := range a.plan.init {
+		if v != 0 {
+			allZero = false
+
+			break
+		}
+	}
+	if allZero {
+		clear(lwords)
+	} else {
+		for code := range domain {
+			copy(lwords[code*stride:], a.plan.init)
+		}
+	}
+
+	s.gid = sized(s.gid, n)
+	gid := s.gid
+	switch {
+	case !p.nullable && (idx == nil || p.dense) && len(c.Codes16) != 0:
+		for j, code := range c.Codes16[:n] {
+			gid[j] = uint32(code)
+		}
+	case !p.nullable && (idx == nil || p.dense) && len(c.Codes8) != 0:
+		for j, code := range c.Codes8[:n] {
+			gid[j] = uint32(code)
+		}
+	case !p.nullable && idx != nil && !p.dense && len(c.Codes16) != 0:
+		codes := c.Codes16
+		for j, r := range idx {
+			gid[j] = uint32(codes[r])
+		}
+	case !p.nullable && idx != nil && !p.dense && len(c.Codes8) != 0:
+		codes := c.Codes8
+		for j, r := range idx {
+			gid[j] = uint32(codes[r])
+		}
+	default:
+		lc := a.codes(n, idx)
+		for j, code := range lc {
+			gid[j] = uint32(code)
+		}
+	}
+
+	if err := a.feed(&target{words: lwords, gid: gid}, n, idx); err != nil {
+		return err
+	}
+
+	rowsWord := a.plan.rows
+	nonZero := 0
+	for code := range domain {
+		if lwords[code*stride+rowsWord] != 0 {
+			nonZero++
+		}
+	}
+	if nonZero == 0 {
+		return nil
+	}
+
+	tag := bytesTag(p.kind)
+	seed := tagSeeds[tag]
+	nullCode := -1
+	if p.nullable {
+		nullCode = p.card - 1
+	}
+	directStage := nonZero >= 512 && (a.highCard || a.staged != nil || a.groups >= min(warmGroups, a.w.x.limits.TableGroups))
+	if directStage {
+		for code := range domain {
+			base := code * stride
+			if lwords[base+rowsWord] == 0 {
+				continue
+			}
+			words := lwords[base : base+stride]
+			if code == nullCode {
+				a.stage(keyHash([]byte{p.absent}), p.absent, true, nil, words)
+			} else {
+				v := c.DictValue(code)
+				a.stage(vec.Hash(v)^seed, tag, true, v, words)
+			}
+		}
+
+		return nil
+	}
+
+	before := a.groups
+	for code := range domain {
+		base := code * stride
+		if lwords[base+rowsWord] == 0 {
+			continue
+		}
+		var key []byte
+		var h uint64
+		if code == nullCode {
+			key = append(s.key[:0], p.absent)
+			h = keyHash(key)
+		} else {
+			v := c.DictValue(code)
+			key = append(append(s.key[:0], tag), v...)
+			h = vec.Hash(v) ^ seed
+		}
+		s.key = key
+		g := a.group(key, h)
+		a.plan.mergeWords(a.words[g*stride:(g+1)*stride], lwords[base:base+stride])
+	}
+	if nonZero >= 512 && a.groups >= 4096 && (a.groups-before)*4 > nonZero*3 {
+		a.highCard = true
+	}
+
+	return nil
 }
 
 // histogramSel accumulates row counts for 1-key or 2-key dictionary group keys
@@ -1346,6 +1546,19 @@ func (a *aggWorker) histogram(n int, idx []uint32, domain int) {
 			missing := uint32(c.Rows - c.Valid.Count())
 			hist[0] -= missing
 			hist[single.card-1] += missing
+		}
+	case single != nil && single.mode == partDict && len(single.col.Codes16) != 0 && (idx == nil || single.dense):
+		c := single.col
+		vec.Histogram16(hist, c.Codes16)
+		if c.Valid != nil {
+			missing := uint32(c.Rows - c.Valid.Count())
+			hist[0] -= missing
+			hist[single.card-1] += missing
+		}
+	case single != nil && single.mode == partDict && !single.nullable && !single.dense && len(single.col.Codes16) != 0 && idx != nil:
+		codes := single.col.Codes16
+		for _, r := range idx {
+			hist[codes[r]]++
 		}
 	case single != nil && single.mode == partDict && !single.nullable && !single.dense && len(single.col.Codes8) != 0 && idx != nil:
 		codes := single.col.Codes8
