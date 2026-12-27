@@ -2,6 +2,7 @@ package colstore
 
 import (
 	"context"
+	"math"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -107,14 +108,14 @@ func (a *IngestActivity) nowUnixNano() int64 {
 // MergeWorkerPool coordinates server-wide background merge worker permits
 // across all stores. When configured > 0, active merge workers are strictly
 // capped at configured. When configured == 0 (auto), merges use
-// DefaultMergeWorkers under contention, boost to GOMAXPROCS/2 when any index
+// DefaultMergeWorkers under contention, ramp up toward the boost cap as an index
 // crosses MergeBacklog/2, and use all GOMAXPROCS when the server is idle.
 type MergeWorkerPool struct {
-	ch      chan struct{}
-	cpus    int
-	limits  atomic.Pointer[workerLimits]
-	isBusy  atomic.Pointer[func() bool]
-	hasDebt atomic.Pointer[func() bool]
+	ch       chan struct{}
+	cpus     int
+	limits   atomic.Pointer[workerLimits]
+	isBusy   atomic.Pointer[func() bool]
+	pressure atomic.Pointer[func() float64]
 
 	active  atomic.Int32
 	waiters atomic.Int32
@@ -192,19 +193,22 @@ func (p *MergeWorkerPool) Active() int {
 // SetProbes configures the server-wide contention (isBusy) and merge-debt
 // (hasDebt) probes used in auto mode.
 func (p *MergeWorkerPool) SetProbes(isBusy, hasDebt func() bool) {
+	p.SetPressureProbes(isBusy, func() float64 {
+		if hasDebt != nil && hasDebt() {
+			return 1
+		}
+		return 0
+	})
+}
+
+// SetPressureProbes supplies the fraction of the boost to admit while busy.
+// A zero fraction preserves the foreground reserve, one admits the full boost.
+func (p *MergeWorkerPool) SetPressureProbes(isBusy func() bool, pressure func() float64) {
 	if p == nil {
 		return
 	}
-	if isBusy == nil {
-		p.isBusy.Store(nil)
-	} else {
-		p.isBusy.Store(&isBusy)
-	}
-	if hasDebt == nil {
-		p.hasDebt.Store(nil)
-	} else {
-		p.hasDebt.Store(&hasDebt)
-	}
+	p.isBusy.Store(&isBusy)
+	p.pressure.Store(&pressure)
 }
 
 // Limit returns the current dynamic permit ceiling of p.
@@ -217,12 +221,12 @@ func (p *MergeWorkerPool) Limit() int {
 		return c.fixed
 	}
 	busyFn := p.isBusy.Load()
-	if busyFn == nil || !(*busyFn)() {
+	if busyFn == nil || *busyFn == nil || !(*busyFn)() {
 		return c.maxCap
 	}
-	debtFn := p.hasDebt.Load()
-	if debtFn != nil && (*debtFn)() {
-		return c.boost
+	if f := p.pressure.Load(); f != nil && *f != nil && c.boost > c.base {
+		fraction := min(1.0, max(0.0, (*f)()))
+		return c.base + int(math.Ceil(float64(c.boost-c.base)*fraction))
 	}
 	return c.base
 }

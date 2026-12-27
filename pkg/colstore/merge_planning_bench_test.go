@@ -66,7 +66,7 @@ func historicalMerge(b testing.TB, flushes, batch int, policy MergePolicy) {
 		b.Fatal(err)
 	}
 	defer s.Close()
-	p.SetProbes(func() bool { return true }, s.HasMergeBacklog)
+	p.SetPressureProbes(func() bool { return true }, s.MergePressure)
 	var buf bytes.Buffer
 	for i := range batch {
 		fmt.Fprintf(&buf, `{"n":%d,"svc":"s%d","message":"request %d failed with unexpected response from upstream service %d"}`+"\n", i, i%23, i, i%19)

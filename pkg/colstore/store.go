@@ -736,11 +736,22 @@ func (s *Store) CommittedParts() int { return int(s.committedParts.Load()) }
 // HasMergeBacklog reports whether pending merge runs have reached half of
 // MergeBacklog, signaling adaptive merge worker boost under contention.
 func (s *Store) HasMergeBacklog() bool {
+	return s.MergePressure() > 0
+}
+
+// MergePressure ramps from the first extra worker at half the watermark to
+// all configured boost workers at the full backlog.
+func (s *Store) MergePressure() float64 {
 	backlog := s.mergePolicy().Backlog
-	if backlog <= 0 {
-		return false
+	due := s.RunsDue()
+	start := max(1, backlog/2)
+	if backlog <= 0 || due < start {
+		return 0
 	}
-	return s.RunsDue() >= max(1, backlog/2)
+	if due >= backlog {
+		return 1
+	}
+	return float64(due-start+1) / float64(backlog-start+1)
 }
 
 // IsCompacting reports whether an explicit Compact() request is active.
@@ -3637,7 +3648,7 @@ var errStopped = errors.New("colstore: merge stopped by Close")
 // runs are due to be merged than the backlog that merges may not let grow,
 // and it stops the merge once the store closes.
 func (s *Store) giveWay() error {
-	for (s.flushWrites.Load() > 0 || s.buffered.Load() >= pressingBytes) && !s.HasMergeBacklog() && s.mergePolicy().Backlog > 0 && !s.opts.Admission.Active() && !s.closed.Load() && s.opts.MergeBudget.draining.Load() == 0 {
+	for (s.flushWrites.Load() > 0 || s.buffered.Load() >= pressingBytes) && s.RunsDue() < s.mergePolicy().Backlog && !s.opts.Admission.Active() && !s.closed.Load() && s.opts.MergeBudget.draining.Load() == 0 {
 		time.Sleep(2 * time.Millisecond)
 	}
 	if s.closed.Load() {

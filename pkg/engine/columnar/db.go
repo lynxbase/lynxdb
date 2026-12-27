@@ -232,7 +232,7 @@ func Open(cfg Config) (*DB, error) {
 		db.maxQueryWorkers.Store(int64(cfg.MaxQueryWorkers))
 	}
 	if mergeWorkers != nil {
-		mergeWorkers.SetProbes(db.mergeBusy, db.hasMergeBacklog)
+		mergeWorkers.SetPressureProbes(db.mergeBusy, db.mergePressure)
 	}
 	if cfg.Store.IngestBudget != nil {
 		cfg.Store.IngestBudget.SetOnPressure(db.flushLargestStores)
@@ -1126,13 +1126,19 @@ func (db *DB) SetMergePolicy(policy colstore.MergePolicy, workers int) {
 // Replay and application of admitted records must not reject them again.
 func (db *DB) AdmitIngest(ctx context.Context) error { return db.cfg.Store.Admission.Admit(ctx) }
 
-func (db *DB) hasMergeBacklog() bool {
-	for _, s := range db.all() {
-		if s.HasMergeBacklog() {
-			return true
+func (db *DB) mergePressure() float64 {
+	// Read only atomic counters under the map lock. Permit acquisition must
+	// not take a store mutex or allocate a snapshot of all indexes.
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	var pressure float64
+	for _, s := range db.stores {
+		pressure = max(pressure, s.MergePressure())
+		if pressure == 1 {
+			break
 		}
 	}
-	return false
+	return pressure
 }
 
 func (db *DB) mergeBusy() bool {

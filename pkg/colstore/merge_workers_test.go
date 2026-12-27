@@ -323,3 +323,16 @@ func TestLiveMergeWorkers(t *testing.T) {
 		t.Fatal("auto boost")
 	}
 }
+
+func TestMergePressureRamp(t *testing.T) {
+	s := &Store{opts: StoreOptions{MergeBacklog: 64}}
+	p := newMergeWorkerPool(0, 32)
+	p.Configure(0, 20)
+	p.SetPressureProbes(func() bool { return true }, s.MergePressure)
+	for due, want := range map[int64]int{16: 8, 32: 9, 47: 14, 64: 20, 700: 20} {
+		s.due.Store(due)
+		if got := p.Limit(); got != want {
+			t.Fatalf("%d due: %d permits, want %d", due, got, want)
+		}
+	}
+}
