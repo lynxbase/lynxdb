@@ -187,30 +187,55 @@ func (tp *twoIntPartition) merge(plan *aggPlan, chunk []int64, x *execution) err
 	stride := len(plan.words)
 	recLen := 2 + stride
 	rowsCountOnly := plan.rowsOnly && stride == 1
+	const batchSize = 64
+	var k0s, k1s [batchSize]int64
+	var hs [batchSize]uint64
+	var ids [batchSize]uint32
+	var isNew [batchSize]bool
+
 	checked := 0
-	for at := 0; at < len(chunk); at += recLen {
-		k0, k1 := chunk[at], chunk[at+1]
-		h := vec.HashTwoInts(k0, k1)
-		id, isNew := tp.table.IDHashed(k0, k1, h)
-		if rowsCountOnly {
-			cnt := chunk[at+2]
-			if isNew {
-				tp.n++
-				tp.appendRowCount(id, cnt)
-			} else {
-				tp.wordPages[id>>vec.Int2PageShift][id&vec.Int2PageMask] += cnt
-			}
-		} else if isNew {
-			tp.n++
-			if stride > 0 {
-				tp.appendWords(id, stride, chunk[at+2:at+recLen])
-			}
-		} else if stride > 0 {
-			wp := tp.wordPages[id>>vec.Int2PageShift]
-			off := (id & vec.Int2PageMask) * stride
-			plan.mergeWords(wp[off:off+stride], chunk[at+2:at+recLen])
+	for at := 0; at < len(chunk); {
+		n := 0
+		base := at
+		for n < batchSize && at < len(chunk) {
+			k0, k1 := chunk[at], chunk[at+1]
+			k0s[n] = k0
+			k1s[n] = k1
+			hs[n] = vec.HashTwoInts(k0, k1)
+			n++
+			at += recLen
 		}
-		if checked++; checked&4095 == 0 {
+		tp.table.IDsHashed(ids[:n], isNew[:n], k0s[:n], k1s[:n], hs[:n])
+		if rowsCountOnly {
+			for j := 0; j < n; j++ {
+				id := int(ids[j])
+				cnt := chunk[base+j*recLen+2]
+				if isNew[j] {
+					tp.n++
+					tp.appendRowCount(id, cnt)
+				} else {
+					tp.wordPages[id>>vec.Int2PageShift][id&vec.Int2PageMask] += cnt
+				}
+			}
+		} else {
+			for j := 0; j < n; j++ {
+				id := int(ids[j])
+				rec := base + j*recLen
+				if isNew[j] {
+					tp.n++
+					if stride > 0 {
+						tp.appendWords(id, stride, chunk[rec+2:rec+recLen])
+					}
+				} else if stride > 0 {
+					wp := tp.wordPages[id>>vec.Int2PageShift]
+					off := (id & vec.Int2PageMask) * stride
+					plan.mergeWords(wp[off:off+stride], chunk[rec+2:rec+recLen])
+				}
+			}
+		}
+		checked += n
+		if checked >= 4096 {
+			checked = 0
 			if x.budget != nil {
 				if err := tp.acct.Set(int64(tp.held())); err != nil {
 					return err
@@ -232,8 +257,8 @@ func (tp *twoIntPartition) merge(plan *aggPlan, chunk []int64, x *execution) err
 	return nil
 }
 
-// pureIntKey extracts a non-null int64 source from keyPart p: either a dense
-// or block-indexed slice of int64s, or a constant int64 when isConst is true.
+// pureIntKey extracts a non-null int64 source from keyPart p: either a
+// block-indexed slice of int64s, or a constant int64 when isConst is true.
 func pureIntKey(p *keyPart) (vals []int64, constVal int64, isConst, ok bool) {
 	if p.nullable || p.dense || p.computed {
 		return nil, 0, false, false
@@ -257,6 +282,21 @@ func pureIntKey(p *keyPart) (vals []int64, constVal int64, isConst, ok bool) {
 	}
 
 	return nil, 0, false, false
+}
+
+// pureIntKeyDense is pureIntKey that also accepts non-null computed integer
+// vectors (indexed densely by selected row j rather than block row r).
+func pureIntKeyDense(p *keyPart) (vals []int64, constVal int64, isConst, dense, ok bool) {
+	if p.computed {
+		if !p.nullable && p.valid == nil && p.ints != nil {
+			return p.ints, 0, false, true, true
+		}
+
+		return nil, 0, false, false, false
+	}
+	v, c, ic, found := pureIntKey(p)
+
+	return v, c, ic, false, found
 }
 
 // repeatingTwoIntSample checks the first 512 rows for repeating (k0, k1) pairs
@@ -471,15 +511,9 @@ func (a *aggWorker) tryTwoIntBlock(n int, idx []uint32) (bool, error) {
 		if err := a.feed(&target{words: s.lwords, gid: gid}, n, idx); err != nil {
 			return true, err
 		}
-		staged := a.twoIntStaged
-		for g := 0; g < groups; g++ {
-			staged.Add(hs[g], k0s[g], k1s[g], s.lwords[g*stride:(g+1)*stride])
-		}
+		a.twoIntStaged.AddBatch(hs, k0s, k1s, s.lwords, stride)
 	} else {
-		staged := a.twoIntStaged
-		for g := 0; g < groups; g++ {
-			staged.Add(hs[g], k0s[g], k1s[g], nil)
-		}
+		a.twoIntStaged.AddBatch(hs, k0s, k1s, nil, 0)
 	}
 	a.maybeUnstageTwoInt()
 

@@ -11,7 +11,8 @@ import (
 
 const (
 	sharedShards     = 128
-	sharedShardShift = 57 // top 7 bits of 64-bit hash select shard [0..127]
+	sharedShardMask  = sharedShards - 1
+	sharedShardShift = 48 // bits [48..54], disjoint from ByteTable's H2 bits [57..63]
 )
 
 // sharedGroups assigns the same dense ID to every occurrence of a group,
@@ -50,7 +51,7 @@ func (s *sharedGroups) id(w *worker, key []byte, hash uint64) uint32 {
 		}
 		return id
 	}
-	sh := &s.shards[hash>>sharedShardShift]
+	sh := &s.shards[(hash>>sharedShardShift)&sharedShardMask]
 	sh.mu.Lock()
 	sh.use(w)
 	id := sh.id(s, w, key, hash)
@@ -184,7 +185,7 @@ func (a *aggWorker) sharedRunIDs(p *keyPart, inPlace bool) {
 	// this shard (one-based so zero ends the list).
 	var heads [sharedShards]uint32
 	for g := len(s.lhash) - 1; g >= 0; g-- {
-		i := s.lhash[g] >> sharedShardShift
+		i := (s.lhash[g] >> sharedShardShift) & sharedShardMask
 		s.lglobal[g], heads[i] = heads[i], uint32(g+1)
 	}
 	for i, head := range heads {
@@ -258,7 +259,7 @@ func (a *aggWorker) sharedTableRange(from, to int) {
 	var heads [sharedShards]uint32
 	for j := n - 1; j >= 0; j-- {
 		g := from + j
-		i := a.table.KeyHash(g) >> sharedShardShift
+		i := (a.table.KeyHash(g) >> sharedShardShift) & sharedShardMask
 		next[j], heads[i] = heads[i], uint32(j+1)
 	}
 	for i, head := range heads {

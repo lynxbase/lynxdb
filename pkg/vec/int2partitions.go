@@ -75,6 +75,110 @@ func (p *Int2Partitions) Add(h uint64, k0, k1 int64, words []int64) {
 	p.words += recLen
 }
 
+// AddBatch appends len(hs) fixed-width [k0, k1, words...] records without
+// per-record slice copy overhead for small strides.
+func (p *Int2Partitions) AddBatch(hs []uint64, k0s, k1s, words []int64, stride int) {
+	parts := p.parts
+	mask := p.mask
+	recLen := p.recLen
+	const shift = 64 - tableFingerprint - tablePartition
+	switch stride {
+	case 0:
+		for g, h := range hs {
+			kp := &parts[(h>>shift)&mask]
+			if cap(kp.cur)-len(kp.cur) < 2 {
+				p.grow(kp, 2)
+			}
+			n := len(kp.cur)
+			dst := kp.cur[:n+2]
+			dst[n] = k0s[g]
+			dst[n+1] = k1s[g]
+			kp.cur = dst
+			kp.n++
+		}
+	case 1:
+		for g, h := range hs {
+			kp := &parts[(h>>shift)&mask]
+			if cap(kp.cur)-len(kp.cur) < 3 {
+				p.grow(kp, 3)
+			}
+			n := len(kp.cur)
+			dst := kp.cur[:n+3]
+			dst[n] = k0s[g]
+			dst[n+1] = k1s[g]
+			dst[n+2] = words[g]
+			kp.cur = dst
+			kp.n++
+		}
+	case 2:
+		for g, h := range hs {
+			kp := &parts[(h>>shift)&mask]
+			if cap(kp.cur)-len(kp.cur) < 4 {
+				p.grow(kp, 4)
+			}
+			n := len(kp.cur)
+			dst := kp.cur[:n+4]
+			w := g * 2
+			dst[n] = k0s[g]
+			dst[n+1] = k1s[g]
+			dst[n+2] = words[w]
+			dst[n+3] = words[w+1]
+			kp.cur = dst
+			kp.n++
+		}
+	case 3:
+		for g, h := range hs {
+			kp := &parts[(h>>shift)&mask]
+			if cap(kp.cur)-len(kp.cur) < 5 {
+				p.grow(kp, 5)
+			}
+			n := len(kp.cur)
+			dst := kp.cur[:n+5]
+			w := g * 3
+			dst[n] = k0s[g]
+			dst[n+1] = k1s[g]
+			dst[n+2] = words[w]
+			dst[n+3] = words[w+1]
+			dst[n+4] = words[w+2]
+			kp.cur = dst
+			kp.n++
+		}
+	case 4:
+		for g, h := range hs {
+			kp := &parts[(h>>shift)&mask]
+			if cap(kp.cur)-len(kp.cur) < 6 {
+				p.grow(kp, 6)
+			}
+			n := len(kp.cur)
+			dst := kp.cur[:n+6]
+			w := g * 4
+			dst[n] = k0s[g]
+			dst[n+1] = k1s[g]
+			dst[n+2] = words[w]
+			dst[n+3] = words[w+1]
+			dst[n+4] = words[w+2]
+			dst[n+5] = words[w+3]
+			kp.cur = dst
+			kp.n++
+		}
+	default:
+		for g, h := range hs {
+			kp := &parts[(h>>shift)&mask]
+			if cap(kp.cur)-len(kp.cur) < recLen {
+				p.grow(kp, recLen)
+			}
+			n := len(kp.cur)
+			dst := kp.cur[:n+recLen]
+			dst[n] = k0s[g]
+			dst[n+1] = k1s[g]
+			copy(dst[n+2:], words[g*stride:(g+1)*stride])
+			kp.cur = dst
+			kp.n++
+		}
+	}
+	p.words += len(hs) * recLen
+}
+
 // AddRowCount appends a 3-word [k0, k1, count] record for rowsOnly plans.
 func (p *Int2Partitions) AddRowCount(h uint64, k0, k1, count int64) {
 	kp := &p.parts[h>>(64-tableFingerprint-tablePartition)&p.mask]

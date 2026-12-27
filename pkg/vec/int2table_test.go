@@ -119,3 +119,69 @@ func TestInt2PartitionsAddAndDrain(t *testing.T) {
 		t.Fatalf("Size after reuse: got %d", parts.Size())
 	}
 }
+
+func TestInt2TableIDsHashedAndAddBatch(t *testing.T) {
+	t.Parallel()
+	tbl := vec.NewInt2Table()
+	defer tbl.Release()
+	ref := vec.NewInt2Table()
+	defer ref.Release()
+
+	rng := rand.New(rand.NewPCG(77, 88))
+	const total = 50_000
+	k0s := make([]int64, total)
+	k1s := make([]int64, total)
+	hs := make([]uint64, total)
+	for i := range total {
+		// Mix unique keys and frequent duplicates within the same 64-key batch.
+		if i%5 == 0 {
+			k0s[i] = rng.Int64N(500)
+			k1s[i] = rng.Int64N(5)
+		} else {
+			k0s[i] = rng.Int64N(25_000)
+			k1s[i] = rng.Int64N(3)
+		}
+		hs[i] = vec.HashTwoInts(k0s[i], k1s[i])
+	}
+	ids := make([]uint32, total)
+	isNew := make([]bool, total)
+	tbl.IDsHashed(ids, isNew, k0s, k1s, hs)
+	for i := range total {
+		wantID, wantNew := ref.IDHashed(k0s[i], k1s[i], hs[i])
+		if int(ids[i]) != wantID || isNew[i] != wantNew {
+			t.Fatalf("i=%d (%d,%d): got (%d,%v), want (%d,%v)", i, k0s[i], k1s[i], ids[i], isNew[i], wantID, wantNew)
+		}
+	}
+	if tbl.Len() != ref.Len() {
+		t.Fatalf("Len: got %d, want %d", tbl.Len(), ref.Len())
+	}
+
+	// Verify AddBatch across all specialized strides 0..5.
+	for stride := 0; stride <= 5; stride++ {
+		arena := mem.NewArena()
+		parts := vec.NewInt2Partitions(arena, 4, stride)
+		const n = 2000
+		words := make([]int64, n*stride)
+		for i := range n {
+			for s := range stride {
+				words[i*stride+s] = int64(i*10 + s)
+			}
+		}
+		parts.AddBatch(hs[:n], k0s[:n], k1s[:n], words, stride)
+		if parts.Size() != n*(2+stride)*8 {
+			arena.Free()
+			t.Fatalf("stride %d: Size=%d, want %d", stride, parts.Size(), n*(2+stride)*8)
+		}
+		got := 0
+		recLen := parts.RecLen()
+		for p := 0; p < parts.Partitions(); p++ {
+			parts.Drain(p, func(chunk []int64) {
+				got += len(chunk) / recLen
+			})
+		}
+		arena.Free()
+		if got != n {
+			t.Fatalf("stride %d: drained %d, want %d", stride, got, n)
+		}
+	}
+}

@@ -40,6 +40,7 @@ type Int2Table struct {
 	entries []uint32
 	pages   [][]int64
 	n       int
+	touched uint64
 }
 
 // NewInt2Table returns an empty Int2Table ready for inserts.
@@ -169,6 +170,171 @@ func (t *Int2Table) IDHashed(k0, k1 int64, h uint64) (int, bool) {
 		}
 		stride += ctrlGroupSize
 		i = (i + stride) & mask
+	}
+}
+
+// IDsHashed resolves or inserts up to 64 pre-hashed (k0, k1) keys in a batch
+// using two-phase SwissTable probing so L3/DRAM misses on ctrl, entries, and
+// key pages overlap in parallel, inserting absent keys directly into their
+// probed empty slot without re-probing ctrl.
+func (t *Int2Table) IDsHashed(ids []uint32, isNew []bool, k0s, k1s []int64, hs []uint64) {
+	const maxBatch = 64
+	const slotEmptyBit = uint32(1) << 31
+	for off := 0; off < len(hs); off += maxBatch {
+		end := min(off+maxBatch, len(hs))
+		n := end - off
+		bhs := hs[off:end]
+		bk0 := k0s[off:end]
+		bk1 := k1s[off:end]
+		bids := ids[off:end]
+		bnew := isNew[off:end]
+
+		// When ctrl fits inside L1 cache (<= 8 KiB), direct probing avoids
+		// two-pass bookkeeping overhead; above L1, batching overlaps DRAM misses.
+		if len(t.entries) <= 8192 {
+			for j := 0; j < n; j++ {
+				id, added := t.IDHashed(bk0[j], bk1[j], bhs[j])
+				bids[j] = uint32(id)
+				bnew[j] = added
+			}
+
+			continue
+		}
+
+		var candSlots [maxBatch]uint32
+		var candIDs [maxBatch]uint32
+
+		ctrl := t.ctrl
+		ctrlBase := unsafe.Pointer(unsafe.SliceData(ctrl))
+		entries := t.entries
+		startCap := len(entries)
+		mask := uint64(startCap - 1)
+
+		// Pass 1A: probe only ctrl bytes across the batch for maximum MLP.
+		if SIMD {
+			for j, h := range bhs {
+				h2 := ctrlH2(h)
+				i := h & mask
+				if c := ctrl[i]; c == 0 {
+					candSlots[j] = slotEmptyBit | uint32(i)
+
+					continue
+				} else if c == h2 {
+					candSlots[j] = uint32(i)
+
+					continue
+				}
+				stride := uint64(0)
+				var sl uint32
+				for {
+					p := unsafe.Add(ctrlBase, i)
+					if eqMask := matchCtrlByte16SIMD(p, h2); eqMask != 0 {
+						b := uint64(bits.TrailingZeros64(eqMask) >> ctrlBitShift)
+						sl = uint32((i + b) & mask)
+
+						break
+					}
+					if emptyMask := matchCtrlEmpty16SIMD(p); emptyMask != 0 {
+						b := uint64(bits.TrailingZeros64(emptyMask) >> ctrlBitShift)
+						sl = slotEmptyBit | uint32((i+b)&mask)
+
+						break
+					}
+					stride += ctrlGroupSize
+					i = (i + stride) & mask
+				}
+				candSlots[j] = sl
+			}
+		} else {
+			for j, h := range bhs {
+				h2 := ctrlH2(h)
+				i := h & mask
+				if c := ctrl[i]; c == 0 {
+					candSlots[j] = slotEmptyBit | uint32(i)
+
+					continue
+				} else if c == h2 {
+					candSlots[j] = uint32(i)
+
+					continue
+				}
+				stride := uint64(0)
+				var sl uint32
+				for {
+					p := unsafe.Add(ctrlBase, i)
+					if eqMask := matchCtrlByte16Scalar(p, h2); eqMask != 0 {
+						b := uint64(bits.TrailingZeros64(eqMask) >> ctrlBitShift)
+						sl = uint32((i + b) & mask)
+
+						break
+					}
+					if emptyMask := matchCtrlByte16Scalar(p, 0); emptyMask != 0 {
+						b := uint64(bits.TrailingZeros64(emptyMask) >> ctrlBitShift)
+						sl = slotEmptyBit | uint32((i+b)&mask)
+
+						break
+					}
+					stride += ctrlGroupSize
+					i = (i + stride) & mask
+				}
+				candSlots[j] = sl
+			}
+		}
+
+		// Pass 1B: stream entry reads for candidate H2 hits.
+		anyHit := false
+		for j := 0; j < n; j++ {
+			sl := candSlots[j]
+			if sl&slotEmptyBit != 0 {
+				candIDs[j] = 0
+
+				continue
+			}
+			candIDs[j] = entries[sl]
+			anyHit = true
+		}
+
+		// Pass 2: warm key pages for candidate H2 hits.
+		if anyHit {
+			pages := t.pages
+			touched := t.touched
+			for j := 0; j < n; j++ {
+				if raw := candIDs[j]; raw != 0 {
+					id := raw - 1
+					touched ^= uint64(pages[id>>Int2PageShift][(id&Int2PageMask)*2])
+				}
+			}
+			t.touched = touched
+		}
+
+		// Pass 3: verify hits, direct-insert absent keys when empty slot is
+		// still free, or fall back to IDHashed on collisions/batch-dups/resize.
+		for j := 0; j < n; j++ {
+			k0, k1 := bk0[j], bk1[j]
+			if raw := candIDs[j]; raw != 0 {
+				id := raw - 1
+				pk := t.pages[id>>Int2PageShift]
+				po := (id & Int2PageMask) * 2
+				if pk[po] == k0 && pk[po+1] == k1 {
+					bids[j] = id
+					bnew[j] = false
+
+					continue
+				}
+			}
+			if sl := candSlots[j]; sl&slotEmptyBit != 0 && len(t.entries) == startCap {
+				slot := uint64(sl &^ slotEmptyBit)
+				if t.ctrl[slot] == 0 {
+					bids[j] = uint32(t.add(slot, ctrlH2(bhs[j]), k0, k1))
+					bnew[j] = true
+
+					continue
+				}
+			}
+			id, added := t.IDHashed(k0, k1, bhs[j])
+			bids[j] = uint32(id)
+			bnew[j] = added
+		}
 	}
 }
 
