@@ -147,14 +147,10 @@ func (w *Writer) copyBlockIntSums(src *Part, srcBlock int, dstBlock int32, ents,
 			continue
 		}
 		srcID := binary.LittleEndian.Uint32(ents[at:])
-		if uint64(srcID) >= uint64(len(pathMap)) {
+		if uint64(srcID) >= uint64(len(pathMap)) || pathMap[srcID] == noPath {
 			return ErrCorrupt
 		}
 		dstID := pathMap[srcID]
-		if dstID == noPath {
-			dstID = w.pathID(src.paths[srcID])
-			pathMap[srcID] = dstID
-		}
 		count := binary.LittleEndian.Uint32(ents[at+8:])
 		if hasSrc {
 			pis, err := src.PartIntSums(srcID)

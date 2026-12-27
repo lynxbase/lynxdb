@@ -1263,9 +1263,6 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 		return err
 	}
 	dstBlock := int32(len(w.index) / indexEntrySize)
-	if err := w.copyBlockIntSums(src, i, dstBlock, ents, stats, pathMap); err != nil {
-		return err
-	}
 	sorted, prev := true, uint64(0)
 	for at := 0; at < len(ents); at += dirEntrySize {
 		id := binary.LittleEndian.Uint32(ents[at:])
@@ -1275,6 +1272,12 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 		if pathMap[id] == noPath {
 			pathMap[id] = w.pathID(src.paths[id])
 		}
+	}
+	if err := w.copyBlockIntSums(src, i, dstBlock, ents, stats, pathMap); err != nil {
+		return err
+	}
+	for at := 0; at < len(ents); at += dirEntrySize {
+		id := binary.LittleEndian.Uint32(ents[at:])
 		// Its filters lack the words of the path, which so stays without.
 		if src.noWords[id] {
 			w.noWords[pathMap[id]] = true
