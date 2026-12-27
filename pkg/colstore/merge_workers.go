@@ -110,11 +110,9 @@ func (a *IngestActivity) nowUnixNano() int64 {
 // DefaultMergeWorkers under contention, boost to GOMAXPROCS/2 when any index
 // crosses MergeBacklog/2, and use all GOMAXPROCS when the server is idle.
 type MergeWorkerPool struct {
-	ch      chan struct{} // capacity = maxCap; len(ch) reflects active permits
-	fixed   int           // > 0 when storage.merge_workers is explicitly set
-	base    int
-	boost   int
-	maxCap  int
+	ch      chan struct{}
+	cpus    int
+	limits  atomic.Pointer[workerLimits]
 	isBusy  atomic.Pointer[func() bool]
 	hasDebt atomic.Pointer[func() bool]
 
@@ -131,32 +129,35 @@ func NewMergeWorkerPool(configured int) *MergeWorkerPool {
 	return newMergeWorkerPool(configured, runtime.GOMAXPROCS(0))
 }
 
+type workerLimits struct{ fixed, base, boost, maxCap int }
+
 func newMergeWorkerPool(configured, cpus int) *MergeWorkerPool {
-	if cpus < 1 {
-		cpus = 1
-	}
-	var maxCap, fixed, base, boost int
-	if configured > 0 {
-		maxCap = configured
-		fixed = configured
-		base = configured
-		boost = configured
-	} else {
-		maxCap = cpus
-		base = DefaultMergeWorkers(cpus)
-		boost = max(base, max(1, cpus/2))
-	}
-	return &MergeWorkerPool{
-		ch:     make(chan struct{}, maxCap),
-		fixed:  fixed,
-		base:   base,
-		boost:  boost,
-		maxCap: maxCap,
-		wakeCh: make(chan struct{}),
-	}
+	// Keep the channel stable across reloads. A struct{} slot has no payload.
+	p := &MergeWorkerPool{ch: make(chan struct{}, max(65536, configured, cpus)), cpus: max(1, cpus), wakeCh: make(chan struct{})}
+	p.Configure(configured, 0)
+	return p
 }
 
-// Channel returns the backing permit channel (capacity MaxCap()).
+// Configure changes admission without invalidating permits held by running jobs.
+// An explicit worker limit always wins. Automatic boost leaves a CPU for ingest.
+func (p *MergeWorkerPool) Configure(fixed, boost int) {
+	if p == nil {
+		return
+	}
+	fixed = min(fixed, cap(p.ch))
+	base := DefaultMergeWorkers(p.cpus)
+	if boost <= 0 {
+		boost = p.cpus / 2
+	}
+	c := &workerLimits{fixed: fixed, base: base, boost: max(base, min(boost, p.cpus-1)), maxCap: p.cpus}
+	if fixed > 0 {
+		c.maxCap = fixed
+	}
+	p.limits.Store(c)
+	p.Notify()
+}
+
+// Channel returns the shared permit channel. Limit controls admission.
 func (p *MergeWorkerPool) Channel() chan struct{} {
 	if p == nil {
 		return nil
@@ -169,7 +170,7 @@ func (p *MergeWorkerPool) Fixed() int {
 	if p == nil {
 		return 0
 	}
-	return p.fixed
+	return p.limits.Load().fixed
 }
 
 // MaxCap returns the maximum permit capacity of p.
@@ -177,7 +178,7 @@ func (p *MergeWorkerPool) MaxCap() int {
 	if p == nil {
 		return runtime.GOMAXPROCS(0)
 	}
-	return p.maxCap
+	return p.limits.Load().maxCap
 }
 
 // Active returns the number of merge worker permits currently held.
@@ -211,18 +212,19 @@ func (p *MergeWorkerPool) Limit() int {
 	if p == nil {
 		return max(1, runtime.GOMAXPROCS(0))
 	}
-	if p.fixed > 0 {
-		return p.fixed
+	c := p.limits.Load()
+	if c.fixed > 0 {
+		return c.fixed
 	}
 	busyFn := p.isBusy.Load()
 	if busyFn == nil || !(*busyFn)() {
-		return p.maxCap
+		return c.maxCap
 	}
 	debtFn := p.hasDebt.Load()
 	if debtFn != nil && (*debtFn)() {
-		return p.boost
+		return c.boost
 	}
-	return p.base
+	return c.base
 }
 
 // TryAcquire claims a merge worker permit without blocking if active permits
@@ -239,7 +241,7 @@ func (p *MergeWorkerPool) TryAcquire() bool {
 		}
 		if p.active.CompareAndSwap(cur, cur+1) {
 			// Safe non-blocking send: Release drains p.ch before decrementing
-			// p.active, so len(p.ch) + inflight sends <= p.active <= p.maxCap.
+			// p.active, so len(p.ch) + inflight sends <= p.active <= cap(p.ch).
 			p.ch <- struct{}{}
 			return true
 		}
@@ -277,7 +279,7 @@ func (p *MergeWorkerPool) acquireSlow(ctx context.Context) error {
 		}
 
 		var tick <-chan time.Time
-		if p.fixed == 0 {
+		if p.Fixed() == 0 {
 			if timer == nil {
 				timer = time.NewTimer(20 * time.Millisecond)
 			} else {

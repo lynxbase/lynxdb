@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"sync"
 	"sync/atomic"
 )
 
@@ -110,13 +111,14 @@ type BytePool struct {
 	evictedForQuery atomic.Int64
 	activeSpill     atomic.Int32
 	rejections      atomic.Uint32
-	name            string
+	name            *string
+	resize          *sync.RWMutex // serializes merge ceiling changes with loan accounting
 }
 
 // NewBytePool returns a standalone BytePool with the given name and byte limit.
 // A limit <= 0 tracks usage and peak bytes without enforcing a cap.
 func NewBytePool(name string, limit int64) *BytePool {
-	p := &BytePool{name: name}
+	p := &BytePool{}
 	p.init(name, limit, 0)
 	return p
 }
@@ -131,7 +133,7 @@ func (p *BytePool) init(name string, limit, floor int64) {
 	if limit > 0 && floor > limit {
 		floor = limit
 	}
-	p.name = name
+	p.name = &name
 	p.limit.Store(limit)
 	p.floor.Store(floor)
 	p.softRatioPct.Store(defaultSoftRatioPct)
@@ -176,7 +178,10 @@ func (p *BytePool) Name() string {
 	if p == nil {
 		return ""
 	}
-	return p.name
+	if p.name == nil {
+		return ""
+	}
+	return *p.name
 }
 
 // Limit returns the base byte limit of p, or 0 when unlimited.
@@ -432,6 +437,11 @@ func (p *BytePool) Reserve(bytes int64) error {
 	if p == nil || bytes <= 0 {
 		return nil
 	}
+	if p.resize != nil {
+		p.resize.RLock()
+		defer p.resize.RUnlock()
+	}
+
 	if cur := p.used.Load(); uint64(cur)+uint64(bytes) <= uint64(min(p.fastLimit.Load(), p.peak.Load())) && p.used.CompareAndSwap(cur, cur+bytes) {
 		return nil
 	}
@@ -446,6 +456,11 @@ func (p *BytePool) TryReserve(bytes int64) bool {
 	if p == nil || bytes <= 0 {
 		return true
 	}
+	if p.resize != nil {
+		p.resize.RLock()
+		defer p.resize.RUnlock()
+	}
+
 	if cur := p.used.Load(); uint64(cur)+uint64(bytes) <= uint64(min(p.fastLimit.Load(), p.peak.Load())) && p.used.CompareAndSwap(cur, cur+bytes) {
 		return true
 	}
@@ -458,6 +473,11 @@ func (p *BytePool) TryReserveUsed(bytes int64) (int64, bool) {
 	if p == nil || bytes <= 0 {
 		return p.Used(), true
 	}
+	if p.resize != nil {
+		p.resize.RLock()
+		defer p.resize.RUnlock()
+	}
+
 	if cur := p.used.Load(); uint64(cur)+uint64(bytes) <= uint64(min(p.fastLimit.Load(), p.peak.Load())) && p.used.CompareAndSwap(cur, cur+bytes) {
 		return cur + bytes, true
 	}
@@ -602,6 +622,11 @@ func (p *BytePool) tryReserveElastic(bytes int64, donor *BytePool) bool {
 			return false
 		}
 		needLoan := max(0, next-limit) - max(0, cur-limit)
+		// On return from a larger fixed budget, let excess reservations drain
+		// before borrowing again against the automatic base.
+		if p.resize != nil && cur-limit > donor.loaned.Load() {
+			return false
+		}
 		if haveLoan > needLoan {
 			donor.repay(haveLoan - needLoan)
 			haveLoan = needLoan
@@ -744,6 +769,11 @@ func (p *BytePool) Release(bytes int64) {
 	if p == nil || bytes <= 0 {
 		return
 	}
+	if p.resize != nil {
+		p.resize.RLock()
+		defer p.resize.RUnlock()
+	}
+
 	if next := p.used.Add(-bytes); next < 0 || next+bytes > p.releaseLimit.Load() {
 		p.releaseSlow(bytes, next)
 	}
@@ -863,6 +893,7 @@ func NewRootPool(effectiveLimit int64) *RootPool {
 
 	r.Ingest.init("ingest", ingestLimit, 0)
 	r.Merge.init("merge", mergeLimit, 0)
+	r.Merge.resize = new(sync.RWMutex)
 	r.Cache.init("cache", cacheLimit, cacheFloor)
 	r.Query.init("query", queryLimit, queryFloor)
 
@@ -936,6 +967,15 @@ func (r *RootPool) ConfigureIngestLimit(maxBufferBytes int64) {
 func (r *RootPool) ConfigureMergeLimit(mergeMemory int64) (clamped bool) {
 	if r == nil || r.Merge == nil {
 		return false
+	}
+	if r.Merge.resize != nil {
+		r.Merge.resize.Lock()
+		defer r.Merge.resize.Unlock()
+		// A higher base could otherwise strand a loan: Release only repays
+		// bytes above the current base. Fixed budgets do not borrow.
+		if mergeMemory > 0 {
+			r.Query.repay(r.Query.loaned.Load())
+		}
 	}
 	if mergeMemory > 0 {
 		limit := mergeMemory

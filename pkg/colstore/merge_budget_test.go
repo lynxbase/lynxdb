@@ -565,3 +565,30 @@ func TestDefaultFlushSlotsScaling(t *testing.T) {
 		}
 	}
 }
+
+func TestLiveMergeCeiling(t *testing.T) {
+	root := mem.NewRootPool(100 << 20)
+	b := NewMergeBudgetWithPool(root.Merge)
+	if !b.TryAcquire(30 << 20) {
+		t.Fatal("elastic reservation")
+	}
+	root.ConfigureMergeLimit(60 << 20)
+	b.Release(30 << 20)
+	if !root.Query.TryReserve(root.Query.Limit()) {
+		t.Fatal("stranded query loan")
+	}
+	root.Query.Release(root.Query.Limit())
+	if !b.TryAcquire(55 << 20) {
+		t.Fatal("growth blocked by startup limit")
+	}
+	root.ConfigureMergeLimit(10 << 20)
+	if b.TryAcquire(1) {
+		t.Fatal("admitted above reduced limit")
+	}
+	b.Release(55 << 20)
+	root.ConfigureMergeLimit(0)
+	if !b.TryAcquire(40 << 20) {
+		t.Fatal("elastic borrowing not restored")
+	}
+	b.Release(40 << 20)
+}

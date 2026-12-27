@@ -295,3 +295,26 @@ func TestMultiStoreContentionMergeWorkersCap(t *testing.T) {
 		}
 	}
 }
+
+func TestLiveMergeWorkers(t *testing.T) {
+	p := newMergeWorkerPool(1, 16)
+	if !p.TryAcquire() {
+		t.Fatal("initial permit")
+	}
+	p.Configure(3, 0)
+	if !p.TryAcquire() || !p.TryAcquire() || p.TryAcquire() {
+		t.Fatal("growth")
+	}
+	p.Configure(1, 0)
+	p.Release()
+	if p.TryAcquire() {
+		t.Fatal("shrink failed")
+	}
+	p.Release()
+	p.Release()
+	p.SetProbes(func() bool { return true }, func() bool { return true })
+	p.Configure(0, 11)
+	if p.Limit() != 11 || p.Active() != 0 {
+		t.Fatal("auto boost")
+	}
+}

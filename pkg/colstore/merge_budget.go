@@ -47,13 +47,14 @@ type rewriteWaiter struct {
 
 // MergeBudget limits the bytes reserved by range merges and their dictionaries
 // across stores. Closing a store cancels only its own waiters. Live byte
-// reservations delegate to pool (typically mem.RootPool.Merge) while space
+// reservations delegate to pool (typically mem.RootPool.Merge) while gate
 // preserves semaphore.Weighted FIFO waiter fairness.
 type MergeBudget struct {
-	policy atomic.Pointer[MergePolicy]
-	limit  int64
-	pool   *mem.BytePool
-	space  *semaphore.Weighted
+	policy   atomic.Pointer[MergePolicy]
+	limit    int64
+	pool     *mem.BytePool
+	gate     *semaphore.Weighted
+	released chan struct{}
 	// A partition change may need memory held by a range of another
 	// store that is yielding to flushes. Let all holders drain together.
 	draining atomic.Int64
@@ -91,9 +92,9 @@ func NewMergeBudgetWithPool(pool *mem.BytePool) *MergeBudget {
 		limit = defaultMergeMemory(runtime.GOMAXPROCS(0), physicalMemory())
 	}
 	return &MergeBudget{
-		limit:        limit,
-		pool:         pool,
-		space:        semaphore.NewWeighted(limit),
+		limit: limit,
+		pool:  pool,
+		gate:  semaphore.NewWeighted(1), released: make(chan struct{}, 1),
 		rewriteLimit: defaultLoneRewriteSlots(),
 	}
 }
@@ -133,7 +134,7 @@ func (b *MergeBudget) Limit() int64 {
 		return 0
 	}
 	if b.pool != nil {
-		if pl := b.pool.ElasticLimit(); pl > 0 && pl < b.limit {
+		if pl := b.pool.ElasticLimit(); pl > 0 {
 			return pl
 		}
 	}
@@ -148,7 +149,7 @@ func (b *MergeBudget) BaseLimit() int64 {
 		return 0
 	}
 	if b.pool != nil {
-		if pl := b.pool.Limit(); pl > 0 && pl < b.limit {
+		if pl := b.pool.Limit(); pl > 0 {
 			return pl
 		}
 	}
@@ -179,34 +180,32 @@ func (b *MergeBudget) acquire(ctx context.Context, n int64) error {
 	if n == 0 {
 		return nil
 	}
-	if err := b.space.Acquire(ctx, n); err != nil {
+	// Serialize the head waiter, not the lifetime of the reservation. The
+	// byte pool is the sole capacity check, so a reload can grow or shrink
+	// the budget without replacing a semaphore that still has holders.
+	if err := b.gate.Acquire(ctx, 1); err != nil {
 		return err
 	}
-	if b.pool == nil || b.pool.TryReserve(n) {
+	defer b.gate.Release(1)
+	if b.pool.TryReserve(n) {
 		return nil
 	}
 	return b.acquirePoolSlow(ctx, n)
 }
 
-//go:noinline
 func (b *MergeBudget) acquirePoolSlow(ctx context.Context, n int64) error {
+	// External reservations and changes to donor headroom do not signal us.
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
 	for {
-		// Another reservation against b.pool (outside this MergeBudget) or a
-		// reduced pool limit left insufficient room; release the semaphore
-		// permit so other stores do not starve while waiting.
-		b.space.Release(n)
 		if limit := b.Limit(); n > limit {
 			return &MergeMemoryError{Need: n, Limit: limit}
 		}
-		timer := time.NewTimer(time.Millisecond)
 		select {
 		case <-ctx.Done():
-			timer.Stop()
 			return ctx.Err()
-		case <-timer.C:
-		}
-		if err := b.space.Acquire(ctx, n); err != nil {
-			return err
+		case <-b.released:
+		case <-tick.C:
 		}
 		if b.pool.TryReserve(n) {
 			return nil
@@ -214,8 +213,7 @@ func (b *MergeBudget) acquirePoolSlow(ctx context.Context, n int64) error {
 	}
 }
 
-// TryAcquire reserves bytes without waiting. A merge that already holds
-// memory must never wait for more while other merges may do the same.
+// TryAcquire reserves optional merge work without queuing behind a range.
 func (b *MergeBudget) TryAcquire(bytes int64) bool {
 	if bytes < 0 || bytes > b.Limit() {
 		return false
@@ -223,27 +221,24 @@ func (b *MergeBudget) TryAcquire(bytes int64) bool {
 	if bytes == 0 {
 		return true
 	}
-	if !b.space.TryAcquire(bytes) {
+	if !b.gate.TryAcquire(1) {
 		return false
 	}
-	if b.pool != nil && !b.pool.TryReserve(bytes) {
-		b.space.Release(bytes)
-		return false
-	}
-	return true
+	ok := b.pool.TryReserve(bytes)
+	b.gate.Release(1)
+	return ok
 }
 
-// Release returns the bytes of a successful reservation.
+// Release returns the reservation and wakes the head waiter.
 func (b *MergeBudget) Release(bytes int64) {
 	if bytes <= 0 {
 		return
 	}
-	// Release the BytePool before releasing the semaphore so a woken FIFO
-	// waiter sees reclaimed capacity immediately on the fast path.
-	if b.pool != nil {
-		b.pool.Release(bytes)
+	b.pool.Release(bytes)
+	select {
+	case b.released <- struct{}{}:
+	default:
 	}
-	b.space.Release(bytes)
 }
 
 // SetPolicy publishes one immutable policy for current and future stores.
@@ -255,7 +250,7 @@ func (b *MergeBudget) SetPolicy(c MergePolicy) {
 func (b *MergeBudget) setLoneRewriteLimit(limit int) {
 	b.rewriteMu.Lock()
 	b.rewriteLimit = limit
-	b.rewriteMu.Unlock()
+	b.wakeRewritesLocked()
 }
 
 // tryAcquireRewrite claims a concurrency slot for a lone flushed-run rewrite.
@@ -283,6 +278,10 @@ func (b *MergeBudget) tryAcquireRewrite(w *rewriteWaiter) bool {
 func (b *MergeBudget) releaseRewrite() {
 	b.rewriteMu.Lock()
 	b.rewriteActive--
+	b.wakeRewritesLocked()
+}
+
+func (b *MergeBudget) wakeRewritesLocked() {
 	var wakeBuf [8]func()
 	wake := wakeBuf[:0]
 	for _, w := range b.rewriteWaiters {
