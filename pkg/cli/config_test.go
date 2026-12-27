@@ -606,3 +606,20 @@ func TestQueryGarbageAllowance(t *testing.T) {
 		t.Fatalf("256 MiB host: got %d, want %d", got, 128<<20)
 	}
 }
+
+func TestIngestBackpressureFlags(t *testing.T) {
+	resetConfigFlags(t)
+	cmd := newServerCmd(nil)
+	if err := cmd.ParseFlags([]string{"--ingest-throttle-runs-to-merge=8", "--ingest-max-runs-to-merge=16", "--ingest-throttle-parts=40", "--ingest-max-parts=200", "--ingest-backpressure-wait-timeout=0s"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultConfig()
+	overrides, _, err := applyCLIOverrides(cmd, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := cfg.Ingest
+	if len(overrides) != 5 || i.ThrottleRunsToMerge != 8 || i.MaxRunsToMerge != 16 || i.ThrottleParts != 40 || i.MaxParts != 200 || i.BackpressureWaitTimeout != 0 {
+		t.Fatalf("overrides: %+v", overrides)
+	}
+}
