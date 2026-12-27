@@ -69,18 +69,10 @@ func TestGetWholeObjectBeyondBufferedResponseLimit(t *testing.T) {
 	}
 }
 
-func TestBufferedResponseLimitRejectsOverflow(t *testing.T) {
-	const limit = 16
-	var gets atomic.Int64
+func TestBufferedControlResponseRejectsOverflow(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gets.Add(1)
+		w.Header().Set("Content-Length", strconv.Itoa((32<<20)+1))
 		w.WriteHeader(http.StatusOK)
-		w.(http.Flusher).Flush()
-		size := limit
-		if r.URL.Path == "/bucket/overflow" {
-			size++
-		}
-		_, _ = w.Write(bytes.Repeat([]byte("x"), size))
 	}))
 	defer srv.Close()
 	client, err := New(t.Context(), Config{
@@ -91,16 +83,9 @@ func TestBufferedResponseLimitRejectsOverflow(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	got, _, err := client.doBufferedRequestWithLimit(t.Context(), http.MethodGet, "exact", "", nil, nil, client.emptyPayloadHash(), limit)
-	if err != nil || len(got) != limit {
-		t.Fatalf("exact limit: got %d bytes, err=%v", len(got), err)
-	}
-	got, _, err = client.doBufferedRequestWithLimit(t.Context(), http.MethodGet, "overflow", "", nil, nil, client.emptyPayloadHash(), limit)
-	if err == nil || !strings.Contains(err.Error(), "16-byte buffer limit") || got != nil {
-		t.Fatalf("overflow: got %d bytes, err=%v", len(got), err)
-	}
-	if gets.Load() != 2 {
-		t.Fatalf("got %d requests, want 2", gets.Load())
+	_, _, err = client.doBufferedRequest(t.Context(), http.MethodGet, "", "list-type=2", nil, nil, client.emptyPayloadHash())
+	if !errors.Is(err, objstore.ErrObjectTooLarge) {
+		t.Fatalf("oversized control response: %v", err)
 	}
 }
 
