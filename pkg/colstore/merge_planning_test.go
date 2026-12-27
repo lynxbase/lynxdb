@@ -71,7 +71,7 @@ func TestClosedPartitionTieredMergeDuringBulkLoad(t *testing.T) {
 	}
 
 	// Write 19 runs while keeping the closed partition active. Tiered compaction
-	// must trigger once maxClosedTieredRuns (16) is reached rather than waiting
+	// must trigger once the fan-in (16) is reached rather than waiting
 	// for MergeBlocks/GOMAXPROCS runs, while leaving 16/19 < 7/8 so whole-partition
 	// compaction still consolidates to one run once quiet.
 	for range 19 {
@@ -234,7 +234,7 @@ func TestStartupTieredMergeGraceWindow(t *testing.T) {
 	now.Store((firstTimedHour+4)*hour + hour/2)
 
 	dir := filepath.Join(t.TempDir(), "store")
-	// Stage 20 runs (> maxClosedTieredRuns) with background merges disabled.
+	// Stage 20 runs (> the fan-in) with background merges disabled.
 	s, err := OpenStore(dir, StoreOptions{
 		TimeField:     "ts",
 		Partition:     time.Hour,
@@ -274,7 +274,7 @@ func TestStartupTieredMergeGraceWindow(t *testing.T) {
 	}
 
 	// Reopen with background merging enabled: even though 20 runs exceeds
-	// maxClosedTieredRuns (16), automatic tiered merges must stay deferred during
+	// the fan-in (16), automatic tiered merges must stay deferred during
 	// the closedQuiet startup window.
 	now.Add(int64(time.Minute))
 	s, err = OpenStore(dir, StoreOptions{
@@ -400,5 +400,59 @@ func TestThrottledMergePlanningUsesWorkerPool(t *testing.T) {
 	}
 	if err := rm2.plan(cctx, 4); err == nil {
 		t.Fatal("expected rm.plan to block and return deadline error when pool is exhausted")
+	}
+}
+
+func TestHistoricalMergeJobCap(t *testing.T) {
+	skipSyncs(t)
+	gate := make(chan struct{})
+	ready := make(chan struct{}, 2)
+	beforeMergeCommit = func(PartMeta) {
+		select {
+		case ready <- struct{}{}:
+		case <-gate:
+		}
+		<-gate
+	}
+	defer func() { beforeMergeCommit = nil }()
+	budget := NewMergeBudget(1 << 30)
+	budget.SetPolicy(MergePolicy{FanIn: 2, MaxConcurrent: 2, Backlog: 6})
+	s, err := OpenStore(t.TempDir(), StoreOptions{TimeField: "ts", Partition: time.Hour, FlushInterval: -1, MergeBudget: budget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	released := false
+	defer func() {
+		if !released {
+			close(gate)
+		}
+	}()
+	for i := range 8 {
+		if _, err := s.Append(timedDocs(i*50, 50, 1)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Sync(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		select {
+		case <-ready:
+		case <-time.After(5 * time.Second):
+			t.Fatal("disjoint jobs failed to start")
+		}
+	}
+	if running, due := s.MergeState(); running != 2 || due != 4 || s.RunsDue() != 8 || !s.MergesBehind() {
+		t.Fatalf("running=%d waiting=%d committed debt=%d", running, due, s.RunsDue())
+	}
+	budget.SetPolicy(MergePolicy{FanIn: 2, MaxConcurrent: 1})
+	close(gate)
+	released = true
+	if err := s.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	if rows, sum := rowsAndSumOf(t, s.Table()); rows != 400 || sum != 399*200 {
+		t.Fatalf("rows=%d sum=%d", rows, sum)
 	}
 }

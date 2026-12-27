@@ -622,7 +622,7 @@ func (s *Store) LoadWithLedger(ctx context.Context, since int64, cores int, entr
 	defer cancel()
 	stopClose := context.AfterFunc(s.mergeCtx, cancel)
 	defer stopClose()
-	stagedMerges := s.opts.MergeFanIn >= 2
+	stagedMerges := s.mergePolicy().FanIn >= 2
 	l := &Loader{
 		s: s, ctx: ctx, mergeCtx: mergeCtx, cancel: cancel,
 		Since: math.MinInt64, At: timeNow().UnixNano(),

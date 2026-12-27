@@ -798,7 +798,7 @@ func (s *Store) coldClosedPlan(free []*Handle, skip map[int64]bool, now int64) (
 	coldJobs []coldCompactJob,
 ) {
 	width := int64(s.opts.Partition)
-	if width <= 0 || s.opts.MergeFanIn < 2 || !s.mayHaveColdParts() {
+	if width <= 0 || s.mergePolicy().FanIn < 2 || !s.mayHaveColdParts() {
 		return nil, nil
 	}
 	grace := min(width, int64(time.Hour))
@@ -848,7 +848,7 @@ func (s *Store) coldClosedPlan(free []*Handle, skip map[int64]bool, now int64) (
 // must hold s.mu.
 func (s *Store) coldWholeDue(parts []*Handle, now int64) (due map[int64]int, coldParts map[int64]bool) {
 	width := int64(s.opts.Partition)
-	if width <= 0 || s.opts.MergeFanIn < 2 || !s.mayHaveColdParts() {
+	if width <= 0 || s.mergePolicy().FanIn < 2 || !s.mayHaveColdParts() {
 		return nil, nil
 	}
 	grace := min(width, int64(time.Hour))

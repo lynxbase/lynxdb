@@ -237,7 +237,7 @@ func (s *Store) writeRunPart(p *runPart, staged bool) (out *PartFile, err error)
 	// wait for extra memory to release its ingest reservation.
 	var dest io.Writer = pf
 	var buf *bufio.Writer
-	if !staged && s.opts.MergeBacklog > 0 && s.RunsDue() >= s.opts.MergeBacklog && s.opts.IngestBudget.TryReserveSpare(flushWriteBytes) {
+	if !staged && s.MergesBehind() && s.opts.IngestBudget.TryReserveSpare(flushWriteBytes) {
 		buf = flushWriters.Get().(*bufio.Writer)
 		buf.Reset(pf)
 		dest = buf

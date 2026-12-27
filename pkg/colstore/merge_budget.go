@@ -50,9 +50,10 @@ type rewriteWaiter struct {
 // reservations delegate to pool (typically mem.RootPool.Merge) while space
 // preserves semaphore.Weighted FIFO waiter fairness.
 type MergeBudget struct {
-	limit int64
-	pool  *mem.BytePool
-	space *semaphore.Weighted
+	policy atomic.Pointer[MergePolicy]
+	limit  int64
+	pool   *mem.BytePool
+	space  *semaphore.Weighted
 	// A partition change may need memory held by a range of another
 	// store that is yielding to flushes. Let all holders drain together.
 	draining atomic.Int64
@@ -243,6 +244,12 @@ func (b *MergeBudget) Release(bytes int64) {
 		b.pool.Release(bytes)
 	}
 	b.space.Release(bytes)
+}
+
+// SetPolicy publishes one immutable policy for current and future stores.
+func (b *MergeBudget) SetPolicy(c MergePolicy) {
+	b.policy.Store(&c)
+	b.setLoneRewriteLimit(c.LoneRewriteWorkers)
 }
 
 func (b *MergeBudget) setLoneRewriteLimit(limit int) {

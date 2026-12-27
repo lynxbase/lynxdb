@@ -496,12 +496,7 @@ func TestClosedPartitionsAreMergedIntoOneRun(t *testing.T) {
 	}
 }
 
-// TestAClosedPartitionWaitsForQuietAndSkipsItsTiers requires that a closed
-// partition keeps its runs while rows arrive in it, without the merges by
-// tier that its whole merge would repeat, that it is merged by tier once it
-// holds as many runs as two tiers take and its whole merge can take on every
-// core, and that it is merged whole when rows have stopped arriving.
-func TestAClosedPartitionWaitsForQuietAndSkipsItsTiers(t *testing.T) {
+func TestClosedPartitionMergesFullTiersBeforeQuiet(t *testing.T) {
 	skipSyncs(t)
 	hour := int64(time.Hour)
 	var now atomic.Int64
@@ -555,12 +550,12 @@ func TestAClosedPartitionWaitsForQuietAndSkipsItsTiers(t *testing.T) {
 	for range 8 {
 		write()
 	}
-	if got := tiers(); !slices.Equal(got, []int{0, 0, 0, 0, 0, 0, 0, 0}) {
-		t.Fatalf("tiers of the runs %v while rows arrive, want eight flushed runs", got)
+	if got := tiers(); !slices.Equal(got, []int{0, 0, 1, 1}) {
+		t.Fatalf("tiers of the runs %v while rows arrive, want two flushed and two merged runs", got)
 	}
 	write()
-	if got := tiers(); !slices.Equal(got, []int{0, 0, 0, 0, 0, 0, 1}) {
-		t.Fatalf("tiers of the runs %v at nine runs, want three of them merged", got)
+	if got := tiers(); !slices.Equal(got, []int{2}) {
+		t.Fatalf("tiers of the runs %v at nine runs, want one tier two run", got)
 	}
 	now.Add(int64(closedQuiet))
 	s.kick()
