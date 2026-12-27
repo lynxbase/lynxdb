@@ -478,7 +478,7 @@ func loadManifestFile(
 	if err != nil {
 		return nil, false, err
 	}
-	raw, hit, err := metaCache.getImmutableObject(ctx, store, canonURI, key, opts.Budget)
+	raw, hit, err := metaCache.getImmutableObjectWithSize(ctx, store, canonURI, key, opts.Budget, ml.ManifestLength)
 	if err != nil {
 		return nil, false, fmt.Errorf("catalog: read manifest %q: %w", ml.ManifestPath, err)
 	}

@@ -342,6 +342,7 @@ func isBreakerFailure(err error) bool {
 		errors.Is(err, ErrAccessDenied) ||
 		errors.Is(err, ErrInvalidRange) ||
 		errors.Is(err, ErrBufferTooSmall) ||
+		errors.Is(err, ErrObjectTooLarge) ||
 		errors.Is(err, ErrChecksumMismatch) ||
 		errors.Is(err, ErrShortRead) ||
 		errors.Is(err, ErrClosed) ||

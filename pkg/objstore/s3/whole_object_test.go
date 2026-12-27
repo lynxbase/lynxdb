@@ -2,6 +2,8 @@ package s3
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -99,5 +101,69 @@ func TestBufferedResponseLimitRejectsOverflow(t *testing.T) {
 	}
 	if gets.Load() != 2 {
 		t.Fatalf("got %d requests, want 2", gets.Load())
+	}
+}
+
+func TestGetMaxBytesKnownAndChunked(t *testing.T) {
+	payload := []byte("complete object")
+	var requests atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Header().Set("ETag", "\"complete\"")
+		if r.URL.Path == "/bucket/chunked" {
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+		} else {
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		}
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+	client, err := New(t.Context(), Config{
+		Bucket: "bucket", Endpoint: srv.URL, Region: "us-east-1",
+		ForcePathStyle: true, Anonymous: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	for _, key := range []string{"known", "chunked"} {
+		t.Run(key, func(t *testing.T) {
+			for _, limit := range []int64{0, int64(len(payload)), int64(len(payload) - 1)} {
+				before := requests.Load()
+				got, meta, err := client.Get(t.Context(), key, objstore.GetOptions{MaxBytes: limit})
+				if limit > 0 && limit < int64(len(payload)) {
+					if !errors.Is(err, objstore.ErrObjectTooLarge) || got != nil {
+						t.Fatalf("limit %d: body=%q err=%v", limit, got, err)
+					}
+				} else if err != nil || !bytes.Equal(got, payload) || meta.Size != int64(len(payload)) {
+					t.Fatalf("limit %d: body=%q meta=%+v err=%v", limit, got, meta, err)
+				}
+				if requests.Load()-before != 1 {
+					t.Fatalf("limit %d: expected exactly one request", limit)
+				}
+			}
+		})
+	}
+}
+
+func TestReadBufferedResponseStopsAtLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		length   int64
+		wantRead int
+	}{
+		{"known oversized", 1 << 40, 0},
+		{"chunked oversized", -1, 17},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := strings.NewReader(strings.Repeat("x", 64))
+			body := io.NopCloser(reader)
+			resp := &http.Response{ContentLength: tc.length, Body: body}
+			got, err := readBufferedResponse(resp, 16)
+			if !errors.Is(err, objstore.ErrObjectTooLarge) || got != nil || 64-reader.Len() != tc.wantRead {
+				t.Fatalf("got %d bytes, err=%v, read %d; want error and %d bytes read", len(got), err, 64-reader.Len(), tc.wantRead)
+			}
+		})
 	}
 }

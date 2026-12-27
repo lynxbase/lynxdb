@@ -97,6 +97,11 @@ func (m *MemStore) Get(ctx context.Context, key string, opts GetOptions) ([]byte
 
 		return nil, ObjectMeta{}, fmt.Errorf("memstore get %s: etag mismatch: %w", key, ErrPreconditionFailed)
 	}
+	if size := int64(len(obj.data)); opts.MaxBytes > 0 && size > opts.MaxBytes {
+		m.mu.RUnlock()
+
+		return nil, ObjectMeta{}, fmt.Errorf("%w: %d bytes exceeds limit %d", ErrObjectTooLarge, size, opts.MaxBytes)
+	}
 	out := bytes.Clone(obj.data)
 	meta := ObjectMeta{
 		Key:          key,

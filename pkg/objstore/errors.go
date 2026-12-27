@@ -28,6 +28,9 @@ var (
 	// ErrInvalidRange reports a ByteRange with negative Offset or non-positive Length.
 	ErrInvalidRange = errors.New("objstore: invalid byte range")
 
+	// ErrObjectTooLarge reports a whole-object response larger than its byte limit.
+	ErrObjectTooLarge = errors.New("objstore: object exceeds byte limit")
+
 	// ErrBufferTooSmall reports that len(dst) is smaller than ByteRange.Length.
 	ErrBufferTooSmall = errors.New("objstore: destination buffer too small")
 
@@ -53,6 +56,7 @@ func IsUnavailable(err error) bool {
 		errors.Is(err, ErrAccessDenied) ||
 		errors.Is(err, ErrInvalidRange) ||
 		errors.Is(err, ErrBufferTooSmall) ||
+		errors.Is(err, ErrObjectTooLarge) ||
 		errors.Is(err, ErrChecksumMismatch) ||
 		errors.Is(err, ErrShortRead) ||
 		errors.Is(err, ErrClosed) ||

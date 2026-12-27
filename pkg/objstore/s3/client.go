@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -1904,7 +1905,7 @@ func (c *Client) Get(ctx context.Context, key string, opts objstore.GetOptions) 
 	waitStart := c.now()
 	c.metrics.BeginOp(objstore.StoreOpGetRange)
 
-	body, respHdr, err := c.doBufferedRequestWithLimit(ctx, http.MethodGet, fullKey, "", hdrs, nil, c.emptyPayloadHash(), 0)
+	body, respHdr, err := c.doBufferedRequestWithLimit(ctx, http.MethodGet, fullKey, "", hdrs, nil, c.emptyPayloadHash(), opts.MaxBytes)
 	if err != nil {
 		c.endOp(objstore.StoreOpGetRange, objstore.SizeClassLE256K, waitStart)
 		c.metrics.RecordGet(opts.Class, getStatusForErr(err), 0)
@@ -2182,8 +2183,8 @@ func (c *Client) doBufferedRequest(
 }
 
 // doBufferedRequestWithLimit retains the response cap for control requests.
-// A zero limit is reserved for Get, whose contract is to return an entire
-// object. Never report a truncated response as a successful read.
+// Get can supply its own limit or opt out by passing zero. Never report
+// a truncated response as a successful read.
 func (c *Client) doBufferedRequestWithLimit(
 	ctx context.Context,
 	method string,
@@ -2291,16 +2292,15 @@ func (c *Client) doBufferedRequestWithLimit(
 			var out []byte
 			var rerr error
 			if method != http.MethodHead && resp.Body != nil {
-				if responseLimit == 0 {
-					out, rerr = io.ReadAll(resp.Body)
-				} else {
-					out, rerr = io.ReadAll(io.LimitReader(resp.Body, responseLimit+1))
-					if rerr == nil && int64(len(out)) > responseLimit {
-						rerr = fmt.Errorf("s3 response exceeds %d-byte buffer limit", responseLimit)
-					}
-				}
+				out, rerr = readBufferedResponse(resp, responseLimit)
 			}
-			drainAndClose(resp.Body)
+			if errors.Is(rerr, objstore.ErrObjectTooLarge) {
+				// Do not drain an oversized response: the caller explicitly
+				// requested a bound on this read.
+				_ = resp.Body.Close()
+			} else {
+				drainAndClose(resp.Body)
+			}
 			ct.release(c.now().UnixNano())
 
 			if rerr != nil {
@@ -2354,4 +2354,25 @@ func (c *Client) doBufferedRequestWithLimit(
 	}
 
 	return nil, nil, lastErr
+}
+
+// readBufferedResponse checks known sizes before allocating and reads at most
+// limit+1 bytes from unknown-length bodies, so an overflow cannot look like EOF.
+func readBufferedResponse(resp *http.Response, limit int64) ([]byte, error) {
+	if limit <= 0 || limit == math.MaxInt64 {
+		return io.ReadAll(resp.Body)
+	}
+	if resp.ContentLength > limit {
+		return nil, fmt.Errorf("%w: %d bytes exceeds %d-byte buffer limit", objstore.ErrObjectTooLarge, resp.ContentLength, limit)
+	}
+	if resp.ContentLength >= 0 {
+		out := make([]byte, resp.ContentLength)
+		_, err := io.ReadFull(resp.Body, out)
+		return out, err
+	}
+	out, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err == nil && int64(len(out)) > limit {
+		return nil, fmt.Errorf("%w: response exceeds %d-byte buffer limit", objstore.ErrObjectTooLarge, limit)
+	}
+	return out, err
 }
