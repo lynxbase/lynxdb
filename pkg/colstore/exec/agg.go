@@ -345,6 +345,32 @@ func (a *aggWorker) group(key []byte, h uint64) int {
 	return id
 }
 
+// groupDeferred is like group but leaves sharedGroups ID assignment to a
+// subsequent batched sharedTableRange(before, a.groups) call.
+func (a *aggWorker) groupDeferred(key []byte, h uint64) int {
+	if a.table == nil {
+		a.table = vec.NewByteTable(a.tableArena())
+	}
+	id := a.table.IDHashed(key, h)
+	if id != a.groups {
+		return id
+	}
+	a.groups++
+	if a.stride > 0 {
+		if cap(a.words)-len(a.words) < a.stride {
+			old := cap(a.words)
+			a.words = wordPool.Grow(a.words, a.stride)
+			_ = a.acct.ReserveNow(8 * int64(cap(a.words)-old))
+		}
+		a.words = append(a.words, a.plan.init...)
+		if a.plan.group >= 0 {
+			a.global = append(mem.Grow(a.tableArena(), a.global, 1), 0)
+		}
+	}
+
+	return id
+}
+
 // spill hands the table's groups to the partitions that all workers share.
 func (a *aggWorker) spill() {
 	if a.groups == 0 || a.table == nil {
@@ -547,6 +573,8 @@ func (a *aggWorker) blockClassified(n int, idx []uint32, codes bool, domain int)
 	case len(a.s.parts) == 1 && a.s.parts[0].mode == partDict && a.plan.distinct == 0 &&
 		len(a.plan.states) == 0 && !a.plan.picks && a.stride > 0 && a.plan.rows >= 0 && domain > 64:
 		err = a.blockDictWords(n, idx, domain)
+	case a.plan.sharedOnly && len(a.s.parts) == 1 && a.s.parts[0].mode == partDict && !a.streaming && !a.w.x.keyEmbedded.Load():
+		err = a.sharedDictOnly(n, idx, domain)
 	default:
 		s := a.s
 		lc := a.codes(n, idx)
@@ -557,13 +585,22 @@ func (a *aggWorker) blockClassified(n int, idx []uint32, codes bool, domain int)
 		}
 		s.gid = sized(s.gid, n)
 		gid := s.gid
+		before := a.groups
+		deferShared := a.plan.group >= 0
 		for j, c := range lc {
 			g := cache[c]
 			if g < 0 {
-				g = int32(a.group(a.codeKey(int(c))))
+				if deferShared {
+					g = int32(a.groupDeferred(a.codeKey(int(c))))
+				} else {
+					g = int32(a.group(a.codeKey(int(c))))
+				}
 				cache[c] = g
 			}
 			gid[j] = uint32(g)
+		}
+		if deferShared && a.groups > before {
+			a.sharedTableRange(before, a.groups)
 		}
 		err = a.feed(&target{words: a.words, gid: gid, global: a.global, fromTable: true}, n, idx)
 	}
@@ -1613,6 +1650,9 @@ func (a *aggWorker) byRow(n int, idx []uint32) error {
 	if groups == 0 {
 		return nil
 	}
+	if a.plan.sharedOnly {
+		fold = false
+	}
 	if fold {
 		err := a.foldRuns(p, inPlace, n, idx)
 		if a.groups >= min(warmGroups, a.w.x.limits.TableGroups) || (a.table != nil && a.table.Full()) || (a.groups > 0 && a.w.x.shouldSpill()) {
@@ -1797,13 +1837,111 @@ func (a *aggWorker) foldRuns(p *keyPart, inPlace bool, n int, idx []uint32) erro
 		return nil
 	}
 	s.lglobal = sized(s.lglobal, len(s.lhash))
+	before := a.groups
+	deferShared := a.plan.group >= 0
 	for g, h := range s.lhash {
-		s.lglobal[g] = uint32(a.group(a.localKey(p, inPlace, g), h))
+		if deferShared {
+			s.lglobal[g] = uint32(a.groupDeferred(a.localKey(p, inPlace, g), h))
+		} else {
+			s.lglobal[g] = uint32(a.group(a.localKey(p, inPlace, g), h))
+		}
+	}
+	if deferShared && a.groups > before {
+		a.sharedTableRange(before, a.groups)
 	}
 	for j, g := range s.gid {
 		s.gid[j] = s.lglobal[g]
 	}
 	return a.feed(&target{words: a.words, gid: s.gid, global: a.global, fromTable: true}, n, idx)
+}
+
+// sharedDictOnly resolves all occurring dictionary codes of a single-key
+// sharedOnly COUNT(DISTINCT) block in one batched shard pass without inserting
+// into the worker's unused local ByteTable.
+func (a *aggWorker) sharedDictOnly(n int, idx []uint32, domain int) error {
+	s := a.s
+	p := &s.parts[0]
+	c := p.col
+	s.cache = sized(s.cache, domain)
+	cache := s.cache
+	for i := range cache {
+		cache[i] = -1
+	}
+	s.gid = sized(s.gid, n)
+	gid := s.gid
+	s.lrows, s.lhash = s.lrows[:0], s.lhash[:0]
+
+	tag := bytesTag(p.kind)
+	seed := tagSeeds[tag]
+	nullCode := -1
+	if p.nullable {
+		nullCode = p.card - 1
+	}
+	assign := func(code int) uint32 {
+		g := cache[code]
+		if g < 0 {
+			g = int32(len(s.lrows))
+			cache[code] = g
+			s.lrows = append(s.lrows, uint32(code))
+			if code == nullCode {
+				s.lhash = append(s.lhash, keyHash([]byte{p.absent}))
+			} else {
+				s.lhash = append(s.lhash, vec.Hash(c.DictValue(code))^seed)
+			}
+		}
+
+		return uint32(g)
+	}
+	switch {
+	case !p.nullable && (idx == nil || p.dense) && len(c.Codes16) != 0:
+		for j, code := range c.Codes16[:n] {
+			gid[j] = assign(int(code))
+		}
+	case !p.nullable && (idx == nil || p.dense) && len(c.Codes8) != 0:
+		for j, code := range c.Codes8[:n] {
+			gid[j] = assign(int(code))
+		}
+	case !p.nullable && idx != nil && !p.dense && len(c.Codes16) != 0:
+		codes := c.Codes16
+		for j, r := range idx {
+			gid[j] = assign(int(codes[r]))
+		}
+	case !p.nullable && idx != nil && !p.dense && len(c.Codes8) != 0:
+		codes := c.Codes8
+		for j, r := range idx {
+			gid[j] = assign(int(codes[r]))
+		}
+	default:
+		lc := a.codes(n, idx)
+		for j, code := range lc {
+			gid[j] = assign(int(code))
+		}
+	}
+
+	groups := len(s.lhash)
+	if groups == 0 {
+		return nil
+	}
+	s.lglobal = sized(s.lglobal, groups)
+	a.sharedRunIDs(p, true)
+	t := target{gid: gid, global: s.lglobal, localPart: p, inPlace: true}
+	for i := range a.plan.args {
+		if err := a.feedArg(i, &t, n, idx); err != nil {
+			return err
+		}
+	}
+	if a.w.x.keyEmbedded.Load() {
+		for g := 0; g < groups; g++ {
+			code := int(s.lrows[g])
+			if code == nullCode {
+				a.stage(s.lhash[g], p.absent, true, nil, a.plan.init)
+			} else {
+				a.stage(s.lhash[g], tag, true, c.DictValue(code), a.plan.init)
+			}
+		}
+	}
+
+	return nil
 }
 
 // localKey returns the encoded key of a group of the block.
@@ -1818,6 +1956,15 @@ func (a *aggWorker) localKey(p *keyPart, inPlace bool, g int) []byte {
 		return s.lkeys[start:s.lends[g]]
 	}
 	r := s.lrows[g]
+	if p.mode == partDict {
+		if p.nullable && int(r) == p.card-1 {
+			s.key = append(s.key[:0], p.absent)
+		} else {
+			s.key = append(append(s.key[:0], bytesTag(p.kind)), p.col.DictValue(int(r))...)
+		}
+
+		return s.key
+	}
 	if p.col.Valid != nil && !p.col.Valid.Get(int(r)) {
 		s.key = append(s.key[:0], p.absent)
 	} else {

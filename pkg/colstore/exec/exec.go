@@ -1245,6 +1245,10 @@ func (x *execution) release() {
 			if m.set != nil {
 				m.set.Release()
 			}
+			for d := range m.users {
+				wordPool.Put(m.users[d])
+			}
+			m.users = nil
 			m.setAcct.ReleaseAll()
 			m.usersAcct.ReleaseAll()
 			m.sink.release()

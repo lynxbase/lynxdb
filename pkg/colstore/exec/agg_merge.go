@@ -154,6 +154,11 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 				distinct, err = x.mergeSpilledDistinct(ws)
 			} else {
 				distinct, err = x.mergeDistinct(ws)
+				defer func() {
+					for _, u := range distinct {
+						wordPool.Put(u)
+					}
+				}()
 			}
 			if err != nil {
 				return nil, err
@@ -679,7 +684,9 @@ func (x *execution) mergeDistinct(ws []*worker) ([][]int64, error) {
 			}
 			m.users = make([][]int64, plan.distinct)
 			for d := range m.users {
-				m.users[d] = make([]int64, groups)
+				u := wordPool.Get(groups)
+				clear(u)
+				m.users[d] = u
 			}
 		}
 		d, partition := i>>partitionBits, i&(1<<partitionBits-1)
@@ -716,7 +723,49 @@ func (x *execution) mergeDistinct(ws []*worker) ([][]int64, error) {
 	}
 	out := make([][]int64, plan.distinct)
 	for d := range out {
-		out[d] = make([]int64, groups)
+		u := wordPool.Get(groups)
+		clear(u)
+		out[d] = u
+		if groups >= 65536 && len(x.mergers) > 1 {
+			const chunk = 16384
+			nChunks := (groups + chunk - 1) / chunk
+			_ = forEachChecked(x.ctx, x.budget, nChunks, len(x.mergers), func(_, c int) error {
+				lo := c * chunk
+				hi := min(lo+chunk, groups)
+				dst := out[d][lo:hi]
+				for i := range x.mergers {
+					if x.mergers[i].users == nil {
+						continue
+					}
+					src := x.mergers[i].users[d]
+					if lo < len(src) {
+						sub := src[lo:min(hi, len(src))]
+						for k, v := range sub {
+							dst[k] += v
+						}
+					}
+				}
+				for _, w := range ws {
+					if w.agg.users == nil {
+						continue
+					}
+					src := w.agg.users[d]
+					if lo < len(src) {
+						sub := src[lo:min(hi, len(src))]
+						for k, v := range sub {
+							dst[k] += v
+						}
+					}
+				}
+
+				return nil
+			})
+			if err := x.check(); err != nil {
+				return nil, err
+			}
+
+			continue
+		}
 		for i := range x.mergers {
 			if x.mergers[i].users == nil {
 				continue
