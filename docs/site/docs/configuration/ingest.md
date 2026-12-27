@@ -35,6 +35,24 @@ See [Ingest API](../api/ingest.md) and [Compatibility API](../api/compatibility.
 
 `POST /api/v1/ingest` and `/api/v1/ingest/raw` are bounded by `ingest.max_body_size` alone, compressed or not. The Elasticsearch, Splunk HEC and OTLP routes are bounded by the two `ingest.limits` settings, and by `max_body_size` as sent, so with the defaults their wire limit is 32 MB. A `413` names the setting that applies, for example `compressed body exceeds limit 33554432 set by ingest.limits.max_compressed_body_bytes`. The body limits need a restart; `max_line_bytes` and `max_batch_size` take effect on reload.
 
+## Compaction backpressure
+
+Use these reloadable settings when flushes outpace merges despite available ingest memory. Each threshold defaults to `0` (disabled). Set the throttle at or below the corresponding maximum when both are enabled.
+
+| Key | Flag | Env var | Default | Description |
+|-----|------|---------|---------|-------------|
+| `ingest.throttle_runs_to_merge` | `--ingest-throttle-runs-to-merge` | `LYNXDB_INGEST_THROTTLE_RUNS_TO_MERGE` | `0` | Pace batches above this many committed runs due for merge. |
+| `ingest.max_runs_to_merge` | `--ingest-max-runs-to-merge` | `LYNXDB_INGEST_MAX_RUNS_TO_MERGE` | `0` | Pause admission at this many committed runs due for merge. |
+| `ingest.throttle_parts` | `--ingest-throttle-parts` | `LYNXDB_INGEST_THROTTLE_PARTS` | `0` | Pace batches above this many committed parts. |
+| `ingest.max_parts` | `--ingest-max-parts` | `LYNXDB_INGEST_MAX_PARTS` | `0` | Pause admission at this many committed parts. |
+| `ingest.backpressure_wait_timeout` | `--ingest-backpressure-wait-timeout` | `LYNXDB_INGEST_BACKPRESSURE_WAIT_TIMEOUT` | `5s` | Maximum wait per admission attempt. At `0s`, skip soft waits and reject immediately at a hard limit. |
+
+The server sums committed counts across indexes, so a busy index can pause writes to other indexes. `lynxdb_merge_runs_backlog` includes runs in active merges until the replacement commits. Per-index `lynxdb_storage_runs_to_merge` excludes inputs already being merged.
+
+Above a throttle, the delay grows with excess debt and shrinks as merges drain faster. A drain can end the wait early. At a maximum, writers wait until the count falls to 90% of the maximum, rounded down. Leave room for batches already admitted, in-flight flushes, and whole load checkpoints. A part limit below the compacted size of the dataset can keep writes paused until you raise the limit or remove data.
+
+On timeout, HTTP receivers return `429` with `Retry-After` and OTLP/gRPC returns `ResourceExhausted` with `RetryInfo`. Retry hints range from 1 to 30 seconds. Syslog TCP pauses reads, UDP drops the batch, and server-side loads retry before consuming the next checkpoint. Monitor `lynxdb_ingest_backpressure_wait_seconds` and `lynxdb_ingest_rejected_total` with reason `merge_backlog` or `max_parts`.
+
 ## Parse Mode
 
 | Key | Env var | Default | Description |
