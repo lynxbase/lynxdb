@@ -315,12 +315,30 @@ func SampleKeys(srcs []*Part, n int) *KeySamples {
 	return SampleMergeKeys(srcs, n, nil)
 }
 
+// SampleOptions configures key sampling during merge planning.
+type SampleOptions struct {
+	Budget  MergeBudget
+	Workers int
+	Acquire func(context.Context) (func(), error)
+}
+
 // SampleMergeKeys samples as SampleKeys does, falling back to block
 // boundaries instead of waiting for memory to decode keys. A nil budget
 // leaves sampling unbounded.
 func SampleMergeKeys(srcs []*Part, n int, budget MergeBudget) *KeySamples {
+	return SampleMergeKeysWithOptions(context.Background(), srcs, n, SampleOptions{Budget: budget})
+}
+
+// SampleMergeKeysWithOptions samples row keys for n merge ranges, honoring
+// context cancellation and an optional concurrency acquirer (such as a server
+// merge worker pool).
+func SampleMergeKeysWithOptions(ctx context.Context, srcs []*Part, n int, opts SampleOptions) *KeySamples {
 	var parts []*Part
 	k := &KeySamples{}
+	if err := ctx.Err(); err != nil {
+		k.err = err
+		return k
+	}
 	for _, p := range srcs {
 		if len(p.firstKeys) == 0 || len(p.firstKeys) != p.NumBlocks() {
 			continue
@@ -333,6 +351,7 @@ func SampleMergeKeys(srcs []*Part, n int, budget MergeBudget) *KeySamples {
 	}
 	want := splitSamples(max(n, 2), len(parts))
 	capacity := min(k.total, want+len(parts))
+	budget := opts.Budget
 	if budget != nil {
 		// At most one extra sample per part at stride boundaries. Each
 		// needs a work item, a slice, ends and two copies of keySample.
@@ -342,10 +361,14 @@ func SampleMergeKeys(srcs []*Part, n int, budget MergeBudget) *KeySamples {
 		}
 		defer budget.Release(workspace)
 	}
-	samples, ok, err := sampleRows(parts, max(1, (k.total+want-1)/want), budget)
-	if err != nil {
-		k.err = err
-		panicerr.ReportAll(nil, "merge key sampling panicked", err)
+	samples, ok, cancelErr, panicErr := sampleRows(ctx, parts, max(1, (k.total+want-1)/want), opts)
+	if panicErr != nil {
+		k.err = panicErr
+		panicerr.ReportAll(nil, "merge key sampling panicked", panicErr)
+		return k
+	}
+	if cancelErr != nil {
+		k.err = cancelErr
 		return k
 	}
 	if !ok {
@@ -545,28 +568,43 @@ type sampledBlock struct {
 
 // sampleRows returns the keys and timestamps of the rows at the middle of
 // every stride rows of each part, each standing for the rows of its stride,
-// reading the blocks on all cores; it reports false when a block cannot be
-// read.
-func sampleRows(parts []*Part, stride int, budget MergeBudget) ([]keySample, bool, error) {
+// reading the blocks across bounded workers; it reports false when a block
+// cannot be read.
+func sampleRows(ctx context.Context, parts []*Part, stride int, opts SampleOptions) ([]keySample, bool, error, error) {
 	var work []sampledBlock
 	for _, p := range parts {
-		p.AdviseDirs(0, p.NumBlocks())
 		start := 0
+		firstBlock, lastBlock := -1, -1
 		for i := range p.firstKeys {
 			rows, _, _ := p.BlockStats(i)
 			j := (start - stride/2 + stride - 1) / stride
 			if at := j*stride + stride/2; at < start+rows {
 				work = append(work, sampledBlock{p: p, block: i, first: j, offset: at - start})
+				if firstBlock < 0 {
+					firstBlock = i
+				}
+				lastBlock = i
 			}
 			start += rows
+		}
+		// Only prefetch block directories when this part has dense sampled
+		// blocks; sparse sampling across many parts avoids faulting untouched
+		// directories.
+		if firstBlock >= 0 && lastBlock-firstBlock+1 <= len(p.firstKeys)/2+4 && len(parts) <= 32 {
+			p.AdviseDirs(firstBlock, lastBlock+1)
 		}
 	}
 	out := make([][]keySample, len(work))
 	var next atomic.Int64
 	var failed atomic.Bool
+	var cancelErr atomic.Pointer[error]
 	var panics panicerr.Group
 	var wg sync.WaitGroup
 	workers := min(runtime.GOMAXPROCS(0), len(work))
+	if opts.Workers > 0 && opts.Workers < workers {
+		workers = opts.Workers
+	}
+	budget := opts.Budget
 	var holds []mergeReservation
 	if budget != nil {
 		holds = make([]mergeReservation, workers)
@@ -603,7 +641,20 @@ func sampleRows(parts []*Part, stride int, budget MergeBudget) ([]keySample, boo
 
 				return true
 			}
-			for w := int(next.Add(1)) - 1; w < len(work) && !failed.Load(); w = int(next.Add(1)) - 1 {
+			sampleOne := func(w int) bool {
+				if opts.Acquire != nil {
+					release, aerr := opts.Acquire(ctx)
+					if aerr != nil {
+						cancelErr.CompareAndSwap(nil, &aerr)
+						failed.Store(true)
+						return false
+					}
+					defer release()
+				} else if err := ctx.Err(); err != nil {
+					cancelErr.CompareAndSwap(nil, &err)
+					failed.Store(true)
+					return false
+				}
 				sb := work[w]
 				if sb.p.KeyRuns(sb.block, len(sb.p.sortKey)) == 1 {
 					// Even a very long constant key already lives in the footer.
@@ -620,7 +671,7 @@ func sampleRows(parts []*Part, stride int, budget MergeBudget) ([]keySample, boo
 					if !haveTimes && hold == nil {
 						failed.Store(true)
 
-						return
+						return false
 					}
 					samples := make([]keySample, (rows-sb.offset+stride-1)/stride)
 					key := sb.p.firstKeys[sb.block]
@@ -639,12 +690,12 @@ func sampleRows(parts []*Part, stride int, budget MergeBudget) ([]keySample, boo
 						}
 					}
 					out[w] = samples
-					continue
+					return true
 				}
 				if !keys.loadSample(sb, &blk, &times, hold, &workspace) {
 					failed.Store(true)
 
-					return
+					return false
 				}
 				var arena []byte
 				if hold != nil {
@@ -652,7 +703,7 @@ func sampleRows(parts []*Part, stride int, budget MergeBudget) ([]keySample, boo
 					if !hold.take(size) {
 						failed.Store(true)
 
-						return
+						return false
 					}
 					arena = make([]byte, 0, size)
 				}
@@ -675,15 +726,25 @@ func sampleRows(parts []*Part, stride int, budget MergeBudget) ([]keySample, boo
 					from = end
 				}
 				out[w] = samples
+				return true
+			}
+			for w := int(next.Add(1)) - 1; w < len(work) && !failed.Load(); w = int(next.Add(1)) - 1 {
+				if !sampleOne(w) {
+					return
+				}
 			}
 		}()
 	}
 	wg.Wait()
 	if failed.Load() {
-		return nil, false, panics.Err()
+		var cerr error
+		if p := cancelErr.Load(); p != nil {
+			cerr = *p
+		}
+		return nil, false, cerr, panics.Err()
 	}
 
-	return slices.Concat(out...), true, nil
+	return slices.Concat(out...), true, nil, nil
 }
 
 // loadSample covers the retained columns and a full decode of the next

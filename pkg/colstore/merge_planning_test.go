@@ -1,0 +1,321 @@
+package colstore
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"path/filepath"
+	"runtime"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestClosedPartitionTieredMergeDuringBulkLoad(t *testing.T) {
+	skipSyncs(t)
+	hour := int64(time.Hour)
+	var now atomic.Int64
+	timeNow = func() time.Time { return time.Unix(0, now.Load()) }
+	defer func() { timeNow = time.Now }()
+	now.Store((firstTimedHour+2)*hour + hour/2)
+
+	// Default-like MergeFanIn and large MergeBlocks: previously leaveToWhole
+	// deferred all tiered merges until MergeBlocks/GOMAXPROCS (e.g. 128 runs).
+	s, err := OpenStore(t.TempDir(), StoreOptions{
+		TimeField:     "ts",
+		Partition:     time.Hour,
+		MergeFanIn:    16,
+		MergeBlocks:   2048,
+		FlushInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	runTiers := func() []int {
+		snap := s.Table().Snapshot()
+		defer snap.Release()
+		seen := map[uint64]bool{}
+		var out []int
+		for _, h := range snap.Parts() {
+			if h.Partition == firstTimedHour && !seen[h.Run] {
+				seen[h.Run] = true
+				out = append(out, h.Tier)
+			}
+		}
+		return out
+	}
+
+	rows := 0
+	writeBatch := func() {
+		t.Helper()
+		var buf bytes.Buffer
+		for i := rows; i < rows+40; i++ {
+			fmt.Fprintf(&buf, `{"n":%d,"ts":%d}`+"\n", i, int64(firstTimedHour)*3600e6+int64(i))
+		}
+		rows += 40
+		if _, err := s.Append(buf.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		// Keep arriving faster than closedQuiet so whole-partition compaction
+		// cannot trigger yet.
+		now.Add(int64(closedQuiet) / 4)
+		s.kick()
+		if err := s.Settle(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Write 19 runs while keeping the closed partition active. Tiered compaction
+	// must trigger once maxClosedTieredRuns (16) is reached rather than waiting
+	// for MergeBlocks/GOMAXPROCS runs, while leaving 16/19 < 7/8 so whole-partition
+	// compaction still consolidates to one run once quiet.
+	for range 19 {
+		writeBatch()
+	}
+	tiers := runTiers()
+	hasTier1 := false
+	for _, tr := range tiers {
+		if tr >= 1 {
+			hasTier1 = true
+		}
+	}
+	if !hasTier1 || len(tiers) >= 16 {
+		t.Fatalf("expected incremental tiered merge on closed partition during bulk load, got %d runs with tiers %v", len(tiers), tiers)
+	}
+
+	// Once quiet, whole-partition compaction settles to a single run with exact data.
+	now.Add(int64(closedQuiet))
+	s.kick()
+	if err := s.Settle(); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(runTiers()); got != 1 {
+		t.Fatalf("runs after quiet window = %d, want 1", got)
+	}
+	if gotRows, gotSum := rowsAndSumOf(t, s.Table()); gotRows != int64(rows) || gotSum != int64(rows-1)*int64(rows)/2 {
+		t.Fatalf("data mismatch: rows=%d sum=%d want rows=%d sum=%d", gotRows, gotSum, rows, int64(rows-1)*int64(rows)/2)
+	}
+}
+
+func TestStartupClosedPartitionGraceWindow(t *testing.T) {
+	skipSyncs(t)
+	hour := int64(time.Hour)
+	var now atomic.Int64
+	timeNow = func() time.Time { return time.Unix(0, now.Load()) }
+	defer func() { timeNow = time.Now }()
+	now.Store((firstTimedHour+4)*hour + hour/2)
+
+	dir := filepath.Join(t.TempDir(), "store")
+	opts := StoreOptions{
+		TimeField:     "ts",
+		Partition:     time.Hour,
+		MergeFanIn:    8,
+		FlushInterval: -1,
+	}
+	s, err := OpenStore(dir, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := 0
+	for range 4 {
+		var buf bytes.Buffer
+		for i := rows; i < rows+50; i++ {
+			fmt.Fprintf(&buf, `{"n":%d,"ts":%d}`+"\n", i, int64(firstTimedHour)*3600e6+int64(i))
+		}
+		rows += 50
+		if _, err := s.Append(buf.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		now.Add(int64(closedQuiet) / 4)
+	}
+	if err := s.Settle(); err != nil {
+		t.Fatal(err)
+	}
+	if got := runsOf(s); got != 4 {
+		t.Fatalf("runs before reopen = %d, want 4", got)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen much later: cold boot must still respect closedQuiet before
+	// launching background whole-partition compaction at t=0.
+	now.Add(2 * hour)
+	s, err = OpenStore(dir, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Settle(); err != nil {
+		t.Fatal(err)
+	}
+	if got := runsOf(s); got != 4 {
+		t.Fatalf("runs immediately after cold reopen = %d, want 4 (startup grace window)", got)
+	}
+
+	// Advancing past closedQuiet lets background compaction complete normally.
+	now.Add(int64(closedQuiet))
+	s.kick()
+	if err := s.Settle(); err != nil {
+		t.Fatal(err)
+	}
+	if got := runsOf(s); got != 1 {
+		t.Fatalf("runs after startup grace window = %d, want 1", got)
+	}
+	if gotRows, gotSum := rowsAndSumOf(t, s.Table()); gotRows != int64(rows) || gotSum != int64(rows-1)*int64(rows)/2 {
+		t.Fatalf("data mismatch: rows=%d sum=%d", gotRows, gotSum)
+	}
+}
+
+func TestExplicitCompactBypassesStartupGraceWindow(t *testing.T) {
+	skipSyncs(t)
+	hour := int64(time.Hour)
+	var now atomic.Int64
+	timeNow = func() time.Time { return time.Unix(0, now.Load()) }
+	defer func() { timeNow = time.Now }()
+	now.Store((firstTimedHour+4)*hour + hour/2)
+
+	dir := filepath.Join(t.TempDir(), "store")
+	opts := StoreOptions{
+		TimeField:     "ts",
+		Partition:     time.Hour,
+		MergeFanIn:    8,
+		FlushInterval: -1,
+	}
+	s, err := OpenStore(dir, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := 0
+	for range 4 {
+		var buf bytes.Buffer
+		for i := rows; i < rows+50; i++ {
+			fmt.Fprintf(&buf, `{"n":%d,"ts":%d}`+"\n", i, int64(firstTimedHour)*3600e6+int64(i))
+		}
+		rows += 50
+		if _, err := s.Append(buf.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Sync(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err = OpenStore(dir, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	if got := runsOf(s); got != 1 {
+		t.Fatalf("runs after explicit Compact() = %d, want 1", got)
+	}
+}
+
+func TestThrottledMergePlanningUsesWorkerPool(t *testing.T) {
+	skipSyncs(t)
+	pool := NewMergeWorkerPool(2)
+	s, err := OpenStore(filepath.Join(t.TempDir(), "store"), StoreOptions{
+		SortKey:         []string{"k"},
+		MergeFanIn:      -1,
+		FlushInterval:   -1,
+		MergeWorkerPool: pool,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	writeInterleavedRuns(t, s, 4096, 8)
+	snap := s.Table().Snapshot()
+	defer snap.Release()
+	parts := snap.Parts()
+	srcs := make([]*Handle, len(parts))
+	copy(srcs, parts)
+
+	// Hold 1 of 2 pool permits externally while planning across 4 ranges;
+	// planning must stay within the pool's permit limit and release cleanly.
+	if err := pool.Acquire(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Release()
+
+	var peakActive atomic.Int32
+	stopPoll := make(chan struct{})
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		for {
+			cur := int32(pool.Active())
+			for {
+				prev := peakActive.Load()
+				if cur <= prev || peakActive.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			select {
+			case <-stopPoll:
+				return
+			default:
+				runtime.Gosched()
+			}
+		}
+	}()
+
+	rm := &rangeMerges{
+		s:          s,
+		runs:       8,
+		opts:       s.partOptions(),
+		workerPool: pool,
+	}
+	for _, h := range srcs {
+		p, oerr := h.EnsureOpen(t.Context())
+		if oerr != nil {
+			t.Fatal(oerr)
+		}
+		rm.srcs = append(rm.srcs, p)
+	}
+	if err := rm.plan(t.Context(), 4); err != nil {
+		t.Fatalf("rm.plan: %v", err)
+	}
+	close(stopPoll)
+	<-pollDone
+
+	if peakActive.Load() > 2 {
+		t.Fatalf("peak active merge workers during planning = %d, want <= 2", peakActive.Load())
+	}
+	if got := pool.Active(); got != 1 {
+		t.Fatalf("pool.Active() after planning = %d, want 1 (external permit only)", got)
+	}
+
+	// Verify canceled context aborts planning promptly when all permits are held.
+	if err := pool.Acquire(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Release()
+	cctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	rm2 := &rangeMerges{
+		s:          s,
+		srcs:       rm.srcs,
+		runs:       8,
+		opts:       s.partOptions(),
+		workerPool: pool,
+	}
+	if err := rm2.plan(cctx, 4); err == nil {
+		t.Fatal("expected rm.plan to block and return deadline error when pool is exhausted")
+	}
+}

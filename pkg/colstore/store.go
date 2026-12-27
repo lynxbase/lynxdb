@@ -466,6 +466,17 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 	s.busy = map[uint64]int64{}
 	s.arrived = map[int64]int64{}
 	s.countRuns()
+	// Seed existing partitions with the startup timestamp so a cold restart
+	// observes the closedQuiet grace window before starting whole-partition
+	// background compactions; explicit Compact() bypasses this window.
+	if s.opts.Partition > 0 {
+		now := timeNow().UnixNano()
+		snap := s.Table().Snapshot()
+		for _, h := range snap.Parts() {
+			s.arrived[h.Partition] = now
+		}
+		snap.Release()
+	}
 	s.synced = sync.NewCond(&s.syncMu)
 	s.ended = sync.NewCond(&s.pendingMu)
 	s.slots = make(chan struct{}, flushSlots)
@@ -2457,10 +2468,19 @@ func (s *Store) runWordIndexMismatch(run sortedRun) bool {
 	return false
 }
 
+// maxMergeWidth caps the default run fan-in derived from MergeBlocks/GOMAXPROCS
+// so wide hosts merge in bounded batches rather than deferring compaction into
+// hundred-run merges.
+const maxMergeWidth = 32
+
+// maxClosedTieredRuns caps how many runs a closed partition accumulates while
+// rows are still arriving before incremental tiered merges run.
+const maxClosedTieredRuns = 16
+
 // widest sets the target width before the range planner accounts for the
 // actual blocks the merge reads.
 func (s *Store) widest() int {
-	return max(s.opts.MergeFanIn, 4, s.opts.MergeBlocks/runtime.GOMAXPROCS(0))
+	return max(s.opts.MergeFanIn, 4, min(maxMergeWidth, s.opts.MergeBlocks/runtime.GOMAXPROCS(0)))
 }
 
 // maxLoadFanIn caps how many staged Tier-0 runs a single-hop load merge takes
@@ -2594,7 +2614,7 @@ func (s *Store) leaveToWhole(sets [][]sortedRun, parts []*Handle, merging map[in
 	if len(due) == 0 {
 		return sets
 	}
-	most := max(s.opts.MergeFanIn, s.opts.MergeBlocks/runtime.GOMAXPROCS(0))
+	most := max(s.opts.MergeFanIn, min(maxClosedTieredRuns, s.opts.MergeBlocks/runtime.GOMAXPROCS(0)))
 	out, kept := sets[:0], map[int64]bool{}
 	for _, set := range sets {
 		p := set[0].partition
@@ -3145,9 +3165,35 @@ func (rm *rangeMerges) plan(ctx context.Context, n int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	var acquire func(context.Context) (func(), error)
+	planWorkers := runtime.GOMAXPROCS(0)
+	if rm.workerPool != nil {
+		planWorkers = max(1, rm.workerPool.MaxCap())
+		acquire = func(ctx context.Context) (func(), error) {
+			if err := rm.workerPool.Acquire(ctx); err != nil {
+				return nil, err
+			}
+			return rm.workerPool.Release, nil
+		}
+	} else if rm.s.opts.MergeWorkers != nil {
+		ch := rm.s.opts.MergeWorkers
+		planWorkers = max(1, cap(ch))
+		acquire = func(ctx context.Context) (func(), error) {
+			select {
+			case ch <- struct{}{}:
+				return func() { <-ch }, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+	}
 	var cuts []part.Bound
 	if n > 1 {
-		rm.samples = part.SampleMergeKeys(rm.srcs, n, rm.s.opts.MergeBudget)
+		rm.samples = part.SampleMergeKeysWithOptions(ctx, rm.srcs, n, part.SampleOptions{
+			Budget:  rm.s.opts.MergeBudget,
+			Workers: planWorkers,
+			Acquire: acquire,
+		})
 		if err := rm.samples.Err(); err != nil {
 			return err
 		}
@@ -3167,19 +3213,20 @@ func (rm *rangeMerges) plan(ctx context.Context, n int) error {
 	if rm.samples != nil && len(rm.ranges) > 0 {
 		rm.minPartRows = (rm.samples.Total() / len(rm.ranges)) / 3
 	}
-	planWorkers := runtime.GOMAXPROCS(0)
-	if rm.workerPool != nil {
-		planWorkers = max(1, rm.workerPool.Limit())
-	} else if rm.s.opts.MergeWorkers != nil {
-		planWorkers = max(1, cap(rm.s.opts.MergeWorkers))
-	}
 	estimates := make([]part.MergeEstimate, len(rm.ranges))
 	err := sideBySide(len(rm.ranges), planWorkers, func(i int) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if acquire != nil {
+			release, aerr := acquire(ctx)
+			if aerr != nil {
+				return aerr
+			}
+			defer release()
+		}
 		var e error
-		estimates[i], e = part.EstimateMergeBounds(rm.srcs, rm.ranges[i].lo, rm.ranges[i].hi, rm.opts.Dictionary)
+		estimates[i], e = part.EstimateMergeBoundsWithContext(ctx, rm.srcs, rm.ranges[i].lo, rm.ranges[i].hi, rm.opts.Dictionary)
 
 		return e
 	})
