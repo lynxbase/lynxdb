@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 
@@ -590,10 +591,29 @@ func (sp *RawParquetSplit) rowGroupPruned(rg *format.RowGroup) bool {
 			return false
 		}
 	} else {
-		rgMin, rgMax = rawMin, rawMax
+		if sp.timeNode.Leaf.Conv.Op != parquetpage.OpInt64 {
+			return false
+		}
+		var ok bool
+		rgMin, rgMax, ok = plainEpochNanosBounds(rawMin, rawMax)
+		if !ok {
+			return false
+		}
 	}
 
 	return rgMax < sp.plan.MinTime || rgMin > sp.plan.MaxTime
+}
+
+// plainEpochNanosBounds proves that both endpoints and every value between
+// them use one monotonic conversion, without overflowing int64. Unit
+// thresholds are discontinuous; unknown bounds must not prune a row group.
+func plainEpochNanosBounds(lo, hi int64) (int64, int64, bool) {
+	scale := epochNanosScale(lo)
+	if lo > hi || scale != epochNanosScale(hi) || (lo < 0 && hi >= 0) ||
+		lo < math.MinInt64/scale || hi > math.MaxInt64/scale {
+		return 0, 0, false
+	}
+	return lo * scale, hi * scale, true
 }
 
 // splitAssignment describes one file's resolved execution plan across Tier 0/1/2.
