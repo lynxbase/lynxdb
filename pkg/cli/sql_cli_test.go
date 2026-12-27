@@ -235,3 +235,34 @@ func TestCLI_AffineAggregateExactness(t *testing.T) {
 		t.Fatalf("PPL output mismatch:\ngot:\n%s\nwant:\n%s", got, want)
 	}
 }
+
+func TestCLI_FDGroupKeyExactness(t *testing.T) {
+	fdPath := filepath.Join(t.TempDir(), "fd.ndjson")
+	docs := strings.Join([]string{
+		`{"x":9007199254740992}`,
+		`{"x":9007199254740992.0}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(fdPath, []byte(docs), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	want := strings.Join([]string{
+		`{"n":1,"x":9007199254740992,"y":9007199254740992}`,
+		`{"n":1,"x":9007199254740992,"y":9007199254740993}`,
+	}, "\n")
+
+	sqlOut, _, err := runCmd(t, "sql", "--file", fdPath, "SELECT x, x + 1 AS y, COUNT(*) AS n FROM main GROUP BY x, x + 1 ORDER BY y", "-F", "ndjson", "--no-stats")
+	if err != nil {
+		t.Fatalf("lynxdb sql --file fd.ndjson: %v", err)
+	}
+	if got := strings.TrimSpace(sqlOut); got != want {
+		t.Fatalf("SQL output mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+
+	pplOut, _, err := runCmd(t, "query", "--file", fdPath, "source=main | eval y=x+1 | stats count() as n by x,y | sort y", "-F", "ndjson", "--no-stats")
+	if err != nil {
+		t.Fatalf("lynxdb query --file fd.ndjson: %v", err)
+	}
+	if got := strings.TrimSpace(pplOut); got != want {
+		t.Fatalf("PPL output mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+}

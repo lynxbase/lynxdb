@@ -9,13 +9,13 @@ import (
 // pruneFDGroupKeysTree eliminates functionally dependent group keys from
 // Aggregate operators across a plan, skipping any Aggregate directly beneath
 // ChartSeries (which requires an Aggregate as its immediate input).
-func pruneFDGroupKeysTree(n ir.Node, protected bool) (ir.Node, int) {
+func pruneFDGroupKeysTree(n ir.Node, protected bool, opts *Options) (ir.Node, int) {
 	if n == nil {
 		return nil, 0
 	}
 	var count int
 	if cs, ok := n.(*ir.ChartSeries); ok {
-		in, c := pruneFDGroupKeysTree(cs.Input, true)
+		in, c := pruneFDGroupKeysTree(cs.Input, true, opts)
 		count += c
 		if in != cs.Input {
 			n = cs.WithInputs([]ir.Node{in})
@@ -27,7 +27,7 @@ func pruneFDGroupKeysTree(n ir.Node, protected bool) (ir.Node, int) {
 		changed := false
 		nins := make([]ir.Node, len(ins))
 		for i, in := range ins {
-			nin, c := pruneFDGroupKeysTree(in, false)
+			nin, c := pruneFDGroupKeysTree(in, false, opts)
 			count += c
 			nins[i] = nin
 			changed = changed || nin != in
@@ -38,7 +38,7 @@ func pruneFDGroupKeysTree(n ir.Node, protected bool) (ir.Node, int) {
 	}
 	if !protected {
 		if agg, ok := n.(*ir.Aggregate); ok {
-			if out, ok := pruneFDGroupKeys(agg); ok {
+			if out, ok := pruneFDGroupKeys(agg, opts); ok {
 				return out, count + 1
 			}
 		}
@@ -51,11 +51,34 @@ type availGroup struct {
 	ref *ir.FieldRef
 }
 
+type fdRepKind uint8
+
+const (
+	fdRepUnknown fdRepKind = iota
+	fdRepEmpty
+	fdRepPureInt
+	fdRepPureString
+	fdRepPureBool
+)
+
+func mergeFDRep(a, b fdRepKind) fdRepKind {
+	if a == fdRepUnknown || b == fdRepUnknown {
+		return fdRepUnknown
+	}
+	if a == fdRepEmpty {
+		return b
+	}
+	if b == fdRepEmpty || a == b {
+		return a
+	}
+	return fdRepUnknown
+}
+
 // pruneFDGroupKeys removes group keys from agg that are deterministic,
 // key-equivalence-preserving expressions of other group keys (either directly
 // in agg.Groups or via an immediately preceding Compute, as emitted for PPL
 // eval | stats) and computes them in a Compute above agg.
-func pruneFDGroupKeys(agg *ir.Aggregate) (ir.Node, bool) {
+func pruneFDGroupKeys(agg *ir.Aggregate, opts *Options) (ir.Node, bool) {
 	if len(agg.Groups) < 2 || agg.DropNullGroups {
 		return agg, false
 	}
@@ -64,9 +87,11 @@ func pruneFDGroupKeys(agg *ir.Aggregate) (ir.Node, bool) {
 	m := len(agg.Groups)
 
 	// Resolve each group key expression through an immediately preceding
-	// Compute when safe.
+	// Compute when safe, and determine its proven single-representation kind.
 	resolved := make([]ir.Expr, m)
 	fromComp := make([]bool, m)
+	groupRep := make([]fdRepKind, m)
+	groupNameRep := make(map[string]fdRepKind, m)
 	for i, g := range agg.Groups {
 		resolved[i] = g.Expr
 		if ref, ok := g.Expr.(*ir.FieldRef); ok {
@@ -75,6 +100,9 @@ func pruneFDGroupKeys(agg *ir.Aggregate) (ir.Node, bool) {
 				fromComp[i] = true
 			}
 		}
+		rep := resolveInputFDRep(resolved[i], agg.Input, compDefs, opts, 0)
+		groupRep[i] = rep
+		groupNameRep[g.Name] = rep
 	}
 
 	// Track which group keys are pruned, their rewritten post-agg expressions,
@@ -139,7 +167,7 @@ func pruneFDGroupKeys(agg *ir.Aggregate) (ir.Node, bool) {
 				continue
 			}
 			cand := resolved[j]
-			if !isFDSafeExpr(cand) {
+			if !isDeterministicGroupExpr(cand) {
 				continue
 			}
 			avail := buildAvail(j)
@@ -171,6 +199,30 @@ func pruneFDGroupKeys(agg *ir.Aggregate) (ir.Node, bool) {
 			}
 			if cyclic {
 				continue
+			}
+			// Direct copy of an earlier identical group expression needs no
+			// post-aggregate evaluation and preserves canonicalized keys as-is.
+			_, bareCopy := rewritten.(*ir.FieldRef)
+			if !(bareCopy && len(usedDeps) == 1 && usedDeps[0] < j) {
+				if !isFDSafeExpr(cand) {
+					continue
+				}
+				depsPure := true
+				for _, d := range usedDeps {
+					if groupRep[d] == fdRepUnknown {
+						depsPure = false
+						break
+					}
+				}
+				if !depsPure {
+					continue
+				}
+				outRep := evalFDRep(rewritten, func(name string) fdRepKind {
+					return groupNameRep[name]
+				})
+				if outRep == fdRepUnknown {
+					continue
+				}
 			}
 			pruned[j] = true
 			prunedExpr[j] = rewritten
@@ -358,6 +410,228 @@ func computeUnusedByAgg(comp *ir.Compute, agg *ir.Aggregate) bool {
 		checkExpr(a.Agg)
 	}
 	return unused
+}
+
+// isDeterministicGroupExpr reports whether e is a pure deterministic scalar
+// expression without volatile functions, aggregates, or subqueries.
+func isDeterministicGroupExpr(e ir.Expr) bool {
+	if e == nil {
+		return false
+	}
+	ok := true
+	ir.WalkExpr(e, func(x ir.Expr) bool {
+		if !ok {
+			return false
+		}
+		switch v := x.(type) {
+		case *ir.Call:
+			if v.Func == nil || v.Func.Kind != ir.ScalarFunc || !v.Func.Deterministic() {
+				ok = false
+			}
+		case *ir.Subquery, *ir.AggCall, *ir.Lambda, *ir.LambdaParam, *ir.Search, *ir.BM25, *ir.Lookup:
+			ok = false
+		}
+		return ok
+	})
+	return ok
+}
+
+// resolveInputFDRep derives the proven float-free single representation of e
+// evaluated at aggInput.
+func resolveInputFDRep(e ir.Expr, aggInput ir.Node, compDefs map[string]ir.Expr, opts *Options, depth int) fdRepKind {
+	if e == nil || depth > 8 || opts == nil || opts.ColumnStats == nil {
+		return fdRepUnknown
+	}
+	return evalFDRep(e, func(col string) fdRepKind {
+		if comp, isComp := aggInput.(*ir.Compute); isComp {
+			assigned := false
+			for _, a := range comp.Assigns {
+				if overlapsObjectPath(a.Name, col) {
+					assigned = true
+					break
+				}
+			}
+			if assigned {
+				def, ok := compDefs[col]
+				if !ok {
+					return fdRepUnknown
+				}
+				return resolveInputFDRep(def, aggInput, compDefs, opts, depth+1)
+			}
+			return scanColFDRep(comp.Input, col, opts)
+		}
+		return scanColFDRep(aggInput, col, opts)
+	})
+}
+
+func scanColFDRep(input ir.Node, col string, opts *Options) fdRepKind {
+	st, ok := resolveScanColumnStats(input, col, opts)
+	if !ok {
+		return fdRepUnknown
+	}
+	if st.MaxRows == 0 && st.PureInt && st.PureString {
+		return fdRepEmpty
+	}
+	if st.PureInt {
+		return fdRepPureInt
+	}
+	if st.PureString {
+		return fdRepPureString
+	}
+	return fdRepUnknown
+}
+
+// evalFDRep returns the proven float-free runtime representation of e given
+// fieldRep for referenced FieldRefs, or fdRepUnknown if e could read or emit
+// floats, variants, or mixed numeric/string representations.
+func evalFDRep(e ir.Expr, fieldRep func(string) fdRepKind) fdRepKind {
+	if e == nil {
+		return fdRepUnknown
+	}
+	switch x := e.(type) {
+	case *ir.Literal:
+		if x.V == nil {
+			return fdRepEmpty
+		}
+		switch x.V.(type) {
+		case int64:
+			return fdRepPureInt
+		case string:
+			return fdRepPureString
+		case bool:
+			return fdRepPureBool
+		default:
+			return fdRepUnknown
+		}
+	case *ir.FieldRef:
+		return fieldRep(x.Name)
+	case *ir.Unary:
+		switch x.Op {
+		case ir.OpNeg:
+			if x.T.Kind == ir.KindFloat {
+				return fdRepUnknown
+			}
+			r := evalFDRep(x.X, fieldRep)
+			if r == fdRepPureInt || r == fdRepEmpty {
+				return fdRepPureInt
+			}
+			return fdRepUnknown
+		case ir.OpNot:
+			r := evalFDRep(x.X, fieldRep)
+			if r == fdRepPureBool || r == fdRepEmpty {
+				return fdRepPureBool
+			}
+			return fdRepUnknown
+		default:
+			return fdRepUnknown
+		}
+	case *ir.Binary:
+		switch x.Op {
+		case ir.OpAdd, ir.OpSub, ir.OpMul, ir.OpDiv, ir.OpMod:
+			if x.T.Kind == ir.KindFloat {
+				return fdRepUnknown
+			}
+			rl, rr := evalFDRep(x.L, fieldRep), evalFDRep(x.R, fieldRep)
+			if (rl == fdRepPureInt || rl == fdRepEmpty) && (rr == fdRepPureInt || rr == fdRepEmpty) {
+				return fdRepPureInt
+			}
+			return fdRepUnknown
+		case ir.OpEq, ir.OpNe, ir.OpLt, ir.OpLe, ir.OpGt, ir.OpGe:
+			if evalFDRep(x.L, fieldRep) != fdRepUnknown && evalFDRep(x.R, fieldRep) != fdRepUnknown {
+				return fdRepPureBool
+			}
+			return fdRepUnknown
+		case ir.OpAnd, ir.OpOr, ir.OpXor:
+			rl, rr := evalFDRep(x.L, fieldRep), evalFDRep(x.R, fieldRep)
+			if (rl == fdRepPureBool || rl == fdRepEmpty) && (rr == fdRepPureBool || rr == fdRepEmpty) {
+				return fdRepPureBool
+			}
+			return fdRepUnknown
+		default:
+			return fdRepUnknown
+		}
+	case *ir.InList:
+		if evalFDRep(x.X, fieldRep) == fdRepUnknown {
+			return fdRepUnknown
+		}
+		for _, item := range x.List {
+			if evalFDRep(item, fieldRep) == fdRepUnknown {
+				return fdRepUnknown
+			}
+		}
+		return fdRepPureBool
+	case *ir.Case:
+		if x.T.Kind == ir.KindFloat {
+			return fdRepUnknown
+		}
+		acc := fdRepEmpty
+		for _, w := range x.Whens {
+			rc := evalFDRep(w.Cond, fieldRep)
+			if rc != fdRepPureBool && rc != fdRepEmpty {
+				return fdRepUnknown
+			}
+			acc = mergeFDRep(acc, evalFDRep(w.Then, fieldRep))
+			if acc == fdRepUnknown {
+				return fdRepUnknown
+			}
+		}
+		if x.Else != nil {
+			acc = mergeFDRep(acc, evalFDRep(x.Else, fieldRep))
+		}
+		return acc
+	case *ir.Cast:
+		if evalFDRep(x.X, fieldRep) == fdRepUnknown {
+			return fdRepUnknown
+		}
+		switch x.To.Kind {
+		case ir.KindInt:
+			return fdRepPureInt
+		case ir.KindBool:
+			return fdRepPureBool
+		case ir.KindString:
+			return fdRepPureString
+		default:
+			return fdRepUnknown
+		}
+	case *ir.Call:
+		if x.Func == nil || x.Func.Kind != ir.ScalarFunc || !x.Func.Deterministic() || isRepSensitiveFunc(x.Func.Name) {
+			return fdRepUnknown
+		}
+		for _, a := range x.Args {
+			if evalFDRep(a, fieldRep) == fdRepUnknown {
+				return fdRepUnknown
+			}
+		}
+		switch x.Func.Name {
+		case "coalesce", "nullif":
+			acc := fdRepEmpty
+			for _, a := range x.Args {
+				acc = mergeFDRep(acc, evalFDRep(a, fieldRep))
+			}
+			return acc
+		case "if":
+			if len(x.Args) != 3 {
+				return fdRepUnknown
+			}
+			rc := evalFDRep(x.Args[0], fieldRep)
+			if rc != fdRepPureBool && rc != fdRepEmpty {
+				return fdRepUnknown
+			}
+			return mergeFDRep(evalFDRep(x.Args[1], fieldRep), evalFDRep(x.Args[2], fieldRep))
+		}
+		switch x.T.Kind {
+		case ir.KindInt:
+			return fdRepPureInt
+		case ir.KindString:
+			return fdRepPureString
+		case ir.KindBool:
+			return fdRepPureBool
+		default:
+			return fdRepUnknown
+		}
+	default:
+		return fdRepUnknown
+	}
 }
 
 // isFDSafeExpr reports whether e is deterministic, side-effect-free, and

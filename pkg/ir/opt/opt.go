@@ -81,7 +81,7 @@ func Optimize(p *ir.Plan, opts Options) (*ir.Plan, []Applied) {
 					affineCount += c
 					changed = true
 				}
-				if out, c := pruneFDGroupKeysTree(root, false); c > 0 {
+				if out, c := pruneFDGroupKeysTree(root, false, &opts); c > 0 {
 					root = out
 					fdCount += c
 					changed = true
