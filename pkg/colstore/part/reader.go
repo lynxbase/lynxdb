@@ -281,6 +281,9 @@ func (p *Part) HasWordIndex() bool {
 	return p.hasGroupWordIndex()
 }
 
+// DeferredIndexes reports whether a final rewrite is still due.
+func (p *Part) DeferredIndexes() bool { return p.compatFlags&CompatDeferredIndexes != 0 }
+
 // NoWordIndex reports whether the part was written with word lists disabled.
 func (p *Part) NoWordIndex() bool {
 	return p.compatFlags&(CompatNoWordIndex|CompatWordRows) != 0

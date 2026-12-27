@@ -2527,7 +2527,19 @@ func pickMergesWith(parts []*Handle, fanIn int, compact bool, rewriteLone func(s
 	return sets
 }
 
+func deferredRun(run sortedRun) bool {
+	for _, h := range run.parts {
+		if p := h.opened.Load(); p != nil && p.DeferredIndexes() {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Store) runWordIndexMismatch(run sortedRun) bool {
+	if deferredRun(run) {
+		return true
+	}
 	if s.opts.Part.NoTokenFilter {
 		return false
 	}
@@ -2668,7 +2680,7 @@ func wholeRuns(parts []*Handle) map[partRun]bool {
 	}
 	taken := map[partRun]bool{}
 	for _, h := range parts {
-		if h.Tier == 0 || !settled[h.Partition] {
+		if p := h.opened.Load(); h.Tier == 0 || !settled[h.Partition] || (p != nil && p.DeferredIndexes()) {
 			taken[partRun{h.Partition, h.Run}] = true
 		}
 	}
@@ -2725,7 +2737,7 @@ func (s *Store) closedSet(free []*Handle, taken [][]sortedRun) [][]sortedRun {
 		}
 	}
 
-	return narrowed(pickMerges(open, s.mergePolicy().FanIn, true), s.widest())
+	return narrowed(pickMergesWith(open, s.mergePolicy().FanIn, true, deferredRun), s.widest())
 }
 
 // ResumeMerges lets the merger retry after the volume has space again or
@@ -3107,6 +3119,12 @@ func (s *Store) mergeRuns(runs []sortedRun, intermediate, lone bool) (err error)
 	n := mergeRangeCount(rows, coresLimit, len(runs), s.opts.BlockRows)
 	rm := &rangeMerges{s: s, srcs: srcs, runs: len(runs), opts: s.partOptions(), lone: lone, workerPool: s.workerPool, targetLoc: targetLoc}
 	rm.opts.Intermediate = intermediate
+	if intermediate && targetLoc == manifest.LocationLocal && tier+1 < s.mergePolicy().DeferWordIndexTier && (!rm.opts.NoWordIndex || rm.opts.Dictionary || rm.opts.ZstdDict) {
+		rm.opts.DeferredIndexes = true
+		rm.opts.NoWordIndex = true
+		rm.opts.Dictionary = false
+		rm.opts.ZstdDict = false
+	}
 	if rm.opts.FilterGroupBlocks == 0 {
 		rm.opts.FilterGroupBlocks = part.CompactFilterGroupBlocks
 	}
@@ -3118,7 +3136,7 @@ func (s *Store) mergeRuns(runs []sortedRun, intermediate, lone bool) (err error)
 	flushed := map[*part.Part]bool{}
 	for _, r := range runs {
 		for _, h := range r.parts {
-			flushed[h.Part] = r.tier == 0
+			flushed[h.Part] = r.tier == 0 || h.Part.DeferredIndexes()
 		}
 	}
 	rm.opts.Stored = func(p *part.Part) bool { return !flushed[p] }

@@ -564,7 +564,7 @@ func canPromoteInPlace(job *coldCompactJob) bool {
 	if !job.promoteOnly || len(job.coldInputs) != 0 || len(job.deltaRuns) != 1 {
 		return false
 	}
-	if job.deltaRuns[0].tier <= 0 {
+	if job.deltaRuns[0].tier <= 0 || deferredRun(job.deltaRuns[0]) {
 		return false
 	}
 	for _, h := range job.deltaInputs {
@@ -708,7 +708,7 @@ func (s *Store) mergeColdOverlap(job coldCompactJob) (err error) {
 
 	flushed := make(map[*part.Part]bool, len(inputs))
 	for i, h := range inputs {
-		flushed[srcs[i]] = h.Tier == 0
+		flushed[srcs[i]] = h.Tier == 0 || srcs[i].DeferredIndexes()
 	}
 	rm.opts.Stored = func(p *part.Part) bool { return !flushed[p] }
 

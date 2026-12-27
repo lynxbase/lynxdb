@@ -112,6 +112,9 @@ const (
 	// CompatTimeSlices marks parts carrying a part-level time-major minute
 	// slice body and SEC_TIME_SLICES footer directory.
 	CompatTimeSlices uint64 = 1 << 9
+	// CompatDeferredIndexes marks a temporary tier that still needs a final
+	// rewrite, even when it is the only run after reopening the partition.
+	CompatDeferredIndexes uint64 = 1 << 10
 )
 
 // Fixed 64-byte trailer field offsets (relative to trailer start = EOF - 64).

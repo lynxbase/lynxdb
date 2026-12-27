@@ -91,6 +91,8 @@ type Options struct {
 	// and sort keys then use a cheaper word-index budget search, while blocks
 	// a later merge can copy verbatim keep the full search.
 	Intermediate bool
+	// DeferredIndexes records intentionally skipped word and dictionary builds.
+	DeferredIndexes bool
 	// BlobTier enables physical hot/cold separation (flagBlob) for large flat
 	// string and variant columns, storing compressed payload frames in
 	// [COLD REGION] (or an immutable .lxblob sidecar).
@@ -2940,6 +2942,9 @@ func (w *Writer) Close() error {
 	}
 	if w.hasWordRows {
 		compatFlags |= CompatWordRows
+	}
+	if w.opts.DeferredIndexes {
+		compatFlags |= CompatDeferredIndexes
 	}
 	if w.opts.NoWordIndex {
 		compatFlags |= CompatNoWordIndex
