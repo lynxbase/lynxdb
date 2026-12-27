@@ -79,13 +79,13 @@ func NewMergeBudget(bytes int64) *MergeBudget {
 
 // NewMergeBudgetWithPool creates a MergeBudget backed by pool (typically
 // mem.RootPool.Merge) so live merge reservations are accounted in pool.Used()
-// and bounded by pool.Limit() while retaining FIFO waiter fairness and
+// and bounded by pool.ElasticLimit() while retaining FIFO waiter fairness and
 // partition-drain coordination. A nil pool falls back to NewMergeBudget(0).
 func NewMergeBudgetWithPool(pool *mem.BytePool) *MergeBudget {
 	if pool == nil {
 		return NewMergeBudget(0)
 	}
-	limit := pool.Limit()
+	limit := pool.ElasticLimit()
 	if limit <= 0 {
 		limit = defaultMergeMemory(runtime.GOMAXPROCS(0), physicalMemory())
 	}
@@ -125,8 +125,24 @@ func (b *MergeBudget) Pool() *mem.BytePool {
 	return b.pool
 }
 
-// Limit returns the configured capacity in bytes.
+// Limit returns the maximum capacity in bytes, including any elastic headroom
+// borrowable from idle pools.
 func (b *MergeBudget) Limit() int64 {
+	if b == nil {
+		return 0
+	}
+	if b.pool != nil {
+		if pl := b.pool.ElasticLimit(); pl > 0 && pl < b.limit {
+			return pl
+		}
+	}
+	return b.limit
+}
+
+// BaseLimit returns the guaranteed non-borrowed capacity in bytes. Single-range
+// planning fits each individual range within BaseLimit so concurrent queries
+// never starve or deadlock an in-flight merge range.
+func (b *MergeBudget) BaseLimit() int64 {
 	if b == nil {
 		return 0
 	}

@@ -265,6 +265,7 @@ type Store struct {
 	// buffered counts the input bytes in the buffers and in unwritten, and
 	// inflight those that flushes write.
 	slots              chan struct{}
+	flushSlots         int
 	launched           atomic.Int32
 	loopFlushes        sync.WaitGroup
 	takeMu             sync.Mutex
@@ -479,7 +480,8 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 	}
 	s.synced = sync.NewCond(&s.syncMu)
 	s.ended = sync.NewCond(&s.pendingMu)
-	s.slots = make(chan struct{}, flushSlots)
+	s.flushSlots = defaultFlushSlots()
+	s.slots = make(chan struct{}, s.flushSlots)
 	s.full = make(chan struct{}, 1)
 	s.flushing = make(chan struct{})
 	go s.mergeLoop()
@@ -1049,7 +1051,7 @@ func (s *Store) AppendBatchWithSeq(ctx context.Context, src *shred.Batch, since 
 		maxPiece := int64(appendPiece)
 		if budget != nil {
 			if lim := budget.Limit(); lim > 0 {
-				maxPiece = min(maxPiece, max(int64(1), lim/(2*ingestMemoryFactor)))
+				maxPiece = min(maxPiece, max(int64(1), lim/(int64(s.flushSlots)*ingestMemoryFactor)))
 			}
 		}
 		limit := min(room, maxPiece)
@@ -1251,7 +1253,7 @@ func (s *Store) AppendRowsWithSeq(ctx context.Context, lines []byte, at int64, i
 		maxPiece := int64(appendPiece)
 		if budget != nil {
 			if lim := budget.Limit(); lim > 0 {
-				maxPiece = min(maxPiece, max(int64(1), lim/(2*ingestMemoryFactor)))
+				maxPiece = min(maxPiece, max(int64(1), lim/(int64(s.flushSlots)*ingestMemoryFactor)))
 			}
 		}
 		piece := lines
@@ -1350,7 +1352,7 @@ func (s *Store) effectiveBufferBytes() int64 {
 	budget := int64(s.opts.BufferBytes)
 	if b := s.opts.IngestBudget; b != nil {
 		if limit := b.Limit(); limit > 0 {
-			if capInput := max(int64(1), limit/(2*ingestMemoryFactor)); capInput < budget {
+			if capInput := max(int64(1), limit/(int64(s.flushSlots)*ingestMemoryFactor)); capInput < budget {
 				budget = capInput
 			}
 		}
@@ -1359,11 +1361,11 @@ func (s *Store) effectiveBufferBytes() int64 {
 }
 
 // room returns the input the buffers take before Append waits: up to their
-// budget, and up to twice that together with the runs being written.
+// budget, and up to flushSlots times that together with the runs being written.
 func (s *Store) room() int64 {
 	budget, buffered := s.effectiveBufferBytes(), s.buffered.Load()
 
-	return min(budget-buffered, 2*budget-buffered-s.inflight.Load())
+	return min(budget-buffered, int64(s.flushSlots)*budget-buffered-s.inflight.Load())
 }
 
 // flushDue reports whether the buffers are full: they hold their budget,
@@ -1676,8 +1678,16 @@ func (s *Store) Sync() error {
 	return s.syncErr
 }
 
-// flushSlots is the number of flushes of the buffers that write at once.
-const flushSlots = 2
+// defaultFlushSlots returns the number of concurrent buffer flushes for the
+// host CPU count, scaling from 2 on <=16 cores up to 4 on >=32 cores while
+// remaining bounded by IngestPool.
+func defaultFlushSlots() int {
+	return defaultFlushSlotsFor(runtime.GOMAXPROCS(0))
+}
+
+func defaultFlushSlotsFor(cpus int) int {
+	return min(4, max(2, cpus/8))
+}
 
 // flushRecord follows a flush of the buffers until its rows are durable:
 // found is the count of the calls of Append whose rows it or a flush before
@@ -2065,7 +2075,7 @@ func (s *Store) flushLoop() {
 // run already: one that ends asks for another while the buffers are full,
 // and the next tick brings the timed one again.
 func (s *Store) launch(flush func()) {
-	if s.launched.Load() >= flushSlots {
+	if int(s.launched.Load()) >= s.flushSlots {
 		return
 	}
 	s.launched.Add(1)
@@ -3233,14 +3243,18 @@ func (rm *rangeMerges) plan(ctx context.Context, n int) error {
 	if err != nil {
 		return err
 	}
+	rangeCap := budget.BaseLimit()
+	if rangeCap <= 0 {
+		rangeCap = budget.Limit()
+	}
 	for i, r := range rm.ranges {
 		if rm.runs <= 2 {
-			r.blockRows, r.bytes = estimates[i].Fit(r.blockRows, budget.Limit())
+			r.blockRows, r.bytes = estimates[i].Fit(r.blockRows, rangeCap)
 		} else {
 			r.bytes = estimates[i].Bytes(r.blockRows)
 		}
-		if r.bytes > budget.Limit() {
-			return &MergeMemoryError{Need: r.bytes, Limit: budget.Limit()}
+		if r.bytes > rangeCap {
+			return &MergeMemoryError{Need: r.bytes, Limit: rangeCap}
 		}
 	}
 

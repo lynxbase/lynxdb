@@ -17,6 +17,11 @@ const (
 	DefaultCacheFloorPct int64 = 5
 	DefaultQueryPoolPct  int64 = 45
 
+	// DefaultMergeElasticBorrowPct bounds the share of EffectiveLimit that
+	// Merge may elastically borrow from idle Query headroom (raising Merge's
+	// elastic ceiling from 20% to 45% while preserving a guaranteed Query floor).
+	DefaultMergeElasticBorrowPct int64 = 25
+
 	// DefaultAutoMaxQueryMemory is the upper bound for auto-sized per-query
 	// memory when query.max_memory is 0.
 	DefaultAutoMaxQueryMemory int64 = 32 * gib
@@ -465,12 +470,12 @@ func (p *BytePool) TryReserveUsed(bytes int64) (int64, bool) {
 //go:noinline
 func (p *BytePool) tryReserveSlow(bytes int64) bool {
 	var ok bool
-	if p.borrower.Load() != nil {
-		ok = p.tryReserveDonor(bytes)
-	} else if donor := p.donor.Load(); donor == nil {
-		ok = p.tryReservePlain(bytes)
-	} else {
+	if donor := p.donor.Load(); donor != nil {
 		ok = p.tryReserveElastic(bytes, donor)
+	} else if p.borrower.Load() != nil {
+		ok = p.tryReserveDonor(bytes)
+	} else {
+		ok = p.tryReservePlain(bytes)
 	}
 	if !ok {
 		p.rejections.Add(1)
@@ -520,6 +525,7 @@ func (p *BytePool) tryReserveDonor(bytes int64) bool {
 }
 
 func (p *BytePool) tryReserveElastic(bytes int64, donor *BytePool) bool {
+	isDonor := p.borrower.Load() != nil
 	proactiveTried := false
 	evictTries := 0
 	var haveLoan int64
@@ -531,13 +537,26 @@ func (p *BytePool) tryReserveElastic(bytes int64, donor *BytePool) bool {
 
 	for {
 		limit := p.limit.Load()
-		cur := p.used.Load()
+		var cur int64
+		if isDonor {
+			cur = p.claimed.Load()
+		} else {
+			cur = p.used.Load()
+		}
 		if bytes > math.MaxInt64-cur {
 			return false
 		}
 		next := cur + bytes
 		if limit <= 0 {
-			if p.used.CompareAndSwap(cur, next) {
+			if isDonor {
+				if p.claimed.CompareAndSwap(cur, next) {
+					nextUsed := p.used.Add(bytes)
+					if nextUsed > p.peak.Load() {
+						p.observePeak(nextUsed)
+					}
+					return true
+				}
+			} else if p.used.CompareAndSwap(cur, next) {
 				if next > p.peak.Load() {
 					p.observePeak(next)
 				}
@@ -560,7 +579,15 @@ func (p *BytePool) tryReserveElastic(bytes int64, donor *BytePool) bool {
 					continue
 				}
 			}
-			if p.used.CompareAndSwap(cur, next) {
+			if isDonor {
+				if p.claimed.CompareAndSwap(cur, next) {
+					nextUsed := p.used.Add(bytes)
+					if nextUsed > p.peak.Load() {
+						p.observePeak(nextUsed)
+					}
+					return true
+				}
+			} else if p.used.CompareAndSwap(cur, next) {
 				if next > p.peak.Load() {
 					p.observePeak(next)
 				}
@@ -588,11 +615,15 @@ func (p *BytePool) tryReserveElastic(bytes int64, donor *BytePool) bool {
 					donor.repay(haveLoan)
 					haveLoan = 0
 				}
-				// An in-flight Release on p may have lowered p.used just before
-				// calling donor.repay; yield once if donor.loaned still reflects it.
+				// An in-flight Release on p may have lowered p.used/claimed just
+				// before calling donor.repay; yield once if donor.loaned reflects it.
 				evictable := donor.Used() - donor.Floor()
 				if evictable <= 0 || donor.Evictor() == nil {
-					if donor.loaned.Load() > max(0, p.used.Load()-limit) && evictTries < maxEvictAttempts {
+					curTracked := p.used.Load()
+					if isDonor {
+						curTracked = p.claimed.Load()
+					}
+					if donor.loaned.Load() > max(0, curTracked-limit) && evictTries < maxEvictAttempts {
 						evictTries++
 						runtime.Gosched()
 						continue
@@ -617,7 +648,16 @@ func (p *BytePool) tryReserveElastic(bytes int64, donor *BytePool) bool {
 			}
 		}
 
-		if p.used.CompareAndSwap(cur, next) {
+		if isDonor {
+			if p.claimed.CompareAndSwap(cur, next) {
+				haveLoan = 0
+				nextUsed := p.used.Add(bytes)
+				if nextUsed > p.peak.Load() {
+					p.observePeak(nextUsed)
+				}
+				return true
+			}
+		} else if p.used.CompareAndSwap(cur, next) {
 			haveLoan = 0
 			if next > p.peak.Load() {
 				p.observePeak(next)
@@ -665,7 +705,14 @@ func (p *BytePool) repay(amount int64) {
 		}
 		drop := min(amount, cur)
 		if p.loaned.CompareAndSwap(cur, cur-drop) {
-			p.claimed.Add(-drop)
+			prevClaimed := p.claimed.Add(-drop) + drop
+			if donor := p.donor.Load(); donor != nil {
+				limit := p.limit.Load()
+				afterClaimed := max(int64(0), prevClaimed-drop)
+				if limit > 0 && prevClaimed > limit {
+					donor.repay(prevClaimed - max(limit, afterClaimed))
+				}
+			}
 			return
 		}
 	}
@@ -727,7 +774,14 @@ func (p *BytePool) releaseSlow(bytes, next int64) {
 		return
 	}
 	if p.borrower.Load() != nil {
-		p.claimed.Add(-actual)
+		prevClaimed := p.claimed.Add(-actual) + actual
+		if donor := p.donor.Load(); donor != nil {
+			limit := p.limit.Load()
+			afterClaimed := max(int64(0), prevClaimed-actual)
+			if limit > 0 && prevClaimed > limit {
+				donor.repay(prevClaimed - max(limit, afterClaimed))
+			}
+		}
 	} else if donor := p.donor.Load(); donor != nil {
 		limit := p.limit.Load()
 		prev := max(0, next) + actual
@@ -777,20 +831,23 @@ type RootPool struct {
 }
 
 // NewRootPool constructs a RootPool partitioning effectiveLimit across Ingest
-// (15%), Merge (20%), Cache (20% with 5% floor), and Query (the remaining 45%,
-// elastic up to 60% by reclaiming Cache bytes above Cache.Floor()).
+// (15%), Merge (20%, elastic up to 45% by borrowing idle Query headroom),
+// Cache (20% with 5% floor), and Query (the remaining 45%, elastic up to 60%
+// by reclaiming Cache bytes above Cache.Floor()).
 // When effectiveLimit <= 0, all child pools track usage without enforcing caps.
 func NewRootPool(effectiveLimit int64) *RootPool {
 	if effectiveLimit < 0 {
 		effectiveLimit = 0
 	}
-	var ingestLimit, mergeLimit, cacheLimit, cacheFloor, queryLimit int64
+	var ingestLimit, mergeLimit, cacheLimit, cacheFloor, queryLimit, queryFloor int64
 	if effectiveLimit > 0 {
 		ingestLimit = pctOf(effectiveLimit, DefaultIngestPoolPct)
 		mergeLimit = pctOf(effectiveLimit, DefaultMergePoolPct)
 		cacheLimit = pctOf(effectiveLimit, DefaultCachePoolPct)
 		cacheFloor = min(cacheLimit, pctOf(effectiveLimit, DefaultCacheFloorPct))
 		queryLimit = effectiveLimit - ingestLimit - mergeLimit - cacheLimit
+		mergeBorrow := pctOf(effectiveLimit, DefaultMergeElasticBorrowPct)
+		queryFloor = max(int64(0), queryLimit-mergeBorrow)
 	}
 
 	r := &RootPool{EffectiveLimit: effectiveLimit}
@@ -801,11 +858,13 @@ func NewRootPool(effectiveLimit int64) *RootPool {
 
 	r.Cache.borrower.Store(r.Query)
 	r.Query.donor.Store(r.Cache)
+	r.Query.borrower.Store(r.Merge)
+	r.Merge.donor.Store(r.Query)
 
 	r.Ingest.init("ingest", ingestLimit, 0)
 	r.Merge.init("merge", mergeLimit, 0)
 	r.Cache.init("cache", cacheLimit, cacheFloor)
-	r.Query.init("query", queryLimit, 0)
+	r.Query.init("query", queryLimit, queryFloor)
 
 	return r
 }
@@ -913,7 +972,10 @@ func (r *RootPool) DisableCachePool() {
 	if !r.Query.elasticOff.Load() && r.EffectiveLimit > 0 {
 		ingestLimit := pctOf(r.EffectiveLimit, DefaultIngestPoolPct)
 		mergeLimit := pctOf(r.EffectiveLimit, DefaultMergePoolPct)
-		r.Query.SetLimit(max(int64(0), r.EffectiveLimit-ingestLimit-mergeLimit))
+		queryLimit := max(int64(0), r.EffectiveLimit-ingestLimit-mergeLimit)
+		mergeBorrow := pctOf(r.EffectiveLimit, DefaultMergeElasticBorrowPct)
+		r.Query.SetFloor(max(int64(0), queryLimit-mergeBorrow))
+		r.Query.SetLimit(queryLimit)
 	}
 }
 
@@ -936,10 +998,11 @@ func (r *RootPool) ConfigureQueryLimit(maxTotalMemory int64) {
 		return
 	}
 	if maxTotalMemory > 0 {
+		r.Query.SetFloor(maxTotalMemory)
 		r.Query.SetFixedLimit(maxTotalMemory)
 		return
 	}
-	var autoLimit int64
+	var autoLimit, queryFloor int64
 	if r.EffectiveLimit > 0 {
 		ingestLimit := pctOf(r.EffectiveLimit, DefaultIngestPoolPct)
 		mergeLimit := pctOf(r.EffectiveLimit, DefaultMergePoolPct)
@@ -948,7 +1011,10 @@ func (r *RootPool) ConfigureQueryLimit(maxTotalMemory int64) {
 			cacheLimit = pctOf(r.EffectiveLimit, DefaultCachePoolPct)
 		}
 		autoLimit = max(int64(0), r.EffectiveLimit-ingestLimit-mergeLimit-cacheLimit)
+		mergeBorrow := pctOf(r.EffectiveLimit, DefaultMergeElasticBorrowPct)
+		queryFloor = max(int64(0), autoLimit-mergeBorrow)
 	}
+	r.Query.SetFloor(queryFloor)
 	r.Query.SetLimit(autoLimit)
 }
 
