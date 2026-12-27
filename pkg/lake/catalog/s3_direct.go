@@ -401,35 +401,43 @@ func (s *LocalFileStore) Head(_ context.Context, key string) (objstore.ObjectMet
 		return objstore.ObjectMeta{}, err
 	}
 
+	return localObjectMeta(key, st), nil
+}
+
+func localObjectMeta(key string, st os.FileInfo) objstore.ObjectMeta {
 	return objstore.ObjectMeta{
 		Key:          filepath.ToSlash(key),
 		Size:         st.Size(),
 		ETag:         fmt.Sprintf("local:%d:%d", st.ModTime().UnixNano(), st.Size()),
 		LastModified: st.ModTime().UTC(),
-	}, nil
+	}
 }
 
-func (s *LocalFileStore) Get(_ context.Context, key string, _ objstore.GetOptions) ([]byte, objstore.ObjectMeta, error) {
-	p := s.resolve(key)
-	raw, err := os.ReadFile(p)
+func (s *LocalFileStore) Get(_ context.Context, key string, opts objstore.GetOptions) ([]byte, objstore.ObjectMeta, error) {
+	f, err := os.Open(s.resolve(key))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, objstore.ObjectMeta{}, objstore.ErrNotFound
 		}
-
 		return nil, objstore.ObjectMeta{}, err
 	}
-	st, err := os.Stat(p)
+	defer func() { _ = f.Close() }()
+	st, err := f.Stat()
 	if err != nil {
 		return nil, objstore.ObjectMeta{}, err
 	}
-
-	return raw, objstore.ObjectMeta{
-		Key:          filepath.ToSlash(key),
-		Size:         st.Size(),
-		ETag:         fmt.Sprintf("local:%d:%d", st.ModTime().UnixNano(), st.Size()),
-		LastModified: st.ModTime().UTC(),
-	}, nil
+	meta := localObjectMeta(key, st)
+	if opts.IfMatchETag != "" && objstore.NormalizeETag(opts.IfMatchETag) != meta.ETag {
+		return nil, objstore.ObjectMeta{}, objstore.ErrPreconditionFailed
+	}
+	if opts.MaxBytes > 0 && meta.Size > opts.MaxBytes {
+		return nil, objstore.ObjectMeta{}, objstore.ErrObjectTooLarge
+	}
+	raw := make([]byte, meta.Size)
+	if _, err := io.ReadFull(f, raw); err != nil {
+		return nil, objstore.ObjectMeta{}, err
+	}
+	return raw, meta, nil
 }
 
 func (s *LocalFileStore) GetRange(_ context.Context, key string, r objstore.ByteRange, dst []byte, _ objstore.GetOptions) (int, error) {

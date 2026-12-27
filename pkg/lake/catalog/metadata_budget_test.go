@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -164,5 +165,30 @@ func TestImmutableMetadataKnownSizeAvoidsHead(t *testing.T) {
 		if err == nil || raw != nil || budget.Used() != 0 {
 			t.Fatalf("stale size %d: raw=%d err=%v used=%d", size, len(raw), err, budget.Used())
 		}
+	}
+}
+
+func TestLocalMetadataReadBounds(t *testing.T) {
+	store := &LocalFileStore{Root: t.TempDir()}
+	if err := os.WriteFile(store.resolve("metadata"), []byte("data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := store.Head(t.Context(), "metadata")
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := objstore.GetOptions{MaxBytes: 4, IfMatchETag: meta.ETag}
+	raw, got, err := store.Get(t.Context(), "metadata", opts)
+	if err != nil || string(raw) != "data" || got != meta {
+		t.Fatalf("read: %q %+v %v", raw, got, err)
+	}
+	opts.MaxBytes--
+	if raw, _, err := store.Get(t.Context(), "metadata", opts); !errors.Is(err, objstore.ErrObjectTooLarge) || raw != nil {
+		t.Fatalf("oversized: %q %v", raw, err)
+	}
+	opts.IfMatchETag = "stale"
+	opts.MaxBytes = 4
+	if raw, _, err := store.Get(t.Context(), "metadata", opts); !errors.Is(err, objstore.ErrPreconditionFailed) || raw != nil {
+		t.Fatalf("changed: %q %v", raw, err)
 	}
 }
