@@ -651,7 +651,7 @@ func (x *execution) skipByTopBound(w *worker) (bool, error) {
 
 		return true, nil
 	}
-	if len(refs) == 1 && refs[0].Kind == vec.KindString && (refs[0].Count == w.rows || plan.excludeNull) &&
+	if len(refs) == 1 && refs[0].Kind == vec.KindString && (refs[0].Count == w.rows || (refs[0].Count > 0 && plan.excludeNull)) &&
 		(wantKind == KindAny || wantKind == vec.KindString) && !snap.worst.IsNull() {
 		beats, err := w.stringRefBeats(&refs[0], minPlace, snap, plan, exactTie)
 		if err != nil || beats {

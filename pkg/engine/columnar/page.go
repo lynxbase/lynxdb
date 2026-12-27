@@ -80,9 +80,9 @@ func pagePlan(plan *ir.Plan, bound int) (*ir.Plan, int64) {
 				return nil, 0
 			}
 			if top, ok := opt.BoundSort(plan.Root, int64(bound)); ok {
-				return &ir.Plan{Root: top}, capRows
+				return plan.WithRoot(top), capRows
 			}
-			return &ir.Plan{Root: &ir.Limit{Input: plan.Root, Count: int64(bound)}}, capRows
+			return plan.WithRoot(&ir.Limit{Input: plan.Root, Count: int64(bound)}), capRows
 		default:
 			return nil, 0
 		}

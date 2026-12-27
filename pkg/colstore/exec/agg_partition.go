@@ -340,8 +340,13 @@ func (a *aggWorker) stage(h uint64, tag byte, tagged bool, key []byte, words []i
 // partitions.
 func (a *aggWorker) unstage() {
 	x := a.w.x
+	if x.spilling.Load() {
+		a.spillStagedToDisk()
+
+		return
+	}
 	a.drain(a.staged, func(p int) *sync.Mutex { return &x.partition(p).mu }, func(p int) {
-		if x.check() != nil {
+		if x.check() != nil || x.spilling.Load() {
 			return
 		}
 		gp := x.partition(p)
@@ -359,6 +364,9 @@ func (a *aggWorker) unstage() {
 			_ = gp.merge(a.plan, chunk, arena, &a.s.lookup, true, x)
 		})
 	})
+	if x.spilling.Load() {
+		a.spillStagedToDisk()
+	}
 }
 
 // drain has take empty every partition of log that holds records, each
@@ -439,7 +447,7 @@ func (a *aggWorker) settle(d int) {
 		a.users = make([][]int64, a.plan.distinct)
 	}
 	a.drain(log, func(p int) *sync.Mutex { return &x.distinct(d, p).mu }, func(p int) {
-		if x.check() != nil {
+		if x.check() != nil || x.dSpilling.Load() {
 			return
 		}
 		dp := x.distinct(d, p)
@@ -453,6 +461,9 @@ func (a *aggWorker) settle(d int) {
 			a.users[d], _ = countDistinct(dp.set, chunk, a.users[d], &dp.acct, x)
 		})
 	})
+	if x.dSpilling.Load() {
+		a.spillDlogToDisk(d)
+	}
 }
 
 // distinct returns partition p of distinct count d of the query.

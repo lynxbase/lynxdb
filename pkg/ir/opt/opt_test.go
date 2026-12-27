@@ -400,4 +400,138 @@ func TestDedupFilterPushdownAndCountRewrite(t *testing.T) {
 			t.Fatalf("count(col) over DISTINCT should rewrite to distinct_count:\n%s", ir.Render(optPlan))
 		}
 	})
+
+	t.Run("do_not_rewrite_when_project_drops_non_null_filtered_col", func(t *testing.T) {
+		filtered := &ir.Filter{
+			Input: scan,
+			Cond:  &ir.Binary{Op: ir.OpEq, L: trace, R: ir.StringLit("abc"), T: ir.Bool},
+		}
+		dropped := &ir.Project{Input: filtered, Names: []string{"ServiceName"}}
+		distinctAgg := &ir.Aggregate{
+			Input:          dropped,
+			Groups:         []ir.NamedExpr{{Name: "TraceId", Expr: trace}},
+			DropNullGroups: false,
+		}
+		countAgg := &ir.Aggregate{
+			Input: distinctAgg,
+			Aggs:  []ir.NamedAgg{{Name: "count(*)", Agg: &ir.AggCall{Func: ir.MustFunc("count"), T: ir.Int}}},
+		}
+		optPlan, _ := Optimize(&ir.Plan{Root: countAgg}, Options{})
+		outAgg := optPlan.Root.(*ir.Aggregate)
+		if outAgg.Aggs[0].Agg.Func.Name != "count" {
+			t.Fatalf("dropped column becomes NULL and must not rewrite to distinct_count:\n%s", ir.Render(optPlan))
+		}
+	})
+
+	t.Run("do_not_rewrite_count_null_or_const_expr_matching_group_alias", func(t *testing.T) {
+		for _, tc := range []struct {
+			alias string
+			arg   ir.Expr
+		}{
+			{alias: "NULL", arg: ir.NullLit()},
+			{alias: "(1) + (1)", arg: &ir.Binary{Op: ir.OpAdd, L: ir.IntLit(1), R: ir.IntLit(1), T: ir.Int}},
+		} {
+			distinctAgg := &ir.Aggregate{
+				Input:          scan,
+				Groups:         []ir.NamedExpr{{Name: tc.alias, Expr: trace}},
+				DropNullGroups: false,
+			}
+			countAgg := &ir.Aggregate{
+				Input: distinctAgg,
+				Aggs:  []ir.NamedAgg{{Name: "c", Agg: &ir.AggCall{Func: ir.MustFunc("count"), Args: []ir.Expr{tc.arg}, T: ir.Int}}},
+			}
+			optPlan, _ := Optimize(&ir.Plan{Root: countAgg}, Options{})
+			outAgg, ok := optPlan.Root.(*ir.Aggregate)
+			if !ok || outAgg.Aggs[0].Agg.Func.Name != "count" {
+				t.Fatalf("alias=%q arg=%s must not rewrite to distinct_count:\n%s", tc.alias, tc.arg, ir.Render(optPlan))
+			}
+		}
+	})
+
+	t.Run("key_filter_pushdown_guards_canonicalization_sensitive_predicates", func(t *testing.T) {
+		xRef := &ir.FieldRef{Name: "x", T: ir.Any}
+		addOneEq := &ir.Binary{
+			Op: ir.OpEq,
+			L:  &ir.Binary{Op: ir.OpAdd, L: xRef, R: ir.IntLit(1), T: ir.Any},
+			R:  ir.IntLit((1 << 53) + 1),
+			T:  ir.Bool,
+		}
+		lengthEq := &ir.Binary{
+			Op: ir.OpEq,
+			L:  &ir.Call{Func: ir.MustFunc("length"), Args: []ir.Expr{xRef}, T: ir.Int},
+			R:  ir.IntLit(3),
+			T:  ir.Bool,
+		}
+		typeofCall := &ir.Binary{
+			Op: ir.OpEq,
+			L:  &ir.Call{Func: ir.MustFunc("typeof"), Args: []ir.Expr{xRef}, T: ir.String},
+			R:  ir.StringLit("int"),
+			T:  ir.Bool,
+		}
+		for _, cond := range []ir.Expr{addOneEq, lengthEq, typeofCall} {
+			aggPlan := &ir.Plan{
+				Root: &ir.Filter{
+					Input: &ir.Aggregate{
+						Input:  scan,
+						Groups: []ir.NamedExpr{{Name: "x", Expr: xRef}},
+						Aggs:   []ir.NamedAgg{{Name: "n", Agg: &ir.AggCall{Func: ir.MustFunc("count"), T: ir.Int}}},
+					},
+					Cond: cond,
+				},
+			}
+			optAgg, _ := Optimize(aggPlan, Options{})
+			if _, ok := optAgg.Root.(*ir.Filter); !ok {
+				t.Fatalf("unproven key filter %s must stay above Aggregate:\n%s", cond, ir.Render(optAgg))
+			}
+
+			dedupPlan := &ir.Plan{
+				Root: &ir.Filter{
+					Input: &ir.Dedup{Input: scan, Keys: []ir.Expr{xRef}, Count: 1, Nulls: ir.DedupNullGroups},
+					Cond:  cond,
+				},
+			}
+			optDedup, _ := Optimize(dedupPlan, Options{})
+			if _, ok := optDedup.Root.(*ir.Filter); !ok {
+				t.Fatalf("unproven key filter %s must stay above Dedup:\n%s", cond, ir.Render(optDedup))
+			}
+		}
+
+		// With proven PureInt stats, deterministic arithmetic key filters push
+		// below Aggregate and Dedup while typeof remains above.
+		pureIntOpts := Options{
+			ColumnStats: func(_ *ir.Scan, col string) (ColumnStats, bool) {
+				if col == "x" {
+					return ColumnStats{PureInt: true, MaxRows: 10, MinInt: 0, MaxInt: 1 << 54}, true
+				}
+				return ColumnStats{}, false
+			},
+		}
+		optAggPure, _ := Optimize(&ir.Plan{
+			Root: &ir.Filter{
+				Input: &ir.Aggregate{
+					Input:  scan,
+					Groups: []ir.NamedExpr{{Name: "x", Expr: xRef}},
+					Aggs:   []ir.NamedAgg{{Name: "n", Agg: &ir.AggCall{Func: ir.MustFunc("count"), T: ir.Int}}},
+				},
+				Cond: addOneEq,
+			},
+		}, pureIntOpts)
+		if _, ok := optAggPure.Root.(*ir.Aggregate); !ok {
+			t.Fatalf("proven PureInt arithmetic filter should push below Aggregate:\n%s", ir.Render(optAggPure))
+		}
+
+		optTypeofPure, _ := Optimize(&ir.Plan{
+			Root: &ir.Filter{
+				Input: &ir.Aggregate{
+					Input:  scan,
+					Groups: []ir.NamedExpr{{Name: "x", Expr: xRef}},
+					Aggs:   []ir.NamedAgg{{Name: "n", Agg: &ir.AggCall{Func: ir.MustFunc("count"), T: ir.Int}}},
+				},
+				Cond: typeofCall,
+			},
+		}, pureIntOpts)
+		if _, ok := optTypeofPure.Root.(*ir.Filter); !ok {
+			t.Fatalf("typeof must never push below Aggregate:\n%s", ir.Render(optTypeofPure))
+		}
+	})
 }

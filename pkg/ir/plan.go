@@ -16,6 +16,15 @@ const RawColumn = "_raw"
 // Plan is a compiled query: a tree of logical operators.
 type Plan struct {
 	Root Node
+	// Optimized marks plans produced by opt.Optimize so execution-time
+	// snapshot-guarded rewrites leave unoptimized logical plans untouched.
+	Optimized bool
+}
+
+// WithRoot returns a shallow copy of p with Root replaced, preserving metadata
+// such as Optimized.
+func (p *Plan) WithRoot(root Node) *Plan {
+	return &Plan{Root: root, Optimized: p != nil && p.Optimized}
 }
 
 // Schema returns the output schema of the plan.

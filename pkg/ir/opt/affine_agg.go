@@ -34,13 +34,13 @@ type affineBaseKey struct {
 // foldAffineAggregatesTree rewrites affine sum/avg aggregates across a plan,
 // skipping any Aggregate directly beneath ChartSeries (which requires an
 // Aggregate as its immediate input).
-func foldAffineAggregatesTree(n ir.Node, protected bool) (ir.Node, int) {
-	if n == nil {
-		return nil, 0
+func foldAffineAggregatesTree(n ir.Node, protected bool, opts *Options) (ir.Node, int) {
+	if n == nil || opts == nil || opts.ColumnStats == nil {
+		return n, 0
 	}
 	var count int
 	if cs, ok := n.(*ir.ChartSeries); ok {
-		in, c := foldAffineAggregatesTree(cs.Input, true)
+		in, c := foldAffineAggregatesTree(cs.Input, true, opts)
 		count += c
 		if in != cs.Input {
 			n = cs.WithInputs([]ir.Node{in})
@@ -52,7 +52,7 @@ func foldAffineAggregatesTree(n ir.Node, protected bool) (ir.Node, int) {
 		changed := false
 		nins := make([]ir.Node, len(ins))
 		for i, in := range ins {
-			nin, c := foldAffineAggregatesTree(in, false)
+			nin, c := foldAffineAggregatesTree(in, false, opts)
 			count += c
 			nins[i] = nin
 			changed = changed || nin != in
@@ -63,7 +63,7 @@ func foldAffineAggregatesTree(n ir.Node, protected bool) (ir.Node, int) {
 	}
 	if !protected {
 		if agg, ok := n.(*ir.Aggregate); ok {
-			if out, ok := foldAffineAggregate(agg); ok {
+			if out, ok := foldAffineAggregate(agg, opts); ok {
 				return out, count + 1
 			}
 		}
@@ -72,21 +72,36 @@ func foldAffineAggregatesTree(n ir.Node, protected bool) (ir.Node, int) {
 }
 
 // foldAffineAggregate rewrites affine sum/avg calls over a common base
-// expression and finite numeric constant into shared sum/avg/count aggregates
-// followed by a post-aggregate Compute (and Project when helper columns are
-// added) that restores exact output column names, order, and types.
-func foldAffineAggregate(agg *ir.Aggregate) (ir.Node, bool) {
-	if len(agg.Aggs) == 0 {
+// expression and integer constant into shared sum/count aggregates when
+// snapshot metadata proves per-row and aggregate integer arithmetic cannot
+// overflow or diverge in floating-point rounding.
+func foldAffineAggregate(agg *ir.Aggregate, opts *Options) (ir.Node, bool) {
+	if len(agg.Aggs) == 0 || opts == nil || opts.ColumnStats == nil {
 		return agg, false
 	}
 	sumFunc, okSum := ir.LookupFunc("sum")
-	avgFunc, okAvg := ir.LookupFunc("avg")
 	cntFunc, okCnt := ir.LookupFunc("count")
-	if !okSum || !okAvg || !okCnt {
+	if !okSum || !okCnt {
 		return agg, false
 	}
 
 	compDefs := safeComputeDefs(agg.Input)
+	baseStatsCache := make(map[string]struct {
+		st ColumnStats
+		ok bool
+	}, 4)
+	lookupBaseStats := func(base ir.Expr) (ColumnStats, bool) {
+		key := base.String()
+		if hit, found := baseStatsCache[key]; found {
+			return hit.st, hit.ok
+		}
+		st, ok := resolveExprIntStats(base, agg.Input, compDefs, opts, 0)
+		baseStatsCache[key] = struct {
+			st ColumnStats
+			ok bool
+		}{st: st, ok: ok}
+		return st, ok
+	}
 
 	matches := make([]affineMatch, len(agg.Aggs))
 	anyFolded := false
@@ -108,9 +123,11 @@ func foldAffineAggregate(agg *ir.Aggregate) (ir.Node, bool) {
 		if !ok {
 			continue
 		}
-		// Skip sum(x * 0): for overflowing integer sums, float64(sum(x)) * 0
-		// would widen the result from int to float.
 		if fn == "sum" && m.kind == affineMul && isZeroIntLit(m.c) {
+			continue
+		}
+		st, ok := lookupBaseStats(m.base)
+		if !ok || !canFoldAffineInt(m, st) {
 			continue
 		}
 		matches[i] = m
@@ -236,31 +253,27 @@ func foldAffineAggregate(agg *ir.Aggregate) (ir.Node, bool) {
 			continue
 		}
 		fn := a.Agg.Func.Name
+		sumRef, ok := ensureAgg("sum", sumFunc, m.base, a.Agg.Filter, "__affine_sum_")
+		if !ok {
+			newAggs = append(newAggs, a)
+			continue
+		}
+		var cntRef *ir.FieldRef
+		if fn == "avg" || sumNeedsCount(m) {
+			var okCnt bool
+			cntRef, okCnt = ensureAgg("count", cntFunc, m.base, a.Agg.Filter, "__affine_cnt_")
+			if !okCnt {
+				newAggs = append(newAggs, a)
+				continue
+			}
+		}
 		var postExpr ir.Expr
 		if fn == "sum" {
-			sumRef, ok := ensureAgg("sum", sumFunc, m.base, a.Agg.Filter, "__affine_sum_")
-			if !ok {
-				newAggs = append(newAggs, a)
-				continue
-			}
-			var cntRef *ir.FieldRef
-			if sumNeedsCount(m) {
-				cntArg := numericCountArg(m.base)
-				var okCnt bool
-				cntRef, okCnt = ensureAgg("count", cntFunc, cntArg, a.Agg.Filter, "__affine_cnt_")
-				if !okCnt {
-					newAggs = append(newAggs, a)
-					continue
-				}
-			}
 			postExpr = buildAffineSumExpr(m, sumRef, cntRef, a.Agg.T)
 		} else {
-			avgRef, ok := ensureAgg("avg", avgFunc, m.base, a.Agg.Filter, "__affine_avg_")
-			if !ok {
-				newAggs = append(newAggs, a)
-				continue
-			}
-			postExpr = buildAffineAvgExpr(m, avgRef, a.Agg.T)
+			intSumExpr := buildAffineSumExpr(m, sumRef, cntRef, sumRef.T)
+			floatSum := &ir.Binary{Op: ir.OpAdd, L: intSumExpr, R: ir.FloatLit(0), T: ir.Float}
+			postExpr = &ir.Binary{Op: ir.OpDiv, L: floatSum, R: cntRef, T: a.Agg.T}
 		}
 		assigns = append(assigns, ir.Assign{Name: a.Name, Expr: postExpr})
 	}
@@ -282,40 +295,58 @@ func foldAffineAggregate(agg *ir.Aggregate) (ir.Node, bool) {
 	return &ir.Project{Input: comp, Names: origNames}, true
 }
 
-// safeComputeDefs returns column definitions from an immediately preceding
-// Compute whose values are unchanged at the Compute's output (not overwritten
-// later and referencing only columns not reassigned at or after that index).
-func safeComputeDefs(input ir.Node) map[string]ir.Expr {
-	comp, ok := input.(*ir.Compute)
-	if !ok || len(comp.Assigns) == 0 {
-		return nil
+func canFoldAffineInt(m affineMatch, st ColumnStats) bool {
+	if !st.PureInt {
+		return false
 	}
-	lastIdx := make(map[string]int, len(comp.Assigns))
-	for i, a := range comp.Assigns {
-		lastIdx[a.Name] = i
-	}
-	defs := make(map[string]ir.Expr, len(comp.Assigns))
-	for i, a := range comp.Assigns {
-		if lastIdx[a.Name] != i {
-			continue
+	var c int64
+	if m.kind != affineNeg {
+		if m.c == nil {
+			return false
 		}
-		safe := true
-		ir.WalkExpr(a.Expr, func(x ir.Expr) bool {
-			if !safe {
-				return false
-			}
-			if ref, isRef := x.(*ir.FieldRef); isRef {
-				if idx, reassigned := lastIdx[ref.Name]; reassigned && idx >= i {
-					safe = false
-				}
-			}
-			return safe
-		})
-		if safe {
-			defs[a.Name] = a.Expr
+		v, ok := m.c.V.(int64)
+		if !ok {
+			return false
 		}
+		c = v
 	}
-	return defs
+	if st.MaxRows == 0 {
+		return true
+	}
+	maxAbsBase := max(absInt64(st.MinInt), absInt64(st.MaxInt))
+	if !productFitsMaxInt64(st.MaxRows, maxAbsBase) {
+		return false
+	}
+	yMin, ok1 := evalAffineIntBounded(m.kind, st.MinInt, c)
+	yMax, ok2 := evalAffineIntBounded(m.kind, st.MaxInt, c)
+	if !ok1 || !ok2 {
+		return false
+	}
+	if sumNeedsCount(m) && !productFitsMaxInt64(st.MaxRows, absInt64(c)) {
+		return false
+	}
+	maxAbsY := max(absInt64(yMin), absInt64(yMax))
+	return productFitsMaxInt64(st.MaxRows, maxAbsY)
+}
+
+func evalAffineIntBounded(kind affineKind, x, c int64) (int64, bool) {
+	switch kind {
+	case affineNeg:
+		if x == math.MinInt64 {
+			return 0, false
+		}
+		return -x, true
+	case affineAdd:
+		return addBoundedInt64(x, c)
+	case affineSub:
+		return subBoundedInt64(x, c)
+	case affineRSub:
+		return subBoundedInt64(c, x)
+	case affineMul:
+		return mulBoundedInt64(x, c)
+	default:
+		return 0, false
+	}
 }
 
 func matchAffine(e ir.Expr) (affineMatch, bool) {
@@ -435,31 +466,13 @@ func isOneIntLit(l *ir.Literal) bool {
 	return ok && v == 1
 }
 
-func isZeroFloatLit(l *ir.Literal) bool {
-	if l == nil {
-		return false
-	}
-	v, ok := l.V.(float64)
-	return ok && v == 0
-}
-
 func sumNeedsCount(m affineMatch) bool {
 	switch m.kind {
 	case affineAdd, affineSub, affineRSub:
-		return !isZeroIntLit(m.c) && !isZeroFloatLit(m.c)
+		return !isZeroIntLit(m.c)
 	default:
 		return false
 	}
-}
-
-// numericCountArg returns an expression whose non-NULL rows match the rows
-// counted by sum(base): base itself when statically numeric, or base + 0 when
-// dynamic/string values may hold non-numeric text or booleans that sum ignores.
-func numericCountArg(base ir.Expr) ir.Expr {
-	if base.Type().IsNumeric() {
-		return base
-	}
-	return &ir.Binary{Op: ir.OpAdd, L: base, R: ir.IntLit(0), T: ir.Any}
 }
 
 func buildAffineSumExpr(m affineMatch, sumRef, cntRef *ir.FieldRef, outType ir.Type) ir.Expr {
@@ -467,35 +480,22 @@ func buildAffineSumExpr(m affineMatch, sumRef, cntRef *ir.FieldRef, outType ir.T
 		if isOneIntLit(m.c) {
 			return cntRef
 		}
-		t := ir.Int
-		if m.c.T.Kind == ir.KindFloat {
-			t = ir.Float
-		}
-		return &ir.Binary{Op: ir.OpMul, L: m.c, R: cntRef, T: t}
+		return &ir.Binary{Op: ir.OpMul, L: m.c, R: cntRef, T: ir.Int}
 	}
 	switch m.kind {
 	case affineAdd:
 		if isZeroIntLit(m.c) {
 			return sumRef
 		}
-		if isZeroFloatLit(m.c) {
-			return &ir.Binary{Op: ir.OpAdd, L: sumRef, R: m.c, T: outType}
-		}
 		return &ir.Binary{Op: ir.OpAdd, L: sumRef, R: countTerm(), T: outType}
 	case affineSub:
 		if isZeroIntLit(m.c) {
 			return sumRef
 		}
-		if isZeroFloatLit(m.c) {
-			return &ir.Binary{Op: ir.OpSub, L: sumRef, R: m.c, T: outType}
-		}
 		return &ir.Binary{Op: ir.OpSub, L: sumRef, R: countTerm(), T: outType}
 	case affineRSub:
 		if isZeroIntLit(m.c) {
 			return &ir.Unary{Op: ir.OpNeg, X: sumRef, T: outType}
-		}
-		if isZeroFloatLit(m.c) {
-			return &ir.Binary{Op: ir.OpSub, L: m.c, R: sumRef, T: outType}
 		}
 		return &ir.Binary{Op: ir.OpSub, L: countTerm(), R: sumRef, T: outType}
 	case affineMul:
@@ -507,34 +507,6 @@ func buildAffineSumExpr(m affineMatch, sumRef, cntRef *ir.FieldRef, outType ir.T
 		return &ir.Unary{Op: ir.OpNeg, X: sumRef, T: outType}
 	}
 	return sumRef
-}
-
-func buildAffineAvgExpr(m affineMatch, avgRef *ir.FieldRef, outType ir.Type) ir.Expr {
-	switch m.kind {
-	case affineAdd:
-		if isZeroIntLit(m.c) {
-			return avgRef
-		}
-		return &ir.Binary{Op: ir.OpAdd, L: avgRef, R: m.c, T: outType}
-	case affineSub:
-		if isZeroIntLit(m.c) {
-			return avgRef
-		}
-		return &ir.Binary{Op: ir.OpSub, L: avgRef, R: m.c, T: outType}
-	case affineRSub:
-		if isZeroIntLit(m.c) {
-			return &ir.Unary{Op: ir.OpNeg, X: avgRef, T: outType}
-		}
-		return &ir.Binary{Op: ir.OpSub, L: m.c, R: avgRef, T: outType}
-	case affineMul:
-		if isOneIntLit(m.c) {
-			return avgRef
-		}
-		return &ir.Binary{Op: ir.OpMul, L: avgRef, R: m.c, T: outType}
-	case affineNeg:
-		return &ir.Unary{Op: ir.OpNeg, X: avgRef, T: outType}
-	}
-	return avgRef
 }
 
 func schemaMatchesNames(s ir.Schema, names []string) bool {

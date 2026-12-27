@@ -1221,7 +1221,7 @@ func (db *DB) query(ctx context.Context, c *query.Compiled, opts QueryOptions, b
 	}
 	plan := c.Plan
 	if !opts.From.IsZero() || !opts.To.IsZero() {
-		plan = &ir.Plan{Root: db.narrowNode(plan.Root, opts.From, opts.To, opts.Now)}
+		plan = plan.WithRoot(db.narrowNode(plan.Root, opts.From, opts.To, opts.Now))
 	}
 
 	maxWorkers := db.core.QueryWorkersCap()

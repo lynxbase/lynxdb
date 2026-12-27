@@ -225,13 +225,13 @@ func (x *execution) enterGroupSpill() error {
 	if x.spilling.Load() {
 		return nil
 	}
+	x.spilling.Store(true)
 	if x.parts != nil {
 		if err := x.flushInRAMPartsLocked(st); err != nil {
 			x.recordSpillErr(err)
 			return err
 		}
 	}
-	x.spilling.Store(true)
 	return nil
 }
 
@@ -515,12 +515,14 @@ func (a *aggWorker) spillStagedToDisk() {
 		st.mu.Unlock()
 	}
 
-	// Reclaim 100% of staged arena slabs immediately.
+	// Reclaim 100% of staged arena slabs immediately. Leave typedStageArena
+	// intact while a drainOneIntWorkerToGeneric / drainTwoIntWorkerToGeneric
+	// loop is still iterating over oneIntStaged or twoIntStaged.
 	a.staged = nil
 	if sp.stageArena != nil {
 		sp.stageArena.Free()
 	}
-	if sp.typedStageArena != nil {
+	if sp.typedStageArena != nil && a.oneIntStaged == nil && a.twoIntStaged == nil {
 		sp.typedStageArena.Free()
 	}
 }
@@ -538,13 +540,13 @@ func (x *execution) enterDistinctSpill() error {
 	if x.dSpilling.Load() {
 		return nil
 	}
+	x.dSpilling.Store(true)
 	if len(x.dparts) > 0 {
 		if err := x.flushInRAMDistinctLocked(st); err != nil {
 			x.recordSpillErr(err)
 			return err
 		}
 	}
-	x.dSpilling.Store(true)
 	return nil
 }
 
@@ -972,6 +974,14 @@ func (x *execution) finishSpilledGroups(ws []*worker, floats []bool, distinct []
 		return err
 	}
 	st := x.aggSpill
+	if x.parts != nil {
+		x.spillMu.Lock()
+		flushErr := x.flushInRAMPartsLocked(st)
+		x.spillMu.Unlock()
+		if flushErr != nil {
+			return flushErr
+		}
+	}
 	if err := st.finishAllFiles(); err != nil {
 		return err
 	}
@@ -1171,6 +1181,14 @@ func (x *execution) mergeSpilledDistinct(ws []*worker) ([][]int64, error) {
 		return nil, err
 	}
 	st := x.aggSpill
+	if len(x.dparts) > 0 {
+		x.spillMu.Lock()
+		flushErr := x.flushInRAMDistinctLocked(st)
+		x.spillMu.Unlock()
+		if flushErr != nil {
+			return nil, flushErr
+		}
+	}
 	if err := st.finishAllFiles(); err != nil {
 		return nil, err
 	}
@@ -1426,6 +1444,14 @@ func (x *execution) finishKeyEmbeddedAggregate(ws []*worker, floats []bool) erro
 	}
 	if err := x.check(); err != nil {
 		return err
+	}
+	if x.parts != nil {
+		x.spillMu.Lock()
+		flushErr := x.flushInRAMPartsLocked(st)
+		x.spillMu.Unlock()
+		if flushErr != nil {
+			return flushErr
+		}
 	}
 	if err := st.finishAllFiles(); err != nil {
 		return err

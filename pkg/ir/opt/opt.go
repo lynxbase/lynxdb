@@ -16,6 +16,10 @@ type Options struct {
 	// Fold evaluates a constant expression; when nil, constant folding is
 	// skipped.
 	Fold func(ir.Expr) (*ir.Literal, bool)
+	// ColumnStats returns proven value statistics for a column read by scan.
+	// When nil or returning false, value-range and single-representation
+	// rewrites stay disabled for that column.
+	ColumnStats func(scan *ir.Scan, col string) (ColumnStats, bool)
 }
 
 // Applied records how often a rule fired.
@@ -72,12 +76,12 @@ func Optimize(p *ir.Plan, opts Options) (*ir.Plan, []Applied) {
 				return n
 			})
 			if rules[i].name == "fold-constants" {
-				if out, c := foldAffineAggregatesTree(root, false); c > 0 {
+				if out, c := foldAffineAggregatesTree(root, false, &opts); c > 0 {
 					root = out
 					affineCount += c
 					changed = true
 				}
-				if out, c := pruneFDGroupKeysTree(root, false); c > 0 {
+				if out, c := pruneFDGroupKeysTree(root, false, &opts); c > 0 {
 					root = out
 					fdCount += c
 					changed = true
@@ -103,7 +107,7 @@ func Optimize(p *ir.Plan, opts Options) (*ir.Plan, []Applied) {
 			}
 		}
 	}
-	return &ir.Plan{Root: root}, applied
+	return &ir.Plan{Root: root, Optimized: true}, applied
 }
 
 func foldConstants(n ir.Node, o *Options) (ir.Node, bool) {
@@ -202,8 +206,9 @@ func mergeFilters(n ir.Node, _ *Options) (ir.Node, bool) {
 }
 
 // pushFilterBelowAggregate moves deterministic conjuncts that depend only on
-// direct-column group keys of a grouped Aggregate below the Aggregate.
-func pushFilterBelowAggregate(n ir.Node, _ *Options) (ir.Node, bool) {
+// direct-column group keys of a grouped Aggregate below the Aggregate when
+// invariant under group-key canonicalization.
+func pushFilterBelowAggregate(n ir.Node, opts *Options) (ir.Node, bool) {
 	f, ok := n.(*ir.Filter)
 	if !ok {
 		return n, false
@@ -228,18 +233,19 @@ func pushFilterBelowAggregate(n ir.Node, _ *Options) (ir.Node, bool) {
 	if len(groupMap) == 0 {
 		return n, false
 	}
+	mapGroupCol := func(col string) (string, bool) {
+		dst, found := groupMap[col]
+		return dst, found
+	}
 	inSchema := agg.Input.Schema()
 	var buf [8]ir.Expr
 	var push, keep []ir.Expr
 	for _, c := range ir.AppendConjuncts(buf[:0], f.Cond) {
-		if !canPushBelowAggregate(c, groupMap) {
+		if !canPushKeyFilter(c, agg.Input, opts, mapGroupCol) {
 			keep = append(keep, c)
 			continue
 		}
-		mapped, ok := remapExprCols(c, func(col string) (string, bool) {
-			dst, found := groupMap[col]
-			return dst, found
-		})
+		mapped, ok := remapExprCols(c, mapGroupCol)
 		if ok && exprResolvesInSchema(mapped, inSchema) {
 			push = append(push, mapped)
 		} else {
@@ -257,38 +263,10 @@ func pushFilterBelowAggregate(n ir.Node, _ *Options) (ir.Node, bool) {
 	return &ir.Filter{Input: &na, Cond: ir.And(keep...)}, true
 }
 
-func canPushBelowAggregate(e ir.Expr, groupMap map[string]string) bool {
-	ok := true
-	ir.WalkExpr(e, func(x ir.Expr) bool {
-		if !ok {
-			return false
-		}
-		switch v := x.(type) {
-		case *ir.FieldRef:
-			if _, found := groupMap[v.Name]; !found {
-				ok = false
-			}
-		case *ir.Search:
-			if v.Field == "" {
-				ok = false
-			} else if _, found := groupMap[v.Field]; !found {
-				ok = false
-			}
-		case *ir.Call:
-			if v.Func != nil && (v.Func.Volatile || v.Func.Name == "typeof") {
-				ok = false
-			}
-		}
-		return ok
-	})
-	return ok
-}
-
 // pushFilterBelowDedup moves deterministic conjuncts that depend only on a
-// non-consecutive Dedup's key columns below the Dedup. Every row sharing a
-// key evaluates those conjuncts identically, so filtering before dedup keeps
-// the exact same winners while letting storage filters and columnar dedup run.
-func pushFilterBelowDedup(n ir.Node, _ *Options) (ir.Node, bool) {
+// non-consecutive Dedup's key columns below the Dedup when invariant under
+// dedup-key canonicalization.
+func pushFilterBelowDedup(n ir.Node, opts *Options) (ir.Node, bool) {
 	f, ok := n.(*ir.Filter)
 	if !ok {
 		return n, false
@@ -305,9 +283,15 @@ func pushFilterBelowDedup(n ir.Node, _ *Options) (ir.Node, bool) {
 		}
 		keyNames[ref.Name] = true
 	}
+	mapDedupCol := func(col string) (string, bool) {
+		if !keyNames[col] {
+			return "", false
+		}
+		return col, true
+	}
 	var push, keep []ir.Expr
 	for _, c := range ir.AppendConjuncts(nil, f.Cond) {
-		if canPushBelowDedup(c, keyNames) {
+		if canPushKeyFilter(c, d.Input, opts, mapDedupCol) {
 			push = append(push, c)
 		} else {
 			keep = append(keep, c)
@@ -324,28 +308,6 @@ func pushFilterBelowDedup(n ir.Node, _ *Options) (ir.Node, bool) {
 	return &ir.Filter{Input: &nd, Cond: ir.And(keep...)}, true
 }
 
-func canPushBelowDedup(e ir.Expr, keyNames map[string]bool) bool {
-	ok := true
-	ir.WalkExpr(e, func(x ir.Expr) bool {
-		switch v := x.(type) {
-		case *ir.FieldRef:
-			if !keyNames[v.Name] {
-				ok = false
-			}
-		case *ir.Search:
-			if v.Field == "" || !keyNames[v.Field] {
-				ok = false
-			}
-		case *ir.Call:
-			if v.Func != nil && v.Func.Volatile {
-				ok = false
-			}
-		}
-		return ok
-	})
-	return ok
-}
-
 // dedupCountToDC rewrites an ungrouped count() over a single-key, count=1,
 // non-consecutive Dedup or single-key DISTINCT Aggregate into distinct_count(key)
 // whenever NULL keys cannot change the count (drop-nulls, all count(key), or a
@@ -360,6 +322,7 @@ func dedupCountToDC(n ir.Node, _ *Options) (ir.Node, bool) {
 		input     ir.Node
 		keyExpr   ir.Expr
 		keyName   string
+		fromAgg   bool
 		dropNulls bool
 	)
 	switch src := agg.Input.(type) {
@@ -372,7 +335,6 @@ func dedupCountToDC(n ir.Node, _ *Options) (ir.Node, bool) {
 		}
 		input = src.Input
 		keyExpr = src.Keys[0]
-		keyName = keyExpr.String()
 		dropNulls = src.Nulls == ir.DedupDropNulls
 	case *ir.Aggregate:
 		if len(src.Groups) != 1 || len(src.Aggs) != 0 {
@@ -381,8 +343,12 @@ func dedupCountToDC(n ir.Node, _ *Options) (ir.Node, bool) {
 		input = src.Input
 		keyExpr = src.Groups[0].Expr
 		keyName = src.Groups[0].Name
+		fromAgg = true
 		dropNulls = src.DropNullGroups
 	default:
+		return n, false
+	}
+	if exprHasVolatile(keyExpr) {
 		return n, false
 	}
 
@@ -395,12 +361,21 @@ func dedupCountToDC(n ir.Node, _ *Options) (ir.Node, bool) {
 		case 0:
 			hasZeroArgCount = true
 		case 1:
-			if ref, isRef := a.Agg.Args[0].(*ir.FieldRef); isRef {
-				if ref.Name != keyName && a.Agg.Args[0].String() != keyName {
+			arg := a.Agg.Args[0]
+			if fromAgg {
+				ref, isRef := arg.(*ir.FieldRef)
+				if !isRef || ref.Name != keyName {
 					return n, false
 				}
-			} else if a.Agg.Args[0].String() != keyName {
-				return n, false
+			} else if keyRef, isKeyRef := keyExpr.(*ir.FieldRef); isKeyRef {
+				ref, isRef := arg.(*ir.FieldRef)
+				if !isRef || ref.Name != keyRef.Name {
+					return n, false
+				}
+			} else {
+				if _, isRef := arg.(*ir.FieldRef); isRef || arg.String() != keyExpr.String() {
+					return n, false
+				}
 			}
 		default:
 			return n, false
@@ -418,6 +393,21 @@ func dedupCountToDC(n ir.Node, _ *Options) (ir.Node, bool) {
 		}
 	}
 	return &ir.Aggregate{Input: input, Aggs: aggs}, true
+}
+
+func exprHasVolatile(e ir.Expr) bool {
+	volatile := false
+	ir.WalkExpr(e, func(x ir.Expr) bool {
+		if volatile {
+			return false
+		}
+		if c, ok := x.(*ir.Call); ok && (c.Func == nil || !c.Func.Deterministic()) {
+			volatile = true
+			return false
+		}
+		return true
+	})
+	return volatile
 }
 
 // nodeRejectsNull reports whether n is guaranteed to reject rows where key is NULL.
@@ -440,7 +430,17 @@ func nodeRejectsNull(n ir.Node, key ir.Expr) bool {
 				return true
 			}
 			cur = x.Input
-		case *ir.Project, *ir.Hide, *ir.Sort, *ir.Dedup:
+		case *ir.Project:
+			if !projectPreservesCol(x, col) {
+				return false
+			}
+			cur = x.Input
+		case *ir.Hide:
+			if !hidePreservesCol(x, col) {
+				return false
+			}
+			cur = x.Input
+		case *ir.Sort, *ir.Dedup:
 			ins := cur.Inputs()
 			if len(ins) != 1 {
 				return false
@@ -448,7 +448,7 @@ func nodeRejectsNull(n ir.Node, key ir.Expr) bool {
 			cur = ins[0]
 		case *ir.Compute:
 			for _, a := range x.Assigns {
-				if a.Name == col {
+				if overlapsObjectPath(a.Name, col) {
 					return false
 				}
 			}

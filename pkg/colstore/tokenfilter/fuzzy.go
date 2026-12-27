@@ -53,7 +53,7 @@ func Fuzzy(word string, edits, prefix int, swaps bool) Pattern {
 	if edits == 0 {
 		return Word(word).IgnoreCase()
 	}
-	f := &fuzzy{word: lower, head: []byte(string(runes[:prefix])), headRunes: prefix, tail: runes[prefix:], edits: edits, swaps: swaps, ascii: true}
+	f := &fuzzy{word: lower, head: []byte(string(runes[:prefix])), headRunes: prefix, tail: runes[prefix:], edits: edits, swaps: swaps, ascii: isASCII(lower)}
 	for i, r := range f.tail {
 		f.ascii = f.ascii && r < utf8.RuneSelf
 		f.set |= setOf(r)

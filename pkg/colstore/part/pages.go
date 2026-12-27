@@ -678,6 +678,11 @@ func (b *Block) cachedTextPage(d *decodeScratch, ref *ColumnRef, pg int) []byte 
 	}
 	col := d.findCachedCol(b.part, b.index, ref.slot)
 	if col != nil && col.mask&(uint64(1)<<pg) != 0 {
+		if b.part.sound[ref.slot>>6].Load()&(1<<(ref.slot&63)) == 0 &&
+			b.part.soundPages[ref.slot].Load()&(uint64(1)<<pg) == 0 {
+			d.clearPageCache()
+			return nil
+		}
 		return d.pageCacheBuf[col.off[pg]:col.end[pg]]
 	}
 

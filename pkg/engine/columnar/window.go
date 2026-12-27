@@ -127,7 +127,7 @@ func (r *run) planHasExternalScan(n ir.Node) bool {
 			if r.ran[src.Name] != nil {
 				continue
 			}
-			if snap, ok := r.tables.Snapshot(src.Name); ok {
+			if snap, ok := r.tableSnapshot(src.Name); ok {
 				snap.Release()
 
 				continue
@@ -141,7 +141,7 @@ func (r *run) planHasExternalScan(n ir.Node) bool {
 			if name == "" {
 				name = defaultIndex
 			}
-			if snap, ok := r.tables.Snapshot(name); ok {
+			if snap, ok := r.tableSnapshot(name); ok {
 				snap.Release()
 			} else {
 				found = true

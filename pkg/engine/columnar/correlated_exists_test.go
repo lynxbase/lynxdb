@@ -418,19 +418,22 @@ func TestSymmetricSemiJoinExistsAndPartitionedThreshold(t *testing.T) {
 					t.Fatalf("compile: %v", err)
 				}
 				if tc.expectSym {
-					agg, ok := compiled.Plan.Root.(*ir.Aggregate)
+					probe := &run{ctx: t.Context(), tables: tables, opts: Options{Now: testNow}}
+					optRoot, _ := probe.optimizeWithSnapshots(compiled.Plan.Root)
+					probe.release()
+					agg, ok := optRoot.(*ir.Aggregate)
 					if !ok {
-						t.Fatalf("expected *ir.Aggregate root, got:\n%s", ir.Render(compiled.Plan))
+						t.Fatalf("expected *ir.Aggregate root, got:\n%s", ir.Render(&ir.Plan{Root: optRoot}))
 					}
 					if _, sym := matchSymmetricSemiJoinDC(agg); !sym {
-						t.Fatalf("expected matchSymmetricSemiJoinDC to match:\n%s", ir.Render(compiled.Plan))
+						t.Fatalf("expected matchSymmetricSemiJoinDC to match:\n%s", ir.Render(&ir.Plan{Root: optRoot}))
 					}
 				}
 				got, err := Run(t.Context(), compiled.Plan, tables, Options{Now: testNow})
 				if err != nil {
 					t.Fatalf("columnar run: %v", err)
 				}
-				want, err := Run(t.Context(), compiled.Plan, tables, Options{Now: testNow, rows: true, noValueSet: true})
+				want, err := Run(t.Context(), compiled.Logical, tables, Options{Now: testNow, rows: true, noValueSet: true})
 				if err != nil {
 					t.Fatalf("row oracle run: %v", err)
 				}
@@ -442,4 +445,49 @@ func TestSymmetricSemiJoinExistsAndPartitionedThreshold(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestSymmetricSemiJoinCTEAndDottedComputeExactness(t *testing.T) {
+	t.Run("multi_ref_cte_exists_count_distinct", func(t *testing.T) {
+		tbl := tableOfOpts(t, part.Options{},
+			`{"ts":1,"k":"alpha"}`,
+			`{"ts":2,"k":"beta"}`,
+			`{"ts":3,"k":"alpha"}`,
+		)
+		tables := testTables{"main": tbl}
+		q := `WITH c AS (SELECT k FROM main WHERE k <> '') SELECT COUNT(DISTINCT a.k) AS cnt FROM c a WHERE EXISTS (SELECT 1 FROM c b WHERE b.k = a.k)`
+		compiled, err := query.CompileWith(q, query.Options{Dialect: query.DialectSQL})
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		got, err := Run(t.Context(), compiled.Plan, tables, Options{Now: testNow})
+		if err != nil {
+			t.Fatalf("columnar run: %v", err)
+		}
+		if got.Maps()[0]["cnt"].AsInt() != 2 {
+			t.Fatalf("cnt = %d, want 2", got.Maps()[0]["cnt"].AsInt())
+		}
+	})
+
+	t.Run("parse_json_parent_object_compute_not_bypassed", func(t *testing.T) {
+		outerTbl := tableOfOpts(t, part.Options{},
+			`{"ts":1,"raw_json":"{\"b\":\"hello\"}"}`,
+		)
+		innerTbl := tableOfOpts(t, part.Options{},
+			`{"ts":1,"k":"hello"}`,
+		)
+		tables := testTables{"outer_json": outerTbl, "inner_keys": innerTbl}
+		q := `source=outer_json | spath input=raw_json output=a | where a.b IN [ source=inner_keys | where k != '' | fields k ] | stats dc(a.b) as cnt`
+		compiled, err := query.CompileWith(q, query.Options{Dialect: query.DialectPPL})
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		got, err := Run(t.Context(), compiled.Plan, tables, Options{Now: testNow})
+		if err != nil {
+			t.Fatalf("columnar run: %v", err)
+		}
+		if got.Maps()[0]["cnt"].AsInt() != 1 {
+			t.Fatalf("cnt = %d, want 1", got.Maps()[0]["cnt"].AsInt())
+		}
+	})
 }

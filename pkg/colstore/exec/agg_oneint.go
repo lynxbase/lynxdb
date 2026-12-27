@@ -637,6 +637,11 @@ func (x *execution) finishOneIntAggregate(ws []*worker, floats []bool) ([]*sink,
 		}); err != nil {
 			return nil, true, err
 		}
+		if x.oneIntDisabled.Load() || x.spilling.Load() {
+			x.flushOneIntToGeneric(ws)
+
+			return nil, false, nil
+		}
 		err := forEachChecked(x.ctx, x.budget, 1<<x.partBits, slots, func(slot, p int) error {
 			m := x.merger(slot)
 			op, cold := &m.oneIntOwn, false

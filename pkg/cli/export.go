@@ -103,7 +103,7 @@ func streamLocalParquetDB(
 	execCompiled := c
 	if lq.limit > 0 {
 		cp := *c
-		cp.Plan = &ir.Plan{Root: &ir.Limit{Input: c.Plan.Root, Count: int64(lq.limit)}}
+		cp.Plan = c.Plan.WithRoot(&ir.Limit{Input: c.Plan.Root, Count: int64(lq.limit)})
 		execCompiled = &cp
 	}
 
@@ -168,7 +168,7 @@ func runLocalIntoDB(
 	defer cleanup()
 
 	cp := *c
-	cp.Plan = &ir.Plan{Root: expNode.Input}
+	cp.Plan = c.Plan.WithRoot(expNode.Input)
 
 	var (
 		pqExp     *pqexport.Exporter
@@ -260,7 +260,7 @@ func streamLocalParquetDirect(
 	var expNode *ir.Export
 	if n, ok := plan.Root.(*ir.Export); ok {
 		expNode = n
-		plan = &ir.Plan{Root: n.Input}
+		plan = plan.WithRoot(n.Input)
 	}
 	dest := lq.outputFile
 	format := export.FormatParquet
@@ -289,7 +289,7 @@ func streamLocalParquetDirect(
 		maxOpen = expNode.MaxOpenWriters
 		writeManifest = expNode.WriteSuccessManifest
 	} else if lq.limit > 0 {
-		plan = &ir.Plan{Root: &ir.Limit{Input: plan.Root, Count: int64(lq.limit)}}
+		plan = plan.WithRoot(&ir.Limit{Input: plan.Root, Count: int64(lq.limit)})
 	}
 
 	sink, singleFile, cleanup, err := openCLIExportSink(ctx, dest, format, expNode == nil)

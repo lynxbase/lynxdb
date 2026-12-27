@@ -254,7 +254,7 @@ func (s *Server) handleCreateExport(w http.ResponseWriter, r *http.Request) {
 	// endpoint parameters remain authoritative.
 	if expNode, isExp := cq.c.Plan.Root.(*ir.Export); isExp {
 		cp := *cq.c
-		cp.Plan = &ir.Plan{Root: expNode.Input}
+		cp.Plan = cq.c.Plan.WithRoot(expNode.Input)
 		cq.c = &cp
 	}
 
@@ -456,7 +456,7 @@ func (s *Server) executeInlineExport(w http.ResponseWriter, r *http.Request, cq 
 	}
 
 	cp := *cq.c
-	cp.Plan = &ir.Plan{Root: expNode.Input}
+	cp.Plan = cq.c.Plan.WithRoot(expNode.Input)
 	inputCQ := *cq
 	inputCQ.c = &cp
 

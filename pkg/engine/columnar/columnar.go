@@ -162,6 +162,9 @@ func runPlan(ctx context.Context, plan *ir.Plan, tables Tables, opts Options, in
 	}
 	defer r.release()
 	planRoot, hasSystem := bindSystemTables(r, plan.Root)
+	if plan.Optimized {
+		planRoot, _ = r.optimizeWithSnapshots(planRoot)
+	}
 	planSchema := planRoot.Schema()
 	if fused, ok, err := tryFusedSemiJoinDC(r, planRoot); err != nil {
 		return nil, budget.Check(err)
@@ -335,7 +338,8 @@ type run struct {
 	// the name of the source that stands for each.
 	ran map[string]*pushed
 	// snaps are the tables' rows that the query reads until it ends.
-	snaps []*colstore.Snapshot
+	snaps  []*colstore.Snapshot
+	pinned map[string]*colstore.Snapshot
 	// extClosers are external sources opened during this query, closed on release.
 	extClosers []io.Closer
 	// sets are the IN-subquery ValueSets held alive until the outer query ends.
@@ -378,6 +382,12 @@ func (r *run) release() {
 	for _, snap := range r.snaps {
 		snap.Release()
 	}
+	for _, snap := range r.pinned {
+		if snap != nil {
+			snap.Release()
+		}
+	}
+	r.pinned = nil
 	for _, c := range r.extClosers {
 		_ = c.Close()
 	}
@@ -999,7 +1009,7 @@ func (r *run) describe(src ir.Source) ([]map[string]event.Value, error) {
 	if schema, ok := schemaOfTable(r.tables, src.Name); ok && !schema.Open {
 		return describeClosedSchema(src.Name, schema), nil
 	}
-	snap, ok := r.tables.Snapshot(src.Name)
+	snap, ok := r.tableSnapshot(src.Name)
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrNoIndex, src.Name)
 	}

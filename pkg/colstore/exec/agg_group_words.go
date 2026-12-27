@@ -710,7 +710,7 @@ type groupWordEval struct {
 	leafGen    []uint32
 	gen        uint32
 	bm         [8]vec.Bitmap // reusable bitmaps per recursion depth (row or group space)
-	counts     []uint8       // reusable per-row / per-group hit counts for predAtLeast
+	counts     [8][]uint8    // reusable per-row / per-group hit counts per recursion depth
 	lists      int64         // posting-list leaves evaluated in current block
 	emptyLists int64         // prefix/pattern leaves settled empty from WordIndex directory
 }
@@ -883,7 +883,7 @@ func (ev *groupWordEval) evalIndexed(wx *part.WordIndex, ref *part.ColumnRef, ro
 		// has a top-level NOT(within) on a sparse block, fall back so presence
 		// is applied accurately.
 		nGroups := wx.Groups()
-		if ref.Count < rows && hasStandaloneWithinNot(ev.plan.root) {
+		if ref.Count < rows && hasUnsafeWithinNot(ev.plan.root, ev.plan.pathIdx) {
 			return 0, false, false, 0, nil
 		}
 		dst := ev.bitmap(0, nGroups)
@@ -900,7 +900,7 @@ func (ev *groupWordEval) evalIndexed(wx *part.WordIndex, ref *part.ColumnRef, ro
 		return n, true, false, ev.lists, nil
 	}
 
-	if ref.Count < rows && hasStandaloneWithinNot(ev.plan.root) {
+	if ref.Count < rows && hasUnsafeWithinNot(ev.plan.root, ev.plan.pathIdx) {
 		return 0, false, false, 0, nil
 	}
 	dst := ev.bitmap(0, rows)
@@ -913,44 +913,16 @@ func (ev *groupWordEval) evalIndexed(wx *part.WordIndex, ref *part.ColumnRef, ro
 	return dst.Count(), true, false, ev.lists, nil
 }
 
-// hasStandaloneWithinNot reports whether p contains a predNot(within) that is
-// not constrained by a positive sibling under predAnd.
-func hasStandaloneWithinNot(p *pred) bool {
-	switch p.kind {
-	case predNot:
-		if p.within {
-			return true
-		}
-
-		return hasStandaloneWithinNot(p.args[0])
-	case predAnd:
-		hasPos := false
-		for _, a := range p.args {
-			if a.kind != predNot {
-				hasPos = true
-
-				break
-			}
-		}
-		for _, a := range p.args {
-			if a.kind == predNot && a.within && hasPos {
-				continue
-			}
-			if hasStandaloneWithinNot(a) {
-				return true
-			}
-		}
-
-		return false
-	case predOr, predAtLeast:
-		for _, a := range p.args {
-			if hasStandaloneWithinNot(a) {
-				return true
-			}
-		}
+func (ev *groupWordEval) countBuf(depth, universe int) []uint8 {
+	if depth >= len(ev.counts) {
+		return make([]uint8, universe)
 	}
+	if cap(ev.counts[depth]) < universe {
+		ev.counts[depth] = make([]uint8, universe)
+	}
+	ev.counts[depth] = ev.counts[depth][:universe]
 
-	return false
+	return ev.counts[depth]
 }
 
 func (ev *groupWordEval) bitmap(depth, universe int) vec.Bitmap {
@@ -1025,7 +997,7 @@ func (ev *groupWordEval) reduce(p *pred, wx *part.WordIndex, ref *part.ColumnRef
 		posSib := hasPosSibling
 		if !posSib {
 			for _, a := range p.args {
-				if a.kind != predNot {
+				if guaranteedPresentOnPath(a, ev.plan.pathIdx) {
 					posSib = true
 
 					break
@@ -1328,10 +1300,7 @@ func (ev *groupWordEval) evalBitmap(p *pred, wx *part.WordIndex, ref *part.Colum
 
 			return true, nil
 		}
-		if cap(ev.counts) < universe {
-			ev.counts = make([]uint8, universe)
-		}
-		counts := ev.counts[:universe]
+		counts := ev.countBuf(depth, universe)
 		clear(counts)
 		tmp := ev.bitmap(depth+1, universe)
 		for _, a := range live {

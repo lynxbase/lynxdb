@@ -608,6 +608,62 @@ func TestTextOfBlockPageCache(t *testing.T) {
 	}
 }
 
+func TestTextPageCacheInvalidatedByRecheck(t *testing.T) {
+	t.Parallel()
+	p := buildTuned(t, pagedDocs(6000), 4096, Options{}, smallPages)
+	var b Block
+	t.Cleanup(b.Release)
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	textID, ok := p.PathID("text")
+	if !ok {
+		t.Fatal("missing text path")
+	}
+	ref, ok := b.Column(textID, vec.KindString)
+	if !ok || ref.flags&flagPaged == 0 {
+		t.Fatal("expected paged text column")
+	}
+	var dst vec.Column
+	if _, _, err := b.TextOf(ref, []uint32{0}, &dst); err != nil {
+		t.Fatalf("initial TextOf: %v", err)
+	}
+	// Flip a byte near the end of the column's paged payload (inside compressed page bytes).
+	corruptAt := int(ref.off+ref.length) - 8
+	b.data[corruptAt] ^= 0xff
+	defer func() { b.data[corruptAt] ^= 0xff }()
+
+	p.Recheck()
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	// Request both page 0 (previously cached) and the last row (in the last page);
+	// even when requesting only row 0 after corrupting page 0, Recheck must re-verify.
+	b.data[corruptAt] ^= 0xff // restore tail first
+	// Locate page 0's payload byte and corrupt page 0 specifically.
+	chunk := b.data[ref.off+ref.front : ref.off+ref.length]
+	payload, _, _, err := readBlob(chunk, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pt pageTable
+	bodyOff, ok := parsePages(payload, &pt)
+	if !ok || len(pt.sizes) == 0 {
+		t.Fatal("parsePages failed")
+	}
+	pg0Byte := &payload[bodyOff+pt.sizes[0]/2]
+	*pg0Byte ^= 0xff
+	defer func() { *pg0Byte ^= 0xff }()
+
+	p.Recheck()
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := b.TextOf(ref, []uint32{0}, &dst); err == nil {
+		t.Fatalf("expected ErrCorrupt after Recheck on corrupted cached page 0, got nil")
+	}
+}
+
 func BenchmarkTextOfMultiTermSameBlock(b *testing.B) {
 	p := buildTuned(b, pagedDocs(20000), 16384, Options{}, smallPages)
 	var blk Block

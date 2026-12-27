@@ -11,6 +11,45 @@ func TestPruneFDGroupKeysOffsets(t *testing.T) {
 	scan := &ir.Scan{Sources: []ir.Source{{Name: "events"}}, Out: ir.OpenSchema()}
 	id := &ir.FieldRef{Name: "entity_id", T: ir.Any}
 	countAgg := ir.NamedAgg{Name: "c", Agg: &ir.AggCall{Func: ir.MustFunc("count"), T: ir.Int}}
+	pureIntStats := boundedIntStats(map[string]ColumnStats{
+		"entity_id": {PureInt: true, MaxRows: 100_000_000, MinInt: 0, MaxInt: 1 << 32},
+	})
+
+	t.Run("unhinted_dynamic_column_does_not_prune_arithmetic_fd", func(t *testing.T) {
+		agg := &ir.Aggregate{
+			Input: scan,
+			Groups: []ir.NamedExpr{
+				{Name: "entity_id", Expr: id},
+				{Name: "entity_id + 1", Expr: &ir.Binary{Op: ir.OpAdd, L: id, R: ir.IntLit(1), T: ir.Any}},
+			},
+			Aggs: []ir.NamedAgg{countAgg},
+		}
+		optPlan, applied := Optimize(&ir.Plan{Root: agg}, Options{})
+		if err := ir.Validate(optPlan); err != nil {
+			t.Fatalf("Validate: %v", err)
+		}
+		if slices.ContainsFunc(applied, func(a Applied) bool { return a.Rule == "prune-fd-group-keys" }) {
+			t.Fatalf("must not prune arithmetic FD on unhinted dynamic column:\n%s", ir.Render(optPlan))
+		}
+	})
+
+	t.Run("duplicate_bare_key_still_prunes_without_stats", func(t *testing.T) {
+		agg := &ir.Aggregate{
+			Input: scan,
+			Groups: []ir.NamedExpr{
+				{Name: "k1", Expr: id},
+				{Name: "k2", Expr: id},
+			},
+			Aggs: []ir.NamedAgg{countAgg},
+		}
+		optPlan, applied := Optimize(&ir.Plan{Root: agg}, Options{})
+		if err := ir.Validate(optPlan); err != nil {
+			t.Fatalf("Validate: %v", err)
+		}
+		if !slices.ContainsFunc(applied, func(a Applied) bool { return a.Rule == "prune-fd-group-keys" }) {
+			t.Fatalf("expected duplicate bare key to prune, got %v", applied)
+		}
+	})
 
 	t.Run("sql_offset_keys", func(t *testing.T) {
 		agg := &ir.Aggregate{
@@ -28,7 +67,7 @@ func TestPruneFDGroupKeysOffsets(t *testing.T) {
 			Keys:  []ir.SortKey{{Expr: &ir.FieldRef{Name: "c", T: ir.Int}, Desc: true}},
 			Count: 10,
 		}
-		optPlan, applied := Optimize(&ir.Plan{Root: top}, Options{})
+		optPlan, applied := Optimize(&ir.Plan{Root: top}, Options{ColumnStats: pureIntStats})
 		if err := ir.Validate(optPlan); err != nil {
 			t.Fatalf("Validate: %v\n%s", err, ir.Render(optPlan))
 		}
@@ -70,7 +109,7 @@ func TestPruneFDGroupKeysOffsets(t *testing.T) {
 			},
 			Aggs: []ir.NamedAgg{countAgg},
 		}
-		optPlan, applied := Optimize(&ir.Plan{Root: agg}, Options{})
+		optPlan, applied := Optimize(&ir.Plan{Root: agg}, Options{ColumnStats: pureIntStats})
 		if err := ir.Validate(optPlan); err != nil {
 			t.Fatalf("Validate: %v\n%s", err, ir.Render(optPlan))
 		}
@@ -101,7 +140,14 @@ func TestPruneFDGroupKeysComplexAndGuards(t *testing.T) {
 	scan := &ir.Scan{Sources: []ir.Source{{Name: "t"}}, Out: ir.OpenSchema()}
 	a := &ir.FieldRef{Name: "a", T: ir.Any}
 	b := &ir.FieldRef{Name: "b", T: ir.Any}
+	s := &ir.FieldRef{Name: "s", T: ir.Any}
+	m := &ir.FieldRef{Name: "m", T: ir.Any}
 	countAgg := ir.NamedAgg{Name: "c", Agg: &ir.AggCall{Func: ir.MustFunc("count"), T: ir.Int}}
+	statsFn := boundedIntStats(map[string]ColumnStats{
+		"a": {PureInt: true, MaxRows: 1000, MinInt: -100, MaxInt: 100},
+		"b": {PureInt: true, MaxRows: 1000, MinInt: -100, MaxInt: 100},
+		"s": {PureString: true, MaxRows: 1000},
+	})
 
 	t.Run("reversed_order_and_chained_fds", func(t *testing.T) {
 		comp := &ir.Compute{
@@ -122,7 +168,7 @@ func TestPruneFDGroupKeysComplexAndGuards(t *testing.T) {
 			},
 			Aggs: []ir.NamedAgg{countAgg},
 		}
-		optPlan, _ := Optimize(&ir.Plan{Root: agg}, Options{})
+		optPlan, _ := Optimize(&ir.Plan{Root: agg}, Options{ColumnStats: statsFn})
 		if err := ir.Validate(optPlan); err != nil {
 			t.Fatalf("Validate: %v\n%s", err, ir.Render(optPlan))
 		}
@@ -154,7 +200,7 @@ func TestPruneFDGroupKeysComplexAndGuards(t *testing.T) {
 			},
 			Aggs: []ir.NamedAgg{countAgg},
 		}
-		optPlan, _ := Optimize(&ir.Plan{Root: agg}, Options{})
+		optPlan, _ := Optimize(&ir.Plan{Root: agg}, Options{ColumnStats: statsFn})
 		if err := ir.Validate(optPlan); err != nil {
 			t.Fatalf("Validate: %v\n%s", err, ir.Render(optPlan))
 		}
@@ -179,7 +225,7 @@ func TestPruneFDGroupKeysComplexAndGuards(t *testing.T) {
 			},
 			Aggs: []ir.NamedAgg{countAgg},
 		}
-		optPlan, _ := Optimize(&ir.Plan{Root: agg}, Options{})
+		optPlan, _ := Optimize(&ir.Plan{Root: agg}, Options{ColumnStats: statsFn})
 		if err := ir.Validate(optPlan); err != nil {
 			t.Fatalf("Validate: %v\n%s", err, ir.Render(optPlan))
 		}
@@ -198,6 +244,7 @@ func TestPruneFDGroupKeysComplexAndGuards(t *testing.T) {
 		typeofFunc := ir.MustFunc("typeof")
 		isNullFunc := ir.MustFunc("is_null")
 		nowFunc := ir.MustFunc("now")
+		toNumberFunc := ir.MustFunc("tonumber")
 
 		guardPlans := []struct {
 			name string
@@ -211,6 +258,39 @@ func TestPruneFDGroupKeysComplexAndGuards(t *testing.T) {
 					Groups: []ir.NamedExpr{
 						{Name: "a", Expr: a},
 						{Name: "a1", Expr: &ir.Binary{Op: ir.OpSub, L: a, R: ir.IntLit(1), T: ir.Any}},
+					},
+					Aggs: []ir.NamedAgg{countAgg},
+				},
+			},
+			{
+				name: "mixed_or_float_column",
+				root: &ir.Aggregate{
+					Input: scan,
+					Groups: []ir.NamedExpr{
+						{Name: "m", Expr: m},
+						{Name: "m1", Expr: &ir.Binary{Op: ir.OpAdd, L: m, R: ir.IntLit(1), T: ir.Any}},
+					},
+					Aggs: []ir.NamedAgg{countAgg},
+				},
+			},
+			{
+				name: "string_column_in_arithmetic",
+				root: &ir.Aggregate{
+					Input: scan,
+					Groups: []ir.NamedExpr{
+						{Name: "s", Expr: s},
+						{Name: "s1", Expr: &ir.Binary{Op: ir.OpSub, L: s, R: ir.IntLit(1), T: ir.Any}},
+					},
+					Aggs: []ir.NamedAgg{countAgg},
+				},
+			},
+			{
+				name: "string_column_tonumber_may_emit_whole_float",
+				root: &ir.Aggregate{
+					Input: scan,
+					Groups: []ir.NamedExpr{
+						{Name: "s", Expr: s},
+						{Name: "n", Expr: &ir.Call{Func: toNumberFunc, Args: []ir.Expr{s}, T: ir.Any}},
 					},
 					Aggs: []ir.NamedAgg{countAgg},
 				},
@@ -300,7 +380,7 @@ func TestPruneFDGroupKeysComplexAndGuards(t *testing.T) {
 
 		for _, tc := range guardPlans {
 			t.Run(tc.name, func(t *testing.T) {
-				optPlan, applied := Optimize(&ir.Plan{Root: tc.root}, Options{})
+				optPlan, applied := Optimize(&ir.Plan{Root: tc.root}, Options{ColumnStats: statsFn})
 				if err := ir.Validate(optPlan); err != nil {
 					t.Fatalf("Validate: %v", err)
 				}

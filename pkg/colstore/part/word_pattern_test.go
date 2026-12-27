@@ -592,6 +592,43 @@ func TestUnlistedSummaryV2AdversarialHexAndUnicode(t *testing.T) {
 	}
 }
 
+func TestWordIndexFuzzyNonTokenAndNonASCIIPrefixExactness(t *testing.T) {
+	t.Parallel()
+	postings := []WordPosting{
+		{Word: []byte("azbc"), IDs: []uint32{0}, Rows: 1},
+		{Word: []byte("connection"), IDs: []uint32{1}, Rows: 1},
+	}
+	_, dir, err := EncodeWordIndexSplit(nil, nil, WordIndexSplitInput{
+		Universe: 16, Postings: postings, Complete: true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var x WordIndex
+	if err := DecodeWordDir(dir, 16, false, &x); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, pat := range []tokenfilter.Pattern{
+		tokenfilter.Fuzzy("a_bc", 1, 2, true),
+		tokenfilter.Fuzzy("co_nection", 1, 3, true),
+		tokenfilter.Fuzzy("co-nection", 2, 3, false),
+		tokenfilter.Fuzzy("é_bc", 2, 2, true),
+		tokenfilter.Fuzzy("ébc", 1, 1, true),
+	} {
+		got := x.AppendMatchingWords(nil, &pat)
+		var want []int
+		for i, p := range postings {
+			if pat.MatchWord(p.Word) {
+				want = append(want, i)
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("pat=%v: WordIndex matched %v, want %v", pat, got, want)
+		}
+	}
+}
+
 func BenchmarkWordIndexAppendMatchingWords(b *testing.B) {
 	p := buildPart(b, templatedDocs(16384), 16384, Options{})
 	var blk Block
