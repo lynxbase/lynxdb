@@ -2361,34 +2361,31 @@ func (s *Store) runCounts(free []*Handle) (due int) {
 		partition int64
 		tier      int
 	}
-	groups := map[group]int{}
+	type counts struct{ total, whole int }
+	groups := map[group]counts{}
 	seen := map[uint64]bool{}
 	for _, h := range nonColdBase {
 		if seen[h.Run] {
 			continue
 		}
 		seen[h.Run] = true
-		groups[group{h.Partition, h.Tier}]++
+		g := group{h.Partition, h.Tier}
+		c := groups[g]
+		c.total++
+		if !coldParts[h.Partition] && whole[partRun{h.Partition, h.Run}] {
+			c.whole++
+		}
+		groups[g] = c
 	}
 	if fan := s.mergePolicy().FanIn; fan >= 2 {
-		for g, n := range groups {
-			if n < fan {
+		for g, c := range groups {
+			if _, cold := coldDue[g.partition]; cold {
 				continue
 			}
-			p := g.partition
-			count := n / fan * fan
-			_, cold := coldDue[p]
-			_, closed := whole[p]
-			if !cold && (!closed || coldParts[p]) {
-				due += count
-			}
+			// Settled partitions can still have complete higher tiers alongside
+			// flushed runs. Count both without charging a run twice.
+			due += max(c.whole, c.total/fan*fan)
 		}
-	}
-	for p, runs := range whole {
-		if coldParts[p] {
-			continue
-		}
-		due += runs
 	}
 	for _, runs := range coldDue {
 		due += runs
@@ -2645,8 +2642,8 @@ func (s *Store) noteArrival(files []*PartFile) {
 	}
 }
 
-// wholeDue counts runs eligible for a whole merge in each closed partition.
-func (s *Store) wholeDue(parts []*Handle) map[int64]int {
+// wholeDue identifies runs eligible for a whole merge in each closed partition.
+func (s *Store) wholeDue(parts []*Handle) map[partRun]bool {
 	width := int64(s.opts.Partition)
 	if width <= 0 || s.mergePolicy().FanIn < 2 {
 		return nil
@@ -2658,13 +2655,7 @@ func (s *Store) wholeDue(parts []*Handle) map[int64]int {
 			closed = append(closed, h)
 		}
 	}
-	taken := wholeRuns(closed)
-	runs := map[int64]int{}
-	for k := range taken {
-		runs[k.partition]++
-	}
-
-	return runs
+	return wholeRuns(closed)
 }
 
 // partRun names the parts of one run in one partition: the runs that
@@ -2676,8 +2667,8 @@ type partRun struct {
 
 // wholeRuns returns the runs that the whole merges of the partitions of
 // parts take: every run of a partition, unless a merged run holds seven
-// eighths of its rows, which settles the partition, and then its flushed
-// runs alone. A flushed run is taken even alone, as a merge builds the
+// eighths of its rows, which settles the partition, and then only flushed
+// runs and runs with deferred indexes. A flushed run is taken even alone, as a merge builds the
 // lists of its words.
 func wholeRuns(parts []*Handle) map[partRun]bool {
 	rows, held := map[int64]uint64{}, map[partRun]uint64{}

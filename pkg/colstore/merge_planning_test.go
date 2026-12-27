@@ -456,3 +456,17 @@ func TestHistoricalMergeJobCap(t *testing.T) {
 		t.Fatalf("rows=%d sum=%d", rows, sum)
 	}
 }
+
+func TestSettledPartitionCountsReadyHigherTiers(t *testing.T) {
+	s := Store{dir: &Dir{mode: StorageModeLocal}, opts: StoreOptions{Partition: time.Hour, MergeFanIn: 4, MergeBacklog: 4}}
+	var parts []*Handle
+	for i, tier := range []int{3, 1, 1, 1, 1, 0} {
+		h := &Handle{PartMeta: PartMeta{Partition: 1, Run: uint64(i + 1), Tier: tier}}
+		h.Entry.Rows = 1
+		parts = append(parts, h)
+	}
+	parts[0].Entry.Rows = 1000
+	if got := s.runCounts(parts); got != 5 {
+		t.Fatalf("due=%d, want four tier one runs and a flush", got)
+	}
+}
