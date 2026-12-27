@@ -522,7 +522,7 @@ func TestTextOfBlockPageCache(t *testing.T) {
 		}
 	}
 
-	// Switching columns within the same block replaces the single-column cache cleanly.
+	// Switching columns within the same block retains the previous column's pages.
 	var fullSparse vec.Column
 	if err := b.Decode(sparseRef, &fullSparse); err != nil {
 		t.Fatal(err)
@@ -548,6 +548,38 @@ func TestTextOfBlockPageCache(t *testing.T) {
 		if !bytes.Equal(gotSparse.Bytes(k), fullSparse.Bytes(int(id))) {
 			t.Fatalf("sparse TextOf mismatch at row %d", id)
 		}
+	}
+	// Returning to the first column after reading sparse must still hit cache.
+	readBack, _, err := b.TextOf(textRef, idsA, &gotA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if readBack != 0 {
+		t.Fatalf("expected multi-column cache hit on text after sparse, got read=%d", readBack)
+	}
+	// Re-opening the same (part, block) preserves the page cache; Release clears it.
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	textRef, _ = b.Column(textID, vec.KindString)
+	readSame, _, err := b.TextOf(textRef, idsB, &gotB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if readSame != 0 {
+		t.Fatalf("expected same-block OpenBlock to retain page cache, got read=%d", readSame)
+	}
+	b.Release()
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	textRef, _ = b.Column(textID, vec.KindString)
+	readAfterRelease, _, err := b.TextOf(textRef, idsA, &gotA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if readAfterRelease == 0 {
+		t.Fatal("expected Release to clear page cache")
 	}
 
 	// Opening another block invalidates the previous block's cached pages.

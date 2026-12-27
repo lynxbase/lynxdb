@@ -2122,9 +2122,6 @@ func (b *Block) ReleaseBlock() {
 		b.words[i].releaseMem()
 	}
 	b.sharedWords.releaseMem()
-	if b.d != nil && b.d.pageCachePart == b.part && b.d.pageCacheBlk == b.index {
-		b.d.clearPageCache()
-	}
 	if b.nPins == 0 && len(b.extraPins) == 0 {
 		return
 	}
@@ -2157,6 +2154,9 @@ func (b *Block) releaseGroupPins() {
 // predicted-taken branch with zero allocations.
 func (b *Block) Release() {
 	b.ReleaseBlock()
+	if b.d != nil {
+		b.d.clearPageCache()
+	}
 	if b.nGroupPins > 0 || b.groupPart != nil {
 		b.releaseGroupPins()
 	}
@@ -2581,6 +2581,9 @@ func (p *Part) OpenBlock(i int, b *Block) error {
 	b.timesRead, b.depth = false, 0
 	if b.d == nil {
 		b.d = &b.ownD
+	}
+	if b.d.pageCachePart != nil && (b.d.pageCachePart != p || b.d.pageCacheBlk != i) {
+		b.d.clearPageCache()
 	}
 	if space := b.anchorSpace(); space.owner == b {
 		space.anchors = space.anchors[:0]

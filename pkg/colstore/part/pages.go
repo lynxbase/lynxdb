@@ -578,13 +578,16 @@ func (b *Block) textOfRemote(ref *ColumnRef, ids []uint32, dst *vec.Column) (rea
 	d.vals = vals
 
 	// Coalesce only the uncached pages holding vals and pin them via b.advise.
-	cacheMatch := d.pageCachePart == b.part && d.pageCacheBlk == b.index && d.pageCacheSlot == ref.slot
+	var cachedMask uint64
+	if col := d.findCachedCol(b.part, b.index, ref.slot); col != nil {
+		cachedMask = col.mask
+	}
 	spans, first, k := b.spans[:0], 0, 0
 	at := bodyBase
 	for pg, n := range t.values {
 		end := first + int(n)
 		if k < len(vals) && int(vals[k]) < end {
-			if !(cacheMatch && pg < maxPages && d.pageCacheMask&(uint64(1)<<pg) != 0) {
+			if !(pg < maxPages && cachedMask&(uint64(1)<<pg) != 0) {
 				spans = append(spans, [2]uint32{at, at + t.sizes[pg]})
 			}
 			for k < len(vals) && int(vals[k]) < end {
@@ -670,35 +673,47 @@ const maxBlockPageCacheBytes = 4 << 20
 // cachedTextPage returns the cached decompressed bytes of page pg for (b, ref),
 // or nil on cache miss.
 func (b *Block) cachedTextPage(d *decodeScratch, ref *ColumnRef, pg int) []byte {
-	if pg < maxPages && d.pageCachePart == b.part && d.pageCacheBlk == b.index &&
-		d.pageCacheSlot == ref.slot && d.pageCacheMask&(uint64(1)<<pg) != 0 {
-		return d.pageCacheBuf[d.pageCacheOff[pg]:d.pageCacheEnd[pg]]
+	if pg >= maxPages {
+		return nil
+	}
+	col := d.findCachedCol(b.part, b.index, ref.slot)
+	if col != nil && col.mask&(uint64(1)<<pg) != 0 {
+		return d.pageCacheBuf[col.off[pg]:col.end[pg]]
 	}
 
 	return nil
 }
 
 // storeTextPage caches the decompressed bytes of page pg for (b, ref) while
-// staying within maxBlockPageCacheBytes.
+// staying within maxBlockPageCacheBytes across up to maxCachedBlockCols columns.
 func (b *Block) storeTextPage(d *decodeScratch, ref *ColumnRef, pg int, page []byte) {
 	if pg >= maxPages {
 		return
 	}
-	if d.pageCachePart != b.part || d.pageCacheBlk != b.index || d.pageCacheSlot != ref.slot {
+	if d.pageCachePart != b.part || d.pageCacheBlk != b.index {
 		d.pageCachePart = b.part
 		d.pageCacheBlk = b.index
-		d.pageCacheSlot = ref.slot
-		d.pageCacheMask = 0
+		d.pageCacheColsLen = 0
 		d.pageCacheBuf = d.pageCacheBuf[:0]
+	}
+	col := d.findCachedCol(b.part, b.index, ref.slot)
+	if col == nil {
+		if d.pageCacheColsLen >= maxCachedBlockCols {
+			return
+		}
+		col = &d.pageCacheCols[d.pageCacheColsLen]
+		col.slot = ref.slot
+		col.mask = 0
+		d.pageCacheColsLen++
 	}
 	if len(d.pageCacheBuf)+len(page) > maxBlockPageCacheBytes {
 		return
 	}
 	off := uint32(len(d.pageCacheBuf))
 	d.pageCacheBuf = append(d.pageCacheBuf, page...)
-	d.pageCacheOff[pg] = off
-	d.pageCacheEnd[pg] = uint32(len(d.pageCacheBuf))
-	d.pageCacheMask |= uint64(1) << pg
+	col.off[pg] = off
+	col.end[pg] = uint32(len(d.pageCacheBuf))
+	col.mask |= uint64(1) << pg
 }
 
 func (b *Block) textOfChunk(ref *ColumnRef, chunk []byte, ids []uint32, dst *vec.Column) (read, pages int, err error) {
@@ -769,13 +784,16 @@ func (b *Block) textOfChunk(ref *ColumnRef, chunk []byte, ids []uint32, dst *vec
 	// The pages that hold them are asked for together before the first is
 	// read, unless the whole chunk was.
 	if b.part.readAhead != nil && b.part.advised[ref.slot>>6].Load()&(1<<(ref.slot&63)) == 0 {
-		cacheMatch := d.pageCachePart == b.part && d.pageCacheBlk == b.index && d.pageCacheSlot == ref.slot
+		var cachedMask uint64
+		if col := d.findCachedCol(b.part, b.index, ref.slot); col != nil {
+			cachedMask = col.mask
+		}
 		spans, first, k := b.spans[:0], 0, 0
 		at := ref.off + frontBodyOff
 		for pg, n := range t.values {
 			end := first + int(n)
 			if k < len(vals) && int(vals[k]) < end {
-				if !(cacheMatch && pg < maxPages && d.pageCacheMask&(uint64(1)<<pg) != 0) {
+				if !(pg < maxPages && cachedMask&(uint64(1)<<pg) != 0) {
 					spans = append(spans, [2]uint32{at, at + t.sizes[pg]})
 				}
 				for k < len(vals) && int(vals[k]) < end {
@@ -940,12 +958,15 @@ func (b *Block) scanFilteredChunk(ref *ColumnRef, chunk []byte, hashes []uint64,
 		return 0, pages, values, nil
 	}
 	frontBodyOff := ref.front + uint32(len(chunk[ref.front:])-len(afterBlob)-len(payload)) + bodyOff
-	cacheMatch := d.pageCachePart == b.part && d.pageCacheBlk == b.index && d.pageCacheSlot == ref.slot
+	var cachedMask uint64
+	if col := d.findCachedCol(b.part, b.index, ref.slot); col != nil {
+		cachedMask = col.mask
+	}
 	if b.part.readAhead != nil && b.part.advised[ref.slot>>6].Load()&(1<<(ref.slot&63)) == 0 {
 		spans := b.spans[:0]
 		at := ref.off + frontBodyOff
 		for pg, sz := range t.sizes {
-			if keep&(uint64(1)<<uint(pg)) != 0 && !(cacheMatch && pg < maxPages && d.pageCacheMask&(uint64(1)<<pg) != 0) {
+			if keep&(uint64(1)<<uint(pg)) != 0 && !(pg < maxPages && cachedMask&(uint64(1)<<pg) != 0) {
 				spans = append(spans, [2]uint32{at, at + sz})
 			}
 			at += sz
@@ -1088,11 +1109,14 @@ func (b *Block) scanFilteredRemote(ref *ColumnRef, hashes []uint64, anyHash bool
 		return 0, pages, values, nil
 	}
 	bodyBase := ref.off + ref.front + uint32(hn) + bodyOff
-	cacheMatch := d.pageCachePart == b.part && d.pageCacheBlk == b.index && d.pageCacheSlot == ref.slot
+	var cachedMask uint64
+	if col := d.findCachedCol(b.part, b.index, ref.slot); col != nil {
+		cachedMask = col.mask
+	}
 	spans := b.spans[:0]
 	at := bodyBase
 	for pg, sz := range t.sizes {
-		if keep&(uint64(1)<<uint(pg)) != 0 && !(cacheMatch && pg < maxPages && d.pageCacheMask&(uint64(1)<<pg) != 0) {
+		if keep&(uint64(1)<<uint(pg)) != 0 && !(pg < maxPages && cachedMask&(uint64(1)<<pg) != 0) {
 			spans = append(spans, [2]uint32{at, at + sz})
 		}
 		at += sz
