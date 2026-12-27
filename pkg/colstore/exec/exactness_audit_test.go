@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec/irplan"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
+	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/spill"
 	"github.com/lynxbase/lynxdb/pkg/sql"
@@ -583,5 +585,114 @@ func TestOneIntTailSpillExactness(t *testing.T) {
 			t.Fatalf("peers=%d: got %d rows, want %d", peers, got.Rows, distinctKeys)
 		}
 		assertSpillResultsEqual(t, fmt.Sprintf("peers=%d", peers), want, got, false)
+	}
+}
+
+func TestGroupWordsWithinNotAndNestedAtLeastExactness(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Build a persistent word-indexed part via colstore.Store so HasGroupWordIndex() is true.
+	st, err := colstore.OpenStore(filepath.Join(t.TempDir(), "store"), colstore.StoreOptions{
+		BlockRows:     1024,
+		BufferBytes:   64 << 10,
+		MergeFanIn:    8,
+		FlushInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	var ts int64 = 1_700_000_000_000_000_000
+	err = st.Load(ctx, 0, 0, func(l *colstore.Loader) error {
+		for blk := range 4 {
+			b := l.Batch()
+			const rows = 1024
+			nbytes := 0
+			for r := range rows {
+				h1 := uint64(blk*rows+r)*0x9e3779b97f4a7c15 + 1
+				h2 := h1*0xbf58476d1ce4e5b9 + 7
+				var doc string
+				switch {
+				case r < 400:
+					doc = fmt.Sprintf(`{"ts":%d,"other":%d,"msg":"hello w1 w2 w3 w5 upstream worker latency %016x %016x"}`, ts, r, h1, h2)
+				case r < 580:
+					doc = fmt.Sprintf(`{"ts":%d,"other":%d,"msg":"hello world u1 u2 u3 w5 upstream worker latency %016x %016x"}`, ts, r, h1, h2)
+				case r < 600:
+					doc = fmt.Sprintf(`{"ts":%d,"other":%d,"msg":"hello world u4 u5 upstream worker latency %016x %016x"}`, ts, r, h1, h2)
+				default:
+					if blk%2 == 0 {
+						doc = fmt.Sprintf(`{"ts":%d,"other":%d,"msg":null}`, ts, r)
+					} else {
+						doc = fmt.Sprintf(`{"ts":%d,"other":%d}`, ts, r)
+					}
+				}
+				if err := b.AddJSON([]byte(doc), ts); err != nil {
+					return err
+				}
+				ts += 1000
+				nbytes += len(doc) + 1
+			}
+			b.Bytes = nbytes
+			if err := l.Put(b); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := st.ReadSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(snap.Release)
+	if !snap.Parts()[0].HasGroupWordIndex() {
+		t.Fatalf("expected GroupWordIndex on persistent part")
+	}
+
+	msgCol := anyOf("msg")
+	word := func(s string) *exec.Expr {
+		return exec.Match(msgCol, tokenfilter.Word(s).IgnoreCase())
+	}
+
+	// Case 1: predOr sibling that holds on NULL rows + negated field match (within=true).
+	withinNotFilter := exec.And(
+		exec.Or(word("absent1"), exec.Not(word("absent2"))),
+		exec.Eq(word("world"), exec.Bool(false)),
+	)
+	// Case 2: nested OpAtLeast (need >= 4) inside outer OpAtLeast (need >= 4).
+	innerAtLeast := exec.AtLeast(4, word("u1"), word("u2"), word("u3"), word("u4"), word("u5"))
+	outerAtLeast := exec.AtLeast(4, word("w1"), word("w2"), word("w3"), innerAtLeast, word("w5"))
+
+	for _, tc := range []struct {
+		name   string
+		filter *exec.Expr
+		want   int64
+	}{
+		{"sparse_or_with_within_not", withinNotFilter, 4 * 400},
+		{"nested_at_least_need4", outerAtLeast, 4 * 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := &exec.Aggregate{
+				Input: &exec.Scan{Filter: tc.filter},
+				Aggs:  []exec.Agg{{Name: "c", Func: exec.Count}},
+			}
+			gotIdx, err := exec.Run(ctx, snap, plan, exec.Options{})
+			if err != nil {
+				t.Fatalf("indexed run: %v", err)
+			}
+			gotRaw, err := exec.Run(ctx, snap, plan, exec.Options{ScanText: true})
+			if err != nil {
+				t.Fatalf("raw run: %v", err)
+			}
+			idxCnt := gotIdx.Value(0, 0).Int
+			rawCnt := gotRaw.Value(0, 0).Int
+			if rawCnt != tc.want || idxCnt != rawCnt {
+				t.Fatalf("%s: indexed=%d raw=%d want=%d", tc.name, idxCnt, rawCnt, tc.want)
+			}
+		})
 	}
 }
