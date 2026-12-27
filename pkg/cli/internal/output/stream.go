@@ -11,11 +11,13 @@ import (
 // StreamRowWriter incrementally writes decoded row maps as CSV, TSV, or Raw
 // without buffering the entire result set in memory. Column headers for CSV
 // and TSV are established from the first row in canonical display order.
+// Fields first seen in a later row cause an error rather than silent data loss.
 type StreamRowWriter struct {
 	format Format
 	bw     *bufio.Writer
 	cw     *csv.Writer
 	cols   []string
+	known  map[string]struct{}
 	record []string
 	header bool
 }
@@ -34,13 +36,28 @@ func NewStreamRowWriter(w io.Writer, format Format) *StreamRowWriter {
 	return sw
 }
 
+func (s *StreamRowWriter) initColumns(row map[string]interface{}) {
+	s.cols = collectColumns([]map[string]interface{}{row})
+	s.record = make([]string, len(s.cols))
+	s.known = make(map[string]struct{}, len(s.cols))
+	for _, col := range s.cols {
+		s.known[col] = struct{}{}
+	}
+}
+
 // WriteRow formats and writes a single row map immediately.
 func (s *StreamRowWriter) WriteRow(row map[string]interface{}) error {
+	if s.header {
+		for col := range row {
+			if _, ok := s.known[col]; !ok {
+				return fmt.Errorf("%s stream schema changed after the first row (new field %q); output is incomplete: use --format ndjson or fill missing fields in the query", s.format, col)
+			}
+		}
+	}
 	switch s.format {
 	case FormatCSV:
 		if !s.header {
-			s.cols = collectColumns([]map[string]interface{}{row})
-			s.record = make([]string, len(s.cols))
+			s.initColumns(row)
 			if err := s.cw.Write(s.cols); err != nil {
 				return err
 			}
@@ -52,8 +69,7 @@ func (s *StreamRowWriter) WriteRow(row map[string]interface{}) error {
 		return s.cw.Write(s.record)
 	case FormatTSV:
 		if !s.header {
-			s.cols = collectColumns([]map[string]interface{}{row})
-			s.record = make([]string, len(s.cols))
+			s.initColumns(row)
 			for i, col := range s.cols {
 				s.record[i] = quoteTSVField(col)
 			}
