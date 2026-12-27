@@ -49,11 +49,11 @@ func benchmarkBackfill(b *testing.B, stream bool) {
 		policy MergePolicy
 	}{
 		{"default", MergePolicy{}},
-		{"deferred", MergePolicy{FanIn: 32, MaxConcurrent: 3, DeferWordIndexTier: 2}},
+		{"deferred", MergePolicy{FanIn: 32, Backlog: 128, MaxConcurrent: 3, DeferWordIndexTier: 2}},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			for b.Loop() {
-				historicalMerge(b, 256, 4096, tc.policy, stream)
+				historicalMerge(b, 256, 8192, tc.policy, stream)
 			}
 		})
 	}
@@ -61,13 +61,12 @@ func benchmarkBackfill(b *testing.B, stream bool) {
 
 func historicalMerge(b testing.TB, flushes, batch int, policy MergePolicy, stream bool) {
 	p := NewMergeWorkerPool(0)
-
 	opts := StoreOptions{Partition: 24 * time.Hour, FlushInterval: -1, MergeWorkerPool: p}
 	if stream {
 		// Scale the flush threshold down to keep hundreds of historical runs
 		// in the workload without requiring a multi-gigabyte input fixture.
-		opts.FlushBytes = 2 << 20
-		opts.BufferBytes = 64 << 20
+		opts.FlushBytes = 4 << 20
+		opts.BufferBytes = 4 << 20
 	}
 	opts.MergeBudget = opts.MergeMemoryBudget()
 	opts.MergeBudget.SetPolicy(policy)

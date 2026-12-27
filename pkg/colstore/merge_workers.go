@@ -149,6 +149,8 @@ func (p *MergeWorkerPool) Configure(fixed, boost int) {
 	base := DefaultMergeWorkers(p.cpus)
 	if boost <= 0 {
 		boost = p.cpus / 2
+	} else {
+		base = min(base, boost)
 	}
 	c := &workerLimits{fixed: fixed, base: base, boost: max(base, min(boost, p.cpus-1)), maxCap: p.cpus}
 	if fixed > 0 {

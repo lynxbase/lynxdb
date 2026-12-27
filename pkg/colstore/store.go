@@ -114,9 +114,9 @@ type StoreOptions struct {
 	// setting is supplied, each unit also contributes 8 MiB to the budget.
 	MergeBlocks int
 	// MergeBacklog makes merges give way to the rows that wait in Append's
-	// buffers and to their flushes, which the callers of Append and Sync
-	// wait for, while fewer runs than this are due to be merged; zero
-	// means 64, and a negative value lets both share the disk.
+	// buffers and to flushes until half this many runs are due. Worker
+	// permits ramp up to full boost at this threshold. Zero means 64,
+	// and a negative value lets both share the disk.
 	MergeBacklog int
 	// Partition is the span of time whose rows are kept and merged apart
 	// from all others, so that a time range reads only the spans it meets
@@ -3128,6 +3128,11 @@ func (s *Store) mergeRuns(runs []sortedRun, intermediate, lone bool) (err error)
 	} else if s.opts.MergeWorkers != nil {
 		coresLimit = max(1, cap(s.opts.MergeWorkers))
 	}
+	// Parallel tiered jobs share the same cores. Aim for four times the
+	// minimum range size to avoid sampling and syncing tiny output files.
+	if intermediate {
+		coresLimit = min(coresLimit, max(1, int(rows/(4*mergedPartRows))))
+	}
 	n := mergeRangeCount(rows, coresLimit, len(runs), s.opts.BlockRows)
 	rm := &rangeMerges{s: s, srcs: srcs, runs: len(runs), opts: s.partOptions(), lone: lone, workerPool: s.workerPool, targetLoc: targetLoc}
 	rm.opts.Intermediate = intermediate
@@ -3143,15 +3148,20 @@ func (s *Store) mergeRuns(runs []sortedRun, intermediate, lone bool) (err error)
 	if rm.opts.FilterGroupBytes == 0 {
 		rm.opts.FilterGroupBytes = part.CompactFilterGroupBytes
 	}
-	// Flushed runs have no lists of words, and may be at another level:
-	// their blocks are encoded again, not taken over as they are stored.
-	flushed := map[*part.Part]bool{}
-	for _, r := range runs {
-		for _, h := range r.parts {
-			flushed[h.Part] = r.tier == 0 || h.Part.DeferredIndexes()
+	// A structural merge may copy compatible non-overlapping flush blocks.
+	// Final writers must re-encode those blocks for word lists, dictionaries
+	// and the requested compression level, including after a reopen.
+	if !rm.opts.DeferredIndexes {
+		rewrite := make(map[*part.Part]bool)
+		for _, r := range runs {
+			for _, h := range r.parts {
+				if r.tier == 0 || h.Part.DeferredIndexes() {
+					rewrite[h.Part] = true
+				}
+			}
 		}
+		rm.opts.Stored = func(p *part.Part) bool { return !rewrite[p] }
 	}
-	rm.opts.Stored = func(p *part.Part) bool { return !flushed[p] }
 	if err := rm.plan(s.mergeCtx, n); err != nil {
 		if errors.Is(err, ErrMergeMemory) && len(runs) > 2 {
 			// Leave an unmatched run for the next turn. Each commit
@@ -3478,7 +3488,10 @@ func (rm *rangeMerges) merge(r *mergeRange) error {
 	rm.filesMu.Unlock()
 	opts := rm.opts
 	opts.MergeBytes = r.bytes
-	if !rm.lone {
+	// Tiered merges already parallelize across jobs and key ranges. Giving
+	// each range extra column encoders duplicates their scratch buffers and
+	// competes with the next shallow job for permits.
+	if !rm.lone && !rm.opts.Intermediate {
 		opts.AcquireCore = rm.acquireCore
 	}
 	opts.RecentRows = len(opts.SortKey) > 0
@@ -3637,12 +3650,14 @@ const pressingBytes = 16 << 20
 // errStopped is what a merge returns when the store closed while it ran.
 var errStopped = errors.New("colstore: merge stopped by Close")
 
-// giveWay runs before every write of a merge: it holds the merge back while
-// rows wait in the buffers for a flush or a flush is writing them, and fewer
-// runs are due to be merged than the backlog that merges may not let grow,
-// and it stops the merge once the store closes.
+// Once permits ramp up, sleeping writers would hold the worker and byte
+// reservations needed to drain the backlog.
 func (s *Store) giveWay() error {
-	for (s.flushWrites.Load() > 0 || s.buffered.Load() >= pressingBytes) && s.RunsDue() < s.mergePolicy().Backlog && !s.opts.Admission.Active() && !s.closed.Load() && s.opts.MergeBudget.draining.Load() == 0 {
+	for (s.flushWrites.Load() > 0 || s.buffered.Load() >= pressingBytes) && !s.closed.Load() {
+		backlog := s.mergePolicy().Backlog
+		if backlog <= 0 || s.RunsDue() >= max(1, backlog/2) || s.opts.Admission.Active() || s.opts.MergeBudget.draining.Load() != 0 {
+			break
+		}
 		time.Sleep(2 * time.Millisecond)
 	}
 	if s.closed.Load() {
