@@ -1,9 +1,11 @@
 package colstore
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"runtime"
 	"slices"
 	"sort"
@@ -203,6 +205,10 @@ func (s *Store) cutRun(parts []runPart, partition int64, segs []segment) []runPa
 // runWriters keeps part writers between flushes for their buffers.
 var runWriters sync.Pool
 
+const flushWriteBytes = 32 << 10
+
+var flushWriters = sync.Pool{New: func() any { return bufio.NewWriterSize(nil, flushWriteBytes) }}
+
 // writeRunPart writes one part of a run and returns its file: the rows of
 // its segments in the order of their keys and times, and those equal in
 // both in the order of the segments.
@@ -226,11 +232,26 @@ func (s *Store) writeRunPart(p *runPart, staged bool) (out *PartFile, err error)
 	// blocks again: the lists of their words are built there, once.
 	flushed := s.partOptions()
 	flushed.Level, flushed.NoWordIndex = s.opts.FlushLevel, true
+	// At the merge backlog watermark, coalesce small flush writes so the
+	// competing writers spend less time in the kernel. A flush must never
+	// wait for extra memory to release its ingest reservation.
+	var dest io.Writer = pf
+	var buf *bufio.Writer
+	if !staged && s.opts.MergeBacklog > 0 && s.RunsDue() >= s.opts.MergeBacklog && s.opts.IngestBudget.TryReserveSpare(flushWriteBytes) {
+		buf = flushWriters.Get().(*bufio.Writer)
+		buf.Reset(pf)
+		dest = buf
+		defer func() {
+			buf.Reset(nil)
+			flushWriters.Put(buf)
+			s.opts.IngestBudget.Release(flushWriteBytes)
+		}()
+	}
 	pw, _ := runWriters.Get().(*part.Writer)
 	if pw == nil {
-		pw = part.NewWriter(pf, flushed)
+		pw = part.NewWriter(dest, flushed)
 	} else {
-		pw.Reset(pf, flushed)
+		pw.Reset(dest, flushed)
 	}
 	block := s.cut.take(shred.Options{}, s.opts.IngestBudget)
 	runs := make([]shred.Run, len(p.segs))
@@ -272,6 +293,11 @@ func (s *Store) writeRunPart(p *runPart, staged bool) (out *PartFile, err error)
 	}
 	if err := pw.Close(); err != nil {
 		return nil, err
+	}
+	if buf != nil {
+		if err := buf.Flush(); err != nil {
+			return nil, err
+		}
 	}
 	s.countWrites(0, pw)
 	s.cut.keep(block, s.maxShards, s.opts.IngestBudget)

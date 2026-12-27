@@ -548,3 +548,45 @@ func TestIngestBudgetConcurrent64IndexesRace(t *testing.T) {
 		t.Fatalf("Used() after closing 64 stores = %d, want 0", used)
 	}
 }
+
+func TestFlushAtMergeBacklogWithAndWithoutSpareMemory(t *testing.T) {
+	const limit = 64 << 20
+	pool := mem.NewBytePool("ingest", limit)
+	budget := NewIngestBudget(IngestBudgetConfig{Pool: pool})
+	opts := StoreOptions{
+		IngestBudget: budget, MergeBacklog: 1, MergeFanIn: 16,
+		Partition: 24 * time.Hour, FlushInterval: -1, SortKey: []string{"svc"},
+	}
+	s, err := OpenStore(t.TempDir(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	// The first flush creates debt. The next can buffer its writes and
+	// the last must finish even with no spare memory available.
+	for i := range 3 {
+		if i > 0 && s.RunsDue() == 0 {
+			t.Fatal("expected closed partition debt")
+		}
+		if refused, err := s.AppendAt(runDocs(i*512, 512), 1700000000000000000); err != nil || refused != 0 {
+			t.Fatalf("append: refused=%d err=%v", refused, err)
+		}
+		if i == 2 && !pool.TryReserve(limit*3/4) {
+			t.Fatal("could not simulate competing ingest")
+		}
+		if err := s.Sync(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pool.Release(limit * 3 / 4)
+	const total = 3 * 512
+	if rows, sum := rowsAndSumOf(t, s.Table()); rows != total || sum != total*(total-1)/2 {
+		t.Fatalf("rows=%d sum=%d", rows, sum)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if budget.Used() != 0 {
+		t.Fatalf("reserved=%d", budget.Used())
+	}
+}
