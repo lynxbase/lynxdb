@@ -1920,6 +1920,12 @@ func (a *aggWorker) feedColumn(i int, kind vec.Kind, t *target, n int, idx []uin
 
 			return nil
 		}
+		if kind == vec.KindInt && t.gid == nil && idx == nil && !w.x.scanText && w.ext == nil && w.lake == nil && w.p != nil && w.b != nil &&
+			len(arg.distinct) == 0 && arg.stateKinds&kindBit(vec.KindInt) == 0 && !arg.sketched {
+			if done, err := a.feedBlockIntMeta(arg, t, ref); done || err != nil {
+				return err
+			}
+		}
 	}
 	if kind == vec.KindString && a.coded.args[i] {
 		if d, ref := w.dictionary(arg.expr.path); d != nil {
@@ -1941,6 +1947,57 @@ func (a *aggWorker) feedColumn(i int, kind vec.Kind, t *target, n int, idx []uin
 	a.feedValues(i, kind, c, t, n, idx, idx, false, rng)
 
 	return nil
+}
+
+// feedBlockIntMeta settles a whole-block, single-group KindInt column directly
+// from directory bounds (MinInt/MaxInt/Count) and SEC_PART_INT_SUMS without
+// reading or decompressing the integer chunk.
+func (a *aggWorker) feedBlockIntMeta(arg *aggArg, t *target, ref *part.ColumnRef) (bool, error) {
+	needSum := false
+	for _, wi := range arg.words {
+		switch a.plan.words[wi].op {
+		case wordCount, wordCountInt, wordMinInt, wordMaxInt,
+			wordCountFloat, wordSumFloat, wordMinFloat, wordMaxFloat, wordSumIntHi:
+		case wordSumInt:
+			needSum = true
+		default:
+			return false, nil
+		}
+	}
+	var sum vec.Int128
+	if needSum && ref.Count > 0 {
+		w := a.w
+		if !w.p.HasPartIntSums() || !w.pathOK[arg.expr.path] {
+			return false, nil
+		}
+		pis, err := w.p.PartIntSums(w.pathID[arg.expr.path])
+		if err != nil {
+			return false, err
+		}
+		blk := w.b.Index()
+		if pis == nil || blk < 0 || blk >= len(pis.BlockSums) || int(pis.BlockCounts[blk]) != ref.Count {
+			return false, nil
+		}
+		sum = pis.BlockSums[blk]
+	}
+	if ref.Count == 0 {
+		return true, nil
+	}
+	words := t.words[t.one*a.stride : (t.one+1)*a.stride]
+	for _, wi := range arg.words {
+		switch a.plan.words[wi].op {
+		case wordCount, wordCountInt:
+			words[wi] += int64(ref.Count)
+		case wordSumInt:
+			addInt128Words(words[wi:wi+2], int64(sum.Lo), sum.Hi)
+		case wordMinInt:
+			words[wi] = min(words[wi], ref.MinInt)
+		case wordMaxInt:
+			words[wi] = max(words[wi], ref.MaxInt)
+		}
+	}
+
+	return true, nil
 }
 
 // firstRows offers the selected rows, which are listed in their order, to

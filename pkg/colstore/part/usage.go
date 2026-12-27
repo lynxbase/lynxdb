@@ -354,7 +354,7 @@ func (p *Part) addFooter(u *Usage) int {
 		return int(p.footerLen)
 	}
 	size := len(footer)
-	var descBuf [16]sectionDesc
+	var descBuf [24]sectionDesc
 	descs, err := parseSectionTable(footer, descBuf[:0])
 	if err != nil {
 		u.Regions["footer.unparsed"] += int64(size)

@@ -157,6 +157,7 @@ const (
 	secZstdDicts      uint16 = 0x0010
 	secBM25Stats      uint16 = 0x0011
 	secPartWordCounts uint16 = 0x0012
+	secPartIntSums    uint16 = 0x0013
 
 	// hotTailMaxBytes caps EOF - dirsOff for which hotTailOff starts at dirsOff
 	// so a single ranged GET brings dirs and footer together.
@@ -423,7 +424,7 @@ func parseSectionTable(footer []byte, dst []sectionDesc) ([]sectionDesc, error) 
 		} else if uint64(d.rawLen) > maxFooterSectionBytes {
 			return nil, ErrCorrupt
 		}
-		if d.id >= secPaths && d.id <= secPartWordCounts {
+		if d.id >= secPaths && d.id <= secPartIntSums {
 			bit := uint32(1) << d.id
 			if seenKnown&bit != 0 {
 				return nil, ErrCorrupt
@@ -593,7 +594,7 @@ func (b *tlvFooterBuilder) finish(dst []byte) []byte {
 // (preserving Zstd compression and any unknown optional sections) and appends
 // SEC_RECENT with payload recentPayload.
 func appendRecentTLV(oldFooter, recentPayload []byte) ([]byte, error) {
-	var descBuf [16]sectionDesc
+	var descBuf [24]sectionDesc
 	descs, err := parseSectionTable(oldFooter, descBuf[:0])
 	if err != nil {
 		return nil, err
@@ -676,6 +677,8 @@ func footerRegionName(id uint16) string {
 		return "footer.bm25_stats"
 	case secPartWordCounts:
 		return "footer.word_counts"
+	case secPartIntSums:
+		return "footer.int_sums"
 	default:
 		return "footer.other"
 	}

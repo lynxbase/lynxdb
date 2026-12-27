@@ -174,6 +174,13 @@ type Part struct {
 	wordCountsZstd   bool
 	wordCounts       map[uint32]*PartWordCounts
 	wordCountsErr    error
+	// SEC_PART_INT_SUMS stays compressed until the first part/block integer sum lookup.
+	intSumsOnce   sync.Once
+	intSumsRaw    []byte
+	intSumsRawLen uint32
+	intSumsZstd   bool
+	intSums       map[uint32]*PartIntSums
+	intSumsErr    error
 
 	// Cold blob tier metadata (SEC_BLOB_TIER) and lazy sidecar/verification state.
 	// Remains nil on non-blob parts (0 bytes allocated).
@@ -409,15 +416,15 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 		return nil, ErrCorrupt
 	}
 
-	var descBuf [16]sectionDesc
+	var descBuf [24]sectionDesc
 	descs, err := parseSectionTable(footer, descBuf[:0])
 	if err != nil {
 		return nil, err
 	}
-	var sec [secPartWordCounts + 1]sectionDesc
-	var has [secPartWordCounts + 1]bool
+	var sec [secPartIntSums + 1]sectionDesc
+	var has [secPartIntSums + 1]bool
 	for _, d := range descs {
-		if d.id >= secPaths && d.id <= secPartWordCounts {
+		if d.id >= secPaths && d.id <= secPartIntSums {
 			sec[d.id] = d
 			has[d.id] = true
 		}
@@ -804,6 +811,14 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 		p.wordCountsRaw = footer[wc.off : wc.off+wc.storedLen]
 		p.wordCountsRawLen = wc.rawLen
 		p.wordCountsZstd = wc.flags&secZstd != 0
+	}
+
+	// 7d. SEC_PART_INT_SUMS (optional; stays Zstd-compressed until first use).
+	if has[secPartIntSums] {
+		is := sec[secPartIntSums]
+		p.intSumsRaw = footer[is.off : is.off+is.storedLen]
+		p.intSumsRawLen = is.rawLen
+		p.intSumsZstd = is.flags&secZstd != 0
 	}
 
 	// 8. SEC_DICTIONARIES (required if IncompatPartDict, optional for tried).
@@ -1239,6 +1254,9 @@ func (p *Part) Detach() {
 	}
 	if p.wordCountsRaw != nil {
 		p.wordCountsRaw = bytes.Clone(p.wordCountsRaw)
+	}
+	if p.intSumsRaw != nil {
+		p.intSumsRaw = bytes.Clone(p.intSumsRaw)
 	}
 	size := len(p.lastKey)
 	for _, k := range p.firstKeys {

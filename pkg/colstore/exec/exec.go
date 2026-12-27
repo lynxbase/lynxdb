@@ -986,6 +986,12 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 				return nil, budget.Check(err)
 			}
 		}
+		if counted == nil {
+			counted, err = x.sumPartInts(snap)
+			if err != nil {
+				return nil, budget.Check(err)
+			}
+		}
 		if counted != nil && counted.allDone {
 			stats.SkippedByTime += counted.skippedByTime
 		} else {
