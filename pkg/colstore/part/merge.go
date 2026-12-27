@@ -1500,6 +1500,9 @@ func (m *merger) writeBatch(b *shred.Batch, switches int) error {
 	// distinct sort keys will fail copyBlock's key-range check in later merges.
 	m.w.fastWordIndex = m.w.opts.Intermediate && switches > 2 && len(m.w.opts.SortKey) > 0 &&
 		!sameEdgeKeys(b, m.w.opts.SortKey, &m.keyBuf)
+	// Pooled output batches retain paths from unrelated merges. Their
+	// discovery order must not decide path IDs or physical column order.
+	b.SortColumns()
 	err := m.w.WriteBatch(b)
 	m.w.fastWordIndex = false
 	if m.limit != nil {

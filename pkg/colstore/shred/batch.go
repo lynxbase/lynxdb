@@ -2,6 +2,7 @@ package shred
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"math"
 	"slices"
@@ -76,11 +77,12 @@ type Batch struct {
 	Times []int64 // unix nanoseconds per row
 	Bytes int     // input bytes consumed
 
-	slabs slabArena
-	opts  Options
-	cols  []*Column
-	paths map[string]*Field
-	root  *node
+	slabs      slabArena
+	opts       Options
+	cols       []*Column
+	colsSorted bool
+	paths      map[string]*Field
+	root       *node
 
 	src []byte
 	pos int
@@ -164,6 +166,22 @@ func (b *Batch) init() {
 
 // Columns returns every column, including ones without values in this batch.
 func (b *Batch) Columns() []*Column { return b.cols }
+
+// SortColumns orders the columns by path and kind without moving the values
+// or invalidating column pointers. Reset preserves the order across blocks.
+func (b *Batch) SortColumns() {
+	if b.colsSorted {
+		return
+	}
+	slices.SortFunc(b.cols, func(a, b *Column) int {
+		if d := cmp.Compare(a.Path, b.Path); d != 0 {
+			return d
+		}
+
+		return cmp.Compare(a.Kind, b.Kind)
+	})
+	b.colsSorted = true
+}
 
 // ColumnSize is the number of values and payload bytes a column held.
 type ColumnSize struct {
@@ -428,6 +446,7 @@ func (b *Batch) newColumn(f *Field, kind vec.Kind) *Column {
 	}
 	f.byKind[kind] = c
 	b.cols = append(b.cols, c)
+	b.colsSorted = false
 	return c
 }
 
