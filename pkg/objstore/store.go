@@ -10,6 +10,7 @@ package objstore
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"strconv"
 	"strings"
@@ -63,13 +64,18 @@ type ByteRange struct {
 	Length int64 // > 0
 }
 
-// GetOptions configures a single or coalesced byte-range read.
+// GetOptions configures object and byte-range reads.
 type GetOptions struct {
 	// IfMatchETag pins the read to an expected immutable object version and
 	// returns ErrPreconditionFailed on HTTP 412 without retrying.
 	IfMatchETag string
 	// Class selects the range-coalescing gap and hedging policy.
 	Class PriorityClass
+	// MaxBytes bounds a whole-object Get/GetObject response. Zero (or a
+	// negative value) means unlimited. Range and tail reads use their own
+	// explicit lengths. Exceeding a positive limit returns ErrObjectTooLarge
+	// instead of a partial object.
+	MaxBytes int64
 }
 
 // PutOptions configures an object write.
@@ -137,7 +143,8 @@ type Store interface {
 }
 
 // ObjectGetter is an optional extension implemented by stores that support
-// single-RTT whole-object reads without a preceding Head request.
+// single-RTT whole-object reads without a preceding Head request. Implementations
+// must honor a positive GetOptions.MaxBytes before allocating the response.
 type ObjectGetter interface {
 	Get(ctx context.Context, key string, opts GetOptions) ([]byte, ObjectMeta, error)
 }
@@ -301,6 +308,9 @@ func GetObject(ctx context.Context, store Store, key string, opts GetOptions) ([
 	meta, err := store.Head(ctx, key)
 	if err != nil {
 		return nil, ObjectMeta{}, err
+	}
+	if opts.MaxBytes > 0 && meta.Size > opts.MaxBytes {
+		return nil, ObjectMeta{}, fmt.Errorf("%w: %d bytes exceeds limit %d", ErrObjectTooLarge, meta.Size, opts.MaxBytes)
 	}
 	if meta.Size == 0 {
 		return nil, meta, nil

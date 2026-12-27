@@ -225,7 +225,7 @@ func (c *DirectS3Catalog) LoadTable(ctx context.Context, ident TableIdent, opts 
 		}
 	}
 
-	raw, _, err := c.Cache.getImmutableObject(ctx, c.Store, metaURI, metaKey, opts.Budget)
+	raw, _, err := c.Cache.getImmutableObject(ctx, c.Store, metaURI, metaKey, opts.Budget, 0)
 	if err != nil {
 		if errors.Is(err, objstore.ErrNotFound) {
 			return nil, fmt.Errorf("%w: %q", ErrTableNotFound, metaURI)
@@ -233,6 +233,7 @@ func (c *DirectS3Catalog) LoadTable(ctx context.Context, ident TableIdent, opts 
 
 		return nil, fmt.Errorf("catalog: read iceberg metadata %q: %w", metaURI, err)
 	}
+	defer opts.Budget.Release(int64(len(raw)))
 
 	var doc icebergTableMetadataFull
 	if err := json.Unmarshal(raw, &doc); err != nil {
@@ -258,32 +259,25 @@ func (c *DirectS3Catalog) resolveMetadataKey(ctx context.Context, tableURI strin
 	}
 	metaDir := key + "metadata/"
 
-	// 1. Check metadata/version-hint.text (1 GET).
-	hintKey := metaDir + "version-hint.text"
-	if hintBytes, _, herr := objstore.GetObject(ctx, c.Store, hintKey, objstore.GetOptions{
-		Class: objstore.ClassMetadata,
-	}); herr == nil {
-		ver := strings.TrimSpace(string(hintBytes))
-		if ver != "" {
-			if strings.HasSuffix(strings.ToLower(ver), ".metadata.json") {
-				if strings.Contains(ver, "/") {
-					return bucket, strings.TrimPrefix(ver, "/"), nil
-				}
+	if ver := readVersionHint(ctx, c.Store, metaDir); ver != "" {
+		if strings.HasSuffix(strings.ToLower(ver), ".metadata.json") {
+			if strings.Contains(ver, "/") {
+				return bucket, strings.TrimPrefix(ver, "/"), nil
+			}
 
-				return bucket, metaDir + ver, nil
-			}
-			cand := metaDir + "v" + ver + ".metadata.json"
-			if _, serr := c.Store.Head(ctx, cand); serr == nil {
-				return bucket, cand, nil
-			}
-			cand2 := metaDir + ver + ".metadata.json"
-			if _, serr := c.Store.Head(ctx, cand2); serr == nil {
-				return bucket, cand2, nil
-			}
+			return bucket, metaDir + ver, nil
+		}
+		cand := metaDir + "v" + ver + ".metadata.json"
+		if _, serr := c.Store.Head(ctx, cand); serr == nil {
+			return bucket, cand, nil
+		}
+		cand2 := metaDir + ver + ".metadata.json"
+		if _, serr := c.Store.Head(ctx, cand2); serr == nil {
+			return bucket, cand2, nil
 		}
 	}
 
-	// 2. Fallback: ListObjectsV2 on metadata/ for *.metadata.json.
+	// Fallback: ListObjectsV2 on metadata/ for *.metadata.json.
 	// Pick highest integer version; if versions tie (including non-numeric
 	// names), pick latest LastModified with deterministic lexicographic tie-break.
 	var (
@@ -400,35 +394,43 @@ func (s *LocalFileStore) Head(_ context.Context, key string) (objstore.ObjectMet
 		return objstore.ObjectMeta{}, err
 	}
 
+	return localObjectMeta(key, st), nil
+}
+
+func localObjectMeta(key string, st os.FileInfo) objstore.ObjectMeta {
 	return objstore.ObjectMeta{
 		Key:          filepath.ToSlash(key),
 		Size:         st.Size(),
 		ETag:         fmt.Sprintf("local:%d:%d", st.ModTime().UnixNano(), st.Size()),
 		LastModified: st.ModTime().UTC(),
-	}, nil
+	}
 }
 
-func (s *LocalFileStore) Get(_ context.Context, key string, _ objstore.GetOptions) ([]byte, objstore.ObjectMeta, error) {
-	p := s.resolve(key)
-	raw, err := os.ReadFile(p)
+func (s *LocalFileStore) Get(_ context.Context, key string, opts objstore.GetOptions) ([]byte, objstore.ObjectMeta, error) {
+	f, err := os.Open(s.resolve(key))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, objstore.ObjectMeta{}, objstore.ErrNotFound
 		}
-
 		return nil, objstore.ObjectMeta{}, err
 	}
-	st, err := os.Stat(p)
+	defer func() { _ = f.Close() }()
+	st, err := f.Stat()
 	if err != nil {
 		return nil, objstore.ObjectMeta{}, err
 	}
-
-	return raw, objstore.ObjectMeta{
-		Key:          filepath.ToSlash(key),
-		Size:         st.Size(),
-		ETag:         fmt.Sprintf("local:%d:%d", st.ModTime().UnixNano(), st.Size()),
-		LastModified: st.ModTime().UTC(),
-	}, nil
+	meta := localObjectMeta(key, st)
+	if opts.IfMatchETag != "" && objstore.NormalizeETag(opts.IfMatchETag) != meta.ETag {
+		return nil, objstore.ObjectMeta{}, objstore.ErrPreconditionFailed
+	}
+	if opts.MaxBytes > 0 && meta.Size > opts.MaxBytes {
+		return nil, objstore.ObjectMeta{}, objstore.ErrObjectTooLarge
+	}
+	raw := make([]byte, meta.Size)
+	if _, err := io.ReadFull(f, raw); err != nil {
+		return nil, objstore.ObjectMeta{}, err
+	}
+	return raw, meta, nil
 }
 
 func (s *LocalFileStore) GetRange(_ context.Context, key string, r objstore.ByteRange, dst []byte, _ objstore.GetOptions) (int, error) {

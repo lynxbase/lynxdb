@@ -242,10 +242,11 @@ func LoadDeletionVector(
 	}
 
 	// Fallback when manifest/statistics entry omits content_offset/content_size_in_bytes.
-	raw, _, err := metaCache.getImmutableObject(ctx, store, canonURI, key, budget)
+	raw, _, err := metaCache.getImmutableObject(ctx, store, canonURI, key, budget, 0)
 	if err != nil {
 		return nil, fmt.Errorf("catalog: read puffin file %q: %w", dv.FilePath, err)
 	}
+	defer budget.Release(int64(len(raw)))
 	dvs, err := ReadPuffinDeletionVectors(raw, bucket)
 	if err != nil {
 		return nil, fmt.Errorf("catalog: parse puffin file %q: %w", dv.FilePath, err)

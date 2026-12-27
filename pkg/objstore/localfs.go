@@ -248,6 +248,9 @@ func (s *LocalFSStore) Get(ctx context.Context, key string, opts GetOptions) ([]
 	defer func() { _ = f.Close() }()
 
 	sz := fi.Size()
+	if opts.MaxBytes > 0 && sz > opts.MaxBytes {
+		return nil, ObjectMeta{}, fmt.Errorf("%w: %d bytes exceeds limit %d", ErrObjectTooLarge, sz, opts.MaxBytes)
+	}
 	out := make([]byte, sz)
 	if sz > 0 {
 		if _, err := io.ReadFull(f, out); err != nil {
