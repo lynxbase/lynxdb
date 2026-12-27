@@ -2,11 +2,13 @@ package catalog
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -190,5 +192,28 @@ func TestLocalMetadataReadBounds(t *testing.T) {
 	opts.MaxBytes = 4
 	if raw, _, err := store.Get(t.Context(), "metadata", opts); !errors.Is(err, objstore.ErrPreconditionFailed) || raw != nil {
 		t.Fatalf("changed: %q %v", raw, err)
+	}
+}
+
+func TestOversizedVersionHintFallsBackToListing(t *testing.T) {
+	store := objstore.NewMemStore()
+	defer store.Close()
+	const dir = "table/metadata/"
+	for key, data := range map[string]string{
+		"v1.metadata.json":  "{}",
+		"v2.metadata.json":  "{}",
+		"version-hint.text": strings.Repeat(" ", 4096) + "1",
+	} {
+		if _, err := store.Put(t.Context(), dir+key, strings.NewReader(data), objstore.PutOptions{ContentLength: int64(len(data))}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	direct := &DirectS3Catalog{Store: store, Bucket: "lake"}
+	legacy := &IcebergCatalog{Store: store, Bucket: "lake"}
+	for _, resolve := range []func(context.Context, string) (string, string, error){direct.resolveMetadataKey, legacy.resolveMetadataKey} {
+		_, key, err := resolve(t.Context(), "s3://lake/table")
+		if err != nil || key != dir+"v2.metadata.json" {
+			t.Fatalf("resolved %q, err=%v", key, err)
+		}
 	}
 }

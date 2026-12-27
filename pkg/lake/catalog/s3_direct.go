@@ -259,32 +259,25 @@ func (c *DirectS3Catalog) resolveMetadataKey(ctx context.Context, tableURI strin
 	}
 	metaDir := key + "metadata/"
 
-	// 1. Check metadata/version-hint.text (1 GET).
-	hintKey := metaDir + "version-hint.text"
-	if hintBytes, _, herr := objstore.GetObject(ctx, c.Store, hintKey, objstore.GetOptions{
-		Class: objstore.ClassMetadata,
-	}); herr == nil {
-		ver := strings.TrimSpace(string(hintBytes))
-		if ver != "" {
-			if strings.HasSuffix(strings.ToLower(ver), ".metadata.json") {
-				if strings.Contains(ver, "/") {
-					return bucket, strings.TrimPrefix(ver, "/"), nil
-				}
+	if ver := readVersionHint(ctx, c.Store, metaDir); ver != "" {
+		if strings.HasSuffix(strings.ToLower(ver), ".metadata.json") {
+			if strings.Contains(ver, "/") {
+				return bucket, strings.TrimPrefix(ver, "/"), nil
+			}
 
-				return bucket, metaDir + ver, nil
-			}
-			cand := metaDir + "v" + ver + ".metadata.json"
-			if _, serr := c.Store.Head(ctx, cand); serr == nil {
-				return bucket, cand, nil
-			}
-			cand2 := metaDir + ver + ".metadata.json"
-			if _, serr := c.Store.Head(ctx, cand2); serr == nil {
-				return bucket, cand2, nil
-			}
+			return bucket, metaDir + ver, nil
+		}
+		cand := metaDir + "v" + ver + ".metadata.json"
+		if _, serr := c.Store.Head(ctx, cand); serr == nil {
+			return bucket, cand, nil
+		}
+		cand2 := metaDir + ver + ".metadata.json"
+		if _, serr := c.Store.Head(ctx, cand2); serr == nil {
+			return bucket, cand2, nil
 		}
 	}
 
-	// 2. Fallback: ListObjectsV2 on metadata/ for *.metadata.json.
+	// Fallback: ListObjectsV2 on metadata/ for *.metadata.json.
 	// Pick highest integer version; if versions tie (including non-numeric
 	// names), pick latest LastModified with deterministic lexicographic tie-break.
 	var (

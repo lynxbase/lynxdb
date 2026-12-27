@@ -318,6 +318,19 @@ func (c *IcebergCatalog) ListFiles(ctx context.Context, tableURI string, snapsho
 	return files, nil
 }
 
+// A hint contains a version or a metadata path. Missing or oversized
+// hints fall back to listing the metadata directory.
+func readVersionHint(ctx context.Context, store objstore.Store, metaDir string) string {
+	raw, _, err := objstore.GetObject(ctx, store, metaDir+"version-hint.text", objstore.GetOptions{
+		Class:    objstore.ClassMetadata,
+		MaxBytes: 4 << 10,
+	})
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
+
 func (c *IcebergCatalog) resolveMetadataKey(ctx context.Context, tableURI string) (bucket, metaKey string, err error) {
 	bucket, key, err := objectKeyFromURI(tableURI, c.Bucket, c.KeyPrefix)
 	if err != nil {
@@ -331,23 +344,18 @@ func (c *IcebergCatalog) resolveMetadataKey(ctx context.Context, tableURI string
 	}
 	metaDir := key + "metadata/"
 
-	// 1. Check metadata/version-hint.text if present.
-	hintKey := metaDir + "version-hint.text"
-	if hintBytes, _, herr := objstore.GetObject(ctx, c.Store, hintKey, objstore.GetOptions{}); herr == nil {
-		ver := strings.TrimSpace(string(hintBytes))
-		if ver != "" {
-			cand := metaDir + "v" + ver + ".metadata.json"
-			if _, serr := c.Store.Head(ctx, cand); serr == nil {
-				return bucket, cand, nil
-			}
-			cand2 := metaDir + ver + ".metadata.json"
-			if _, serr := c.Store.Head(ctx, cand2); serr == nil {
-				return bucket, cand2, nil
-			}
+	if ver := readVersionHint(ctx, c.Store, metaDir); ver != "" {
+		cand := metaDir + "v" + ver + ".metadata.json"
+		if _, serr := c.Store.Head(ctx, cand); serr == nil {
+			return bucket, cand, nil
+		}
+		cand2 := metaDir + ver + ".metadata.json"
+		if _, serr := c.Store.Head(ctx, cand2); serr == nil {
+			return bucket, cand2, nil
 		}
 	}
 
-	// 2. Scan metadata/ for the highest version *.metadata.json.
+	// Scan metadata/ for the highest version *.metadata.json.
 	var bestKey string
 	bestVer := int64(-1)
 	err = c.Store.List(ctx, metaDir, func(meta objstore.ObjectMeta) error {
