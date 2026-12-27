@@ -372,10 +372,10 @@ func (a *aggWorker) ensureOneIntStaged() {
 	x := a.w.x
 	stageArena := a.w.arena
 	if a.sp != nil {
-		if a.sp.stageArena == nil {
-			a.sp.stageArena = mem.NewArenaWithBudget(x.budget, x.op)
+		if a.sp.typedStageArena == nil {
+			a.sp.typedStageArena = mem.NewArenaWithBudget(x.budget, x.op)
 		}
-		stageArena = a.sp.stageArena
+		stageArena = a.sp.typedStageArena
 	}
 	a.oneIntStaged = vec.NewInt1Partitions(stageArena, x.partBits, a.stride)
 }
@@ -512,6 +512,10 @@ func (a *aggWorker) drainOneIntWorkerToGeneric() {
 					a.stage(keyHash(key), 0, false, key, words)
 				}
 			})
+		}
+		a.oneIntStaged = nil
+		if a.sp != nil && a.sp.typedStageArena != nil {
+			a.sp.typedStageArena.Free()
 		}
 	}
 }

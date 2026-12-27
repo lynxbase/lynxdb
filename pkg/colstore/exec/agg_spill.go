@@ -21,17 +21,18 @@ const keyEmbeddedGroupID uint32 = math.MaxUint32
 // buffers. Allocated only when x.spill != nil && x.budget != nil so in-RAM
 // queries incur zero struct bloat or GC pointer scan overhead on worker.
 type aggWorkerSpill struct {
-	tableArena   *mem.Arena
-	stageArena   *mem.Arena
-	dlogArenas   []*mem.Arena
-	kdlogArenas  []*mem.Arena
-	kdlogs       []*vec.KeyPartitions
-	groupSpill   spill.File
-	groupSpillID uint32
-	distSpill    spill.File
-	distSpillID  uint32
-	spillBuf     []byte
-	krec         []byte
+	tableArena      *mem.Arena
+	stageArena      *mem.Arena
+	typedStageArena *mem.Arena
+	dlogArenas      []*mem.Arena
+	kdlogArenas     []*mem.Arena
+	kdlogs          []*vec.KeyPartitions
+	groupSpill      spill.File
+	groupSpillID    uint32
+	distSpill       spill.File
+	distSpillID     uint32
+	spillBuf        []byte
+	krec            []byte
 }
 
 func (sp *aggWorkerSpill) held() int {
@@ -44,6 +45,9 @@ func (sp *aggWorkerSpill) held() int {
 	}
 	if sp.stageArena != nil {
 		n += sp.stageArena.Size()
+	}
+	if sp.typedStageArena != nil {
+		n += sp.typedStageArena.Size()
 	}
 	for _, a := range sp.dlogArenas {
 		if a != nil {
@@ -67,6 +71,9 @@ func (sp *aggWorkerSpill) releaseArenas() {
 	}
 	if sp.stageArena != nil {
 		sp.stageArena.Free()
+	}
+	if sp.typedStageArena != nil {
+		sp.typedStageArena.Free()
 	}
 	for _, a := range sp.dlogArenas {
 		if a != nil {
@@ -512,6 +519,9 @@ func (a *aggWorker) spillStagedToDisk() {
 	a.staged = nil
 	if sp.stageArena != nil {
 		sp.stageArena.Free()
+	}
+	if sp.typedStageArena != nil {
+		sp.typedStageArena.Free()
 	}
 }
 

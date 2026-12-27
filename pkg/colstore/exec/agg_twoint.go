@@ -521,8 +521,8 @@ func (a *aggWorker) freeTwoIntWorkerRAM() {
 	a.releaseTwoIntTable()
 	a.twoIntStaged = nil
 	if a.sp != nil {
-		if a.sp.stageArena != nil {
-			a.sp.stageArena.Free()
+		if a.sp.typedStageArena != nil {
+			a.sp.typedStageArena.Free()
 		}
 		a.sp.spillBuf = nil
 	}
@@ -536,10 +536,10 @@ func (a *aggWorker) ensureTwoIntStaged() {
 	x := a.w.x
 	stageArena := a.w.arena
 	if a.sp != nil {
-		if a.sp.stageArena == nil {
-			a.sp.stageArena = mem.NewArenaWithBudget(x.budget, x.op)
+		if a.sp.typedStageArena == nil {
+			a.sp.typedStageArena = mem.NewArenaWithBudget(x.budget, x.op)
 		}
-		stageArena = a.sp.stageArena
+		stageArena = a.sp.typedStageArena
 	}
 	a.twoIntStaged = vec.NewInt2Partitions(stageArena, x.partBits, a.stride)
 }
@@ -1004,8 +1004,8 @@ func (a *aggWorker) spillTwoIntStagedToDisk() {
 	}
 
 	a.twoIntStaged = nil
-	if sp.stageArena != nil {
-		sp.stageArena.Free()
+	if sp.typedStageArena != nil {
+		sp.typedStageArena.Free()
 	}
 }
 
@@ -1047,6 +1047,9 @@ func (a *aggWorker) drainTwoIntWorkerToGeneric() {
 			})
 		}
 		a.twoIntStaged = nil
+		if a.sp != nil && a.sp.typedStageArena != nil {
+			a.sp.typedStageArena.Free()
+		}
 	}
 }
 
