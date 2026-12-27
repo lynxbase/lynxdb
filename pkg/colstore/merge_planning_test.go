@@ -540,3 +540,19 @@ func TestQuietRewriteOfReopenedDeferredRun(t *testing.T) {
 		t.Fatal("final rewrite left debt")
 	}
 }
+
+func TestDuplicateMergeInputs(t *testing.T) {
+	for _, n := range []int{16, 32, 33, 10000} {
+		parts := make([]*Handle, n)
+		for i := range parts {
+			parts[i] = &Handle{}
+		}
+		if duplicateMergeInputs(parts) {
+			t.Fatalf("rejected %d distinct inputs", n)
+		}
+		parts[n-1] = parts[0]
+		if !duplicateMergeInputs(parts) {
+			t.Fatalf("missed repeated input among %d", n)
+		}
+	}
+}
