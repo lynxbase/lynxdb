@@ -2122,6 +2122,9 @@ func (b *Block) ReleaseBlock() {
 		b.words[i].releaseMem()
 	}
 	b.sharedWords.releaseMem()
+	if b.d != nil && b.d.pageCachePart == b.part && b.d.pageCacheBlk == b.index {
+		b.d.clearPageCache()
+	}
 	if b.nPins == 0 && len(b.extraPins) == 0 {
 		return
 	}

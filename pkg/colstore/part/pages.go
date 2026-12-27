@@ -577,13 +577,16 @@ func (b *Block) textOfRemote(ref *ColumnRef, ids []uint32, dst *vec.Column) (rea
 	}
 	d.vals = vals
 
-	// Coalesce only the pages holding vals and pin them via b.advise.
+	// Coalesce only the uncached pages holding vals and pin them via b.advise.
+	cacheMatch := d.pageCachePart == b.part && d.pageCacheBlk == b.index && d.pageCacheSlot == ref.slot
 	spans, first, k := b.spans[:0], 0, 0
 	at := bodyBase
 	for pg, n := range t.values {
 		end := first + int(n)
 		if k < len(vals) && int(vals[k]) < end {
-			spans = append(spans, [2]uint32{at, at + t.sizes[pg]})
+			if !(cacheMatch && pg < maxPages && d.pageCacheMask&(uint64(1)<<pg) != 0) {
+				spans = append(spans, [2]uint32{at, at + t.sizes[pg]})
+			}
 			for k < len(vals) && int(vals[k]) < end {
 				k++
 			}
@@ -609,32 +612,37 @@ func (b *Block) textOfRemote(ref *ColumnRef, ids []uint32, dst *vec.Column) (rea
 		if int(vals[k]) < first || end > values {
 			return read, len(t.values), ErrCorrupt
 		}
-		bit := uint64(1) << pg
-		wantCRC := t.crcs[pg]
-		section, perr := b.pinChecked(at, pgSize, func(sec []byte) bool {
-			if sound || word.Load()&bit != 0 {
-				return true
-			}
-			if crc32.Checksum(sec, castagnoli) != wantCRC {
-				return false
-			}
-			word.Or(bit)
+		pageData := b.cachedTextPage(d, ref, pg)
+		if pageData == nil {
+			bit := uint64(1) << pg
+			wantCRC := t.crcs[pg]
+			section, perr := b.pinChecked(at, pgSize, func(sec []byte) bool {
+				if sound || word.Load()&bit != 0 {
+					return true
+				}
+				if crc32.Checksum(sec, castagnoli) != wantCRC {
+					return false
+				}
+				word.Or(bit)
 
-			return true
-		})
-		if perr != nil {
-			return read, len(t.values), perr
-		}
-		if d.page, err = appendPage(d.page[:0], section); err != nil {
-			return read, len(t.values), err
-		}
-		read++
-		size := int64(0)
-		for _, l := range lens[first:end] {
-			size += l
-		}
-		if size != int64(len(d.page)) {
-			return read, len(t.values), ErrCorrupt
+				return true
+			})
+			if perr != nil {
+				return read, len(t.values), perr
+			}
+			if d.page, err = appendPage(d.page[:0], section); err != nil {
+				return read, len(t.values), err
+			}
+			read++
+			size := int64(0)
+			for _, l := range lens[first:end] {
+				size += l
+			}
+			if size != int64(len(d.page)) {
+				return read, len(t.values), ErrCorrupt
+			}
+			pageData = d.page
+			b.storeTextPage(d, ref, pg, pageData)
 		}
 		off, from := int64(0), first
 		for ; k < len(vals) && int(vals[k]) < end; k++ {
@@ -642,7 +650,7 @@ func (b *Block) textOfRemote(ref *ColumnRef, ids []uint32, dst *vec.Column) (rea
 			for ; from < pos; from++ {
 				off += lens[from]
 			}
-			dst.Data = append(dst.Data, d.page[off:off+lens[pos]]...)
+			dst.Data = append(dst.Data, pageData[off:off+lens[pos]]...)
 			dst.Offsets = append(dst.Offsets, uint32(len(dst.Data)))
 		}
 		first = end
@@ -653,6 +661,44 @@ func (b *Block) textOfRemote(ref *ColumnRef, ids []uint32, dst *vec.Column) (rea
 	}
 
 	return read, len(t.values), nil
+}
+
+// maxBlockPageCacheBytes bounds the per-worker decompressed text-page cache
+// retained while evaluating predicates on one open block.
+const maxBlockPageCacheBytes = 4 << 20
+
+// cachedTextPage returns the cached decompressed bytes of page pg for (b, ref),
+// or nil on cache miss.
+func (b *Block) cachedTextPage(d *decodeScratch, ref *ColumnRef, pg int) []byte {
+	if pg < maxPages && d.pageCachePart == b.part && d.pageCacheBlk == b.index &&
+		d.pageCacheSlot == ref.slot && d.pageCacheMask&(uint64(1)<<pg) != 0 {
+		return d.pageCacheBuf[d.pageCacheOff[pg]:d.pageCacheEnd[pg]]
+	}
+
+	return nil
+}
+
+// storeTextPage caches the decompressed bytes of page pg for (b, ref) while
+// staying within maxBlockPageCacheBytes.
+func (b *Block) storeTextPage(d *decodeScratch, ref *ColumnRef, pg int, page []byte) {
+	if pg >= maxPages {
+		return
+	}
+	if d.pageCachePart != b.part || d.pageCacheBlk != b.index || d.pageCacheSlot != ref.slot {
+		d.pageCachePart = b.part
+		d.pageCacheBlk = b.index
+		d.pageCacheSlot = ref.slot
+		d.pageCacheMask = 0
+		d.pageCacheBuf = d.pageCacheBuf[:0]
+	}
+	if len(d.pageCacheBuf)+len(page) > maxBlockPageCacheBytes {
+		return
+	}
+	off := uint32(len(d.pageCacheBuf))
+	d.pageCacheBuf = append(d.pageCacheBuf, page...)
+	d.pageCacheOff[pg] = off
+	d.pageCacheEnd[pg] = uint32(len(d.pageCacheBuf))
+	d.pageCacheMask |= uint64(1) << pg
 }
 
 func (b *Block) textOfChunk(ref *ColumnRef, chunk []byte, ids []uint32, dst *vec.Column) (read, pages int, err error) {
@@ -723,12 +769,15 @@ func (b *Block) textOfChunk(ref *ColumnRef, chunk []byte, ids []uint32, dst *vec
 	// The pages that hold them are asked for together before the first is
 	// read, unless the whole chunk was.
 	if b.part.readAhead != nil && b.part.advised[ref.slot>>6].Load()&(1<<(ref.slot&63)) == 0 {
+		cacheMatch := d.pageCachePart == b.part && d.pageCacheBlk == b.index && d.pageCacheSlot == ref.slot
 		spans, first, k := b.spans[:0], 0, 0
 		at := ref.off + frontBodyOff
 		for pg, n := range t.values {
 			end := first + int(n)
 			if k < len(vals) && int(vals[k]) < end {
-				spans = append(spans, [2]uint32{at, at + t.sizes[pg]})
+				if !(cacheMatch && pg < maxPages && d.pageCacheMask&(uint64(1)<<pg) != 0) {
+					spans = append(spans, [2]uint32{at, at + t.sizes[pg]})
+				}
 				for k < len(vals) && int(vals[k]) < end {
 					k++
 				}
@@ -754,22 +803,27 @@ func (b *Block) textOfChunk(ref *ColumnRef, chunk []byte, ids []uint32, dst *vec
 		if int(vals[k]) < first || end > values {
 			return read, len(t.values), ErrCorrupt
 		}
-		if bit := uint64(1) << pg; !sound && word.Load()&bit == 0 {
-			if crc32.Checksum(section, castagnoli) != t.crcs[pg] {
+		pageData := b.cachedTextPage(d, ref, pg)
+		if pageData == nil {
+			if bit := uint64(1) << pg; !sound && word.Load()&bit == 0 {
+				if crc32.Checksum(section, castagnoli) != t.crcs[pg] {
+					return read, len(t.values), ErrCorrupt
+				}
+				word.Or(bit)
+			}
+			if d.page, err = appendPage(d.page[:0], section); err != nil {
+				return read, len(t.values), err
+			}
+			read++
+			size := int64(0)
+			for _, l := range lens[first:end] {
+				size += l
+			}
+			if size != int64(len(d.page)) {
 				return read, len(t.values), ErrCorrupt
 			}
-			word.Or(bit)
-		}
-		if d.page, err = appendPage(d.page[:0], section); err != nil {
-			return read, len(t.values), err
-		}
-		read++
-		size := int64(0)
-		for _, l := range lens[first:end] {
-			size += l
-		}
-		if size != int64(len(d.page)) {
-			return read, len(t.values), ErrCorrupt
+			pageData = d.page
+			b.storeTextPage(d, ref, pg, pageData)
 		}
 		off, from := int64(0), first
 		for ; k < len(vals) && int(vals[k]) < end; k++ {
@@ -777,7 +831,7 @@ func (b *Block) textOfChunk(ref *ColumnRef, chunk []byte, ids []uint32, dst *vec
 			for ; from < at; from++ {
 				off += lens[from]
 			}
-			dst.Data = append(dst.Data, d.page[off:off+lens[at]]...)
+			dst.Data = append(dst.Data, pageData[off:off+lens[at]]...)
 			dst.Offsets = append(dst.Offsets, uint32(len(dst.Data)))
 		}
 		first = end
@@ -886,11 +940,12 @@ func (b *Block) scanFilteredChunk(ref *ColumnRef, chunk []byte, hashes []uint64,
 		return 0, pages, values, nil
 	}
 	frontBodyOff := ref.front + uint32(len(chunk[ref.front:])-len(afterBlob)-len(payload)) + bodyOff
+	cacheMatch := d.pageCachePart == b.part && d.pageCacheBlk == b.index && d.pageCacheSlot == ref.slot
 	if b.part.readAhead != nil && b.part.advised[ref.slot>>6].Load()&(1<<(ref.slot&63)) == 0 {
 		spans := b.spans[:0]
 		at := ref.off + frontBodyOff
 		for pg, sz := range t.sizes {
-			if keep&(uint64(1)<<uint(pg)) != 0 {
+			if keep&(uint64(1)<<uint(pg)) != 0 && !(cacheMatch && pg < maxPages && d.pageCacheMask&(uint64(1)<<pg) != 0) {
 				spans = append(spans, [2]uint32{at, at + sz})
 			}
 			at += sz
@@ -914,16 +969,21 @@ func (b *Block) scanFilteredChunk(ref *ColumnRef, chunk []byte, hashes []uint64,
 		if end > values {
 			return read, pages, values, ErrCorrupt
 		}
-		if !sound && word.Load()&bit == 0 {
-			if crc32.Checksum(section, castagnoli) != t.crcs[pg] {
-				return read, pages, values, ErrCorrupt
+		pageData := b.cachedTextPage(d, ref, pg)
+		fromCache := pageData != nil
+		if !fromCache {
+			if !sound && word.Load()&bit == 0 {
+				if crc32.Checksum(section, castagnoli) != t.crcs[pg] {
+					return read, pages, values, ErrCorrupt
+				}
+				word.Or(bit)
 			}
-			word.Or(bit)
+			if d.page, err = appendPage(d.page[:0], section); err != nil {
+				return read, pages, values, err
+			}
+			read++
+			pageData = d.page
 		}
-		if d.page, err = appendPage(d.page[:0], section); err != nil {
-			return read, pages, values, err
-		}
-		read++
 		offsets := grow(d.pageOffsets, int(n)+1)
 		off := uint64(0)
 		offsets[0] = 0
@@ -935,10 +995,13 @@ func (b *Block) scanFilteredChunk(ref *ColumnRef, chunk []byte, hashes []uint64,
 			offsets[j+1] = uint32(off)
 		}
 		d.pageOffsets = offsets
-		if off != uint64(len(d.page)) {
+		if off != uint64(len(pageData)) {
 			return read, pages, values, ErrCorrupt
 		}
-		fn(first, offsets[:int(n)+1], d.page)
+		if !fromCache {
+			b.storeTextPage(d, ref, pg, pageData)
+		}
+		fn(first, offsets[:int(n)+1], pageData)
 		first = end
 	}
 
@@ -1025,10 +1088,11 @@ func (b *Block) scanFilteredRemote(ref *ColumnRef, hashes []uint64, anyHash bool
 		return 0, pages, values, nil
 	}
 	bodyBase := ref.off + ref.front + uint32(hn) + bodyOff
+	cacheMatch := d.pageCachePart == b.part && d.pageCacheBlk == b.index && d.pageCacheSlot == ref.slot
 	spans := b.spans[:0]
 	at := bodyBase
 	for pg, sz := range t.sizes {
-		if keep&(uint64(1)<<uint(pg)) != 0 {
+		if keep&(uint64(1)<<uint(pg)) != 0 && !(cacheMatch && pg < maxPages && d.pageCacheMask&(uint64(1)<<pg) != 0) {
 			spans = append(spans, [2]uint32{at, at + sz})
 		}
 		at += sz
@@ -1052,25 +1116,30 @@ func (b *Block) scanFilteredRemote(ref *ColumnRef, hashes []uint64, anyHash bool
 		if end > values {
 			return read, pages, values, ErrCorrupt
 		}
-		wantCRC := t.crcs[pg]
-		section, perr := b.pinChecked(at, pgSize, func(sec []byte) bool {
-			if sound || word.Load()&bit != 0 {
-				return true
-			}
-			if crc32.Checksum(sec, castagnoli) != wantCRC {
-				return false
-			}
-			word.Or(bit)
+		pageData := b.cachedTextPage(d, ref, pg)
+		fromCache := pageData != nil
+		if !fromCache {
+			wantCRC := t.crcs[pg]
+			section, perr := b.pinChecked(at, pgSize, func(sec []byte) bool {
+				if sound || word.Load()&bit != 0 {
+					return true
+				}
+				if crc32.Checksum(sec, castagnoli) != wantCRC {
+					return false
+				}
+				word.Or(bit)
 
-			return true
-		})
-		if perr != nil {
-			return read, pages, values, perr
+				return true
+			})
+			if perr != nil {
+				return read, pages, values, perr
+			}
+			if d.page, err = appendPage(d.page[:0], section); err != nil {
+				return read, pages, values, err
+			}
+			read++
+			pageData = d.page
 		}
-		if d.page, err = appendPage(d.page[:0], section); err != nil {
-			return read, pages, values, err
-		}
-		read++
 		offsets := grow(d.pageOffsets, int(n)+1)
 		off := uint64(0)
 		offsets[0] = 0
@@ -1082,10 +1151,13 @@ func (b *Block) scanFilteredRemote(ref *ColumnRef, hashes []uint64, anyHash bool
 			offsets[j+1] = uint32(off)
 		}
 		d.pageOffsets = offsets
-		if off != uint64(len(d.page)) {
+		if off != uint64(len(pageData)) {
 			return read, pages, values, ErrCorrupt
 		}
-		fn(first, offsets[:int(n)+1], d.page)
+		if !fromCache {
+			b.storeTextPage(d, ref, pg, pageData)
+		}
+		fn(first, offsets[:int(n)+1], pageData)
 		first = end
 		at += pgSize
 	}

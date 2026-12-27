@@ -66,6 +66,22 @@ type decodeScratch struct {
 	blobLocalIdxs []uint32
 	blobLens      []uint32
 	blobSpans     []ByteRange
+	// Single-column decompressed text-page cache scoped to one open block,
+	// avoiding redundant zstd/huff0 page decompression across multi-term
+	// boolean predicates on the same paged column.
+	pageCachePart *Part
+	pageCacheBlk  int
+	pageCacheSlot uint32
+	pageCacheMask uint64
+	pageCacheOff  [maxPages]uint32
+	pageCacheEnd  [maxPages]uint32
+	pageCacheBuf  []byte
+}
+
+func (d *decodeScratch) clearPageCache() {
+	d.pageCachePart = nil
+	d.pageCacheMask = 0
+	d.pageCacheBuf = d.pageCacheBuf[:0]
 }
 
 func zigzag(v int64) uint64   { return uint64(v<<1) ^ uint64(v>>63) }
