@@ -628,9 +628,7 @@ func (a *Accumulator) feed(i int, w []int64, v Value) {
 					continue
 				}
 			}
-			ref, b := a.heap.resize(stateRef(*word), 1+len(v.Bytes))
-			b[0] = tagString
-			copy(b[1:], v.Bytes)
+			ref, _ := a.heap.setTagged(stateRef(*word), tagString, v.Bytes)
 			*word = int64(ref)
 		}
 	}
