@@ -35,11 +35,15 @@ func BenchmarkMergePermit(b *testing.B) {
 
 func BenchmarkHistoricalMerge(b *testing.B) {
 	for b.Loop() {
-		historicalMerge(b, 64, 128, MergePolicy{})
+		historicalMerge(b, 64, 128, MergePolicy{}, false)
 	}
 }
 
-func BenchmarkHistoricalBackfill(b *testing.B) {
+func BenchmarkHistoricalBackfill(b *testing.B) { benchmarkBackfill(b, false) }
+
+func BenchmarkStreamingBackfill(b *testing.B) { benchmarkBackfill(b, true) }
+
+func benchmarkBackfill(b *testing.B, stream bool) {
 	for _, tc := range []struct {
 		name   string
 		policy MergePolicy
@@ -49,16 +53,22 @@ func BenchmarkHistoricalBackfill(b *testing.B) {
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			for b.Loop() {
-				historicalMerge(b, 256, 4096, tc.policy)
+				historicalMerge(b, 256, 4096, tc.policy, stream)
 			}
 		})
 	}
 }
 
-func historicalMerge(b testing.TB, flushes, batch int, policy MergePolicy) {
+func historicalMerge(b testing.TB, flushes, batch int, policy MergePolicy, stream bool) {
 	p := NewMergeWorkerPool(0)
 
 	opts := StoreOptions{Partition: 24 * time.Hour, FlushInterval: -1, MergeWorkerPool: p}
+	if stream {
+		// Scale the flush threshold down to keep hundreds of historical runs
+		// in the workload without requiring a multi-gigabyte input fixture.
+		opts.FlushBytes = 2 << 20
+		opts.BufferBytes = 64 << 20
+	}
 	opts.MergeBudget = opts.MergeMemoryBudget()
 	opts.MergeBudget.SetPolicy(policy)
 	s, err := OpenStore(b.TempDir(), opts)
@@ -83,8 +93,10 @@ func historicalMerge(b testing.TB, flushes, batch int, policy MergePolicy) {
 			})
 		}
 		wg.Wait()
-		if err := s.Sync(); err != nil {
-			b.Fatal(err)
+		if !stream || round == flushes-1 {
+			if err := s.Sync(); err != nil {
+				b.Fatal(err)
+			}
 		}
 		r, _ := s.MergeState()
 		running = max(running, r)
