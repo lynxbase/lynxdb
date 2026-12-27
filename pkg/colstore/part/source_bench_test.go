@@ -179,7 +179,7 @@ func BenchmarkRemoteDictFind(b *testing.B) {
 // over MockRemoteSource on a 16K-row multi-section OTel block, reporting GET
 // count, total fetched bytes, and lists bytes fetched (0).
 func BenchmarkRemoteWordIndexCounts(b *testing.B) {
-	raw := buildMultiSectionOTelPart(b, 16384)
+	raw := buildMultiSectionOTelPart(b)
 	local, err := Open(raw)
 	if err != nil {
 		b.Fatal(err)
@@ -247,7 +247,7 @@ func BenchmarkRemoteWordIndexCounts(b *testing.B) {
 // BenchmarkWordIndexSingleWordDecompress measures cold single-word AppendList
 // decompression on a 16K-row multi-section block (local mmap and remote).
 func BenchmarkWordIndexSingleWordDecompress(b *testing.B) {
-	raw := buildMultiSectionOTelPart(b, 16384)
+	raw := buildMultiSectionOTelPart(b)
 	p, err := Open(raw)
 	if err != nil {
 		b.Fatal(err)

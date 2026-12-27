@@ -20,7 +20,7 @@ func (s *testImpactSource) OpenImpactSource() (PartSource, int64, error) {
 }
 
 func TestLXIXDirectory(t *testing.T) {
-	raw := buildMultiSectionOTelPart(t, 16384)
+	raw := buildMultiSectionOTelPart(t)
 	p, err := Open(raw)
 	if err != nil {
 		t.Fatal(err)
