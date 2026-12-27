@@ -173,13 +173,14 @@ func columnBytes(c *vec.Column, r int) []byte {
 // feedStrings offers the strings of c in the n rows listed in rows, or the
 // first n rows when it is nil, to the extremes of an argument; a string
 // that holds a number is a number to them.
-func (a *aggWorker) feedStrings(arg *aggArg, t *target, c *vec.Column, gid, rows []uint32, n int) {
+func (a *aggWorker) feedStrings(arg *aggArg, t *target, c *vec.Column, gid, rows []uint32, n int, nonNumeric bool) {
 	for _, i := range arg.states {
 		st := &a.plan.states[i]
 		if st.op != stateMinBytes && st.op != stateMaxBytes {
 			continue
 		}
 		greatest := st.op == stateMaxBytes
+		checkNum := !nonNumeric && arg.numbers
 		lastG := -1
 		var last []byte
 		for j := 0; j < n; j++ {
@@ -191,9 +192,11 @@ func (a *aggWorker) feedStrings(arg *aggArg, t *target, c *vec.Column, gid, rows
 				r = int(rows[j])
 			}
 			v := columnBytes(c, r)
-			if _, number := numberText(v); number && arg.numbers {
-				// The words of numbers hold it.
-				continue
+			if checkNum {
+				if _, number := numberText(v); number {
+					// The words of numbers hold it.
+					continue
+				}
 			}
 			word := &t.words[g*a.stride+st.word]
 			// Rows of one group in a row compare with the string kept

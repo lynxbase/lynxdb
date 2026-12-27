@@ -51,6 +51,14 @@ func compareScalar(a, b Value) (c int, ok bool) {
 // numberText reads text that holds a number, with white space around it: an
 // integer when it is one, else a float.
 func numberText(s []byte) (Value, bool) {
+	if len(s) == 0 {
+		return Value{}, false
+	}
+	c := s[0]
+	if (c < '0' || c > '9') && c != '-' && c != '+' && c != '.' &&
+		c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+		return Value{}, false
+	}
 	for len(s) > 0 && (s[0] == ' ' || s[0] == '\t' || s[0] == '\n' || s[0] == '\r') {
 		s = s[1:]
 	}

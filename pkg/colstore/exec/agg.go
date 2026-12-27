@@ -2462,7 +2462,7 @@ func (a *aggWorker) feedArg(i int, t *target, n int, idx []uint32) error {
 		}
 		for kind := vec.KindBool; kind <= vec.KindVariant; kind++ {
 			if c := o.cols[kind]; c != nil && arg.kinds&kindBit(kind) != 0 {
-				a.feedValues(i, kind, c, t, n, idx, origIdx, o.dense, intRange{})
+				a.feedValues(i, kind, c, t, n, idx, origIdx, o.dense, intRange{}, false)
 			}
 		}
 
@@ -2503,7 +2503,13 @@ func (a *aggWorker) feedArg(i int, t *target, n int, idx []uint32) error {
 func (a *aggWorker) feedColumn(i int, kind vec.Kind, t *target, n int, idx []uint32) error {
 	w := a.w
 	arg := &a.plan.args[i]
-	numeric := kind == vec.KindInt || kind == vec.KindFloat || (kind == vec.KindString && arg.numbers)
+	var nonNumeric bool
+	if kind == vec.KindString && w.shared == nil {
+		if ref := w.ref(arg.expr.path, kind); ref != nil && ref.NonNumeric() {
+			nonNumeric = true
+		}
+	}
+	numeric := kind == vec.KindInt || kind == vec.KindFloat || (kind == vec.KindString && arg.numbers && !nonNumeric)
 	if w.shared == nil && len(arg.distinct) == 0 && !arg.picks && (!numeric || arg.counted) && arg.stateKinds&kindBit(kind) == 0 {
 		// Only the number of values is asked for, which needs none of them.
 		ref := w.ref(arg.expr.path, kind)
@@ -2596,7 +2602,7 @@ func (a *aggWorker) feedColumn(i int, kind vec.Kind, t *target, n int, idx []uin
 	if err != nil {
 		return err
 	}
-	a.feedValues(i, kind, c, t, n, idx, idx, false, rng)
+	a.feedValues(i, kind, c, t, n, idx, idx, false, rng, nonNumeric)
 
 	return nil
 }
@@ -2759,7 +2765,7 @@ func (a *aggWorker) pick(arg *aggArg, t *target, gid, rows []uint32, n int) {
 // feedValues adds the values that column c of an argument holds in the
 // selected rows. When dense is true, c holds n values corresponding to
 // origIdx[0..n-1] (or 0..n-1 when origIdx is nil).
-func (a *aggWorker) feedValues(i int, kind vec.Kind, c *vec.Column, t *target, n int, idx, origIdx []uint32, dense bool, rng intRange) {
+func (a *aggWorker) feedValues(i int, kind vec.Kind, c *vec.Column, t *target, n int, idx, origIdx []uint32, dense bool, rng intRange, nonNumeric bool) {
 	arg := &a.plan.args[i]
 	if !arg.picks && len(arg.states) == 0 && c.Layout == vec.Const && (kind == vec.KindInt || kind == vec.KindFloat) {
 		if kind == vec.KindInt {
@@ -2820,12 +2826,12 @@ func (a *aggWorker) feedValues(i int, kind vec.Kind, c *vec.Column, t *target, n
 				a.settle(d)
 			}
 		}
-		if kind == vec.KindString && arg.numbers {
+		if kind == vec.KindString && arg.numbers && !nonNumeric {
 			a.feedText(i, t, c, gid, rows, count)
 		}
 		if len(arg.states) != 0 {
 			if kind == vec.KindString {
-				a.feedStrings(arg, t, c, gid, rows, count)
+				a.feedStrings(arg, t, c, gid, rows, count, nonNumeric)
 			}
 			a.feedHashes(arg, t, kind, c, nil, nil, gid, rows, count)
 			a.feedLists(arg, t, kind, c, nil, nil, gid, rows, locRows, count)
@@ -2963,6 +2969,26 @@ func (a *aggWorker) countPresent(arg *aggArg, t *target, valid vec.Bitmap, n int
 // in rows, or the first n rows when it is nil, to the words of argument i
 // that read numbers.
 func (a *aggWorker) feedText(i int, t *target, c *vec.Column, gid, rows []uint32, n int) {
+	if n == 0 {
+		return
+	}
+	if c.Layout == vec.Const {
+		if _, ok := numberText(c.Bytes(0)); !ok {
+			return
+		}
+	} else if c.Layout == vec.Dict {
+		anyNum := false
+		for d := 0; d < c.DictLen(); d++ {
+			if _, ok := numberText(c.DictValue(d)); ok {
+				anyNum = true
+
+				break
+			}
+		}
+		if !anyNum {
+			return
+		}
+	}
 	arg, s := &a.plan.args[i], a.s
 	ints, floats := s.textInts[:0], s.textFloats[:0]
 	intGroups, floatGroups := s.textIntGroups[:0], s.textFloatGroups[:0]
