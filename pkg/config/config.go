@@ -310,19 +310,24 @@ type QueryConfig struct {
 
 // IngestConfig holds ingestion parameters.
 type IngestConfig struct {
-	MaxBodySize       ByteSize           `yaml:"max_body_size"       json:"max_body_size"`
-	MaxBatchSize      int                `yaml:"max_batch_size"      json:"max_batch_size"`
-	MaxLineBytes      int                `yaml:"max_line_bytes"      json:"max_line_bytes"`
-	MaxBufferBytes    ByteSize           `yaml:"max_buffer_bytes"    json:"max_buffer_bytes"`
-	BufferWaitTimeout Duration           `yaml:"buffer_wait_timeout" json:"buffer_wait_timeout"`
-	MaxIndexes        int                `yaml:"max_indexes"         json:"max_indexes"`
-	Durability        string             `yaml:"durability"          json:"durability"`
-	WAL               WALConfig          `yaml:"wal"                 json:"wal"`
-	Load              LoadConfig         `yaml:"load"                json:"load"`
-	ESCompat          ESCompatConfig     `yaml:"es_compat" json:"es_compat"`
-	OTLP              OTLPConfig         `yaml:"otlp" json:"otlp"`
-	SplunkHEC         SplunkHECConfig    `yaml:"splunk_hec" json:"splunk_hec"`
-	Limits            IngestLimitsConfig `yaml:"limits" json:"limits"`
+	MaxBodySize             ByteSize           `yaml:"max_body_size"       json:"max_body_size"`
+	MaxBatchSize            int                `yaml:"max_batch_size"      json:"max_batch_size"`
+	MaxLineBytes            int                `yaml:"max_line_bytes"      json:"max_line_bytes"`
+	MaxBufferBytes          ByteSize           `yaml:"max_buffer_bytes"    json:"max_buffer_bytes"`
+	BufferWaitTimeout       Duration           `yaml:"buffer_wait_timeout" json:"buffer_wait_timeout"`
+	ThrottleRunsToMerge     int                `yaml:"throttle_runs_to_merge" json:"throttle_runs_to_merge"`
+	MaxRunsToMerge          int                `yaml:"max_runs_to_merge" json:"max_runs_to_merge"`
+	ThrottleParts           int                `yaml:"throttle_parts" json:"throttle_parts"`
+	MaxParts                int                `yaml:"max_parts" json:"max_parts"`
+	BackpressureWaitTimeout Duration           `yaml:"backpressure_wait_timeout" json:"backpressure_wait_timeout"`
+	MaxIndexes              int                `yaml:"max_indexes"         json:"max_indexes"`
+	Durability              string             `yaml:"durability"          json:"durability"`
+	WAL                     WALConfig          `yaml:"wal"                 json:"wal"`
+	Load                    LoadConfig         `yaml:"load"                json:"load"`
+	ESCompat                ESCompatConfig     `yaml:"es_compat" json:"es_compat"`
+	OTLP                    OTLPConfig         `yaml:"otlp" json:"otlp"`
+	SplunkHEC               SplunkHECConfig    `yaml:"splunk_hec" json:"splunk_hec"`
+	Limits                  IngestLimitsConfig `yaml:"limits" json:"limits"`
 
 	// Mode controls how much parsing happens at ingest time.
 	// "full" (default): extract all JSON fields into columns.
@@ -487,13 +492,14 @@ func DefaultConfig() *Config {
 		},
 
 		Ingest: IngestConfig{
-			MaxBodySize:       100 * MB,
-			MaxBatchSize:      1000,
-			MaxLineBytes:      1 << 20, // 1 MB
-			MaxBufferBytes:    0,       // auto: 15% of effective memory
-			BufferWaitTimeout: Duration(5 * time.Second),
-			MaxIndexes:        0,        // unlimited
-			Durability:        "memory", // zero WAL overhead unless opted in
+			MaxBodySize:             100 * MB,
+			MaxBatchSize:            1000,
+			MaxLineBytes:            1 << 20, // 1 MB
+			MaxBufferBytes:          0,       // auto: 15% of effective memory
+			BufferWaitTimeout:       Duration(5 * time.Second),
+			BackpressureWaitTimeout: Duration(5 * time.Second),
+			MaxIndexes:              0,        // unlimited
+			Durability:              "memory", // zero WAL overhead unless opted in
 			WAL: WALConfig{
 				SegmentBytes: 64 * MB,
 			},

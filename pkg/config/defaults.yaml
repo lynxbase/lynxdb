@@ -100,6 +100,11 @@
 #   max_line_bytes: 1048576          # Max bytes per single line in streaming ingest (1 MiB)
 #   max_buffer_bytes: 0              # Max combined ingest buffer memory across all indexes (0 = auto: 15% of effective memory)
 #   buffer_wait_timeout: 5s          # Max wait for ingest buffer headroom before 429 (0 = reject immediately)
+#   throttle_runs_to_merge: 0      # Pace ingest above this many committed runs due for merge (0 = disabled)
+#   max_runs_to_merge: 0      # Pause ingest at this many committed runs due for merge (0 = disabled)
+#   throttle_parts: 0      # Pace ingest above this many committed parts (0 = disabled)
+#   max_parts: 0      # Pause ingest at this many committed parts (0 = disabled)
+#   backpressure_wait_timeout: 5s      # Maximum wait for compaction before 429 (0 = immediate)
 #   max_indexes: 0                   # Optional safety cap on total indexes (0 = unlimited)
 #   durability: memory               # Default ingest durability: memory, local_wal, or s3_durable
 #   wal:

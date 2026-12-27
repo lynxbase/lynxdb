@@ -929,6 +929,56 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return c.Ingest.BufferWaitTimeout.String() }},
+	{LYNXDB_INGEST_THROTTLE_RUNS_TO_MERGE, "ingest.throttle_runs_to_merge",
+		func(c *Config, v string) error {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return err
+			}
+			c.Ingest.ThrottleRunsToMerge = n
+			return nil
+		},
+		func(c *Config) string { return strconv.Itoa(c.Ingest.ThrottleRunsToMerge) }},
+	{LYNXDB_INGEST_MAX_RUNS_TO_MERGE, "ingest.max_runs_to_merge",
+		func(c *Config, v string) error {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return err
+			}
+			c.Ingest.MaxRunsToMerge = n
+			return nil
+		},
+		func(c *Config) string { return strconv.Itoa(c.Ingest.MaxRunsToMerge) }},
+	{LYNXDB_INGEST_THROTTLE_PARTS, "ingest.throttle_parts",
+		func(c *Config, v string) error {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return err
+			}
+			c.Ingest.ThrottleParts = n
+			return nil
+		},
+		func(c *Config) string { return strconv.Itoa(c.Ingest.ThrottleParts) }},
+	{LYNXDB_INGEST_MAX_PARTS, "ingest.max_parts",
+		func(c *Config, v string) error {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return err
+			}
+			c.Ingest.MaxParts = n
+			return nil
+		},
+		func(c *Config) string { return strconv.Itoa(c.Ingest.MaxParts) }},
+	{LYNXDB_INGEST_BACKPRESSURE_WAIT_TIMEOUT, "ingest.backpressure_wait_timeout",
+		func(c *Config, v string) error {
+			n, err := ParseDuration(v)
+			if err != nil {
+				return err
+			}
+			c.Ingest.BackpressureWaitTimeout = n
+			return nil
+		},
+		func(c *Config) string { return c.Ingest.BackpressureWaitTimeout.String() }},
 	{LYNXDB_INGEST_MAX_INDEXES, "ingest.max_indexes",
 		func(c *Config, v string) error {
 			n, err := strconv.Atoi(v)

@@ -259,6 +259,35 @@ func applyCLIOverrides(cmd *cobra.Command, cfg *config.Config) ([]config.CLIOver
 		cli = append(cli, config.CLIOverride{Key: "ingest.buffer_wait_timeout", Value: d.String(), Flag: "--ingest-buffer-wait-timeout"})
 		flags = append(flags, "--ingest-buffer-wait-timeout")
 	}
+	for _, opt := range []struct {
+		key string
+		dst *int
+	}{
+		{"throttle_runs_to_merge", &cfg.Ingest.ThrottleRunsToMerge},
+		{"max_runs_to_merge", &cfg.Ingest.MaxRunsToMerge},
+		{"throttle_parts", &cfg.Ingest.ThrottleParts},
+		{"max_parts", &cfg.Ingest.MaxParts},
+	} {
+		name := "ingest-" + strings.ReplaceAll(opt.key, "_", "-")
+		if cmd.Flags().Changed(name) {
+			n, err := cmd.Flags().GetInt(name)
+			if err != nil {
+				return nil, nil, err
+			}
+			*opt.dst = n
+			cli = append(cli, config.CLIOverride{Key: "ingest." + opt.key, Value: strconv.Itoa(n), Flag: "--" + name})
+			flags = append(flags, "--"+name)
+		}
+	}
+	if cmd.Flags().Changed("ingest-backpressure-wait-timeout") {
+		d, err := config.ParseDuration(cmd.Flags().Lookup("ingest-backpressure-wait-timeout").Value.String())
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid --ingest-backpressure-wait-timeout: %w", err)
+		}
+		cfg.Ingest.BackpressureWaitTimeout = d
+		cli = append(cli, config.CLIOverride{Key: "ingest.backpressure_wait_timeout", Value: d.String(), Flag: "--ingest-backpressure-wait-timeout"})
+		flags = append(flags, "--ingest-backpressure-wait-timeout")
+	}
 	if cmd.Flags().Changed("ingest-max-indexes") {
 		cfg.Ingest.MaxIndexes = flagIngestMaxIndexes
 		cli = append(cli, config.CLIOverride{Key: "ingest.max_indexes", Value: strconv.Itoa(flagIngestMaxIndexes), Flag: "--ingest-max-indexes"})

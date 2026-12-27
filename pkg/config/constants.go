@@ -38,6 +38,16 @@ const (
 	// LYNXDB_INGEST_BUFFER_WAIT_TIMEOUT is the max wait for ingest buffer headroom before 429.
 	// YAML key: ingest.buffer_wait_timeout. Default: 5s.
 	LYNXDB_INGEST_BUFFER_WAIT_TIMEOUT = "LYNXDB_INGEST_BUFFER_WAIT_TIMEOUT"
+	// LYNXDB_INGEST_THROTTLE_RUNS_TO_MERGE sets ingest.throttle_runs_to_merge. Default: 0.
+	LYNXDB_INGEST_THROTTLE_RUNS_TO_MERGE = "LYNXDB_INGEST_THROTTLE_RUNS_TO_MERGE"
+	// LYNXDB_INGEST_MAX_RUNS_TO_MERGE sets ingest.max_runs_to_merge. Default: 0.
+	LYNXDB_INGEST_MAX_RUNS_TO_MERGE = "LYNXDB_INGEST_MAX_RUNS_TO_MERGE"
+	// LYNXDB_INGEST_THROTTLE_PARTS sets ingest.throttle_parts. Default: 0.
+	LYNXDB_INGEST_THROTTLE_PARTS = "LYNXDB_INGEST_THROTTLE_PARTS"
+	// LYNXDB_INGEST_MAX_PARTS sets ingest.max_parts. Default: 0.
+	LYNXDB_INGEST_MAX_PARTS = "LYNXDB_INGEST_MAX_PARTS"
+	// LYNXDB_INGEST_BACKPRESSURE_WAIT_TIMEOUT sets ingest.backpressure_wait_timeout. Default: 5s.
+	LYNXDB_INGEST_BACKPRESSURE_WAIT_TIMEOUT = "LYNXDB_INGEST_BACKPRESSURE_WAIT_TIMEOUT"
 	// LYNXDB_INGEST_DURABILITY is the default ingest durability mode: memory, local_wal, or s3_durable.
 	// YAML key: ingest.durability. Default: memory.
 	LYNXDB_INGEST_DURABILITY = "LYNXDB_INGEST_DURABILITY"
