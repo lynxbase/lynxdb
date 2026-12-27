@@ -47,11 +47,19 @@ func TestInt2TableInsertGrowClear(t *testing.T) {
 	if tbl.Len() != len(seen) {
 		t.Fatalf("Len: got %d, want %d", tbl.Len(), len(seen))
 	}
-	keys := tbl.Keys()
 	for p, id := range seen {
-		if keys[2*id] != p.a || keys[2*id+1] != p.b {
-			t.Fatalf("key[%d]: got (%d, %d), want %v", id, keys[2*id], keys[2*id+1], p)
+		k0, k1 := tbl.Key(id)
+		if k0 != p.a || k1 != p.b {
+			t.Fatalf("key[%d]: got (%d, %d), want %v", id, k0, k1, p)
 		}
+	}
+	counted := 0
+	for pg := 0; pg < tbl.NumPages(); pg++ {
+		pk := tbl.PageKeys(pg)
+		counted += len(pk) / 2
+	}
+	if counted != len(seen) {
+		t.Fatalf("PageKeys total: got %d, want %d", counted, len(seen))
 	}
 	if tbl.Retained() <= 0 {
 		t.Fatal("expected positive Retained bytes")
@@ -79,8 +87,8 @@ func TestInt2PartitionsAddAndDrain(t *testing.T) {
 		h := vec.HashTwoInts(k0, k1)
 		parts.Add(h, k0, k1, []int64{1, k0 + 1, k1 - 1})
 	}
-	if parts.Size() != total*(3+stride)*8 {
-		t.Fatalf("Size: got %d, want %d", parts.Size(), total*(3+stride)*8)
+	if parts.Size() != total*(2+stride)*8 {
+		t.Fatalf("Size: got %d, want %d", parts.Size(), total*(2+stride)*8)
 	}
 
 	got := 0
@@ -88,8 +96,8 @@ func TestInt2PartitionsAddAndDrain(t *testing.T) {
 	for p := 0; p < parts.Partitions(); p++ {
 		parts.Drain(p, func(chunk []int64) {
 			for at := 0; at < len(chunk); at += recLen {
-				k0, k1 := chunk[at+1], chunk[at+2]
-				if chunk[at+3] != 1 || chunk[at+4] != k0+1 || chunk[at+5] != k1-1 {
+				k0, k1 := chunk[at], chunk[at+1]
+				if chunk[at+2] != 1 || chunk[at+3] != k0+1 || chunk[at+4] != k1-1 {
 					t.Fatalf("corrupt record for (%d, %d): %v", k0, k1, chunk[at:at+recLen])
 				}
 				got++
@@ -107,7 +115,7 @@ func TestInt2PartitionsAddAndDrain(t *testing.T) {
 	for i := 0; i < 500; i++ {
 		parts.Add(vec.HashTwoInts(int64(i), 1), int64(i), 1, []int64{2, 3, 4})
 	}
-	if parts.Size() != 500*(3+stride)*8 {
+	if parts.Size() != 500*(2+stride)*8 {
 		t.Fatalf("Size after reuse: got %d", parts.Size())
 	}
 }

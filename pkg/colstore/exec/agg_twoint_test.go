@@ -48,13 +48,13 @@ func compileTwoIntPPL(t *testing.T, text string) exec.Node {
 }
 
 func buildTwoIntSnapshot(t *testing.T, withMixedBlocks bool) *colstore.Snapshot {
+	return buildTwoIntSnapshotSized(t, withMixedBlocks, 2, 8)
+}
+
+func buildTwoIntSnapshotSized(t *testing.T, withMixedBlocks bool, numParts, blocksPart int) *colstore.Snapshot {
 	t.Helper()
 	rng := rand.New(rand.NewPCG(33, 999))
-	const (
-		numParts   = 2
-		blocksPart = 8
-		rowsBlock  = 1024
-	)
+	const rowsBlock = 1024
 	var handles []*colstore.Handle
 	for pIdx := 0; pIdx < numParts; pIdx++ {
 		var buf bytes.Buffer
@@ -204,21 +204,68 @@ func TestTwoIntGroupByExactness(t *testing.T) {
 		}
 	}
 
-	// Verify tight-budget disk spill fallback matches RunNoTwoInt identically.
-	t.Run("spill_fallback", func(t *testing.T) {
-		store := spill.NewLocalStore(spill.DefaultConfig(t.TempDir()))
-		defer store.Close()
-		budget := mem.NewBudget(4<<20, nil)
-		plan := compileTwoIntSQL(t, `SELECT k0, k1, COUNT(*) AS c, SUM(flag), AVG(metric) FROM events GROUP BY k0, k1 ORDER BY c DESC LIMIT 10`)
-		want, err := exec.RunNoTwoInt(ctx, pureSnap, plan, exec.Options{Workers: 2, Forgetful: true})
-		if err != nil {
-			t.Fatal(err)
+	// Verify tight-budget native two-int disk spill matches RunNoTwoInt identically
+	// across aggregate shapes, zero-stride DISTINCT, HAVING, and mixed-type fallback
+	// after native spill has already started.
+	t.Run("native_spill_exactness", func(t *testing.T) {
+		spillPureSnap := buildTwoIntSnapshotSized(t, false, 4, 16)
+		spillMixedSnap := buildTwoIntSnapshotSized(t, true, 4, 16)
+		spillQueries := []struct {
+			name string
+			snap *colstore.Snapshot
+			plan exec.Node
+		}{
+			{
+				name: "pure_top_k_count_sum_avg",
+				snap: spillPureSnap,
+				plan: compileTwoIntSQL(t, `SELECT k0, k1, COUNT(*) AS c, SUM(flag), AVG(metric) FROM events GROUP BY k0, k1 ORDER BY c DESC LIMIT 10`),
+			},
+			{
+				name: "pure_rows_only",
+				snap: spillPureSnap,
+				plan: compileTwoIntSQL(t, `SELECT k0, k1, COUNT(*) AS c FROM events GROUP BY k0, k1 ORDER BY c DESC LIMIT 15`),
+			},
+			{
+				name: "pure_distinct_zero_stride",
+				snap: spillPureSnap,
+				plan: compileTwoIntSQL(t, `SELECT DISTINCT k0, k1 FROM events ORDER BY k0 ASC, k1 ASC LIMIT 25`),
+			},
+			{
+				name: "pure_having",
+				snap: spillPureSnap,
+				plan: compileTwoIntSQL(t, `SELECT k0, k1, COUNT(*) AS c, SUM(flag) FROM events GROUP BY k0, k1 HAVING COUNT(*) > 2 ORDER BY k0 ASC, k1 ASC`),
+			},
+			{
+				name: "pure_order_by_sum",
+				snap: spillPureSnap,
+				plan: compileTwoIntSQL(t, `SELECT k0, k1, SUM(metric) AS s, COUNT(*) AS c FROM events GROUP BY k0, k1 ORDER BY s DESC LIMIT 10`),
+			},
+			{
+				name: "mixed_hybrid_after_spill",
+				snap: spillMixedSnap,
+				plan: compileTwoIntSQL(t, `SELECT k0, k1, COUNT(*) AS c, SUM(flag), AVG(metric) FROM events GROUP BY k0, k1 ORDER BY c DESC LIMIT 10`),
+			},
 		}
-		got, err := exec.Run(ctx, pureSnap, plan, exec.Options{Workers: 2, Forgetful: true, Budget: budget, Spill: store})
-		if err != nil {
-			t.Fatal(err)
+		for _, tc := range spillQueries {
+			t.Run(tc.name, func(t *testing.T) {
+				store := spill.NewLocalStore(spill.DefaultConfig(t.TempDir()))
+				defer store.Close()
+				// Tight 2 MiB budget forces native Int2 disk spill across 2 workers.
+				budget := mem.NewBudget(2<<20, nil)
+				want, err := exec.RunNoTwoInt(ctx, tc.snap, tc.plan, exec.Options{Workers: 2, Forgetful: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := exec.Run(ctx, tc.snap, tc.plan, exec.Options{Workers: 2, Forgetful: true, Budget: budget, Spill: store})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if budget.SpilledBytes() == 0 {
+					t.Fatalf("expected non-zero spilled bytes under 2 MiB budget")
+				}
+				assertResultsMatchRowForRow(t, got, want)
+			})
 		}
-		assertResultsMatchRowForRow(t, got, want)
 	})
 
 	// Verify ResultCache interaction produces identical results on miss and hit.
@@ -340,4 +387,35 @@ func BenchmarkTwoIntGroupBy(b *testing.B) {
 			}
 		})
 	}
+
+	b.Run("SQL_TwoInt_Spill/GenericSpill", func(b *testing.B) {
+		store := spill.NewLocalStore(spill.DefaultConfig(b.TempDir()))
+		defer store.Close()
+		b.ReportAllocs()
+		for b.Loop() {
+			budget := mem.NewBudget(24<<20, nil)
+			res, err := exec.RunNoTwoInt(ctx, snap, sqlPlan, exec.Options{Workers: 4, Forgetful: true, Budget: budget, Spill: store})
+			if err != nil {
+				b.Fatal(err)
+			}
+			if res.Rows != 10 {
+				b.Fatalf("expected 10 rows, got %d", res.Rows)
+			}
+		}
+	})
+	b.Run("SQL_TwoInt_Spill/NativeTwoIntSpill", func(b *testing.B) {
+		store := spill.NewLocalStore(spill.DefaultConfig(b.TempDir()))
+		defer store.Close()
+		b.ReportAllocs()
+		for b.Loop() {
+			budget := mem.NewBudget(24<<20, nil)
+			res, err := exec.Run(ctx, snap, sqlPlan, exec.Options{Workers: 4, Forgetful: true, Budget: budget, Spill: store})
+			if err != nil {
+				b.Fatal(err)
+			}
+			if res.Rows != 10 {
+				b.Fatalf("expected 10 rows, got %d", res.Rows)
+			}
+		}
+	})
 }

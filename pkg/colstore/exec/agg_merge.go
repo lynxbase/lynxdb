@@ -38,6 +38,11 @@ type mergeScratch struct {
 	having         havingEval
 	twoIntWinWords []int64
 	topWinWords    []int64
+	// Reusable per-merger frame read buffers for native two-int spill merge.
+	spillDst     []byte
+	spillStored  []byte
+	spillScratch []byte
+	spillIntBuf  []int64
 }
 
 var mergeScratchPool mem.Pool[mergeScratch]

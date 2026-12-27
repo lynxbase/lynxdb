@@ -23,13 +23,22 @@ func HashTwoInts(a, b int64) uint64 {
 	return hi2 ^ lo2
 }
 
+const (
+	// Int2PageShift and Int2PageSize define the fixed group page size of
+	// Int2Table so large high-cardinality tables grow in 64 KiB pooled pages
+	// with zero slice copies and < 0.5% capacity overhead.
+	Int2PageShift = 12
+	Int2PageSize  = 1 << Int2PageShift // 4096 groups = 8192 int64s = 64 KiB
+	Int2PageMask  = Int2PageSize - 1
+)
+
 // Int2Table assigns dense ids, in insertion order, to distinct (int64, int64)
-// keys using a SIMD-accelerated SwissTable with contiguous key storage (2
-// int64s per id: keys[2*id] = k0, keys[2*id+1] = k1).
+// keys using a SIMD-accelerated SwissTable with paged contiguous key storage
+// (2 int64s per id: page p holds keys for ids [p<<12, (p+1)<<12)).
 type Int2Table struct {
 	ctrl    []uint8
 	entries []uint32
-	keys    []int64
+	pages   [][]int64
 	n       int
 }
 
@@ -52,21 +61,44 @@ func (t *Int2Table) setSlots(n int) {
 // Len returns the number of distinct keys stored in t.
 func (t *Int2Table) Len() int { return t.n }
 
-// Keys returns the flat interleaved key pairs: pair g is (keys[2*g], keys[2*g+1]).
-func (t *Int2Table) Keys() []int64 { return t.keys[:2*t.n] }
+// NumPages returns the number of key pages currently populated in t.
+func (t *Int2Table) NumPages() int { return len(t.pages) }
 
-// Retained returns the bytes held by t's slot table and key slice.
-func (t *Int2Table) Retained() int {
-	return cap(t.ctrl) + 4*cap(t.entries) + 8*cap(t.keys)
+// PageKeys returns the flat interleaved (k0, k1) pairs of page p.
+func (t *Int2Table) PageKeys(p int) []int64 { return t.pages[p] }
+
+// Key returns the (k0, k1) pair stored at dense id.
+func (t *Int2Table) Key(id int) (int64, int64) {
+	pk := t.pages[id>>Int2PageShift]
+	off := (id & Int2PageMask) * 2
+
+	return pk[off], pk[off+1]
 }
 
-// Clear removes every key while retaining backing buffers for reuse.
+// Retained returns the bytes held by t's slot table and key pages.
+func (t *Int2Table) Retained() int {
+	n := cap(t.ctrl) + 4*cap(t.entries) + 24*cap(t.pages)
+	for _, p := range t.pages {
+		n += 8 * cap(p)
+	}
+
+	return n
+}
+
+// Clear removes every key while retaining backing slot buffers and page 0 for reuse.
 func (t *Int2Table) Clear() {
 	if t == nil {
 		return
 	}
 	clear(t.ctrl)
-	t.keys = t.keys[:0]
+	if len(t.pages) > 0 {
+		for i := 1; i < len(t.pages); i++ {
+			int2Keys.Put(t.pages[i])
+			t.pages[i] = nil
+		}
+		t.pages[0] = t.pages[0][:0]
+		t.pages = t.pages[:1]
+	}
 	t.n = 0
 }
 
@@ -77,8 +109,11 @@ func (t *Int2Table) Release() {
 	}
 	int2Slots.Put(t.entries)
 	tableCtrl.Put(t.ctrl)
-	int2Keys.Put(t.keys)
-	t.entries, t.ctrl, t.keys, t.n = nil, nil, nil, 0
+	for i := range t.pages {
+		int2Keys.Put(t.pages[i])
+		t.pages[i] = nil
+	}
+	t.entries, t.ctrl, t.pages, t.n = nil, nil, nil, 0
 }
 
 // ID returns the dense id for (k0, k1) and whether it was newly inserted.
@@ -95,8 +130,9 @@ func (t *Int2Table) IDHashed(k0, k1 int64, h uint64) (int, bool) {
 	switch t.ctrl[i] {
 	case h2:
 		id := entries[i] - 1
-		off := 2 * id
-		if t.keys[off] == k0 && t.keys[off+1] == k1 {
+		pk := t.pages[id>>Int2PageShift]
+		off := (id & Int2PageMask) * 2
+		if pk[off] == k0 && pk[off+1] == k1 {
 			return int(id), false
 		}
 	case 0:
@@ -104,7 +140,7 @@ func (t *Int2Table) IDHashed(k0, k1 int64, h uint64) (int, bool) {
 	}
 
 	ctrlBase := unsafe.Pointer(unsafe.SliceData(t.ctrl))
-	keys := t.keys
+	pages := t.pages
 	stride := uint64(0)
 	for {
 		p := unsafe.Add(ctrlBase, i)
@@ -120,8 +156,9 @@ func (t *Int2Table) IDHashed(k0, k1 int64, h uint64) (int, bool) {
 			b := uint64(bits.TrailingZeros64(eqMask) >> ctrlBitShift)
 			eqMask &= eqMask - 1
 			id := entries[(i+b)&mask] - 1
-			off := 2 * id
-			if keys[off] == k0 && keys[off+1] == k1 {
+			pk := pages[id>>Int2PageShift]
+			off := (id & Int2PageMask) * 2
+			if pk[off] == k0 && pk[off+1] == k1 {
 				return int(id), false
 			}
 		}
@@ -138,8 +175,25 @@ func (t *Int2Table) IDHashed(k0, k1 int64, h uint64) (int, bool) {
 func (t *Int2Table) add(slot uint64, h2 uint8, k0, k1 int64) int {
 	id := t.n
 	t.n++
-	t.keys = int2Keys.Grow(t.keys, 2)
-	t.keys = append(t.keys, k0, k1)
+	p := id >> Int2PageShift
+	if p >= len(t.pages) {
+		var page []int64
+		if p == 0 {
+			page = int2Keys.Get(64)[:0]
+		} else {
+			page = int2Keys.Get(2 * Int2PageSize)[:0]
+		}
+		t.pages = append(t.pages, page)
+	}
+	pk := t.pages[p]
+	if cap(pk)-len(pk) < 2 {
+		next := min(2*Int2PageSize, max(len(pk)+2, 2*cap(pk)))
+		out := int2Keys.Get(next)[:len(pk)]
+		copy(out, pk)
+		int2Keys.Put(pk)
+		pk = out
+	}
+	t.pages[p] = append(pk, k0, k1)
 	numSlots := uint64(len(t.entries))
 	t.entries[slot] = uint32(id + 1)
 	setCtrl(t.ctrl, numSlots, slot, h2)
@@ -161,35 +215,38 @@ func (t *Int2Table) grow() {
 	numSlots := uint64(len(entries))
 	mask := numSlots - 1
 	ctrlBase := unsafe.Pointer(unsafe.SliceData(ctrl))
-	keys := t.keys
-	for id := 0; id < t.n; id++ {
-		h := HashTwoInts(keys[2*id], keys[2*id+1])
-		h2 := ctrlH2(h)
-		i := h & mask
-		if ctrl[i] == 0 {
-			entries[i] = uint32(id + 1)
-			setCtrl(ctrl, numSlots, i, h2)
+	id := uint32(0)
+	for _, pk := range t.pages {
+		for j := 0; j < len(pk); j += 2 {
+			id++
+			h := HashTwoInts(pk[j], pk[j+1])
+			h2 := ctrlH2(h)
+			i := h & mask
+			if ctrl[i] == 0 {
+				entries[i] = id
+				setCtrl(ctrl, numSlots, i, h2)
 
-			continue
-		}
-		stride := uint64(0)
-		for {
-			var emptyMask uint64
-			if SIMD {
-				emptyMask = matchCtrlEmpty16SIMD(unsafe.Add(ctrlBase, i))
-			} else {
-				emptyMask = matchCtrlByte16Scalar(unsafe.Add(ctrlBase, i), 0)
+				continue
 			}
-			if emptyMask != 0 {
-				b := uint64(bits.TrailingZeros64(emptyMask) >> ctrlBitShift)
-				slot := (i + b) & mask
-				entries[slot] = uint32(id + 1)
-				setCtrl(ctrl, numSlots, slot, h2)
+			stride := uint64(0)
+			for {
+				var emptyMask uint64
+				if SIMD {
+					emptyMask = matchCtrlEmpty16SIMD(unsafe.Add(ctrlBase, i))
+				} else {
+					emptyMask = matchCtrlByte16Scalar(unsafe.Add(ctrlBase, i), 0)
+				}
+				if emptyMask != 0 {
+					b := uint64(bits.TrailingZeros64(emptyMask) >> ctrlBitShift)
+					slot := (i + b) & mask
+					entries[slot] = id
+					setCtrl(ctrl, numSlots, slot, h2)
 
-				break
+					break
+				}
+				stride += ctrlGroupSize
+				i = (i + stride) & mask
 			}
-			stride += ctrlGroupSize
-			i = (i + stride) & mask
 		}
 	}
 }

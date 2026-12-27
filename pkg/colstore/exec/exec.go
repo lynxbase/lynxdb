@@ -198,6 +198,7 @@ type execution struct {
 	twoIntParts     []twoIntPartition
 	twoIntPartsOnce sync.Once
 	twoIntDisabled  atomic.Bool
+	twoIntSpilling  atomic.Bool
 	// oneIntParts holds flat int64 partitions when q.oneInt is active.
 	oneIntParts     []oneIntPartition
 	oneIntPartsOnce sync.Once

@@ -3,13 +3,13 @@ package vec
 import "github.com/lynxbase/lynxdb/pkg/mem"
 
 const (
-	minInt2Chunk = 1 << 8  // 256 int64s = 2 KiB
+	minInt2Chunk = 1 << 7  // 128 int64s = 1 KiB
 	maxInt2Chunk = 1 << 13 // 8192 int64s = 64 KiB
 )
 
-// Int2Partitions is an append-only log of fixed-width aligned [h, k0, k1, words...]
-// int64 records partitioned by bits of h, avoiding varint encoding and unaligned
-// byte copies for two-integer group-by keys.
+// Int2Partitions is an append-only log of fixed-width aligned [k0, k1, words...]
+// int64 records partitioned by bits of h, avoiding varint encoding, stored
+// hashes, and unaligned byte copies for two-integer group-by keys.
 type Int2Partitions struct {
 	arena  *mem.Arena
 	mask   uint64
@@ -30,12 +30,12 @@ type int2Partition struct {
 	held  int // int64 capacity across chunks
 }
 
-// NewInt2Partitions returns a partitioned log for records of 3+stride int64s.
+// NewInt2Partitions returns a partitioned log for records of 2+stride int64s.
 func NewInt2Partitions(a *mem.Arena, bits, stride int) *Int2Partitions {
 	p := &Int2Partitions{
 		arena:  a,
 		mask:   1<<bits - 1,
-		recLen: 3 + stride,
+		recLen: 2 + stride,
 		parts:  make([]int2Partition, 1<<bits),
 		free:   -1,
 	}
@@ -55,10 +55,10 @@ func (p *Int2Partitions) Len(i int) int { return p.parts[i].n }
 // Size returns the approximate payload bytes held across all partitions.
 func (p *Int2Partitions) Size() int { return 8 * p.words }
 
-// RecLen returns the int64 stride of each record (3 + agg word count).
+// RecLen returns the int64 stride of each record (2 + agg word count).
 func (p *Int2Partitions) RecLen() int { return p.recLen }
 
-// Add appends one record [h, k0, k1, words...] to the partition of h.
+// Add appends one record [k0, k1, words...] to the partition of h.
 func (p *Int2Partitions) Add(h uint64, k0, k1 int64, words []int64) {
 	kp := &p.parts[h>>(64-tableFingerprint-tablePartition)&p.mask]
 	recLen := p.recLen
@@ -67,30 +67,28 @@ func (p *Int2Partitions) Add(h uint64, k0, k1 int64, words []int64) {
 	}
 	n := len(kp.cur)
 	dst := kp.cur[:n+recLen]
-	dst[n] = int64(h)
-	dst[n+1] = k0
-	dst[n+2] = k1
-	copy(dst[n+3:], words)
+	dst[n] = k0
+	dst[n+1] = k1
+	copy(dst[n+2:], words)
 	kp.cur = dst
 	kp.n++
 	p.words += recLen
 }
 
-// AddRowCount appends a 4-word [h, k0, k1, count] record for rowsOnly plans.
+// AddRowCount appends a 3-word [k0, k1, count] record for rowsOnly plans.
 func (p *Int2Partitions) AddRowCount(h uint64, k0, k1, count int64) {
 	kp := &p.parts[h>>(64-tableFingerprint-tablePartition)&p.mask]
-	if cap(kp.cur)-len(kp.cur) < 4 {
-		p.grow(kp, 4)
+	if cap(kp.cur)-len(kp.cur) < 3 {
+		p.grow(kp, 3)
 	}
 	n := len(kp.cur)
-	dst := kp.cur[:n+4]
-	dst[n] = int64(h)
-	dst[n+1] = k0
-	dst[n+2] = k1
-	dst[n+3] = count
+	dst := kp.cur[:n+3]
+	dst[n] = k0
+	dst[n+1] = k1
+	dst[n+2] = count
 	kp.cur = dst
 	kp.n++
-	p.words += 4
+	p.words += 3
 }
 
 func (p *Int2Partitions) grow(kp *int2Partition, need int) {

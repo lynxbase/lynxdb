@@ -89,6 +89,9 @@ type aggSpillState struct {
 	// groupDir[p] lists .lxsp frames of raw KeyPartitions group records for
 	// partition p (0 <= p < 1<<partBits).
 	groupDir [][]spill.ChunkRef
+	// twoIntDir[p] lists .lxsp frames of packed little-endian fixed-width
+	// [k0, k1, words...] records for native two-integer group spill.
+	twoIntDir [][]spill.ChunkRef
 	// distDir[d<<partitionBits | p] lists .lxsp frames of PairSize (21B)
 	// distinct records for distinct count d, partition p.
 	distDir [][]spill.ChunkRef
@@ -115,6 +118,7 @@ func (x *execution) ensureAggSpill() *aggSpillState {
 		}
 		x.aggSpill = &aggSpillState{
 			groupDir:  make([][]spill.ChunkRef, parts),
+			twoIntDir: make([][]spill.ChunkRef, parts),
 			distDir:   make([][]spill.ChunkRef, dCount<<partitionBits),
 			distDedup: make([][]spill.ChunkRef, dCount<<partitionBits),
 			kdistDir:  make([][]spill.ChunkRef, dCount*parts),
@@ -157,6 +161,7 @@ func (st *aggSpillState) close() {
 	files := st.files
 	st.files = nil
 	st.groupDir = nil
+	st.twoIntDir = nil
 	st.distDir = nil
 	st.distDedup = nil
 	st.kdistDir = nil
