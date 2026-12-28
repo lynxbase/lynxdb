@@ -255,6 +255,9 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 			if runtimeCfg.Ingest.BufferWaitTimeout == 0 {
 				runtimeCfg.Ingest.BufferWaitTimeout = config.DefaultConfig().Ingest.BufferWaitTimeout
 			}
+			if runtimeCfg.Ingest.BackpressureWaitTimeout == 0 {
+				runtimeCfg.Ingest.BackpressureWaitTimeout = config.DefaultConfig().Ingest.BackpressureWaitTimeout
+			}
 		} else {
 			if cfg.Ingest.MaxBufferBytes > 0 {
 				runtimeCfg.Ingest.MaxBufferBytes = cfg.Ingest.MaxBufferBytes
@@ -266,7 +269,7 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 			runtimeCfg.Ingest.MaxParts = cfg.Ingest.MaxParts
 			runtimeCfg.Ingest.ThrottleRunsToMerge = cfg.Ingest.ThrottleRunsToMerge
 			runtimeCfg.Ingest.MaxRunsToMerge = cfg.Ingest.MaxRunsToMerge
-			if backpressureConfig(cfg.Ingest) != (colstore.BackpressureConfig{}) {
+			if cfg.Ingest.BackpressureWaitTimeout > 0 {
 				runtimeCfg.Ingest.BackpressureWaitTimeout = cfg.Ingest.BackpressureWaitTimeout
 			}
 			if cfg.Ingest.MaxIndexes > 0 {

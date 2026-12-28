@@ -522,7 +522,9 @@ func (db *DB) AppendWithDurability(
 	}
 
 	if err := db.core.AdmitIngest(ctx); err != nil {
-		return colstore.Appended{Unprocessed: colstore.UnprocessedLines(lines)}, 0, err
+		done := colstore.Appended{Unprocessed: colstore.UnprocessedLines(lines)}
+		db.core.RecordIngest(index, done.IngestTotals(len(lines)))
+		return done, 0, err
 	}
 	w, err := db.ensureWAL(ctx, dur)
 	if err != nil {
@@ -692,7 +694,12 @@ func (db *DB) AppendMultiWithDurability(
 	}
 
 	if err := db.core.AdmitIngest(ctx); err != nil {
-		return nil, 0, err
+		results := make([]colstore.Appended, len(recs))
+		for i, rec := range recs {
+			results[i] = colstore.Appended{Unprocessed: colstore.UnprocessedLines(rec.Lines)}
+			db.core.RecordIngest(rec.Index, results[i].IngestTotals(len(rec.Lines)))
+		}
+		return results, 0, err
 	}
 	w, err := db.ensureWAL(ctx, dur)
 	if err != nil {
@@ -769,7 +776,9 @@ func (db *DB) AppendBatchWithDurability(
 	}
 
 	if err := db.core.AdmitIngest(ctx); err != nil {
-		return colstore.Appended{Unprocessed: int64(b.Rows)}, 0, err
+		done := colstore.Appended{Unprocessed: int64(b.Rows)}
+		db.core.RecordIngest(index, done.IngestTotals(b.Bytes))
+		return done, 0, err
 	}
 	w, err := db.ensureWAL(ctx, dur)
 	if err != nil {

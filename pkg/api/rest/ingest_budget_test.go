@@ -257,3 +257,33 @@ func TestPartBackpressureResponsesAndReload(t *testing.T) {
 		t.Fatal(w.Body.String())
 	}
 }
+
+func TestPrepareServerPreservesDefaultBackpressureWaitTimeout(t *testing.T) {
+	t.Parallel()
+	want := config.DefaultConfig().Ingest.BackpressureWaitTimeout
+	if want <= 0 {
+		t.Fatalf("expected non-zero default BackpressureWaitTimeout, got %v", want)
+	}
+	for _, tc := range []struct {
+		name   string
+		ingest config.IngestConfig
+	}{
+		{"partial", config.IngestConfig{ThrottleParts: 100}},
+		{"with_max_body", config.IngestConfig{MaxBodySize: 10 << 20, ThrottleParts: 100}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, err := NewServer(Config{
+				DataDir: t.TempDir(),
+				Logger:  testLogger(),
+				Ingest:  tc.ingest,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer srv.db.Close()
+			if got := srv.runtimeCfg.Ingest.BackpressureWaitTimeout; got != want {
+				t.Fatalf("BackpressureWaitTimeout = %v, want default %v", got, want)
+			}
+		})
+	}
+}

@@ -84,6 +84,9 @@ func (db *DB) LoadParquetFrom(ctx context.Context, index string, body io.Reader,
 	if db.pressure.Load() != nil {
 		return Loaded{}, ErrLowSpace
 	}
+	if err := db.core.AdmitIngest(ctx); err != nil {
+		return Loaded{}, err
+	}
 	dir := filepath.Join(db.core.Dir(), spoolDir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return Loaded{}, db.writeError(err)

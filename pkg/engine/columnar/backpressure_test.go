@@ -85,3 +85,36 @@ func TestMergeBackpressureWorkerHandoff(t *testing.T) {
 		}
 	}
 }
+
+func TestMergeBackpressureBoostUnderActiveQueries(t *testing.T) {
+	db, err := Open(Config{
+		Store:        colstore.StoreOptions{Partition: 24 * time.Hour, TimeField: "_time", FlushInterval: -1},
+		Backpressure: colstore.BackpressureConfig{MaxRunsToMerge: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	db.SetQueryBusyProbe(func() bool { return true })
+	// Raise boost ceiling to MaxCap so the test verifies the boost path even on
+	// 4-vCPU runners where default base (2) and default boost (cpus/2 = 2) match.
+	db.SetMergePolicy(colstore.MergePolicy{BoostWorkers: db.mergeWorkers.MaxCap()}, 0)
+	baseLimit := db.MergeWorkersLimit()
+
+	if _, err := db.AppendRows("logs", []byte("{\"_time\":1700000000}\n"), colstore.Intake{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if !db.cfg.Store.Admission.Active() {
+		t.Fatal("expected active admission pressure")
+	}
+	if db.mergePressure() != 1 {
+		t.Fatalf("expected mergePressure() == 1 while admission pressure is active, got %v", db.mergePressure())
+	}
+	if boost := db.MergeWorkersLimit(); db.mergeWorkers.MaxCap() > baseLimit && boost <= baseLimit {
+		t.Fatalf("MergeWorkersLimit under query+backpressure = %d, want > base %d", boost, baseLimit)
+	}
+}

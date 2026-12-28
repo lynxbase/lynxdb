@@ -1128,6 +1128,9 @@ func (db *DB) SetMergePolicy(policy colstore.MergePolicy, workers int) {
 func (db *DB) AdmitIngest(ctx context.Context) error { return db.cfg.Store.Admission.Admit(ctx) }
 
 func (db *DB) mergePressure() float64 {
+	if db.cfg.Store.Admission.Active() {
+		return 1
+	}
 	backlog := db.cfg.Store.MergeBudget.Policy().Backlog
 	if backlog == 0 {
 		backlog = db.cfg.Store.MergeBacklog
