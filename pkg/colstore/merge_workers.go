@@ -2,6 +2,7 @@ package colstore
 
 import (
 	"context"
+	"math"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -107,16 +108,15 @@ func (a *IngestActivity) nowUnixNano() int64 {
 // MergeWorkerPool coordinates server-wide background merge worker permits
 // across all stores. When configured > 0, active merge workers are strictly
 // capped at configured. When configured == 0 (auto), merges use
-// DefaultMergeWorkers under contention, boost to GOMAXPROCS/2 when any index
-// crosses MergeBacklog/2, and use all GOMAXPROCS when the server is idle.
+// DefaultMergeWorkers under contention, ramp smoothly toward the boost ceiling
+// as backlog pressure grows from MergeBacklog/2 to MergeBacklog, and use all
+// GOMAXPROCS when the server is idle.
 type MergeWorkerPool struct {
-	ch      chan struct{} // capacity = maxCap; len(ch) reflects active permits
-	fixed   int           // > 0 when storage.merge_workers is explicitly set
-	base    int
-	boost   int
-	maxCap  int
-	isBusy  atomic.Pointer[func() bool]
-	hasDebt atomic.Pointer[func() bool]
+	ch       chan struct{}
+	cpus     int
+	limits   atomic.Pointer[workerLimits]
+	isBusy   atomic.Pointer[func() bool]
+	pressure atomic.Pointer[func() float64]
 
 	active  atomic.Int32
 	waiters atomic.Int32
@@ -124,6 +124,17 @@ type MergeWorkerPool struct {
 	mu     sync.Mutex
 	wakeCh chan struct{}
 }
+
+type workerLimits struct {
+	fixed  int
+	base   int
+	boost  int
+	maxCap int
+}
+
+// maxReloadableMergeWorkers matches config validation so live reloads can grow
+// fixed worker caps without replacing the backing permit channel.
+const maxReloadableMergeWorkers = 65536
 
 // NewMergeWorkerPool creates a shared merge worker pool for a server.
 // configured <= 0 selects automatic adaptive sizing for runtime.GOMAXPROCS(0).
@@ -135,28 +146,48 @@ func newMergeWorkerPool(configured, cpus int) *MergeWorkerPool {
 	if cpus < 1 {
 		cpus = 1
 	}
-	var maxCap, fixed, base, boost int
-	if configured > 0 {
-		maxCap = configured
-		fixed = configured
-		base = configured
-		boost = configured
-	} else {
-		maxCap = cpus
-		base = DefaultMergeWorkers(cpus)
-		boost = max(base, max(1, cpus/2))
-	}
-	return &MergeWorkerPool{
-		ch:     make(chan struct{}, maxCap),
-		fixed:  fixed,
-		base:   base,
-		boost:  boost,
-		maxCap: maxCap,
+	chCap := max(maxReloadableMergeWorkers, configured, cpus)
+	p := &MergeWorkerPool{
+		ch:     make(chan struct{}, chCap),
+		cpus:   cpus,
 		wakeCh: make(chan struct{}),
 	}
+	p.Configure(configured, 0)
+	return p
 }
 
-// Channel returns the backing permit channel (capacity MaxCap()).
+// Configure updates the worker cap and auto-mode backlog boost ceiling in place
+// without invalidating permits held by running merges.
+// fixed > 0 enforces an explicit worker cap; fixed <= 0 enables auto mode.
+// boost > 0 sets the busy-backlog ceiling in auto mode (clamped to CPUs);
+// boost <= 0 defaults to max(DefaultMergeWorkers(cpus), cpus/2).
+func (p *MergeWorkerPool) Configure(fixed, boost int) {
+	if p == nil {
+		return
+	}
+	fixed = max(0, min(fixed, cap(p.ch)))
+	base := DefaultMergeWorkers(p.cpus)
+	if boost <= 0 {
+		boost = max(base, max(1, p.cpus/2))
+	} else {
+		boost = min(boost, p.cpus)
+		base = min(base, boost)
+	}
+	c := &workerLimits{
+		fixed:  fixed,
+		base:   base,
+		boost:  max(base, boost),
+		maxCap: p.cpus,
+	}
+	if fixed > 0 {
+		c.maxCap = fixed
+	}
+	p.limits.Store(c)
+	p.Notify()
+}
+
+// Channel returns the backing permit channel whose len reflects active permits.
+// Callers must use Limit() or MaxCap() rather than cap(Channel()).
 func (p *MergeWorkerPool) Channel() chan struct{} {
 	if p == nil {
 		return nil
@@ -169,7 +200,7 @@ func (p *MergeWorkerPool) Fixed() int {
 	if p == nil {
 		return 0
 	}
-	return p.fixed
+	return p.limits.Load().fixed
 }
 
 // MaxCap returns the maximum permit capacity of p.
@@ -177,7 +208,7 @@ func (p *MergeWorkerPool) MaxCap() int {
 	if p == nil {
 		return runtime.GOMAXPROCS(0)
 	}
-	return p.maxCap
+	return p.limits.Load().maxCap
 }
 
 // Active returns the number of merge worker permits currently held.
@@ -191,6 +222,21 @@ func (p *MergeWorkerPool) Active() int {
 // SetProbes configures the server-wide contention (isBusy) and merge-debt
 // (hasDebt) probes used in auto mode.
 func (p *MergeWorkerPool) SetProbes(isBusy, hasDebt func() bool) {
+	if hasDebt == nil {
+		p.SetPressureProbes(isBusy, nil)
+		return
+	}
+	p.SetPressureProbes(isBusy, func() float64 {
+		if hasDebt() {
+			return 1
+		}
+		return 0
+	})
+}
+
+// SetPressureProbes configures the server-wide contention (isBusy) and smooth
+// backlog pressure ([0, 1]) probes used in auto mode.
+func (p *MergeWorkerPool) SetPressureProbes(isBusy func() bool, pressure func() float64) {
 	if p == nil {
 		return
 	}
@@ -199,10 +245,10 @@ func (p *MergeWorkerPool) SetProbes(isBusy, hasDebt func() bool) {
 	} else {
 		p.isBusy.Store(&isBusy)
 	}
-	if hasDebt == nil {
-		p.hasDebt.Store(nil)
+	if pressure == nil {
+		p.pressure.Store(nil)
 	} else {
-		p.hasDebt.Store(&hasDebt)
+		p.pressure.Store(&pressure)
 	}
 }
 
@@ -211,18 +257,21 @@ func (p *MergeWorkerPool) Limit() int {
 	if p == nil {
 		return max(1, runtime.GOMAXPROCS(0))
 	}
-	if p.fixed > 0 {
-		return p.fixed
+	c := p.limits.Load()
+	if c.fixed > 0 {
+		return c.fixed
 	}
 	busyFn := p.isBusy.Load()
 	if busyFn == nil || !(*busyFn)() {
-		return p.maxCap
+		return c.maxCap
 	}
-	debtFn := p.hasDebt.Load()
-	if debtFn != nil && (*debtFn)() {
-		return p.boost
+	if f := p.pressure.Load(); f != nil && c.boost > c.base {
+		fraction := min(1.0, max(0.0, (*f)()))
+		if fraction > 0 {
+			return c.base + int(math.Ceil(float64(c.boost-c.base)*fraction))
+		}
 	}
-	return p.base
+	return c.base
 }
 
 // TryAcquire claims a merge worker permit without blocking if active permits
@@ -239,7 +288,7 @@ func (p *MergeWorkerPool) TryAcquire() bool {
 		}
 		if p.active.CompareAndSwap(cur, cur+1) {
 			// Safe non-blocking send: Release drains p.ch before decrementing
-			// p.active, so len(p.ch) + inflight sends <= p.active <= p.maxCap.
+			// p.active, so len(p.ch) + inflight sends <= p.active <= cap(p.ch).
 			p.ch <- struct{}{}
 			return true
 		}
@@ -277,7 +326,7 @@ func (p *MergeWorkerPool) acquireSlow(ctx context.Context) error {
 		}
 
 		var tick <-chan time.Time
-		if p.fixed == 0 {
+		if p.Fixed() == 0 {
 			if timer == nil {
 				timer = time.NewTimer(20 * time.Millisecond)
 			} else {
