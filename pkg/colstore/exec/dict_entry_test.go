@@ -431,3 +431,41 @@ func TestMatchNotSelectedSkipsTextPages(t *testing.T) {
 		t.Fatalf("expected matchNotSelected to skip untouched text pages, got stats=%+v", got.Stats)
 	}
 }
+
+func TestDictEntryOrInequalityPreservesPriorMatches(t *testing.T) {
+	t.Parallel()
+	docs := make([][]byte, 0, 8)
+	for i := range 4 {
+		docs = append(docs,
+			[]byte(fmt.Sprintf(`{"ts":%d,"s":"a"}`, 1_700_000_000_000_000+int64(i*2)*1000)),
+			[]byte(fmt.Sprintf(`{"ts":%d,"s":"b"}`, 1_700_000_000_000_000+int64(i*2+1)*1000)),
+		)
+	}
+	snap := buildDictEntryTestSnap(t, docs, part.Options{}, 64)
+
+	filters := []struct {
+		name   string
+		filter *exec.Expr
+	}{
+		{"ne_a_or_ne_b", exec.Or(exec.Ne(anyOf("s"), exec.Str("a")), exec.Ne(anyOf("s"), exec.Str("b")))},
+		{"ne_b_or_ne_a", exec.Or(exec.Ne(anyOf("s"), exec.Str("b")), exec.Ne(anyOf("s"), exec.Str("a")))},
+		{"eq_a_or_ne_a", exec.Or(exec.Eq(anyOf("s"), exec.Str("a")), exec.Ne(anyOf("s"), exec.Str("a")))},
+		{"at_least_1_ne", exec.AtLeast(1, exec.Ne(anyOf("s"), exec.Str("a")), exec.Ne(anyOf("s"), exec.Str("b")))},
+	}
+	for _, tc := range filters {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := &exec.Aggregate{Input: &exec.Scan{Filter: tc.filter}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}
+			got, err := exec.Run(t.Context(), snap, plan, exec.Options{Workers: 1, Forgetful: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := exec.Run(t.Context(), snap, plan, exec.Options{Workers: 1, Forgetful: true, ScanText: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(resultRows(got), resultRows(want)) {
+				t.Fatalf("got %v, want %v", resultRows(got), resultRows(want))
+			}
+		})
+	}
+}

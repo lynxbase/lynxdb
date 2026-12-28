@@ -1479,8 +1479,9 @@ func (c *dictEntryCtx) orLeaf(p *pred, dst vec.Bitmap) error {
 		if p.isBinarySearchStr() {
 			if p.op == OpNe {
 				code, ok := col.DictFind(p.lit.Bytes)
+				keep := ok && dst.Get(code)
 				dst.SetAll(c.n)
-				if ok {
+				if ok && !keep {
 					dst[code>>6] &^= 1 << (uint(code) & 63)
 				}
 
