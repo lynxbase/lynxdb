@@ -279,25 +279,84 @@ func (c *compiler) lowerSetOp(s *ast.SetOpBody, outer *ast.QueryStmt) (ir.Node, 
 		}
 	case ast.SetIntersect, ast.SetExcept:
 		ls := left.Schema()
-		if ls.Open {
+		rs := right.Schema()
+		if ls.Open || rs.Open {
 			return nil, semanticErr(s, "%s requires explicit column list", s.Op)
 		}
-		keys := make([]ir.Expr, len(ls.Columns))
+		sideCol := c.nextTemp("set_side")
+		lcCol := c.nextTemp("set_lc")
+		rcCol := c.nextTemp("set_rc")
+
+		leftTagged := &ir.Compute{
+			Input:   left,
+			Assigns: []ir.Assign{{Name: sideCol, Expr: ir.IntLit(0)}},
+		}
+		rightTagged := &ir.Compute{
+			Input:   right,
+			Assigns: []ir.Assign{{Name: sideCol, Expr: ir.IntLit(1)}},
+		}
+		node = &ir.Union{Sources: []ir.Node{leftTagged, rightTagged}, Mode: ir.UnionAll}
+
+		outNames := make([]string, len(ls.Columns))
+		groups := make([]ir.NamedExpr, len(ls.Columns), len(ls.Columns)+1)
 		for i, col := range ls.Columns {
-			keys[i] = &ir.FieldRef{Name: col.Name, T: col.Type}
+			t := ir.Unify(col.Type, rs.Columns[i].Type)
+			outNames[i] = col.Name
+			groups[i] = ir.NamedExpr{Name: col.Name, Expr: &ir.FieldRef{Name: col.Name, T: t}}
 		}
-		kind := ir.JoinSemi
-		if s.Op == ast.SetExcept {
-			kind = ir.JoinAnti
-		}
-		node = &ir.Join{Left: left, Right: right, Kind: kind, LeftKeys: keys, RightKeys: keys}
-		if !s.All {
-			groups := make([]ir.NamedExpr, len(ls.Columns))
-			for i, col := range ls.Columns {
-				groups[i] = ir.NamedExpr{Name: col.Name, Expr: &ir.FieldRef{Name: col.Name, T: col.Type}}
+
+		sideRef := &ir.FieldRef{Name: sideCol, T: ir.Int}
+		if s.All {
+			rnCol := c.nextTemp("set_rn")
+			partBy := make([]ir.NamedExpr, len(groups)+1)
+			copy(partBy, groups)
+			partBy[len(groups)] = ir.NamedExpr{Name: sideCol, Expr: sideRef}
+			node = &ir.Window{
+				Input:              node,
+				PartitionBy:        partBy,
+				Funcs:              []ir.NamedAgg{{Name: rnCol, Agg: &ir.AggCall{Func: ir.MustFunc("row_number"), T: ir.Int}}},
+				Frame:              ir.Frame{Kind: ir.FramePartition},
+				DropNullPartitions: false,
 			}
-			node = &ir.Aggregate{Input: node, Groups: groups, DropNullGroups: false}
+			groups = append(groups, ir.NamedExpr{Name: rnCol, Expr: &ir.FieldRef{Name: rnCol, T: ir.Int}})
 		}
+
+		countFn := ir.MustFunc("count")
+		leftCount := ir.NamedAgg{
+			Name: lcCol,
+			Agg: &ir.AggCall{
+				Func:   countFn,
+				Filter: &ir.Binary{Op: ir.OpEq, L: sideRef, R: ir.IntLit(0), T: ir.Bool},
+				T:      ir.Int,
+			},
+		}
+		rightCount := ir.NamedAgg{
+			Name: rcCol,
+			Agg: &ir.AggCall{
+				Func:   countFn,
+				Filter: &ir.Binary{Op: ir.OpEq, L: sideRef, R: ir.IntLit(1), T: ir.Bool},
+				T:      ir.Int,
+			},
+		}
+		node = &ir.Aggregate{
+			Input:          node,
+			Groups:         groups,
+			Aggs:           []ir.NamedAgg{leftCount, rightCount},
+			DropNullGroups: false,
+		}
+
+		lcPos := &ir.Binary{Op: ir.OpGt, L: &ir.FieldRef{Name: lcCol, T: ir.Int}, R: ir.IntLit(0), T: ir.Bool}
+		var rcCond ir.Expr
+		if s.Op == ast.SetIntersect {
+			rcCond = &ir.Binary{Op: ir.OpGt, L: &ir.FieldRef{Name: rcCol, T: ir.Int}, R: ir.IntLit(0), T: ir.Bool}
+		} else {
+			rcCond = &ir.Binary{Op: ir.OpEq, L: &ir.FieldRef{Name: rcCol, T: ir.Int}, R: ir.IntLit(0), T: ir.Bool}
+		}
+		node = &ir.Filter{
+			Input: node,
+			Cond:  &ir.Binary{Op: ir.OpAnd, L: lcPos, R: rcCond, T: ir.Bool},
+		}
+		node = &ir.Project{Input: node, Names: outNames}
 	default:
 		return nil, unsupportedFeature(s, "unsupported set operation %s", s.Op)
 	}
