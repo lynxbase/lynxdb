@@ -335,6 +335,9 @@ func estimatePayloadSize(rec *DeltaRecord) (size int, hasKeyBounds bool, keyBoun
 		if ref := p.Impacts; ref != nil {
 			n += 52 + len(ref.ETag)
 		}
+		if p.DeferredIndexes {
+			n += 4
+		}
 		if p.TimeFolds != "" {
 			n += 12 + len(p.TimeFolds)
 		}
@@ -624,8 +627,17 @@ func appendPayloadTail(dst []byte, rec *DeltaRecord, hasKeyBounds bool, keyBound
 			impactLen += uvarintSize(uint64(i)) + uvarintSize(ref.Size) + uvarintSize(ref.Tail) + uvarintSize(uint64(len(ref.ETag))) + len(ref.ETag)
 		}
 	}
+	deferredLen := 0
+	for i := range rec.Add {
+		if rec.Add[i].DeferredIndexes {
+			deferredLen += uvarintSize(uint64(i))
+		}
+	}
 	extCount := len(rec.Extensions)
 	if impactLen > 0 {
+		extCount++
+	}
+	if deferredLen > 0 {
 		extCount++
 	}
 	foldsLen := 0
@@ -662,6 +674,15 @@ func appendPayloadTail(dst []byte, rec *DeltaRecord, hasKeyBounds bool, keyBound
 				dst = binary.AppendUvarint(dst, ref.Tail)
 				dst = binary.AppendUvarint(dst, uint64(len(ref.ETag)))
 				dst = append(dst, ref.ETag...)
+			}
+		}
+	}
+	if deferredLen > 0 {
+		dst = binary.AppendUvarint(dst, ExtTagPartDeferredIndexes)
+		dst = binary.AppendUvarint(dst, uint64(deferredLen))
+		for i := range rec.Add {
+			if rec.Add[i].DeferredIndexes {
+				dst = binary.AppendUvarint(dst, uint64(i))
 			}
 		}
 	}
@@ -1378,6 +1399,15 @@ func decodePayloadTail(r *payloadReader, arena *stringArena, rec *DeltaRecord) e
 						return fmt.Errorf("%w: invalid impact directory reference", ErrCorrupt)
 					}
 					rec.Add[idx].Impacts = &ImpactRef{Size: size, Tail: tail, ETag: arena.clone(etag)}
+				}
+			case ExtTagPartDeferredIndexes:
+				dr := payloadReader{buf: val}
+				for len(dr.buf) > 0 {
+					idx := dr.uvarint()
+					if dr.bad || idx >= uint64(len(rec.Add)) {
+						return fmt.Errorf("%w: invalid deferred index part reference", ErrCorrupt)
+					}
+					rec.Add[idx].DeferredIndexes = true
 				}
 			case ExtTagPartBlobSidecars:
 				if err := decodePartBlobSidecars(val, arena, rec.Add); err != nil {

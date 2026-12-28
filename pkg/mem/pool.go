@@ -658,9 +658,21 @@ func (p *BytePool) tryReserveElastic(bytes int64, donor *BytePool) bool {
 				return true
 			}
 		} else if p.used.CompareAndSwap(cur, next) {
+			loanedNow := haveLoan
 			haveLoan = 0
 			if next > p.peak.Load() {
 				p.observePeak(next)
+			}
+			// Reconcile if a concurrent limit increase made the loan redundant
+			// before ConfigureMergeLimit saw this reservation.
+			if curLimit := p.limit.Load(); curLimit != limit && loanedNow > 0 {
+				var maxLoan int64
+				if curLimit > 0 && next > curLimit {
+					maxLoan = next - curLimit
+				}
+				if excess := donor.loaned.Load() - maxLoan; excess > 0 {
+					donor.repay(min(loanedNow, excess))
+				}
 			}
 			return true
 		}
@@ -784,9 +796,23 @@ func (p *BytePool) releaseSlow(bytes, next int64) {
 		}
 	} else if donor := p.donor.Load(); donor != nil {
 		limit := p.limit.Load()
-		prev := max(0, next) + actual
+		after := max(0, next)
+		prev := after + actual
+		var repay int64
 		if limit > 0 && prev > limit {
-			donor.repay(prev - max(limit, max(0, next)))
+			repay = prev - max(limit, after)
+		}
+		if loaned := donor.loaned.Load(); loaned > 0 {
+			var maxLoan int64
+			if limit > 0 && after > limit {
+				maxLoan = after - limit
+			}
+			if excess := loaned - maxLoan; excess > repay {
+				repay = excess
+			}
+		}
+		if repay > 0 {
+			donor.repay(repay)
 		}
 	}
 	if h := p.hooks.Load(); h != nil && h.onRelease != nil && h.onReleaseBelowPct > 0 {
@@ -937,21 +963,36 @@ func (r *RootPool) ConfigureMergeLimit(mergeMemory int64) (clamped bool) {
 	if r == nil || r.Merge == nil {
 		return false
 	}
+	var newLimit int64
 	if mergeMemory > 0 {
-		limit := mergeMemory
-		if r.EffectiveLimit > 0 && limit > r.EffectiveLimit {
-			limit = r.EffectiveLimit
+		newLimit = mergeMemory
+		if r.EffectiveLimit > 0 && newLimit > r.EffectiveLimit {
+			newLimit = r.EffectiveLimit
 			clamped = true
 		}
-		r.Merge.SetFixedLimit(limit)
-		return clamped
+		r.Merge.SetFixedLimit(newLimit)
+	} else {
+		if r.EffectiveLimit > 0 {
+			newLimit = pctOf(r.EffectiveLimit, DefaultMergePoolPct)
+		}
+		r.Merge.SetLimit(newLimit)
 	}
-	var autoLimit int64
-	if r.EffectiveLimit > 0 {
-		autoLimit = pctOf(r.EffectiveLimit, DefaultMergePoolPct)
+	// Release only repays bytes above the current base limit. Repay any loan
+	// made redundant by raising the base while preserving loans backing excess
+	// in-flight reservations after a shrink.
+	if r.Query != nil {
+		if loaned := r.Query.loaned.Load(); loaned > 0 {
+			used := r.Merge.Used()
+			var maxLoan int64
+			if newLimit > 0 && used > newLimit {
+				maxLoan = used - newLimit
+			}
+			if excess := loaned - maxLoan; excess > 0 {
+				r.Query.repay(excess)
+			}
+		}
 	}
-	r.Merge.SetLimit(autoLimit)
-	return false
+	return clamped
 }
 
 // DisableCachePool releases the unused L1 block cache reservation in local

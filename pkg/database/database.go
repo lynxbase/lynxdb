@@ -89,6 +89,9 @@ type Config struct {
 	// MergeWorkers sets the explicit server-wide background merge worker cap
 	// across all indexes. Zero enables automatic adaptive pacing.
 	MergeWorkers int
+	// MergePolicy configures live-reloadable merge concurrency, fan-in,
+	// backlog pacing, and deferred indexing controls.
+	MergePolicy colstore.MergePolicy
 	// Catalog optionally binds index creation, deletion, and settings updates
 	// to an S3 CAS catalog assigning immutable ULID index_id directories.
 	Catalog *manifest.S3Catalog
@@ -372,6 +375,7 @@ func Open(cfg Config) (*DB, error) {
 		Retention:             cfg.Retention,
 		MaxIndexes:            cfg.MaxIndexes,
 		MergeWorkers:          cfg.MergeWorkers,
+		MergePolicy:           cfg.MergePolicy,
 		MaxQueryWorkers:       cfg.MaxQueryWorkers,
 		Catalog:               cfg.Catalog,
 		StorageMode:           cfg.StorageMode,
@@ -632,6 +636,25 @@ func (db *DB) MergeRunsBacklog() int { return db.core.MergeRunsBacklog() }
 
 // SetBackpressure replaces the live compaction admission thresholds.
 func (db *DB) SetBackpressure(c colstore.BackpressureConfig) { db.core.SetBackpressure(c) }
+
+// SetMergePolicy updates live merge scheduling policy, worker cap, and memory
+// budget across open and future stores, returning whether memory was clamped.
+func (db *DB) SetMergePolicy(policy colstore.MergePolicy, workers int, memory int64) (clamped bool) {
+	if db.cfg.RootPool != nil {
+		clamped = db.cfg.RootPool.ConfigureMergeLimit(memory)
+	} else if db.mergeBudget != nil {
+		if pool := db.mergeBudget.Pool(); pool != nil {
+			if memory > 0 {
+				pool.SetFixedLimit(memory)
+			} else {
+				pool.SetLimit(0)
+			}
+		}
+	}
+	db.mergeBudget.NotifyLimitChanged()
+	db.core.SetMergePolicy(policy, workers)
+	return clamped
+}
 
 // SetIngestBufferWaitTimeout updates the maximum wait when the shared ingest
 // buffer pool is full. Values <= 0 reject immediately.

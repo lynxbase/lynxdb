@@ -57,6 +57,7 @@ type Config struct {
 	// MergeWorkers sets the explicit server-wide background merge worker cap
 	// across all stores; zero enables automatic adaptive pacing.
 	MergeWorkers         int
+	MergePolicy          colstore.MergePolicy
 	Backpressure         colstore.BackpressureConfig
 	BackpressureObserver colstore.BackpressureObserver
 	// MaxQueryWorkers caps per-query scan parallelism; zero uses GOMAXPROCS
@@ -196,6 +197,9 @@ func Open(cfg Config) (*DB, error) {
 		return nil, errors.New("columnar: max query workers must not be negative")
 	}
 	cfg.Store.MergeBudget = cfg.Store.MergeMemoryBudget()
+	if cfg.MergePolicy != (colstore.MergePolicy{}) {
+		cfg.Store.MergeBudget.SetPolicy(cfg.MergePolicy)
+	}
 	if cfg.Store.IngestActivity == nil {
 		cfg.Store.IngestActivity = &colstore.IngestActivity{}
 	}
@@ -206,6 +210,9 @@ func Open(cfg Config) (*DB, error) {
 		cfg.Store.MergeWorkers = mergeWorkers.Channel()
 	} else if mergeWorkers != nil && cfg.Store.MergeWorkers == nil {
 		cfg.Store.MergeWorkers = mergeWorkers.Channel()
+	}
+	if mergeWorkers != nil && cfg.MergePolicy.BoostWorkers != 0 {
+		mergeWorkers.Configure(cfg.MergeWorkers, cfg.MergePolicy.BoostWorkers)
 	}
 	cfg.Store.Admission = colstore.NewIngestAdmission(cfg.Backpressure, mergeWorkers, cfg.BackpressureObserver)
 	db := &DB{
@@ -225,7 +232,7 @@ func Open(cfg Config) (*DB, error) {
 		db.maxQueryWorkers.Store(int64(cfg.MaxQueryWorkers))
 	}
 	if mergeWorkers != nil {
-		mergeWorkers.SetProbes(db.mergeBusy, db.hasMergeBacklog)
+		mergeWorkers.SetPressureProbes(db.mergeBusy, db.mergePressure)
 	}
 	if cfg.Store.IngestBudget != nil {
 		cfg.Store.IngestBudget.SetOnPressure(db.flushLargestStores)
@@ -1106,17 +1113,45 @@ func (db *DB) MergeRunsBacklog() int { return db.cfg.Store.Admission.RunsDue() }
 // SetBackpressure replaces the admission thresholds for all indexes.
 func (db *DB) SetBackpressure(c colstore.BackpressureConfig) { db.cfg.Store.Admission.Configure(c) }
 
+// SetMergePolicy applies live compaction policy and worker limit updates to
+// open and future stores and retries memory-blocked partitions.
+func (db *DB) SetMergePolicy(policy colstore.MergePolicy, workers int) {
+	db.cfg.Store.MergeBudget.SetPolicy(policy)
+	db.mergeWorkers.Configure(workers, policy.BoostWorkers)
+	for _, store := range db.all() {
+		store.RefreshMerges()
+	}
+}
+
 // AdmitIngest checks pressure before a durable write enters the WAL.
 // Replay and application of admitted records must not reject them again.
 func (db *DB) AdmitIngest(ctx context.Context) error { return db.cfg.Store.Admission.Admit(ctx) }
 
-func (db *DB) hasMergeBacklog() bool {
-	for _, s := range db.all() {
-		if s.HasMergeBacklog() {
-			return true
+func (db *DB) mergePressure() float64 {
+	backlog := db.cfg.Store.MergeBudget.Policy().Backlog
+	if backlog == 0 {
+		backlog = db.cfg.Store.MergeBacklog
+	}
+	if backlog == 0 {
+		backlog = colstore.DefaultMergeBacklog
+	}
+	if backlog < 0 {
+		return 0
+	}
+	// Read only atomic per-store counters under the map lock so permit
+	// acquisition never allocates a slice or acquires a store mutex.
+	db.mu.RLock()
+	maxScheduled := 0
+	for _, s := range db.stores {
+		if n := s.ScheduledRuns(); n > maxScheduled {
+			maxScheduled = n
+		}
+		if maxScheduled >= backlog {
+			break
 		}
 	}
-	return false
+	db.mu.RUnlock()
+	return colstore.MergePressureFor(maxScheduled, backlog)
 }
 
 func (db *DB) mergeBusy() bool {

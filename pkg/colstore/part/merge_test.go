@@ -330,3 +330,48 @@ func TestMergeRangesCutOneOrderedRunIntoDisjointParts(t *testing.T) {
 		t.Fatalf("an empty range produced %d rows", len(rows))
 	}
 }
+
+func TestMergeIgnoresPooledColumnOrder(t *testing.T) {
+	t.Parallel()
+	encode := func(prior string) []byte {
+		t.Helper()
+		b := shred.NewBatch(shred.Options{})
+		if err := b.AddJSON([]byte(prior), 0); err != nil {
+			t.Fatal(err)
+		}
+		b.Reset()
+		b.BeginMerge()
+		if got := len(b.Columns()); got != 0 {
+			t.Fatalf("Columns() after BeginMerge = %d, want 0", got)
+		}
+		src := shred.NewBatch(shred.Options{})
+		var buf bytes.Buffer
+		m := merger{w: NewWriter(&buf, Options{Ordered: true, SortKey: mergeKey})}
+		for i, rows := range [][2]string{
+			{`{"svc":"a","value":"ok"}`, `{"svc":"b","value":"err"}`},
+			{`{"svc":"c","value":42,"extra":true}`, `{"svc":"d","value":43,"extra":false}`},
+		} {
+			for j, doc := range rows {
+				if err := src.AddJSON([]byte(doc), int64(i*2+j)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			src.CopyRows(b, 0, src.Rows)
+			src.Reset()
+			if err := m.writeBatch(b, 0); err != nil {
+				t.Fatal(err)
+			}
+			b.Reset()
+		}
+		if err := m.w.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		return buf.Bytes()
+	}
+	want := encode(`{}`)
+	got := encode(`{"extra":true,"value":"old","unused":1}`)
+	if !bytes.Equal(got, want) {
+		t.Fatal("merge encoding depends on the previous batch schema")
+	}
+}

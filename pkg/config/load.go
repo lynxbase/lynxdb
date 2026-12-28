@@ -109,6 +109,22 @@ type envBinding struct {
 	valueStr func(c *Config) string // extract current value after apply
 }
 
+func storageIntBinding(envVar, key string, field func(*StorageConfig) *int) envBinding {
+	return envBinding{
+		envVar: envVar,
+		key:    key,
+		apply: func(c *Config, v string) error {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return err
+			}
+			*field(&c.Storage) = n
+			return nil
+		},
+		valueStr: func(c *Config) string { return strconv.Itoa(*field(&c.Storage)) },
+	}
+}
+
 var envBindings = []envBinding{
 	{LYNXDB_LISTEN, "listen",
 		func(c *Config, v string) error {
@@ -177,17 +193,13 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return c.Storage.MergeMemory.String() }},
-	{LYNXDB_STORAGE_MERGE_WORKERS, "storage.merge_workers",
-		func(c *Config, v string) error {
-			n, err := strconv.Atoi(v)
-			if err != nil {
-				return err
-			}
-			c.Storage.MergeWorkers = n
-
-			return nil
-		},
-		func(c *Config) string { return strconv.Itoa(c.Storage.MergeWorkers) }},
+	storageIntBinding(LYNXDB_STORAGE_MERGE_WORKERS, "storage.merge_workers", func(s *StorageConfig) *int { return &s.MergeWorkers }),
+	storageIntBinding(LYNXDB_STORAGE_MERGE_FAN_IN, "storage.merge_fan_in", func(s *StorageConfig) *int { return &s.MergeFanIn }),
+	storageIntBinding(LYNXDB_STORAGE_MERGE_MAX_CONCURRENT, "storage.merge_max_concurrent", func(s *StorageConfig) *int { return &s.MergeMaxConcurrent }),
+	storageIntBinding(LYNXDB_STORAGE_MERGE_BACKLOG, "storage.merge_backlog", func(s *StorageConfig) *int { return &s.MergeBacklog }),
+	storageIntBinding(LYNXDB_STORAGE_MERGE_BOOST_WORKERS, "storage.merge_boost_workers", func(s *StorageConfig) *int { return &s.MergeBoostWorkers }),
+	storageIntBinding(LYNXDB_STORAGE_LONE_REWRITE_WORKERS, "storage.lone_rewrite_workers", func(s *StorageConfig) *int { return &s.LoneRewriteWorkers }),
+	storageIntBinding(LYNXDB_STORAGE_MERGE_DEFER_WORD_INDEX_TIER, "storage.merge_defer_word_index_tier", func(s *StorageConfig) *int { return &s.MergeDeferWordIndexTier }),
 	{LYNXDB_STORAGE_SPILL_DIR, "storage.spill_dir",
 		func(c *Config, v string) error {
 			c.Storage.SpillDir = v

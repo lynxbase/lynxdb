@@ -281,6 +281,12 @@ func (p *Part) HasWordIndex() bool {
 	return p.hasGroupWordIndex()
 }
 
+// DeferredIndexes reports whether this part was written as a shallow tier
+// with deferred indexes and still requires a final rewrite.
+func (p *Part) DeferredIndexes() bool {
+	return p.compatFlags&CompatDeferredIndexes != 0
+}
+
 // NoWordIndex reports whether the part was written with word lists disabled.
 func (p *Part) NoWordIndex() bool {
 	return p.compatFlags&(CompatNoWordIndex|CompatWordRows) != 0

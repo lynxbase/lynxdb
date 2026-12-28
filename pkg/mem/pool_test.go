@@ -967,6 +967,77 @@ func TestRootPoolConcurrentMergeQueryCacheIngest64Goroutines(t *testing.T) {
 	}
 }
 
+func TestRootPoolMergeLiveResizeLoanAccounting(t *testing.T) {
+	root := NewRootPool(100 << 20)
+
+	// 1. Auto elastic loan repaid when raising to a larger fixed ceiling.
+	if !root.Merge.TryReserve(35 << 20) {
+		t.Fatal("initial elastic reserve 35 MiB")
+	}
+	if got := root.Query.loaned.Load(); got != 15<<20 {
+		t.Fatalf("Query.loaned = %d, want 15 MiB", got)
+	}
+	root.ConfigureMergeLimit(50 << 20)
+	if got := root.Query.loaned.Load(); got != 0 {
+		t.Fatalf("Query.loaned after raising base = %d, want 0", got)
+	}
+	root.Merge.Release(35 << 20)
+
+	// 2. Fixed -> Auto with in-flight usage above auto base still permits elastic
+	// borrowing up to ElasticLimit without stalling or stranding loans.
+	root.ConfigureMergeLimit(60 << 20)
+	if !root.Merge.TryReserve(30 << 20) {
+		t.Fatal("fixed reserve 30 MiB")
+	}
+	root.ConfigureMergeLimit(0) // auto base 20 MiB, elastic 45 MiB
+	if !root.Merge.TryReserve(10 << 20) {
+		t.Fatal("elastic reserve after fixed->auto transition failed")
+	}
+	root.Merge.Release(10 << 20)
+	root.Merge.Release(30 << 20)
+	if root.Merge.Used() != 0 || root.Query.loaned.Load() != 0 || root.Query.claimed.Load() != 0 {
+		t.Fatalf("leaked accounting: merge.used=%d query.loaned=%d query.claimed=%d",
+			root.Merge.Used(), root.Query.loaned.Load(), root.Query.claimed.Load())
+	}
+
+	// 3. Concurrent reserve/release while live-resizing across fixed and auto.
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for range 4 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if root.Merge.TryReserve(6 << 20) {
+					root.Merge.Release(6 << 20)
+				}
+			}
+		})
+	}
+	for i := range 200 {
+		switch i % 4 {
+		case 0:
+			root.ConfigureMergeLimit(0)
+		case 1:
+			root.ConfigureMergeLimit(60 << 20)
+		case 2:
+			root.ConfigureMergeLimit(10 << 20)
+		case 3:
+			root.ConfigureMergeLimit(30 << 20)
+		}
+	}
+	close(stop)
+	wg.Wait()
+	root.ConfigureMergeLimit(0)
+	if root.Merge.Used() != 0 || root.Query.loaned.Load() != 0 || root.Query.claimed.Load() != 0 {
+		t.Fatalf("post-stress leak: merge.used=%d query.loaned=%d query.claimed=%d",
+			root.Merge.Used(), root.Query.loaned.Load(), root.Query.claimed.Load())
+	}
+}
+
 func BenchmarkBytePoolReserveReleaseParallel(b *testing.B) {
 	root := NewRootPool(128 << 30)
 	pools := root.Pools()
