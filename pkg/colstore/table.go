@@ -45,14 +45,16 @@ type Handle struct {
 	//   1  = mapped & resident in pool LRU, unpinned (evictable)
 	//  >=2 = mapped & pinned by (pinState - 1) active leases
 	//  -1  = claimed by evictor, awaiting unmap under lazyMu
-	pool     *PartPool
-	pinState atomic.Int64
-	lruRef   atomic.Bool
-	inLRU    bool
-	lruPrev  *Handle
-	lruNext  *Handle
-	mapping  *localMapping
-	cacheID  atomic.Uint64
+	pool      *PartPool
+	schema    *partSchema
+	numBlocks atomic.Int32
+	pinState  atomic.Int64
+	lruRef    atomic.Bool
+	inLRU     bool
+	lruPrev   *Handle
+	lruNext   *Handle
+	mapping   *localMapping
+	cacheID   atomic.Uint64
 
 	// Mapped virtual address bounds of local mmap slices, stored as pointer-free
 	// atomic uintptrs so SIGBUS recovery identifies the exact faulting part with
@@ -74,9 +76,11 @@ type Handle struct {
 // deleted.
 func NewHandle(p *part.Part, release func()) *Handle {
 	h := &Handle{Part: p, release: release}
+	h.numBlocks.Store(-1)
 	if p != nil {
 		h.opened.Store(p)
 		h.cacheID.Store(p.CacheID())
+		h.numBlocks.Store(int32(p.NumBlocks()))
 		fk, lk := p.KeyRange()
 		if len(fk) > 0 {
 			h.firstKey = unsafe.String(unsafe.SliceData(fk), len(fk))
@@ -90,8 +94,9 @@ func NewHandle(p *part.Part, release func()) *Handle {
 }
 
 // newPooledHandle wraps an initially mapped local part managed by pool.
-// firstKey and lastKey are owned heap strings from entry so metadata pruning
-// never aliases an evictable mmap.
+// firstKey, lastKey, numBlocks, and interned schema metadata are copied from
+// the initial open so query compilation and metadata pruning never remap an
+// evicted handle or alias its mmap.
 func newPooledHandle(
 	entry manifest.PartEntry,
 	pool *PartPool,
@@ -112,9 +117,11 @@ func newPooledHandle(
 		lastKey:   lk,
 		openLocal: openLocal,
 		pool:      pool,
+		schema:    pool.internSchema(initial.part),
 		mapping:   initial,
 		release:   release,
 	}
+	h.numBlocks.Store(int32(initial.part.NumBlocks()))
 	h.opened.Store(initial.part)
 	h.cacheID.Store(initial.part.CacheID())
 	h.setMappedRanges(initial.data, initial.blocks)
@@ -129,7 +136,7 @@ func newPooledHandle(
 // query actually selects this part and calls EnsureOpen.
 func NewLazyHandle(entry manifest.PartEntry, openFn func(ctx context.Context) (*part.Part, error), release func()) *Handle {
 	fk, lk := entry.KeyRange()
-	return &Handle{
+	h := &Handle{
 		PartMeta: PartMeta{
 			Run:       entry.Run,
 			Tier:      entry.Tier,
@@ -141,10 +148,17 @@ func NewLazyHandle(entry manifest.PartEntry, openFn func(ctx context.Context) (*
 		lazyOpen: openFn,
 		release:  release,
 	}
+	h.numBlocks.Store(-1)
+	return h
 }
 
 // Pin ensures h's underlying *part.Part is open and mapped, returning a
 // PartLease that prevents pool eviction until Release is called.
+//
+// When the PartPool is bounded, single-part callers block on ctx if all
+// max_mapped_parts slots are currently pinned, and pre-evict unpinned mappings
+// before remapping cold parts. Callers that must hold multiple mappings
+// simultaneously should use PinSoft or Snapshot.Scan's bounded windows.
 //
 // For non-pooled handles or resident pooled handles, the fast path executes
 // with zero mutexes and zero heap allocations.
@@ -158,20 +172,125 @@ func (h *Handle) Pin(ctx context.Context) (*part.Part, PartLease, error) {
 	}
 	for {
 		st := h.pinState.Load()
-		if st <= 0 {
-			return h.pinSlow(ctx)
-		}
-		if h.pinState.CompareAndSwap(st, st+1) {
-			if !h.lruRef.Load() {
-				h.lruRef.Store(true)
+		if st >= 2 {
+			if h.pinState.CompareAndSwap(st, st+1) {
+				if !h.lruRef.Load() {
+					h.lruRef.Store(true)
+				}
+				return h.opened.Load(), PartLease{h: h}, nil
 			}
-			return h.opened.Load(), PartLease{h: h}, nil
+			continue
 		}
+		if st == 1 {
+			if !h.pool.bounded.Load() {
+				if h.pinState.CompareAndSwap(1, 2) {
+					h.pool.incPinned()
+					if !h.lruRef.Load() {
+						h.lruRef.Store(true)
+					}
+					return h.opened.Load(), PartLease{h: h}, nil
+				}
+				continue
+			}
+			if h.pool.tryPinOneSlot() {
+				if h.pinState.CompareAndSwap(1, 2) {
+					if !h.lruRef.Load() {
+						h.lruRef.Store(true)
+					}
+					return h.opened.Load(), PartLease{h: h}, nil
+				}
+				h.pool.decPinned()
+				continue
+			}
+			return h.pinSlow(ctx, false, false)
+		}
+		return h.pinSlow(ctx, false, false)
+	}
+}
+
+// PinSoft ensures h is open and pinned without blocking on max_mapped_parts
+// admission. It still pre-evicts unpinned LRU mappings before remapping, and
+// records a soft-limit overshoot only when every resident mapping is actively
+// pinned. Intended for multi-part operations (such as k-way merges) that must
+// hold multiple handles open simultaneously without deadlocking.
+func (h *Handle) PinSoft(ctx context.Context) (*part.Part, PartLease, error) {
+	if h.pool == nil {
+		if p := h.opened.Load(); p != nil {
+			return p, PartLease{}, nil
+		}
+		p, err := h.ensureOpenSlow(ctx)
+		return p, PartLease{}, err
+	}
+	for {
+		st := h.pinState.Load()
+		if st >= 2 {
+			if h.pinState.CompareAndSwap(st, st+1) {
+				if !h.lruRef.Load() {
+					h.lruRef.Store(true)
+				}
+				return h.opened.Load(), PartLease{h: h}, nil
+			}
+			continue
+		}
+		if st == 1 {
+			if h.pinState.CompareAndSwap(1, 2) {
+				h.pool.incPinned()
+				if !h.lruRef.Load() {
+					h.lruRef.Store(true)
+				}
+				return h.opened.Load(), PartLease{h: h}, nil
+			}
+			continue
+		}
+		return h.pinSlow(ctx, true, false)
+	}
+}
+
+// pinWithReservedSlot pins h consuming exactly 1 pre-reserved window slot from
+// h.pool when hasReserved is true (releasing the slot on error or if h was
+// already pinned by another reader).
+func (h *Handle) pinWithReservedSlot(ctx context.Context, hasReserved bool) (*part.Part, PartLease, error) {
+	if h.pool == nil {
+		if p := h.opened.Load(); p != nil {
+			return p, PartLease{}, nil
+		}
+		p, err := h.ensureOpenSlow(ctx)
+		return p, PartLease{}, err
+	}
+	for {
+		st := h.pinState.Load()
+		if st >= 2 {
+			if h.pinState.CompareAndSwap(st, st+1) {
+				if hasReserved {
+					h.pool.releaseReserved(1)
+				}
+				if !h.lruRef.Load() {
+					h.lruRef.Store(true)
+				}
+				return h.opened.Load(), PartLease{h: h}, nil
+			}
+			continue
+		}
+		if st == 1 {
+			if h.pinState.CompareAndSwap(1, 2) {
+				if hasReserved {
+					h.pool.transferReservedToPinned()
+				} else {
+					h.pool.incPinned()
+				}
+				if !h.lruRef.Load() {
+					h.lruRef.Store(true)
+				}
+				return h.opened.Load(), PartLease{h: h}, nil
+			}
+			continue
+		}
+		return h.pinSlow(ctx, !hasReserved, hasReserved)
 	}
 }
 
 // TryPin pins h only if its *part.Part is already open and resident without
-// triggering disk or remote I/O.
+// triggering disk or remote I/O or waiting on pool admission.
 func (h *Handle) TryPin() (*part.Part, PartLease, bool) {
 	if h.pool == nil {
 		if p := h.opened.Load(); p != nil {
@@ -184,7 +303,30 @@ func (h *Handle) TryPin() (*part.Part, PartLease, bool) {
 		if st <= 0 {
 			return nil, PartLease{}, false
 		}
-		if h.pinState.CompareAndSwap(st, st+1) {
+		if st >= 2 {
+			if h.pinState.CompareAndSwap(st, st+1) {
+				if !h.lruRef.Load() {
+					h.lruRef.Store(true)
+				}
+				return h.opened.Load(), PartLease{h: h}, true
+			}
+			continue
+		}
+		if h.pool.bounded.Load() {
+			if !h.pool.tryPinOneSlot() {
+				return nil, PartLease{}, false
+			}
+			if h.pinState.CompareAndSwap(1, 2) {
+				if !h.lruRef.Load() {
+					h.lruRef.Store(true)
+				}
+				return h.opened.Load(), PartLease{h: h}, true
+			}
+			h.pool.decPinned()
+			continue
+		}
+		if h.pinState.CompareAndSwap(1, 2) {
+			h.pool.incPinned()
 			if !h.lruRef.Load() {
 				h.lruRef.Store(true)
 			}
@@ -193,42 +335,134 @@ func (h *Handle) TryPin() (*part.Part, PartLease, bool) {
 	}
 }
 
-func (h *Handle) pinSlow(ctx context.Context) (*part.Part, PartLease, error) {
-	h.lazyMu.Lock()
+func (h *Handle) pinSlow(ctx context.Context, allowOvershoot, hasReserved bool) (*part.Part, PartLease, error) {
+	pool := h.pool
+	reserved := hasReserved
+	if !reserved {
+		for {
+			if st := h.pinState.Load(); st >= 2 {
+				if h.pinState.CompareAndSwap(st, st+1) {
+					if !h.lruRef.Load() {
+						h.lruRef.Store(true)
+					}
+					return h.opened.Load(), PartLease{h: h}, nil
+				}
+				continue
+			}
+			if allowOvershoot {
+				if pool.bounded.Load() {
+					pool.reserveSoft(1)
+					reserved = true
+				}
+				break
+			}
+			res, err := pool.acquireSingleSlot(ctx, h)
+			if err != nil {
+				return nil, PartLease{}, err
+			}
+			reserved = res
+			if !reserved && h.pinState.Load() >= 2 {
+				continue
+			}
+			break
+		}
+	}
+
+	needOpen := false
 	for {
-		st := h.pinState.Load()
-		if st >= 1 {
-			if h.pinState.CompareAndSwap(st, st+1) {
-				if !h.lruRef.Load() {
-					h.lruRef.Store(true)
+		if !needOpen && h.pinState.Load() == 0 {
+			pool.opening.Add(1)
+			pool.makeRoomForMapping()
+			needOpen = true
+		}
+		h.lazyMu.Lock()
+		recheck := false
+		for {
+			st := h.pinState.Load()
+			if st >= 2 {
+				if h.pinState.CompareAndSwap(st, st+1) {
+					if !h.lruRef.Load() {
+						h.lruRef.Store(true)
+					}
+					p := h.opened.Load()
+					h.lazyMu.Unlock()
+					if needOpen {
+						pool.opening.Add(-1)
+					}
+					if reserved {
+						pool.releaseReserved(1)
+					}
+					return p, PartLease{h: h}, nil
+				}
+				continue
+			}
+			if st == 1 {
+				if h.pinState.CompareAndSwap(1, 2) {
+					if reserved {
+						pool.transferReservedToPinned()
+					} else {
+						pool.incPinned()
+					}
+					if !h.lruRef.Load() {
+						h.lruRef.Store(true)
+					}
+					p := h.opened.Load()
+					h.lazyMu.Unlock()
+					if needOpen {
+						pool.opening.Add(-1)
+					}
+					return p, PartLease{h: h}, nil
+				}
+				continue
+			}
+			if st == -1 {
+				// Evictor claimed 1 -> -1 before we took lazyMu, so mapping is still intact.
+				// Reclaim it without unmapping and re-insert into the pool LRU.
+				pool.mu.Lock()
+				pool.insertLocked(h)
+				pool.mu.Unlock()
+				h.lruRef.Store(true)
+				h.pinState.Store(2)
+				if reserved {
+					pool.transferReservedToPinned()
+				} else {
+					pool.incPinned()
 				}
 				p := h.opened.Load()
 				h.lazyMu.Unlock()
+				if needOpen {
+					pool.opening.Add(-1)
+				}
 				return p, PartLease{h: h}, nil
 			}
-			continue
+			// st == 0: ensure we pre-evicted outside lazyMu before opening.
+			if !needOpen {
+				h.lazyMu.Unlock()
+				recheck = true
+			}
+			break
 		}
-		if st == -1 {
-			// Evictor claimed 1 -> -1 before we took lazyMu, so mapping is still intact.
-			// Reclaim it without unmapping and re-insert into the pool LRU.
-			h.pool.mu.Lock()
-			h.pool.insertLocked(h)
-			h.pool.mu.Unlock()
-			h.lruRef.Store(true)
-			h.pinState.Store(2)
-			p := h.opened.Load()
-			h.lazyMu.Unlock()
-			return p, PartLease{h: h}, nil
+		if recheck {
+			continue
 		}
 		break
 	}
+
 	if h.openLocal == nil {
 		h.lazyMu.Unlock()
+		pool.opening.Add(-1)
+		if reserved {
+			pool.releaseReserved(1)
+		}
 		return nil, PartLease{}, part.ErrCorrupt
 	}
 	m, err := h.openLocal(ctx)
 	if err != nil {
 		h.lazyMu.Unlock()
+		pool.opening.Add(-1)
+		if reserved {
+			pool.releaseReserved(1)
+		}
 		return nil, PartLease{}, err
 	}
 	if cid := h.cacheID.Load(); cid != 0 {
@@ -241,25 +475,45 @@ func (h *Handle) pinSlow(ctx context.Context) (*part.Part, PartLease, error) {
 	h.setMappedRanges(m.data, m.blocks)
 	h.opened.Store(m.part)
 	h.lruRef.Store(true)
-	h.pool.mapped.Add(1)
-	h.pool.mu.Lock()
-	h.pool.insertLocked(h)
-	h.pool.mu.Unlock()
+	curMapped := pool.mapped.Add(1)
+	pool.recordPeakMapped(curMapped)
+	pool.opening.Add(-1)
+	pool.mu.Lock()
+	pool.insertLocked(h)
+	pool.mu.Unlock()
 	h.pinState.Store(2)
+	if reserved {
+		pool.transferReservedToPinned()
+	} else {
+		pool.incPinned()
+	}
 	p := m.part
 	h.lazyMu.Unlock()
 
-	if h.pool.overCap() {
-		h.pool.evictIfOverCap()
+	if pool.slotWaiters.Load() > 0 {
+		pool.broadcastSlot()
+	}
+	if pool.overCap() {
+		pool.evictIfOverCap()
 	}
 	return p, PartLease{h: h}, nil
 }
 
+//go:noinline
 func (h *Handle) unpin() {
 	if h.pinState.Add(-1) == 1 {
-		if h.pool.overCap() {
-			h.pool.evictIfOverCap()
-		}
+		h.unpinLast()
+	}
+}
+
+func (h *Handle) unpinLast() {
+	p := h.pool
+	p.slots.Add(^uint64(0))
+	if p.slotWaiters.Load() > 0 {
+		p.broadcastSlot()
+	}
+	if p.overCap() {
+		p.evictIfOverCap()
 	}
 }
 
@@ -294,10 +548,13 @@ func (h *Handle) retireFromPool() {
 	h.pool.mu.Unlock()
 
 	h.lazyMu.Lock()
-	if h.pinState.Load() != 0 {
+	if prev := h.pinState.Load(); prev != 0 {
 		h.pinState.Store(-1)
 		h.unmapLocked()
 		h.pinState.Store(0)
+		if prev >= 2 {
+			h.pool.decPinned()
+		}
 	}
 	h.lazyMu.Unlock()
 }
@@ -369,9 +626,120 @@ func (h *Handle) ensureOpenSlow(ctx context.Context) (*part.Part, error) {
 	}
 	h.Part = p
 	h.cacheID.Store(p.CacheID())
+	h.numBlocks.Store(int32(p.NumBlocks()))
 	h.opened.Store(p)
 
 	return p, nil
+}
+
+// MetaNumBlocks returns the part's block count without remapping an evicted
+// pooled handle. Returns 0 if the part has never been opened.
+func (h *Handle) MetaNumBlocks() int {
+	if n := h.numBlocks.Load(); n >= 0 {
+		return int(n)
+	}
+	if p := h.opened.Load(); p != nil {
+		return p.NumBlocks()
+	}
+	return 0
+}
+
+// MetaHasRest reports whether this part carries a _rest overflow column without
+// remapping an evicted pooled handle.
+func (h *Handle) MetaHasRest() bool {
+	if h.schema != nil {
+		return h.schema.hasRest
+	}
+	if p := h.opened.Load(); p != nil {
+		return p.HasRest()
+	}
+	return false
+}
+
+// MetaOrdered reports whether this part is ordered by a sort key without
+// remapping an evicted pooled handle.
+func (h *Handle) MetaOrdered() bool {
+	if h.schema != nil {
+		return h.schema.ordered
+	}
+	if p := h.opened.Load(); p != nil {
+		return p.Ordered()
+	}
+	return false
+}
+
+// MetaSortKey returns the part's sort key paths without remapping an evicted
+// pooled handle.
+func (h *Handle) MetaSortKey() []string {
+	if h.schema != nil {
+		return h.schema.sortKey
+	}
+	if p := h.opened.Load(); p != nil {
+		return p.SortKey()
+	}
+	return nil
+}
+
+// MetaPaths returns the part's column paths without remapping an evicted pooled
+// handle.
+func (h *Handle) MetaPaths() []string {
+	if h.schema != nil {
+		return h.schema.paths
+	}
+	if p := h.opened.Load(); p != nil {
+		return p.Paths()
+	}
+	return nil
+}
+
+// MetaPathID returns the id of path in this part without remapping an evicted
+// pooled handle.
+func (h *Handle) MetaPathID(path string) (uint32, bool) {
+	if h.schema != nil {
+		return h.schema.pathID(path)
+	}
+	if p := h.opened.Load(); p != nil {
+		return p.PathID(path)
+	}
+	return 0, false
+}
+
+// MetaHasObject reports whether a column of the part holds a member of the
+// object at path without remapping an evicted pooled handle.
+func (h *Handle) MetaHasObject(path string) bool {
+	if h.schema != nil {
+		return h.schema.hasObject(path)
+	}
+	if p := h.opened.Load(); p != nil {
+		return p.HasObject(path)
+	}
+	return false
+}
+
+// MetaObjectPaths returns the path ids of members of the object at path without
+// remapping an evicted pooled handle.
+func (h *Handle) MetaObjectPaths(path string) []uint32 {
+	if h.schema != nil {
+		return h.schema.objectPaths(path)
+	}
+	if p := h.opened.Load(); p != nil {
+		return p.ObjectPaths(path)
+	}
+	return nil
+}
+
+// MetaCachedKinds reports the footer physical kind bitmask of pathID without
+// remapping an evicted pooled handle.
+func (h *Handle) MetaCachedKinds(pathID uint32) (uint8, bool) {
+	if h.schema != nil {
+		if mask, ok := h.schema.cachedKinds(pathID); ok {
+			return mask, true
+		}
+	}
+	if p := h.opened.Load(); p != nil {
+		return p.CachedKinds(pathID)
+	}
+	return 0, false
 }
 
 // IsOpen reports whether h already holds an opened *part.Part without triggering
@@ -681,8 +1049,76 @@ type Snapshot struct {
 	key       KeyFilter
 	leases    []PartLease
 	prepared  bool
+	pinned    bool
 	rcuPool   *PartPool
 	rcuStripe int
+}
+
+// NeedsPin reports whether callers reading parts from s must acquire a
+// short-lived PartLease via PinPart/TryPinPart rather than assuming handles
+// remain mapped for the entire snapshot lifetime.
+func (s *Snapshot) NeedsPin() bool {
+	return s != nil && !s.pinned && s.rcuStripe < 0 && s.v != nil && s.v.pool != nil
+}
+
+// MaxMappedParts returns the effective mapped-part cap for s's PartPool (0 = unlimited).
+func (s *Snapshot) MaxMappedParts() int {
+	if s == nil || s.v == nil || s.v.pool == nil {
+		return 0
+	}
+	return s.v.pool.effectiveCap()
+}
+
+// PinPart returns the opened *part.Part for h and a lease that must be released
+// when the caller finishes reading p.
+//
+// In unbounded RCU mode on an already-open handle (and for pinned views),
+// PinPart executes a single atomic pointer load with zero pin-state CAS and
+// returns a zero lease. Right after a bounded->unbounded reload, an evicted
+// handle is transparently remapped once and stays resident under the snapshot's
+// RCU guard.
+func (s *Snapshot) PinPart(ctx context.Context, h *Handle) (*part.Part, PartLease, error) {
+	if h != nil && s != nil && (s.rcuStripe >= 0 || s.pinned) {
+		if p := h.opened.Load(); p != nil {
+			return p, PartLease{}, nil
+		}
+	}
+	return s.pinPartSlow(ctx, h)
+}
+
+func (s *Snapshot) pinPartSlow(ctx context.Context, h *Handle) (*part.Part, PartLease, error) {
+	if h == nil {
+		return nil, PartLease{}, part.ErrCorrupt
+	}
+	if s != nil && (s.rcuStripe >= 0 || s.pinned) {
+		if h.pool == nil {
+			p, err := h.ensureOpenSlow(ctx)
+			return p, PartLease{}, err
+		}
+		p, lease, err := h.PinSoft(ctx)
+		if err != nil {
+			return nil, PartLease{}, err
+		}
+		// Snapshot's RCU stripe prevents pool eviction until Snapshot.Release.
+		lease.Release()
+		return p, PartLease{}, nil
+	}
+	return h.Pin(ctx)
+}
+
+// TryPinPart pins h without triggering disk or remote I/O or waiting on pool
+// admission.
+func (s *Snapshot) TryPinPart(h *Handle) (*part.Part, PartLease, bool) {
+	if h == nil {
+		return nil, PartLease{}, false
+	}
+	if s != nil && (s.rcuStripe >= 0 || s.pinned) {
+		if p := h.opened.Load(); p != nil {
+			return p, PartLease{}, true
+		}
+		return nil, PartLease{}, false
+	}
+	return h.TryPin()
 }
 
 func newSnapshot(v *version, key KeyFilter, enterRCU bool) *Snapshot {
@@ -768,13 +1204,18 @@ func keepWithKey(parts []*Handle, key KeyFilter) *Snapshot {
 	return newSnapshot(v, key, true)
 }
 
-func keepPrepared(parts []*Handle, key KeyFilter, leases []PartLease) *Snapshot {
-	v := &version{parts: parts, pool: findPool(parts)}
+func keepPruned(parts []*Handle, key KeyFilter, pool *PartPool, enterRCU bool) *Snapshot {
+	if pool == nil {
+		pool = findPool(parts)
+	}
+	v := &version{parts: parts, pool: pool}
 	for _, h := range parts {
 		h.refs.Add(1)
 	}
 	v.refs.Store(1)
-	return &Snapshot{v: v, key: key, leases: leases, prepared: true, rcuStripe: -1}
+	s := newSnapshot(v, key, enterRCU)
+	s.prepared = true
+	return s
 }
 
 // Parts returns the parts visible to the snapshot.

@@ -154,20 +154,22 @@ func (q *query) probeLeadColumn(path int, wantKind, castKind vec.Kind, o orderSp
 	minT, maxT := q.opts.MinTime, q.opts.MaxTime
 	hasRange := minT != 0 || maxT != 0
 	var earliest, newest *colstore.Handle
+	var earlyMinT, newMaxT int64
 	var earlyID, newID uint32
 	for _, h := range q.snap.Parts() {
-		if hasRange && (h.MaxTime < minT || h.MinTime > maxT) {
+		hMinT, hMaxT := h.MetaTimeBounds()
+		if hasRange && (hMaxT < minT || hMinT > maxT) {
 			continue
 		}
-		id, ok := h.PathID(name)
-		if !ok || h.NumBlocks() == 0 {
+		id, ok := h.MetaPathID(name)
+		if !ok || h.MetaNumBlocks() == 0 {
 			continue
 		}
-		if earliest == nil || h.MinTime < earliest.MinTime {
-			earliest, earlyID = h, id
+		if earliest == nil || hMinT < earlyMinT {
+			earliest, earlyMinT, earlyID = h, hMinT, id
 		}
-		if newest == nil || h.MaxTime >= newest.MaxTime {
-			newest, newID = h, id
+		if newest == nil || hMaxT >= newMaxT {
+			newest, newMaxT, newID = h, hMaxT, id
 		}
 	}
 	if earliest == nil {
@@ -180,12 +182,19 @@ func (q *query) probeLeadColumn(path int, wantKind, castKind vec.Kind, o orderSp
 		probeBlockPool.Put(blk)
 	}()
 
-	if err := earliest.OpenBlock(0, blk); err != nil {
+	earlyPart, earlyLease, err := q.snap.PinPart(context.Background(), earliest)
+	if err != nil {
+		return false, false
+	}
+	if err := earlyPart.OpenBlock(0, blk); err != nil {
+		earlyLease.Release()
 		return false, false
 	}
 	earlyRefs := blk.Path(earlyID)
-	if len(earlyRefs) == 0 && earliest.NumBlocks() > 2 && earliest != newest {
-		if err := earliest.OpenBlock(earliest.NumBlocks()/2, blk); err != nil {
+	if len(earlyRefs) == 0 && earlyPart.NumBlocks() > 2 && earliest != newest {
+		if err := earlyPart.OpenBlock(earlyPart.NumBlocks()/2, blk); err != nil {
+			blk.Release()
+			earlyLease.Release()
 			return false, false
 		}
 		earlyRefs = blk.Path(earlyID)
@@ -211,20 +220,33 @@ func (q *query) probeLeadColumn(path int, wantKind, castKind vec.Kind, o orderSp
 			}
 		}
 		if hasUnboundedStr && !hasBounded {
+			blk.Release()
+			earlyLease.Release()
 			return true, false
 		}
 	}
 	earlyRef, ok := singleBoundRef(earlyRefs, wantKind, castKind, o)
-	if !ok || (newest == earliest && newest.NumBlocks() <= 1) {
+	earlyNumBlocks := earlyPart.NumBlocks()
+	blk.Release()
+	earlyLease.Release()
+	if !ok || (newest == earliest && earlyNumBlocks <= 1) {
 		return false, false
 	}
 
-	if err := newest.OpenBlock(newest.NumBlocks()-1, blk); err != nil {
+	newPart, newLease, err := q.snap.PinPart(context.Background(), newest)
+	if err != nil {
+		return false, false
+	}
+	defer func() {
+		blk.Release()
+		newLease.Release()
+	}()
+	if err := newPart.OpenBlock(newPart.NumBlocks()-1, blk); err != nil {
 		return false, false
 	}
 	newRefs := blk.Path(newID)
-	if len(newRefs) == 0 && newest.NumBlocks() > 2 && newest != earliest {
-		if err := newest.OpenBlock(newest.NumBlocks()/2, blk); err != nil {
+	if len(newRefs) == 0 && newPart.NumBlocks() > 2 && newest != earliest {
+		if err := newPart.OpenBlock(newPart.NumBlocks()/2, blk); err != nil {
 			return false, false
 		}
 		newRefs = blk.Path(newID)

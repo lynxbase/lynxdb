@@ -625,7 +625,7 @@ func (w *worker) open(p *part.Part, b *part.Block) {
 		w.wants = w.wantedAhead(w.wants[:0])
 	}
 	if w.x.ords != nil {
-		w.place = int64(w.x.ords[p])<<44 | int64(b.Index())<<16
+		w.place = int64(w.x.ords[p.CacheID()])<<44 | int64(b.Index())<<16
 	}
 	w.b, w.shared, w.ext, w.rows, w.decoded, w.fault = b, nil, nil, b.Rows, false, nil
 	w.blockGen++

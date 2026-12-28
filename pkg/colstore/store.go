@@ -3712,7 +3712,7 @@ func (s *Store) mergeRuns(runs []sortedRun, intermediate, lone bool) (err error)
 	for _, r := range runs {
 		tier = max(tier, r.tier)
 		for _, h := range r.parts {
-			p, lease, oerr := h.Pin(s.mergeCtx)
+			p, lease, oerr := h.PinSoft(s.mergeCtx)
 			if oerr != nil {
 				return oerr
 			}

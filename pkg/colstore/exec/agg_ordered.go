@@ -190,10 +190,10 @@ func (q *query) planOrdered(ctx context.Context, snap *colstore.Snapshot, filter
 		return nil
 	}
 	first := snap.Parts()[0]
-	if !first.Ordered() {
+	if !first.MetaOrdered() {
 		return nil
 	}
-	sortKey := first.SortKey()
+	sortKey := first.MetaSortKey()
 	position := func(path string) int {
 		for i, p := range sortKey {
 			if p == path {
@@ -387,7 +387,11 @@ func (q *query) planOrdered(ctx context.Context, snap *colstore.Snapshot, filter
 		group[i] = sortKey[pos]
 	}
 	key, ok := snap.PlanKeyRangesContext(ctx, filterKey, group)
-	if !ok || tokenShare(key, tokens) < orderedTokenShare {
+	if !ok {
+		return nil
+	}
+	if tokenShare(key, tokens) < orderedTokenShare {
+		key.Release()
 		return nil
 	}
 	o.key = key
@@ -403,7 +407,7 @@ func (q *query) planOrdered(ctx context.Context, snap *colstore.Snapshot, filter
 	o.blocks = key.Streams() == 1
 	o.times = q.planRunTimes(o)
 	for _, h := range snap.Parts() {
-		o.skipped += int64(h.NumBlocks())
+		o.skipped += int64(h.MetaNumBlocks())
 	}
 	o.skipped -= int64(key.Blocks)
 
@@ -1069,7 +1073,7 @@ func (ow *orderedWorker) next(c *orderedCursor, b *part.Block) (bool, error) {
 		c.at, c.to = from, to
 		c.counted, c.listed, c.repeat = false, false, c.repeat && from == 0
 		if ords := ow.w.x.ords; ords != nil {
-			c.place = int64(ords[p])<<44 | int64(i)<<16
+			c.place = int64(ords[p.CacheID()])<<44 | int64(i)<<16
 		}
 		ow.w.blocks++
 	}

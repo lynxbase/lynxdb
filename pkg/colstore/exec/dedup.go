@@ -112,8 +112,8 @@ func (q *query) planFirstRowSkip(filter *Expr) *firstRowSkipPlan {
 	}
 	matchedPart := false
 	for _, h := range q.snap.Parts() {
-		if h.Ordered() && h.NumBlocks() > 1 {
-			if _, ok := matchSortKeyPrefix(ap.keys, q.paths, h.SortKey()); ok {
+		if h.MetaOrdered() && h.MetaNumBlocks() > 1 {
+			if _, ok := matchSortKeyPrefix(ap.keys, q.paths, h.MetaSortKey()); ok {
 				matchedPart = true
 
 				break
@@ -1714,8 +1714,13 @@ func (x *execution) evalDedupComputed(snap *colstore.Snapshot, winners []dedupRo
 		for end < len(picks) && picks[end].loc>>16 == blockID {
 			end++
 		}
-		p := parts[blockID>>28].Part
+		h := parts[blockID>>28]
+		p, lease, perr := snap.PinPart(x.ctx, h)
+		if perr != nil {
+			return perr
+		}
 		if err := p.OpenBlock(int(blockID&(1<<28-1)), &blk); err != nil {
+			lease.Release()
 			return err
 		}
 		w.open(p, &blk)
@@ -1729,6 +1734,8 @@ func (x *execution) evalDedupComputed(snap *colstore.Snapshot, winners []dedupRo
 		}
 		for ci, colIdx := range cols {
 			if err := w.gather(x.q.rowExprs[colIdx], len(rows), rowsArg, &tmp); err != nil {
+				blk.Release()
+				lease.Release()
 				return err
 			}
 			for j, pk := range picks[start:end] {
@@ -1739,6 +1746,8 @@ func (x *execution) evalDedupComputed(snap *colstore.Snapshot, winners []dedupRo
 				vals[ci][pk.row] = v
 			}
 		}
+		blk.Release()
+		lease.Release()
 		start = end
 	}
 	for ci, colIdx := range cols {

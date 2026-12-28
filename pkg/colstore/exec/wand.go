@@ -2,6 +2,7 @@ package exec
 
 import (
 	"cmp"
+	"context"
 	"math"
 	"reflect"
 	"slices"
@@ -196,14 +197,13 @@ func (x *execution) runWand(snap *colstore.Snapshot, stats *colstore.ScanStats) 
 	n := min(len(x.workers), len(w.blocks))
 	k := x.q.limit
 	// Bound heap allocation by the number of rows even for a huge SQL LIMIT.
-	rows := 0
+	var rows uint64
 	for _, h := range snap.Parts() {
-		for i := range h.NumBlocks() {
-			n, _, _ := h.BlockStats(i)
-			rows += n
-		}
+		rows += h.MetaRows()
 	}
-	k = min(k, rows)
+	if uint64(k) > rows {
+		k = int(rows)
+	}
 	if k == 0 {
 		return nil
 	}
@@ -254,15 +254,22 @@ func (x *execution) runWand(snap *colstore.Snapshot, stats *colstore.ScanStats) 
 			}
 			ord, block := int(candidate.place>>44), int(candidate.place>>16&0xfffffff)
 			h := snap.Parts()[ord]
-			if runs, ok := w.remote[ord]; ok {
-				h.PrefetchImpacts(ctx, runs, block)
-			}
-			if err := h.OpenBlock(block, a.block); err != nil {
+			pt, lease, err := snap.PinPart(ctx, h)
+			if err != nil {
 				return err
 			}
-			id, _ := h.PathID(w.p.fields[0])
+			if runs, ok := w.remote[ord]; ok {
+				pt.PrefetchImpacts(ctx, runs, block)
+			}
+			if err := pt.OpenBlock(block, a.block); err != nil {
+				lease.Release()
+				return err
+			}
+			id, _ := pt.PathID(w.p.fields[0])
 			ref, ok := a.block.Column(id, vec.KindString)
 			if !ok {
+				a.block.Release()
+				lease.Release()
 				return part.ErrCorrupt
 			}
 			a.place = candidate.place
@@ -273,13 +280,17 @@ func (x *execution) runWand(snap *colstore.Snapshot, stats *colstore.ScanStats) 
 					x.workers[slot] = newWorker(x)
 				}
 				worker := x.workers[slot]
-				worker.open(h.Part, a.block)
+				worker.open(pt, a.block)
 				v, _, err := worker.evalBlock()
 				if err != nil {
+					a.block.Release()
+					lease.Release()
 					return err
 				}
 				a.mask = nil
 				if v == none {
+					a.block.Release()
+					lease.Release()
 					continue
 				}
 				if v == some {
@@ -288,7 +299,10 @@ func (x *execution) runWand(snap *colstore.Snapshot, stats *colstore.ScanStats) 
 					a.mask = sel.mask
 				}
 			}
-			if err := a.scoreBlock(ref, w.bounds[candidate.at:candidate.at+len(w.p.terms)]); err != nil {
+			err = a.scoreBlock(ref, w.bounds[candidate.at:candidate.at+len(w.p.terms)])
+			a.block.Release()
+			lease.Release()
+			if err != nil {
 				return err
 			}
 			state.merge(a.local)
@@ -310,7 +324,9 @@ func (x *execution) runWand(snap *colstore.Snapshot, stats *colstore.ScanStats) 
 	}
 	w.skippedBlocks = int64(len(w.blocks)) - stats.Blocks
 	if !w.filtered && len(state.heap) < k {
-		state.topUp(snap)
+		if err := state.topUp(ctx, snap); err != nil {
+			return err
+		}
 	}
 	result.partialCount = true
 	result.blocks = stats.Blocks
@@ -336,25 +352,32 @@ func (x *execution) runWand(snap *colstore.Snapshot, stats *colstore.ScanStats) 
 
 // At this point all positive rows fit. Fill using block row counts only,
 // skipping the already selected places. No text or postings need reopening.
-func (s *bm25TopState) topUp(snap *colstore.Snapshot) {
+func (s *bm25TopState) topUp(ctx context.Context, snap *colstore.Snapshot) error {
 	seen := make(map[int64]bool, len(s.heap))
 	for _, hit := range s.heap {
 		seen[hit.place] = true
 	}
 	for ord, h := range snap.Parts() {
-		for i := range h.NumBlocks() {
-			n, _, _ := h.BlockStats(i)
+		pt, lease, err := snap.PinPart(ctx, h)
+		if err != nil {
+			return err
+		}
+		for i := range pt.NumBlocks() {
+			n, _, _ := pt.BlockStats(i)
 			for r := range n {
 				place := int64(ord)<<44 | int64(i)<<16 | int64(r)
 				if !seen[place] {
 					s.heap.offer(bm25Hit{place: place})
 				}
 				if len(s.heap) == cap(s.heap) {
-					return
+					lease.Release()
+					return nil
 				}
 			}
 		}
+		lease.Release()
 	}
+	return nil
 }
 
 // Retain posting buffers, but never a slice of a pinned mini-block.

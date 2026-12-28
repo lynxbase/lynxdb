@@ -110,6 +110,26 @@ func (pm *PrometheusMetrics) registerStorage(db *database.DB) {
 		Name: "lynxdb_parts_damaged",
 		Help: "Number of live parts that turned unreadable at runtime.",
 	}, func() float64 { return float64(db.DamagedPartCount()) }))
+	pm.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "lynxdb_storage_part_pool_mapped_parts",
+		Help: "Active local mapped parts and .lxblob sidecars across all indexes.",
+	}, func() float64 { return float64(db.PartPoolStats().MappedParts) }))
+	pm.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "lynxdb_storage_part_pool_pinned_parts",
+		Help: "Actively pinned local parts currently held by queries or merges.",
+	}, func() float64 { return float64(db.PartPoolStats().PinnedParts) }))
+	pm.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "lynxdb_storage_part_pool_max_mapped_parts",
+		Help: "Configured admission target for active local mapped parts and sidecars (0 = unlimited).",
+	}, func() float64 { return float64(db.PartPoolStats().MaxMappedParts) }))
+	pm.registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{
+		Name: "lynxdb_storage_part_pool_evictions_total",
+		Help: "Total local part mappings evicted by the part pool LRU.",
+	}, func() float64 { return float64(db.PartPoolStats().Evictions) }))
+	pm.registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{
+		Name: "lynxdb_storage_part_pool_soft_limit_overshoots_total",
+		Help: "Total temporary mappings admitted above max_mapped_parts for multi-part merges or sidecars.",
+	}, func() float64 { return float64(db.PartPoolStats().SoftLimitOvershoots) }))
 	pm.registry.MustRegister(spillBytesCollector{db})
 }
 

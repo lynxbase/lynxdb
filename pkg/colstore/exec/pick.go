@@ -114,9 +114,14 @@ const (
 
 // read stores in vals the values that column e holds in the rows of picks,
 // all of which are in one block.
-func (r *resolver) read(x *execution, parts []*colstore.Handle, q *query, e *sexpr, picks []placed, vals []Value) error {
+func (r *resolver) read(x *execution, snap *colstore.Snapshot, parts []*colstore.Handle, q *query, e *sexpr, picks []placed, vals []Value) error {
 	block := picks[0].loc >> 16
-	p := parts[block>>28].Part
+	h := parts[block>>28]
+	p, lease, err := snap.PinPart(x.ctx, h)
+	if err != nil {
+		return err
+	}
+	defer lease.Release()
 	if err := p.OpenBlock(int(block&(1<<28-1)), &r.b); err != nil {
 		return err
 	}
@@ -313,7 +318,7 @@ func (x *execution) resolveColumns(snap *colstore.Snapshot, q *query, located []
 				r = &s.rs[slot]
 			}
 			r.b.SetContext(x.ctx)
-			return r.read(x, parts, q, e, picks[starts[i]:starts[i+1]], vals)
+			return r.read(x, snap, parts, q, e, picks[starts[i]:starts[i+1]], vals)
 		})
 		if err != nil {
 			return err

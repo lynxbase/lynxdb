@@ -1,13 +1,16 @@
 package rest
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -257,4 +260,299 @@ func TestBoundedPartPoolEndToEndSQLPPLMetricsAndReload(t *testing.T) {
 	if got := srv.db.PartPoolStats().MappedParts; got > 32 {
 		t.Fatalf("post-compact mapped parts = %d, want <= 32", got)
 	}
+}
+
+type throttledStreamRecorder struct {
+	*httptest.ResponseRecorder
+	onWrite func(n int)
+}
+
+func (r *throttledStreamRecorder) Write(p []byte) (int, error) {
+	if r.onWrite != nil {
+		r.onWrite(len(p))
+	}
+	return r.ResponseRecorder.Write(p)
+}
+
+func (r *throttledStreamRecorder) Flush() {
+	r.ResponseRecorder.Flush()
+}
+
+// TestQueryStreamBoundedActivePeakAndCancellation reproduces issue #560:
+// 64 hourly partitions x 512 rows with 1 KiB msg under max_mapped_parts=8 and
+// max_open_fds=8. Verifies active peak mappings stay <= 8 during slow streaming,
+// mid-stream cancellation, control SQL/PPL aggregates, and unbounded<->bounded
+// reload, with exact rows and zero use-after-unmap.
+func TestQueryStreamBoundedActivePeakAndCancellation(t *testing.T) {
+	const (
+		capMapped    = 8
+		numParts     = 64
+		rowsPerPart  = 512
+		wantRows     = numParts * rowsPerPart
+		wantSeqSum   = int64(wantRows) * int64(wantRows-1) / 2
+		payloadBytes = 1024
+	)
+
+	cfg := config.DefaultConfig()
+	cfg.Listen = "127.0.0.1:0"
+	cfg.DataDir = t.TempDir()
+	cfg.Storage.Partition = config.Duration(time.Hour)
+	cfg.Storage.FlushInterval = config.Duration(time.Hour)
+	cfg.Storage.MaxOpenFDs = capMapped
+	cfg.Storage.MaxMappedParts = capMapped
+	srv, err := NewServer(Config{
+		Addr:          cfg.Listen,
+		DataDir:       cfg.DataDir,
+		Logger:        testLogger(),
+		Storage:       cfg.Storage,
+		RuntimeConfig: cfg,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() {
+		if err := srv.db.Close(); err != nil {
+			t.Errorf("db.Close: %v", err)
+		}
+		st := srv.db.PartPoolStats()
+		if st.MappedParts != 0 || st.PinnedParts != 0 || st.OpenFDs != 0 {
+			t.Errorf("leaked part pool resources after Close: %+v", st)
+		}
+	}()
+
+	base := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	pad := strings.Repeat("x", payloadBytes-16)
+	for i := range numParts {
+		var buf bytes.Buffer
+		partTS := base.Add(time.Duration(i) * time.Hour)
+		for j := range rowsPerPart {
+			seq := i*rowsPerPart + j
+			ts := partTS.Add(time.Duration(j) * time.Millisecond)
+			fmt.Fprintf(&buf, `{"_time":%q,"seq":%d,"msg":"%08d-%s"}`+"\n",
+				ts.Format(time.RFC3339Nano), seq, seq, pad)
+		}
+		if _, err := srv.db.AppendLines("audit", buf.Bytes()); err != nil {
+			t.Fatalf("AppendLines %d: %v", i, err)
+		}
+		if err := srv.db.SyncIndex("audit"); err != nil {
+			t.Fatalf("SyncIndex %d: %v", i, err)
+		}
+	}
+
+	handler := srv.httpServer.Handler
+	// Force fields discovery and verify 64 parts / 32,768 events and idle cap.
+	frec := httptest.NewRecorder()
+	handler.ServeHTTP(frec, httptest.NewRequest(http.MethodGet, "/api/v1/fields?index=audit", nil))
+	if frec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/fields status=%d body=%s", frec.Code, frec.Body.String())
+	}
+	idxStats, ok := srv.db.Index("audit")
+	if !ok || idxStats.Parts != numParts || idxStats.Rows != wantRows {
+		t.Fatalf("Index(audit) = (%+v, %v), want parts=%d rows=%d", idxStats, ok, numParts, wantRows)
+	}
+	if st := srv.db.PartPoolStats(); st.MappedParts > capMapped || st.PinnedParts != 0 {
+		t.Fatalf("idle pool stats = %+v, want mapped<=%d pinned=0", st, capMapped)
+	}
+
+	sampleDuring := func(name string, fn func(onSample func())) {
+		t.Helper()
+		var peakMapped, peakPinned atomic.Int64
+		record := func() {
+			st := srv.db.PartPoolStats()
+			if st.MappedParts > peakMapped.Load() {
+				peakMapped.Store(st.MappedParts)
+			}
+			if st.PinnedParts > peakPinned.Load() {
+				peakPinned.Store(st.PinnedParts)
+			}
+		}
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				record()
+				select {
+				case <-stop:
+					return
+				case <-time.After(1 * time.Millisecond):
+				}
+			}
+		}()
+		fn(record)
+		close(stop)
+		wg.Wait()
+		if m := peakMapped.Load(); m > capMapped {
+			t.Fatalf("%s: active peak MappedParts = %d, want <= %d", name, m, capMapped)
+		}
+		if p := peakPinned.Load(); p > capMapped {
+			t.Fatalf("%s: active peak PinnedParts = %d, want <= %d", name, p, capMapped)
+		}
+		st := srv.db.PartPoolStats()
+		if st.PinnedParts != 0 || st.MappedParts > capMapped {
+			t.Fatalf("%s: post-op pool stats = %+v, want pinned=0 mapped<=%d", name, st, capMapped)
+		}
+	}
+
+	// 1. Slow streaming query: SELECT seq, msg FROM audit (SQL NDJSON).
+	sampleDuring("slow_stream_full", func(record func()) {
+		var writes atomic.Int64
+		rec := &throttledStreamRecorder{
+			ResponseRecorder: httptest.NewRecorder(),
+			onWrite: func(_ int) {
+				record()
+				if writes.Add(1)%16 == 0 {
+					time.Sleep(500 * time.Microsecond)
+				}
+			},
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/query/stream",
+			strings.NewReader(`{"q":"SELECT seq, msg FROM audit","lang":"sql","format":"ndjson"}`))
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/v1/query/stream status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		seen := make([]bool, wantRows)
+		var gotRows int
+		var gotSum int64
+		sc := bufio.NewScanner(rec.Body)
+		sc.Buffer(make([]byte, 64<<10), 1<<20)
+		for sc.Scan() {
+			line := bytes.TrimSpace(sc.Bytes())
+			if len(line) == 0 {
+				continue
+			}
+			var row map[string]any
+			if err := json.Unmarshal(line, &row); err != nil {
+				t.Fatalf("unmarshal stream row: %v", err)
+			}
+			if _, isMeta := row["__meta"]; isMeta {
+				continue
+			}
+			seq := int(row["seq"].(float64))
+			if seq < 0 || seq >= wantRows || seen[seq] {
+				t.Fatalf("duplicate or out-of-range seq=%d", seq)
+			}
+			seen[seq] = true
+			msg, _ := row["msg"].(string)
+			wantPrefix := fmt.Sprintf("%08d-", seq)
+			if !strings.HasPrefix(msg, wantPrefix) || len(msg) < payloadBytes-16 {
+				t.Fatalf("corrupt msg for seq=%d len=%d", seq, len(msg))
+			}
+			gotRows++
+			gotSum += int64(seq)
+		}
+		if err := sc.Err(); err != nil {
+			t.Fatalf("scanner: %v", err)
+		}
+		if gotRows != wantRows || gotSum != wantSeqSum {
+			t.Fatalf("stream got (rows=%d, sum=%d), want (%d, %d)", gotRows, gotSum, wantRows, wantSeqSum)
+		}
+	})
+
+	// 2. Slow streaming query with mid-stream client cancellation.
+	sampleDuring("slow_stream_cancel", func(record func()) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var bytesWritten atomic.Int64
+		rec := &throttledStreamRecorder{
+			ResponseRecorder: httptest.NewRecorder(),
+			onWrite: func(n int) {
+				record()
+				time.Sleep(1 * time.Millisecond)
+				if bytesWritten.Add(int64(n)) >= 512<<10 {
+					cancel()
+				}
+			},
+		}
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/query/stream",
+			strings.NewReader(`{"q":"SELECT seq, msg FROM audit","lang":"sql","format":"ndjson"}`))
+		handler.ServeHTTP(rec, req)
+	})
+
+	// 3. Control SQL and PPL aggregates while sampling active peak.
+	sqlAgg, err := query.CompileWith("SELECT count(*) AS cnt, sum(seq) AS s, min(seq) AS mn, max(seq) AS mx FROM audit", query.Options{Dialect: query.DialectSQL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pplAgg, err := query.Compile("source=audit | stats count() as cnt, sum(seq) as s, min(seq) as mn, max(seq) as mx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		c    *query.Compiled
+	}{
+		{"sql_control_agg", sqlAgg},
+		{"ppl_control_agg", pplAgg},
+	} {
+		sampleDuring(tc.name, func(_ func()) {
+			res, err := srv.db.Query(context.Background(), tc.c, database.QueryOptions{})
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			rows := res.Maps()
+			if len(rows) != 1 ||
+				rows[0]["cnt"].AsInt() != wantRows ||
+				rows[0]["s"].AsInt() != wantSeqSum ||
+				rows[0]["mn"].AsInt() != 0 ||
+				rows[0]["mx"].AsInt() != wantRows-1 {
+				t.Fatalf("%s = %v, want [%d %d 0 %d]", tc.name, rows, wantRows, wantSeqSum, wantRows-1)
+			}
+		})
+	}
+
+	// 4. Verify Prometheus exposes the observable part pool metrics.
+	mrec := httptest.NewRecorder()
+	handler.ServeHTTP(mrec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if mrec.Code != http.StatusOK {
+		t.Fatalf("GET /metrics status=%d", mrec.Code)
+	}
+	metricsBody := mrec.Body.String()
+	for _, metric := range []string{
+		"lynxdb_storage_part_pool_mapped_parts",
+		"lynxdb_storage_part_pool_pinned_parts",
+		"lynxdb_storage_part_pool_max_mapped_parts",
+		"lynxdb_storage_part_pool_evictions_total",
+		"lynxdb_storage_part_pool_soft_limit_overshoots_total",
+	} {
+		if !strings.Contains(metricsBody, metric) {
+			t.Fatalf("GET /metrics missing %s", metric)
+		}
+	}
+
+	// 5. Unbounded <-> bounded reload + compaction verification.
+	baseCfg := *srv.runtimeCfg
+	unboundedCfg := baseCfg
+	unboundedCfg.Storage.MaxOpenFDs = 0
+	unboundedCfg.Storage.MaxMappedParts = 0
+	if _, err := srv.ReloadConfig(&unboundedCfg); err != nil {
+		t.Fatalf("reload to unbounded: %v", err)
+	}
+	res, err := srv.db.Query(context.Background(), sqlAgg, database.QueryOptions{})
+	if err != nil {
+		t.Fatalf("query after reload to unbounded: %v", err)
+	}
+	if got := res.Maps()[0]["s"].AsInt(); got != wantSeqSum {
+		t.Fatalf("unbounded sum = %d, want %d", got, wantSeqSum)
+	}
+	if _, err := srv.ReloadConfig(&baseCfg); err != nil {
+		t.Fatalf("reload back to bounded: %v", err)
+	}
+	if st := srv.db.PartPoolStats(); st.MappedParts > capMapped || st.PinnedParts != 0 {
+		t.Fatalf("post-reload bounded stats = %+v, want mapped<=%d pinned=0", st, capMapped)
+	}
+	if _, _, err := srv.db.Compact("audit"); err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	sampleDuring("post_compact_sql_agg", func(_ func()) {
+		res, err := srv.db.Query(context.Background(), sqlAgg, database.QueryOptions{})
+		if err != nil {
+			t.Fatalf("post-compact query: %v", err)
+		}
+		if got := res.Maps()[0]["s"].AsInt(); got != wantSeqSum {
+			t.Fatalf("post-compact sum = %d, want %d", got, wantSeqSum)
+		}
+	})
 }

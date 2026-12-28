@@ -1231,11 +1231,15 @@ func (s *localMMapSource) OpenBlobSidecar(ctx context.Context, ref part.BlobSide
 	if s.pool == nil {
 		return part.OpenLocalBlobSidecar(path, ref.Name)
 	}
+	s.pool.opening.Add(1)
+	s.pool.makeRoomForMapping()
 	if err := s.pool.acquireFD(ctx); err != nil {
+		s.pool.opening.Add(-1)
 		return nil, err
 	}
 	sc, err := part.OpenLocalBlobSidecar(path, ref.Name)
 	if err != nil {
+		s.pool.opening.Add(-1)
 		s.pool.releaseFD()
 		return nil, err
 	}
@@ -1243,8 +1247,13 @@ func (s *localMMapSource) OpenBlobSidecar(ctx context.Context, ref part.BlobSide
 	if !holdsFD {
 		s.pool.releaseFD()
 	}
-	s.pool.mapped.Add(1)
-	if s.pool.overCap() {
+	cur := s.pool.mapped.Add(1)
+	s.pool.recordPeakMapped(cur)
+	s.pool.opening.Add(-1)
+	if maxM := s.pool.maxMapped.Load(); maxM > 0 && cur > maxM {
+		s.pool.softOvershoots.Add(1)
+		s.pool.evictIfOverCap()
+	} else if s.pool.overCap() {
 		s.pool.evictIfOverCap()
 	}
 	return &pooledSidecarSource{
@@ -1333,6 +1342,11 @@ func (d *Dir) openManyEntries(
 	refs := make([]*partFileRef, n)
 	errs := make([]error, n)
 	workers := min(n, runtime.GOMAXPROCS(0))
+	if d.pool != nil {
+		if capM := d.pool.effectiveCap(); capM > 0 && workers > capM {
+			workers = capM
+		}
+	}
 	var next atomic.Int64
 	var wg sync.WaitGroup
 	for range workers {
@@ -1406,6 +1420,11 @@ func (d *Dir) openManyAt(
 	refs := make([]*partFileRef, n)
 	errs := make([]error, n)
 	workers := min(n, runtime.GOMAXPROCS(0))
+	if d.pool != nil {
+		if capM := d.pool.effectiveCap(); capM > 0 && workers > capM {
+			workers = capM
+		}
+	}
 	var next atomic.Int64
 	var wg sync.WaitGroup
 	for range workers {
@@ -1533,8 +1552,15 @@ func (d *Dir) openLocalMapping(ctx context.Context, file, name string, loc manif
 // unmaps it, and deletes it once dead, when its last reader is gone.
 func (d *Dir) openAt(name string, loc manifest.Location, meta PartMeta) (*Handle, *partFileRef, error) {
 	file := d.partPath(name, loc)
+	if d.pool != nil {
+		d.pool.opening.Add(1)
+		d.pool.makeRoomForMapping()
+	}
 	m, err := d.openLocalMapping(context.Background(), file, name, loc)
 	if err != nil {
+		if d.pool != nil {
+			d.pool.opening.Add(-1)
+		}
 		return nil, nil, err
 	}
 	entry := buildPartEntry(name, loc, meta, m.part, uint64(len(m.data)))
@@ -1557,6 +1583,7 @@ func (d *Dir) openAt(name string, loc manifest.Location, meta PartMeta) (*Handle
 				d.retiredMu.Unlock()
 			},
 		)
+		d.pool.opening.Add(-1)
 		h.IndexName = d.indexName
 		h.onDamaged = d.markHandleDamaged
 		return h, ref, nil

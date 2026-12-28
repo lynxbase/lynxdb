@@ -16,7 +16,7 @@ type StreamSchema map[string]uint8
 func (q *query) streamSchema(snap *colstore.Snapshot) StreamSchema {
 	out := make(StreamSchema, len(q.names))
 	kinds := func(h *colstore.Handle, id uint32) uint8 {
-		if mask, ok := h.CachedKinds(id); ok {
+		if mask, ok := h.MetaCachedKinds(id); ok {
 			return mask
 		}
 		return 1 << vec.KindVariant
@@ -24,7 +24,7 @@ func (q *query) streamSchema(snap *colstore.Snapshot) StreamSchema {
 	if q.rest {
 		fields := fieldNames{q: q}
 		for _, h := range snap.Parts() {
-			for id, path := range h.Paths() {
+			for id, path := range h.MetaPaths() {
 				if !fields.skip(path) {
 					out[path] |= kinds(h, uint32(id))
 				}
@@ -39,7 +39,7 @@ func (q *query) streamSchema(snap *colstore.Snapshot) StreamSchema {
 		if e := q.rowExprs[i]; e.op == OpColumn {
 			path := q.paths[e.path]
 			for _, h := range snap.Parts() {
-				if id, ok := h.PathID(path); ok {
+				if id, ok := h.MetaPathID(path); ok {
 					mask |= kinds(h, id)
 				}
 			}

@@ -102,7 +102,7 @@ func BenchmarkSkipByTopBound(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			x := &execution{q: q, ords: map[*part.Part]int{p: 0}, rowTop: newRowTopState(q)}
+			x := &execution{q: q, ords: map[uint64]int{p.CacheID(): 0}, rowTop: newRowTopState(q)}
 			x.rowTop.snap.Store(newTopBoundSnap(tc.worst, 1<<16, false))
 			w := newWorker(x)
 			defer w.release()
@@ -198,7 +198,7 @@ func BenchmarkFilterByTopBound(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			x := &execution{q: q, ords: map[*part.Part]int{p: 0}, rowTop: newRowTopState(q)}
+			x := &execution{q: q, ords: map[uint64]int{p.CacheID(): 0}, rowTop: newRowTopState(q)}
 			x.rowTop.snap.Store(newTopBoundSnap(tc.worst, 1<<44, false))
 			w := newWorker(x)
 			defer w.release()

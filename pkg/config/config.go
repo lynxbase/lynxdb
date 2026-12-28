@@ -99,7 +99,7 @@ type StorageConfig struct {
 	MergeDeferWordIndexTier int `yaml:"merge_defer_word_index_tier" json:"merge_defer_word_index_tier"`
 	// MaxOpenFDs bounds open local part and sidecar file descriptors across all indexes (0 = unlimited).
 	MaxOpenFDs int `yaml:"max_open_fds" json:"max_open_fds"`
-	// MaxMappedParts bounds active local mapped parts and sidecars across all indexes via refcounted LRU eviction (0 = unlimited).
+	// MaxMappedParts bounds active local mapped parts and sidecars across all indexes via bounded query window admission and refcounted LRU eviction; multi-part merges and dependent sidecars may temporarily overshoot under the observable soft-limit contract (0 = unlimited).
 	MaxMappedParts int `yaml:"max_mapped_parts" json:"max_mapped_parts"`
 	// SpillDir holds out-of-core spill scratch files. Empty defaults to <data_dir>/spill.
 	SpillDir string `yaml:"spill_dir" json:"spill_dir"`
