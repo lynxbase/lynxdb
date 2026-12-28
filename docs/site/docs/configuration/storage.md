@@ -24,14 +24,18 @@ The `storage` section sets defaults for new indexes and the flush interval for a
 | `storage.spill_dir` | `LYNXDB_STORAGE_SPILL_DIR` | `""` | Scratch directory for out-of-core spill files. Empty defaults to `<data_dir>/spill`. |
 | `storage.max_spill_bytes` | `LYNXDB_STORAGE_MAX_SPILL_BYTES` | `0` | Hard disk byte cap for out-of-core spill files. Zero auto-sizes to `min(64gb, 50% of free space on spill_dir)`. |
 | `storage.partition` | `LYNXDB_STORAGE_PARTITION` | `24h` (shown as `1d`) | Default partition width for a new index. `0` means `24h`. |
-| `storage.flush_interval` | `LYNXDB_STORAGE_FLUSH_INTERVAL` | `0s` | Age at which buffered input becomes eligible for a timed flush. `0` means one second. |
+| `storage.flush_interval` | `LYNXDB_STORAGE_FLUSH_INTERVAL` | `0s` | Age at which buffered input becomes eligible for a timed flush (`0` means one second). Hot-reloadable. |
+| `storage.flush_bytes` | `LYNXDB_STORAGE_FLUSH_BYTES` | `0` | Buffered input byte threshold triggering an asynchronous flush (`0` follows `storage.buffer_bytes` with a `128mb` shred target; clamped to effective `storage.buffer_bytes`). Hot-reloadable. |
+| `storage.buffer_bytes` | `LYNXDB_STORAGE_BUFFER_BYTES` | `0` | Per-index buffered input byte cap before backpressure (`0` derives `8 * storage.flush_bytes`, `1gb` default; always clamped to `RootPool.Ingest` headroom). Hot-reloadable. |
+| `storage.flush_part_min_rows` | `LYNXDB_STORAGE_FLUSH_PART_MIN_ROWS` | `0` | Minimum rows per Tier-0 part cut from a flushed run (`0` means `4 * BlockRows` = `65536`). Hot-reloadable. |
+| `storage.flush_max_parts` | `LYNXDB_STORAGE_FLUSH_MAX_PARTS` | `0` | Maximum Tier-0 parts cut from one flushed partition run (`0` means `4 * GOMAXPROCS`). Hot-reloadable. |
 | `storage.time_fields` | `LYNXDB_STORAGE_TIME_FIELDS` | `[_time, timestamp, "@timestamp", time, ts]` | Default timestamp field paths for new indexes, tried in this order. Use a comma-separated list in the environment variable. |
 | `storage.sort_key` | `LYNXDB_STORAGE_SORT_KEY` | `[]` | Default sort key for new indexes. An empty key orders rows by event time. Use a comma-separated list in the environment variable. See [Sort key](#sort-key). |
 | `storage.part_dictionary` | `LYNXDB_STORAGE_PART_DICTIONARY` | `false` | Whether new indexes keep part dictionaries. See [Part dictionary](#part-dictionary). |
 | `storage.word_index` | `LYNXDB_STORAGE_WORD_INDEX` | `true` | Whether new indexes keep lists of the frequent words of their large text columns. See [Word index](#word-index). |
 | `storage.ngram_filter` | `LYNXDB_STORAGE_NGRAM_FILTER` | `true` | Whether new indexes keep per-block 4-gram filters for substring, wildcard and regex pruning. See [N-gram filter](#ngram-filter). |
 
-Changes to the merge concurrency, memory, fan-in, backlog, boost, lone-rewrite, and deferred-index settings take effect immediately via `PATCH /config` or `SIGHUP`. Changes to the other server storage settings take effect on restart. Existing indexes reopen with their saved sort key, time fields, partition width, part dictionary, word index and n-gram filter settings.
+Changes to the merge concurrency, memory, fan-in, backlog, boost, lone-rewrite, deferred-index, and flush sizing settings take effect immediately via `PATCH /config` or `SIGHUP`. Changes to the other server storage settings take effect on restart. Existing indexes reopen with their saved sort key, time fields, partition width, part dictionary, word index and n-gram filter settings.
 
 ## Merge memory
 
@@ -117,9 +121,9 @@ An index name holds ASCII letters, digits, dots, hyphens and underscores. It mus
 
 ## Writing events
 
-Ingested events wait in memory, then the store writes them as a sorted run. The flusher checks the age of buffered input against `storage.flush_interval`. Full buffers, a sync or graceful shutdown can trigger a flush sooner. After the manifest commit, the disk parts replace the buffered rows for new queries.
+Ingested events wait in memory, then the store writes them as a sorted run. The flusher checks the age of buffered input against `storage.flush_interval` and its size against `storage.flush_bytes` / `storage.buffer_bytes` (clamped to `RootPool.Ingest` headroom). Full buffers, a sync or graceful shutdown can trigger a flush sooner. After the manifest commit, the disk parts replace the buffered rows for new queries.
 
-HTTP queries can read buffered rows as soon as ingest acknowledges them. Storage stats count these rows and report the bytes in committed parts. See [Acknowledgements and visibility](../architecture/storage.md#acknowledgements-and-visibility).
+HTTP queries can read buffered and in-flight rows as soon as ingest acknowledges them, so enlarging `storage.flush_interval` or `storage.flush_bytes` adds no query visibility lag. Under `ingest.durability: memory` (default), larger flush windows widen the un-flushed in-memory window at risk on an unclean crash. Under `ingest.durability: local_wal` or `s3_durable`, crash durability remains governed by `ingest.wal.commit_interval` and `ingest.wal.batch_bytes`, while less frequent flushes hold `WALWatermarkSeq` longer and retain more WAL segments on disk (increasing recovery replay time) until each flush commits and truncates the WAL. See [Acknowledgements and visibility](../architecture/storage.md#acknowledgements-and-visibility).
 
 The store merges runs in the background, so that a query meets few of them. A quiet, closed partition can be merged into one run. See [Merges and snapshots](../architecture/storage.md#merges).
 

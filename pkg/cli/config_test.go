@@ -670,3 +670,27 @@ func TestPartPoolFlags(t *testing.T) {
 		t.Fatalf("unexpected part pool CLI overrides: %+v (storage=%+v)", overrides, cfg.Storage)
 	}
 }
+
+func TestFlushSizingFlags(t *testing.T) {
+	resetConfigFlags(t)
+	cmd := newServerCmd(nil)
+	if err := cmd.ParseFlags([]string{
+		"--storage-flush-interval=5s",
+		"--storage-flush-bytes=512mb",
+		"--storage-buffer-bytes=2gb",
+		"--storage-flush-part-min-rows=262144",
+		"--storage-flush-max-parts=16",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultConfig()
+	overrides, _, err := applyCLIOverrides(cmd, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := cfg.Storage
+	if len(overrides) != 5 || s.FlushInterval.String() != "5s" || s.FlushBytes != 512*config.MB ||
+		s.BufferBytes != 2*config.GB || s.FlushPartMinRows != 262144 || s.FlushMaxParts != 16 {
+		t.Fatalf("unexpected flush sizing CLI overrides: %+v (storage=%+v)", overrides, s)
+	}
+}

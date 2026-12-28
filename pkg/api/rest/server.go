@@ -209,6 +209,11 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 		runtimeCfg.Storage.MergeDeferWordIndexTier = cfg.Storage.MergeDeferWordIndexTier
 		runtimeCfg.Storage.MaxOpenFDs = cfg.Storage.MaxOpenFDs
 		runtimeCfg.Storage.MaxMappedParts = cfg.Storage.MaxMappedParts
+		runtimeCfg.Storage.FlushInterval = cfg.Storage.FlushInterval
+		runtimeCfg.Storage.FlushBytes = cfg.Storage.FlushBytes
+		runtimeCfg.Storage.BufferBytes = cfg.Storage.BufferBytes
+		runtimeCfg.Storage.FlushPartMinRows = cfg.Storage.FlushPartMinRows
+		runtimeCfg.Storage.FlushMaxParts = cfg.Storage.FlushMaxParts
 		runtimeCfg.Storage.SpillDir = cfg.Storage.SpillDir
 		runtimeCfg.Storage.MaxSpillBytes = cfg.Storage.MaxSpillBytes
 		if cfg.Storage.Partition > 0 {
@@ -390,7 +395,11 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 			ColdRecompactRatio:      cfg.Storage.ColdRecompactRatio,
 			ColdRecompactMaxDeltas:  cfg.Storage.ColdRecompactMaxDeltas,
 			ColdRecompactAfter:      cfg.Storage.ColdRecompactAfter.Duration(),
-			FlushInterval:           cfg.Storage.FlushInterval.Duration(),
+			FlushInterval:           runtimeCfg.Storage.FlushInterval.Duration(),
+			FlushBytes:              runtimeCfg.Storage.FlushBytes.Int64(),
+			BufferBytes:             runtimeCfg.Storage.BufferBytes.Int64(),
+			FlushPartMinRows:        runtimeCfg.Storage.FlushPartMinRows,
+			FlushMaxParts:           runtimeCfg.Storage.FlushMaxParts,
 			TimeFields:              cfg.Storage.TimeFields,
 			SortKey:                 cfg.Storage.SortKey,
 			PartDictionary:          cfg.Storage.PartDictionary,

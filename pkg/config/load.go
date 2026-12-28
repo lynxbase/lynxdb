@@ -333,6 +333,30 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return c.Storage.FlushInterval.String() }},
+	{LYNXDB_STORAGE_FLUSH_BYTES, "storage.flush_bytes",
+		func(c *Config, v string) error {
+			b, err := ParseByteSize(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.FlushBytes = b
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.FlushBytes.String() }},
+	{LYNXDB_STORAGE_BUFFER_BYTES, "storage.buffer_bytes",
+		func(c *Config, v string) error {
+			b, err := ParseByteSize(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.BufferBytes = b
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.BufferBytes.String() }},
+	storageIntBinding(LYNXDB_STORAGE_FLUSH_PART_MIN_ROWS, "storage.flush_part_min_rows", func(s *StorageConfig) *int { return &s.FlushPartMinRows }),
+	storageIntBinding(LYNXDB_STORAGE_FLUSH_MAX_PARTS, "storage.flush_max_parts", func(s *StorageConfig) *int { return &s.FlushMaxParts }),
 	{LYNXDB_STORAGE_TIME_FIELDS, "storage.time_fields",
 		func(c *Config, v string) error {
 			fields := strings.Split(v, ",")

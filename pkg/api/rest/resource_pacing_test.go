@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -116,6 +117,7 @@ func TestMergeMemoryClampedToEffectiveLimit(t *testing.T) {
 	t.Parallel()
 	root := mem.NewRootPool(32 << 20)
 	srv, err := NewServer(Config{
+		Addr:     "127.0.0.1:0",
 		DataDir:  t.TempDir(),
 		RootPool: root,
 		Logger:   testLogger(),
@@ -133,4 +135,94 @@ func TestMergeMemoryClampedToEffectiveLimit(t *testing.T) {
 	if got := srv.db.MergeBudget().Limit(); got != 32<<20 {
 		t.Fatalf("MergeBudget.Limit() = %d, want 32 MiB", got)
 	}
+}
+
+func TestReloadConfigAppliesFlushSizingControls(t *testing.T) {
+	t.Parallel()
+	srv, err := NewServer(Config{
+		Addr:     "127.0.0.1:0",
+		DataDir:  t.TempDir(),
+		RootPool: mem.NewRootPool(256 << 20),
+		Logger:   testLogger(),
+		Storage: config.StorageConfig{
+			FlushInterval:    config.Duration(time.Hour),
+			FlushBytes:       config.ByteSize(8 << 20),
+			BufferBytes:      config.ByteSize(16 << 20),
+			FlushPartMinRows: 262144,
+			FlushMaxParts:    8,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.db.Close()
+
+	// Create an existing index before reload.
+	if _, err := srv.db.AppendObjects("existing", []byte(`{"_time":"2026-01-02T03:04:05Z","msg":"before"}`+"\n")); err != nil {
+		t.Fatalf("AppendObjects(existing): %v", err)
+	}
+
+	srv.cfgMu.RLock()
+	updated := *srv.runtimeCfg
+	srv.cfgMu.RUnlock()
+	updated.Storage.FlushInterval = config.Duration(25 * time.Millisecond)
+	updated.Storage.FlushBytes = config.ByteSize(4 << 10)
+	updated.Storage.BufferBytes = config.ByteSize(32 << 20)
+	updated.Storage.FlushPartMinRows = 131072
+	updated.Storage.FlushMaxParts = 2
+
+	restartRequired, err := srv.ReloadConfig(&updated)
+	if err != nil {
+		t.Fatalf("ReloadConfig: %v", err)
+	}
+	if len(restartRequired) != 0 {
+		t.Fatalf("expected all five flush settings to hot-reload, got restartRequired=%v", restartRequired)
+	}
+
+	// Existing index must flush promptly under the reloaded 25ms interval.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		snap, ok := srv.db.Snapshot("existing")
+		if ok {
+			parts := len(snap.Parts())
+			snap.Release()
+			if parts > 0 {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	snap, ok := srv.db.Snapshot("existing")
+	if !ok || len(snap.Parts()) == 0 {
+		if ok {
+			snap.Release()
+		}
+		t.Fatal("existing index did not flush after hot-reloading storage.flush_interval")
+	}
+	snap.Release()
+
+	// Newly created index after reload must inherit the reloaded FlushInterval too.
+	if _, err := srv.db.AppendObjects("fresh", []byte(`{"_time":"2026-01-02T03:04:05Z","msg":"after"}`+"\n")); err != nil {
+		t.Fatalf("AppendObjects(fresh): %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		s2, ok := srv.db.Snapshot("fresh")
+		if ok {
+			parts := len(s2.Parts())
+			s2.Release()
+			if parts > 0 {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	s2, ok := srv.db.Snapshot("fresh")
+	if !ok || len(s2.Parts()) == 0 {
+		if ok {
+			s2.Release()
+		}
+		t.Fatal("newly created index did not inherit hot-reloaded storage.flush_interval")
+	}
+	s2.Release()
 }

@@ -63,6 +63,11 @@ var (
 	flagStorageMergeDeferWordIndexTier int
 	flagStorageMaxOpenFDs              int
 	flagStorageMaxMappedParts          int
+	flagStorageFlushInterval           string
+	flagStorageFlushBytes              string
+	flagStorageBufferBytes             string
+	flagStorageFlushPartMinRows        int
+	flagStorageFlushMaxParts           int
 	flagStorageSpillDir                string
 	flagStorageMaxSpillBytes           string
 	flagStorageColdLocalDir            string
@@ -135,6 +140,11 @@ func newServerCmd(app *App) *cobra.Command {
 	serverCmd.Flags().IntVar(&flagStorageMergeDeferWordIndexTier, "storage-merge-defer-word-index-tier", 0, "Build word lists, n-grams, and dicts at this output tier or on final rewrite (0 = always)")
 	serverCmd.Flags().IntVar(&flagStorageMaxOpenFDs, "storage-max-open-fds", 0, "Max open local part and sidecar file descriptors across all indexes (0 = unlimited)")
 	serverCmd.Flags().IntVar(&flagStorageMaxMappedParts, "storage-max-mapped-parts", 0, "Max active local mapped parts and sidecars across all indexes (0 = unlimited)")
+	serverCmd.Flags().StringVar(&flagStorageFlushInterval, "storage-flush-interval", "", "Max wait before timed flush (0 = 1s)")
+	serverCmd.Flags().StringVar(&flagStorageFlushBytes, "storage-flush-bytes", "", "Buffered input byte threshold triggering an async flush (0 = follow buffer_bytes)")
+	serverCmd.Flags().StringVar(&flagStorageBufferBytes, "storage-buffer-bytes", "", "Per-index buffered input cap before backpressure (0 = 8 * flush_bytes, clamped to ingest pool)")
+	serverCmd.Flags().IntVar(&flagStorageFlushPartMinRows, "storage-flush-part-min-rows", 0, "Minimum rows per Tier-0 part cut from a flushed run (0 = 65536)")
+	serverCmd.Flags().IntVar(&flagStorageFlushMaxParts, "storage-flush-max-parts", 0, "Maximum Tier-0 parts cut from one flushed partition run (0 = 4 * GOMAXPROCS)")
 	serverCmd.Flags().StringVar(&flagStorageSpillDir, "storage-spill-dir", "", "Scratch directory for out-of-core spill files (empty = <data_dir>/spill)")
 	serverCmd.Flags().StringVar(&flagStorageMaxSpillBytes, "storage-max-spill-bytes", "", "Max disk bytes for out-of-core spill files (0 = auto)")
 	serverCmd.Flags().StringVar(&flagStorageColdLocalDir, "storage-cold-local-dir", "", "Second local volume directory for older partitions (empty = disabled)")

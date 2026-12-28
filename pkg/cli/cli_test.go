@@ -52,6 +52,13 @@ func resetAllFlags(t *testing.T) {
 	flagStorageMergeBoostWorkers = 0
 	flagStorageLoneRewriteWorkers = 0
 	flagStorageMergeDeferWordIndexTier = 0
+	flagStorageMaxOpenFDs = 0
+	flagStorageMaxMappedParts = 0
+	flagStorageFlushInterval = ""
+	flagStorageFlushBytes = ""
+	flagStorageBufferBytes = ""
+	flagStorageFlushPartMinRows = 0
+	flagStorageFlushMaxParts = 0
 	projectRC = nil
 
 	// Ensure the UI theme is initialized for tests.

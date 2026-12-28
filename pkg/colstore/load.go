@@ -38,7 +38,13 @@ const maxParkWorkers = 64
 // quarter of BufferBytes. Measured on 20 million OpenTelemetry log rows on
 // 12 cores, half of it took 10% more CPU and 30% more memory for the same
 // time, as the parts of a run merge rows from more batches.
-func (s *Store) loadGroupBytes() int { return max(s.opts.BufferBytes/4, 1) }
+func (s *Store) loadGroupBytes() int {
+	quarter := s.effectiveBufferBytes() / 4
+	if quarter > math.MaxInt {
+		return math.MaxInt
+	}
+	return max(int(quarter), 1)
+}
 
 // stagedRun holds the disjoint-key Tier-0 part files produced for one
 // partition by a single writeRuns call.

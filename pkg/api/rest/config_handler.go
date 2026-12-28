@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
+	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
 )
@@ -141,6 +142,7 @@ func (s *Server) ReloadConfig(updated *config.Config) ([]string, error) {
 		s.rootPool.ConfigureIngestLimit(int64(applied.Ingest.MaxBufferBytes))
 		if s.db != nil {
 			s.db.IngestBudget().NotifyLimitChanged()
+			s.db.RefreshFlushThresholds()
 		}
 	}
 	if s.db != nil {
@@ -151,6 +153,9 @@ func (s *Server) ReloadConfig(updated *config.Config) ([]string, error) {
 					"configured_bytes", int64(applied.Storage.MergeMemory),
 					"effective_limit_bytes", s.rootPool.EffectiveLimit)
 			}
+		}
+		if fp := flushPolicy(applied.Storage); fp != flushPolicy(old.Storage) {
+			s.db.SetFlushPolicy(fp)
 		}
 		if applied.Storage.MaxOpenFDs != old.Storage.MaxOpenFDs || applied.Storage.MaxMappedParts != old.Storage.MaxMappedParts {
 			s.db.SetPartPoolLimits(applied.Storage.MaxOpenFDs, applied.Storage.MaxMappedParts)
@@ -204,6 +209,16 @@ func (s *Server) ReloadConfig(updated *config.Config) ([]string, error) {
 	}
 
 	return changes.RestartRequired, nil
+}
+
+func flushPolicy(s config.StorageConfig) colstore.FlushPolicy {
+	return colstore.FlushPolicy{
+		FlushInterval:    s.FlushInterval.Duration(),
+		FlushBytes:       s.FlushBytes.Int64(),
+		BufferBytes:      s.BufferBytes.Int64(),
+		FlushPartMinRows: s.FlushPartMinRows,
+		FlushMaxParts:    s.FlushMaxParts,
+	}
 }
 
 func parseLogLevel(s string) slog.Level {

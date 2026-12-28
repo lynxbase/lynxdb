@@ -297,7 +297,6 @@ func TestReloadConfigReportsStartupTimeFields(t *testing.T) {
 	updated.Auth.Enabled = !updated.Auth.Enabled
 	updated.DataDir = t.TempDir()
 	updated.Storage.Partition = config.Duration(time.Hour)
-	updated.Storage.FlushInterval = config.Duration(time.Second)
 	updated.Storage.TimeFields = []string{"ts"}
 
 	restartRequired, err := srv.ReloadConfig(&updated)
@@ -305,7 +304,7 @@ func TestReloadConfigReportsStartupTimeFields(t *testing.T) {
 		t.Fatalf("ReloadConfig: %v", err)
 	}
 
-	for _, field := range []string{"tls.enabled", "auth.enabled", "storage.partition", "storage.flush_interval", "storage.time_fields"} {
+	for _, field := range []string{"tls.enabled", "auth.enabled", "storage.partition", "storage.time_fields"} {
 		found := false
 		for _, got := range restartRequired {
 			if got == field {

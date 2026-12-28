@@ -158,3 +158,89 @@ func TestPartPoolLimitsEnvValidateAndReload(t *testing.T) {
 		}
 	}
 }
+
+func TestFlushSizingEnvValidateAndReload(t *testing.T) {
+	t.Setenv(LYNXDB_STORAGE_FLUSH_INTERVAL, "5s")
+	t.Setenv(LYNXDB_STORAGE_FLUSH_BYTES, "512mb")
+	t.Setenv(LYNXDB_STORAGE_BUFFER_BYTES, "2gb")
+	t.Setenv(LYNXDB_STORAGE_FLUSH_PART_MIN_ROWS, "262144")
+	t.Setenv(LYNXDB_STORAGE_FLUSH_MAX_PARTS, "16")
+
+	cfg, _, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Storage.FlushInterval != Duration(5_000_000_000) ||
+		cfg.Storage.FlushBytes != 512*MB ||
+		cfg.Storage.BufferBytes != 2*GB ||
+		cfg.Storage.FlushPartMinRows != 262144 ||
+		cfg.Storage.FlushMaxParts != 16 {
+		t.Fatalf("unexpected loaded flush sizing config: %+v", cfg.Storage)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	applied, changes := Reload(DefaultConfig(), cfg)
+	if applied.Storage.FlushInterval != cfg.Storage.FlushInterval ||
+		applied.Storage.FlushBytes != 512*MB ||
+		applied.Storage.BufferBytes != 2*GB ||
+		applied.Storage.FlushPartMinRows != 262144 ||
+		applied.Storage.FlushMaxParts != 16 {
+		t.Fatalf("unexpected reloaded flush sizing config: %+v (changes=%+v)", applied.Storage, changes)
+	}
+	for _, key := range []string{
+		"storage.flush_interval",
+		"storage.flush_bytes",
+		"storage.buffer_bytes",
+		"storage.flush_part_min_rows",
+		"storage.flush_max_parts",
+	} {
+		assertContains(t, changes.HotReloaded, key)
+	}
+
+	// Entries exposes all five flush sizing settings.
+	entries := EntriesForRuntime(cfg, "", nil)
+	found := map[string]string{}
+	for _, e := range entries {
+		found[e.Key] = e.Value
+	}
+	for _, key := range []string{
+		"storage.flush_interval",
+		"storage.flush_bytes",
+		"storage.buffer_bytes",
+		"storage.flush_part_min_rows",
+		"storage.flush_max_parts",
+	} {
+		if _, ok := found[key]; !ok {
+			t.Errorf("EntriesForRuntime missing %q", key)
+		}
+	}
+
+	// ValidateWarnings reports flush_bytes > buffer_bytes when both are positive.
+	warnCfg := DefaultConfig()
+	warnCfg.Storage.FlushBytes = 4 * GB
+	warnCfg.Storage.BufferBytes = 1 * GB
+	if warns := warnCfg.ValidateWarnings(64 * int64(GB)); len(warns) != 1 || !strings.Contains(warns[0], "storage.flush_bytes") {
+		t.Fatalf("ValidateWarnings(flush_bytes > buffer_bytes) = %v, want warning", warns)
+	}
+
+	for _, tc := range []struct {
+		name string
+		edit func(*StorageConfig)
+		want string
+	}{
+		{"negative flush_bytes", func(s *StorageConfig) { s.FlushBytes = -1 }, "storage.flush_bytes"},
+		{"negative buffer_bytes", func(s *StorageConfig) { s.BufferBytes = -1 }, "storage.buffer_bytes"},
+		{"negative flush_part_min_rows", func(s *StorageConfig) { s.FlushPartMinRows = -1 }, "storage.flush_part_min_rows"},
+		{"negative flush_max_parts", func(s *StorageConfig) { s.FlushMaxParts = -1 }, "storage.flush_max_parts"},
+		{"flush_max_parts>65536", func(s *StorageConfig) { s.FlushMaxParts = 65537 }, "storage.flush_max_parts"},
+	} {
+		bad := *applied
+		tc.edit(&bad.Storage)
+		err := bad.Validate()
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: Validate() = %v, want %q", tc.name, err, tc.want)
+		}
+	}
+}
