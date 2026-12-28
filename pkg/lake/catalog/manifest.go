@@ -272,6 +272,10 @@ func PlanScan(
 				if !ok || del.sequenceNumber < tasks[idx].SequenceNumber {
 					continue
 				}
+				if !deletePartitionsCompatible(del, survivingData[idx], false, specs, snap) {
+					return nil, stats, fmt.Errorf("%w: deletion vector %q partition (spec %d) does not match referenced data file %q (spec %d)",
+						ErrInvalidDeletionVector, del.filePath, del.partitionSpecID, del.referencedDataFile, survivingData[idx].partitionSpecID)
+				}
 				if !del.hasContentOffset() || del.contentOffset < puffinMagicBytesLen {
 					return nil, stats, fmt.Errorf("%w: deletion vector %q invalid content_offset %d",
 						ErrInvalidDeletionVector, del.filePath, del.contentOffset)
@@ -364,6 +368,9 @@ func PlanScan(
 		if del.referencedDataFile != "" {
 			idx, ok := taskByPath[del.referencedDataFile]
 			if !ok || del.sequenceNumber < tasks[idx].SequenceNumber || tasks[idx].DeletionVector != nil {
+				continue
+			}
+			if !deletePartitionsCompatible(del, survivingData[idx], false, specs, snap) {
 				continue
 			}
 			tasks[idx].PosDeleteFiles = append(tasks[idx].PosDeleteFiles, ref)
@@ -727,7 +734,7 @@ func loadManifestFile(
 ) (*decodedManifest, bool, error) {
 	canonURI := canonicalIcebergURI(ml.ManifestPath, bucket)
 	if metaCache != nil {
-		if cached, ok := metaCache.getManifest(canonURI); ok {
+		if cached, ok := metaCache.getManifest(canonURI, ml.PartitionSpecID); ok {
 			return cached, true, nil
 		}
 	}
@@ -916,7 +923,7 @@ func loadManifestFile(
 	}
 
 	if metaCache != nil {
-		metaCache.putManifest(canonURI, dm, int64(len(raw)))
+		metaCache.putManifest(canonURI, ml.PartitionSpecID, dm, int64(len(raw)))
 	}
 
 	return dm, hit, nil

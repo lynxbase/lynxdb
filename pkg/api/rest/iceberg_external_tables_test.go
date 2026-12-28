@@ -713,11 +713,11 @@ func TestIcebergV3DeletionVectorsAndFormatVersionRESTAndDirect(t *testing.T) {
 		{"name":"content","type":"int"},
 		{"name":"sequence_number","type":"long"}
 	]}`
-	encML := func(p string, length, content, seq int64) []byte {
+	encML := func(p string, length, specID, content, seq int64) []byte {
 		var b []byte
 		b = encStr(b, p)
 		b = binary.AppendVarint(b, length)
-		b = binary.AppendVarint(b, 0)
+		b = binary.AppendVarint(b, specID)
 		b = binary.AppendVarint(b, content)
 		b = binary.AppendVarint(b, seq)
 
@@ -741,15 +741,19 @@ func TestIcebergV3DeletionVectorsAndFormatVersionRESTAndDirect(t *testing.T) {
 	put("tbl/metadata/m-del-bad.avro", mDelWrongTarget)
 
 	put("tbl/metadata/snap-100.avro", writeOCF(mlSchema, [][]byte{
-		encML("s3://dv-lake/tbl/metadata/m-data.avro", int64(len(mData)), 0, 1),
+		encML("s3://dv-lake/tbl/metadata/m-data.avro", int64(len(mData)), 0, 0, 1),
 	}))
 	put("tbl/metadata/snap-200.avro", writeOCF(mlSchema, [][]byte{
-		encML("s3://dv-lake/tbl/metadata/m-data.avro", int64(len(mData)), 0, 1),
-		encML("s3://dv-lake/tbl/metadata/m-del.avro", int64(len(mDelValid)), 1, 2),
+		encML("s3://dv-lake/tbl/metadata/m-data.avro", int64(len(mData)), 0, 0, 1),
+		encML("s3://dv-lake/tbl/metadata/m-del.avro", int64(len(mDelValid)), 0, 1, 2),
 	}))
 	put("tbl/metadata/snap-bad.avro", writeOCF(mlSchema, [][]byte{
-		encML("s3://dv-lake/tbl/metadata/m-data.avro", int64(len(mData)), 0, 1),
-		encML("s3://dv-lake/tbl/metadata/m-del-bad.avro", int64(len(mDelWrongTarget)), 1, 2),
+		encML("s3://dv-lake/tbl/metadata/m-data.avro", int64(len(mData)), 0, 0, 1),
+		encML("s3://dv-lake/tbl/metadata/m-del-bad.avro", int64(len(mDelWrongTarget)), 0, 1, 2),
+	}))
+	put("tbl/metadata/snap-bad-spec.avro", writeOCF(mlSchema, [][]byte{
+		encML("s3://dv-lake/tbl/metadata/m-data.avro", int64(len(mData)), 0, 0, 1),
+		encML("s3://dv-lake/tbl/metadata/m-del.avro", int64(len(mDelValid)), 1, 1, 2),
 	}))
 
 	makeMeta := func(ver int, snapList string) map[string]any {
@@ -764,7 +768,10 @@ func TestIcebergV3DeletionVectorsAndFormatVersionRESTAndDirect(t *testing.T) {
 				"schema-id": 0, "type": "struct",
 				"fields": []map[string]any{{"id": 1, "name": "id", "required": true, "type": "long"}},
 			}},
-			"partition-specs": []map[string]any{{"spec-id": 0, "fields": []map[string]any{}}},
+			"partition-specs": []map[string]any{
+				{"spec-id": 0, "fields": []map[string]any{}},
+				{"spec-id": 1, "fields": []map[string]any{}},
+			},
 			"snapshots": []map[string]any{
 				{"snapshot-id": 100, "sequence-number": 1, "schema-id": 0, "manifest-list": "s3://dv-lake/tbl/metadata/snap-100.avro"},
 				{"snapshot-id": 200, "sequence-number": 2, "schema-id": 0, "manifest-list": snapList},
@@ -773,6 +780,7 @@ func TestIcebergV3DeletionVectorsAndFormatVersionRESTAndDirect(t *testing.T) {
 	}
 	validMeta := makeMeta(3, "s3://dv-lake/tbl/metadata/snap-200.avro")
 	badTargetMeta := makeMeta(3, "s3://dv-lake/tbl/metadata/snap-bad.avro")
+	badSpecMeta := makeMeta(3, "s3://dv-lake/tbl/metadata/snap-bad-spec.avro")
 	v4Meta := makeMeta(4, "s3://dv-lake/tbl/metadata/snap-200.avro")
 
 	validMetaRaw, _ := json.Marshal(validMeta)
@@ -781,6 +789,9 @@ func TestIcebergV3DeletionVectorsAndFormatVersionRESTAndDirect(t *testing.T) {
 	badTargetRaw, _ := json.Marshal(badTargetMeta)
 	put("bad/metadata/v1.metadata.json", badTargetRaw)
 	put("bad/metadata/version-hint.text", []byte("1\n"))
+	badSpecRaw, _ := json.Marshal(badSpecMeta)
+	put("badspec/metadata/v1.metadata.json", badSpecRaw)
+	put("badspec/metadata/version-hint.text", []byte("1\n"))
 	v4Raw, _ := json.Marshal(v4Meta)
 	put("v4/metadata/v1.metadata.json", v4Raw)
 	put("v4/metadata/version-hint.text", []byte("1\n"))
@@ -808,6 +819,11 @@ func TestIcebergV3DeletionVectorsAndFormatVersionRESTAndDirect(t *testing.T) {
 				return respond(http.StatusOK, map[string]any{
 					"metadata-location": "s3://dv-lake/bad/metadata/v1.metadata.json",
 					"metadata":          badTargetMeta,
+				}), nil
+			case "/v1/namespaces/ns/tables/bad_spec_dv":
+				return respond(http.StatusOK, map[string]any{
+					"metadata-location": "s3://dv-lake/badspec/metadata/v1.metadata.json",
+					"metadata":          badSpecMeta,
 				}), nil
 			case "/v1/namespaces/ns/tables/v4_tbl":
 				return respond(http.StatusOK, map[string]any{
@@ -911,10 +927,12 @@ func TestIcebergV3DeletionVectorsAndFormatVersionRESTAndDirect(t *testing.T) {
 	assertCount(map[string]string{"lang": "sql", "query": `SELECT count(*) FROM "iceberg:rest://catalog.internal:8181/ns.valid_dv@snapshot=100"`}, 2400)
 	assertCount(map[string]string{"query": `source="iceberg://dv-lake/tbl@snapshot=100" | stats count()`}, 2400)
 
-	// Negative: mutated DV wrong-target offset and unsupported format-version 4 MUST fail on both REST and direct paths.
+	// Negative: mutated DV wrong-target offset, mismatched DV partition_spec_id, and unsupported format-version 4 MUST fail on both REST and direct paths.
 	for _, q := range []map[string]string{
 		{"lang": "sql", "query": `SELECT count(*) FROM "iceberg:rest://catalog.internal:8181/ns.bad_dv"`},
 		{"lang": "sql", "query": `SELECT count(*) FROM "iceberg://dv-lake/bad"`},
+		{"lang": "sql", "query": `SELECT count(*) FROM "iceberg:rest://catalog.internal:8181/ns.bad_spec_dv"`},
+		{"query": `source="iceberg://dv-lake/badspec" | stats count()`},
 		{"lang": "sql", "query": `SELECT count(*) FROM "iceberg:rest://catalog.internal:8181/ns.v4_tbl"`},
 		{"lang": "sql", "query": `SELECT count(*) FROM "iceberg://dv-lake/v4"`},
 	} {
