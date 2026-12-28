@@ -549,6 +549,7 @@ func (c *compiler) lowerTableRef(ref ast.TableRef, outer *fromScope) (ir.Node, *
 				sc := newFromScope(outer)
 				s := node.Schema()
 				sc.addRel(&relBinding{alias: alias, schema: s, open: s.Open})
+				sc.initClosedStarCols(s)
 				return node, sc, nil
 			}
 		}
@@ -600,6 +601,7 @@ func (c *compiler) lowerTableRef(ref ast.TableRef, outer *fromScope) (ir.Node, *
 		sc := newFromScope(outer)
 		s := sub.Schema()
 		sc.addRel(&relBinding{alias: t.Alias, schema: s, open: s.Open})
+		sc.initClosedStarCols(s)
 		return sub, sc, nil
 
 	case *ast.JoinRef:
@@ -702,7 +704,43 @@ func mapJoinKind(k ast.JoinKind) ir.JoinKind {
 	}
 }
 
+func qualifyFieldRefs(e ir.Expr, qual string) ir.Expr {
+	if e == nil || qual == "" {
+		return e
+	}
+	return ir.RewriteExpr(e, func(cur ir.Expr) ir.Expr {
+		if fr, ok := cur.(*ir.FieldRef); ok {
+			return &ir.FieldRef{Name: qual + "." + fr.Name, T: fr.T}
+		}
+		return cur
+	})
+}
+
+func sideStarCols(sc *fromScope, node ir.Node) []starCol {
+	if len(sc.starCols) > 0 {
+		return sc.starCols
+	}
+	s := node.Schema()
+	if s.Open {
+		return nil
+	}
+	out := make([]starCol, len(s.Columns))
+	for i, col := range s.Columns {
+		out[i] = starCol{name: col.Name, expr: &ir.FieldRef{Name: col.Name, T: col.Type}}
+	}
+	return out
+}
+
 func (c *compiler) combineJoin(n spannable, lNode ir.Node, lScope *fromScope, rNode ir.Node, rScope *fromScope, kind ir.JoinKind, on ast.Expr, using []string, natural bool) (ir.Node, *fromScope, error) {
+	if natural {
+		if on != nil || len(using) > 0 {
+			return nil, nil, semanticErr(n, "NATURAL JOIN cannot specify an ON or USING condition")
+		}
+		if kind == ir.JoinCross {
+			return nil, nil, semanticErr(n, "NATURAL CROSS JOIN is not supported")
+		}
+	}
+
 	j := &ir.Join{
 		Left:      lNode,
 		Right:     rNode,
@@ -712,14 +750,22 @@ func (c *compiler) combineJoin(n spannable, lNode ir.Node, lScope *fromScope, rN
 
 	// Assign LeftQualifier/RightQualifier for single-relation inputs so joined
 	// rows carry "a.<col>" and "b.<col>" without clobbering prior qualifiers in
-	// multi-way joins.
+	// multi-way joins. Anonymous subqueries receive a synthetic internal qualifier.
 	leftSingle := len(lScope.rels) == 1 && lScope.rels[0].qualifier == ""
 	rightSingle := len(rScope.rels) == 1 && rScope.rels[0].qualifier == ""
-	if leftSingle && lScope.rels[0].alias != "" {
-		j.LeftQualifier = lScope.rels[0].alias
+	if leftSingle {
+		if lScope.rels[0].alias != "" {
+			j.LeftQualifier = lScope.rels[0].alias
+		} else {
+			j.LeftQualifier = c.nextTemp("rel")
+		}
 	}
-	if rightSingle && rScope.rels[0].alias != "" {
-		j.RightQualifier = rScope.rels[0].alias
+	if rightSingle {
+		if rScope.rels[0].alias != "" {
+			j.RightQualifier = rScope.rels[0].alias
+		} else {
+			j.RightQualifier = c.nextTemp("rel")
+		}
 	}
 
 	// Build combined scope for ON residual conditions and downstream clauses.
@@ -755,37 +801,90 @@ func (c *compiler) combineJoin(n spannable, lNode ir.Node, lScope *fromScope, rN
 		}
 	}
 
+	ls, rs := lNode.Schema(), rNode.Schema()
+	lStars := sideStarCols(lScope, lNode)
+	rStars := sideStarCols(rScope, rNode)
+
 	if natural {
-		ls, rs := lNode.Schema(), rNode.Schema()
 		if ls.Open || rs.Open {
 			return nil, nil, semanticErr(n, "NATURAL JOIN requires known schemas; use ON or USING")
 		}
-		for _, lc := range ls.Columns {
-			if _, ok := rs.Lookup(lc.Name); ok {
-				using = append(using, lc.Name)
+		rNames := make(map[string]bool, len(rStars))
+		for _, rc := range rStars {
+			rNames[rc.name] = true
+		}
+		seen := make(map[string]bool)
+		for _, lc := range lStars {
+			if rNames[lc.name] && !seen[lc.name] {
+				seen[lc.name] = true
+				using = append(using, lc.name)
+			}
+		}
+		if len(using) == 0 {
+			if kind == ir.JoinInner {
+				kind = ir.JoinCross
+				j.Kind = ir.JoinCross
+			} else {
+				j.Cond = ir.BoolLit(true)
 			}
 		}
 	}
 
+	mergedByCol := map[string]ir.Expr{}
 	if len(using) > 0 {
-		ls, rs := lNode.Schema(), rNode.Schema()
+		lBinder := &exprBinder{c: c, scope: lScope}
+		rBinder := &exprBinder{c: c, scope: rScope}
+		dedupUsing := make([]string, 0, len(using))
+		seen := make(map[string]bool, len(using))
 		for _, col := range using {
-			lt, lok := ls.Resolve(col)
-			if !lok {
-				return nil, nil, semanticErr(n, "USING column %s not found on left side of join", ir.QuoteName(col))
+			if seen[col] {
+				continue
 			}
-			rt, rok := rs.Resolve(col)
-			if !rok {
-				return nil, nil, semanticErr(n, "USING column %s not found on right side of join", ir.QuoteName(col))
+			seen[col] = true
+			dedupUsing = append(dedupUsing, col)
+
+			ident := &ast.IdentRef{Parts: []ast.IdentPart{{Name: col}}}
+			if n != nil {
+				ident.SetSpan(n.Span())
 			}
-			j.LeftKeys = append(j.LeftKeys, &ir.FieldRef{Name: col, T: lt})
-			j.RightKeys = append(j.RightKeys, &ir.FieldRef{Name: col, T: rt})
+			lExpr, err := lBinder.resolveUnqualifiedName(ident, col, false)
+			if err != nil {
+				return nil, nil, semanticErr(n, "USING column %s: %v", ir.QuoteName(col), err)
+			}
+			rExpr, err := rBinder.resolveUnqualifiedName(ident, col, false)
+			if err != nil {
+				return nil, nil, semanticErr(n, "USING column %s: %v", ir.QuoteName(col), err)
+			}
+			j.LeftKeys = append(j.LeftKeys, lExpr)
+			j.RightKeys = append(j.RightKeys, rExpr)
+
+			lPost := lExpr
+			if leftSingle {
+				lPost = qualifyFieldRefs(lPost, j.LeftQualifier)
+			}
+			rPost := rExpr
+			if rightSingle {
+				rPost = qualifyFieldRefs(rPost, j.RightQualifier)
+			}
+			switch kind {
+			case ir.JoinRight:
+				mergedByCol[col] = rPost
+			case ir.JoinFull:
+				mergedByCol[col] = &ir.Call{
+					Func: ir.MustFunc("coalesce"),
+					Args: []ir.Expr{lPost, rPost},
+					T:    ir.Unify(lPost.Type(), rPost.Type()),
+				}
+			default:
+				mergedByCol[col] = lPost
+			}
 		}
+		using = dedupUsing
 	} else if on != nil {
 		if err := c.bindJoinOn(j, on, lScope, rScope, onScope); err != nil {
 			return nil, nil, err
 		}
-	} else if kind != ir.JoinCross {
+	} else if kind != ir.JoinCross && !natural {
 		return nil, nil, semanticErr(n, "%s JOIN requires an ON or USING condition", kind)
 	}
 
@@ -794,6 +893,63 @@ func (c *compiler) combineJoin(n spannable, lNode ir.Node, lScope *fromScope, rN
 		j.LeftQualifier = ""
 		return j, lScope, nil
 	}
+
+	// Propagate merged USING columns into combined scope, dropping any prior
+	// USING column that collides with a column on the opposite side unless it
+	// is also merged by this join.
+	leftQual := ""
+	if leftSingle {
+		leftQual = j.LeftQualifier
+	}
+	rightQual := ""
+	if rightSingle {
+		rightQual = j.RightQualifier
+	}
+	if len(lScope.usingCols) > 0 || len(rScope.usingCols) > 0 || len(mergedByCol) > 0 {
+		combined.usingCols = make(map[string]ir.Expr, len(lScope.usingCols)+len(rScope.usingCols)+len(mergedByCol))
+		for k, e := range lScope.usingCols {
+			if _, reMerged := mergedByCol[k]; !reMerged && !rScope.hasColumn(k) {
+				combined.usingCols[k] = qualifyFieldRefs(e, leftQual)
+			}
+		}
+		for k, e := range rScope.usingCols {
+			if _, reMerged := mergedByCol[k]; !reMerged && !lScope.hasColumn(k) {
+				combined.usingCols[k] = qualifyFieldRefs(e, rightQual)
+			}
+		}
+		for k, e := range mergedByCol {
+			combined.usingCols[k] = e
+		}
+	}
+
+	// Build closed-schema wildcard column order: coalesced USING columns first,
+	// then non-USING left columns, then non-USING right columns.
+	if !ls.Open && !rs.Open {
+		usingSet := toSet(using)
+		combined.starCols = make([]starCol, 0, len(using)+len(lStars)+len(rStars))
+		for _, col := range using {
+			combined.starCols = append(combined.starCols, starCol{name: col, expr: mergedByCol[col]})
+		}
+		for _, lc := range lStars {
+			if usingSet[lc.name] {
+				continue
+			}
+			combined.starCols = append(combined.starCols, starCol{
+				name: lc.name,
+				expr: qualifyFieldRefs(lc.expr, leftQual),
+			})
+		}
+		for _, rc := range rStars {
+			if usingSet[rc.name] {
+				continue
+			}
+			combined.starCols = append(combined.starCols, starCol{
+				name: rc.name,
+				expr: qualifyFieldRefs(rc.expr, rightQual),
+			})
+		}
+	}
+
 	return j, combined, nil
 }
 
@@ -1835,7 +1991,22 @@ func windowSpecSig(partBy []ir.NamedExpr, ordBy []ir.SortKey, frame ir.Frame) st
 // LIMIT / OFFSET.
 func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody, outer *ast.QueryStmt, scope *fromScope, binder *exprBinder) (ir.Node, error) {
 	// Fast path: single wildcard target (SELECT *, SELECT * EXCLUDE (...), SELECT * REPLACE (...)).
-	if len(sel.Targets) == 1 && sel.Targets[0].Star {
+	// Closed-schema multi-table joins (and qualified t.* on closed joins) fall
+	// through to target expansion so output columns follow SQL wildcard order
+	// without leaking internal join qualifier columns (l.k, r.k).
+	singleStarFast := len(sel.Targets) == 1 && sel.Targets[0].Star
+	if singleStarFast {
+		item := sel.Targets[0]
+		if item.StarSpec != nil && len(item.StarSpec.Table) > 0 {
+			qual := joinIdentParts(item.StarSpec.Table)
+			if rel, ok := scope.lookupAlias(qual); ok && !rel.open && len(scope.rels) > 1 {
+				singleStarFast = false
+			}
+		} else if len(scope.starCols) > 0 && !node.Schema().Open && len(scope.rels) > 1 {
+			singleStarFast = false
+		}
+	}
+	if singleStarFast {
 		item := sel.Targets[0]
 		if sel.Distinct && len(sel.DistinctOn) == 0 {
 			if node.Schema().Open {
@@ -1974,6 +2145,36 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 					replaced[r.Alias] = r.Expr
 				}
 			}
+			if len(scope.starCols) > 0 && !s.Open {
+				for _, sc := range scope.starCols {
+					if excluded[sc.name] {
+						continue
+					}
+					expr := sc.expr
+					if rAst, isRep := replaced[sc.name]; isRep {
+						var err error
+						expr, err = projBinder.expr(rAst)
+						if err != nil {
+							return nil, err
+						}
+					}
+					name := usedNames.unique(sc.name)
+					fr, isRef := expr.(*ir.FieldRef)
+					isDirect := isRef && fr.Name == name
+					slot := name
+					if !isDirect {
+						slot = c.nextTemp("sel")
+					}
+					targets = append(targets, boundTarget{
+						name:      name,
+						slot:      slot,
+						expr:      expr,
+						isDirect:  isDirect,
+						sourceCol: sc.name,
+					})
+				}
+				continue
+			}
 			for _, col := range s.Columns {
 				if excluded[col.Name] {
 					continue
@@ -2010,12 +2211,15 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 		}
 		name := item.Alias
 		if name == "" {
-			if fr, ok := irExpr.(*ir.FieldRef); ok {
+			if id, ok := item.Expr.(*ast.IdentRef); ok && len(id.Parts) == 1 && scope.usingCols[id.Parts[0].Name] != nil {
+				name = id.Parts[0].Name
+			} else if fr, ok := irExpr.(*ir.FieldRef); ok {
 				// Strip join qualifier for default output column name (e.g. a.id -> id).
 				name = fr.Name
 				if len(scope.rels) > 1 {
 					if dot := strings.IndexByte(name, '.'); dot > 0 {
-						if _, isAlias := scope.lookupAlias(name[:dot]); isAlias {
+						prefix := name[:dot]
+						if _, isAlias := scope.lookupAlias(prefix); isAlias || strings.HasPrefix(prefix, "__rel_") {
 							name = name[dot+1:]
 						}
 					}

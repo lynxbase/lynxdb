@@ -181,3 +181,88 @@ func TestSQLSelectAliasDoesNotOverwriteQualifiedInput(t *testing.T) {
 		})
 	}
 }
+
+func TestSQLUsingAndNaturalJoin(t *testing.T) {
+	t.Parallel()
+	db, err := Open(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	create := func(name string, docs []string) {
+		t.Helper()
+		if _, _, err := db.Create(name, Settings{TimeFields: []string{"_time"}}); err != nil {
+			t.Fatal(err)
+		}
+		if rejected, err := appendTo(db, name, []byte(strings.Join(docs, "\n")+"\n")); err != nil || rejected != 0 {
+			t.Fatalf("append %s: %d rejected, %v", name, rejected, err)
+		}
+	}
+
+	create("main", []string{
+		`{"_time":"2026-01-01T00:00:00Z","k":9}`,
+	})
+	create("left_t", []string{
+		`{"_time":"2026-01-01T00:00:00Z","k":1,"a":"la"}`,
+		`{"_time":"2026-01-01T00:00:01Z","k":2,"a":"lb"}`,
+	})
+	create("right_t", []string{
+		`{"_time":"2026-01-01T00:00:00Z","k":2,"b":"rb"}`,
+		`{"_time":"2026-01-01T00:00:01Z","k":3,"b":"rc"}`,
+	})
+	if err := db.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "using_unqualified_key",
+			src:  `SELECT k FROM (SELECT k FROM main) l JOIN (SELECT k FROM main) r USING (k)`,
+			want: "k=int:9",
+		},
+		{
+			name: "natural_unqualified_key",
+			src:  `SELECT k FROM (SELECT k FROM main) l NATURAL JOIN (SELECT k FROM main) r`,
+			want: "k=int:9",
+		},
+		{
+			name: "using_select_star_no_duplicates",
+			src:  `SELECT * FROM (SELECT k FROM main) l JOIN (SELECT k FROM main) r USING (k)`,
+			want: "k=int:9",
+		},
+		{
+			name: "natural_select_star_no_duplicates",
+			src:  `SELECT * FROM (SELECT k, a FROM left_t) l NATURAL JOIN (SELECT k, b FROM right_t) r`,
+			want: "a=string:lb b=string:rb k=int:2",
+		},
+		{
+			name: "full_outer_using_coalesces_key",
+			src:  `SELECT k, l.k AS lk, r.k AS rk, a, b FROM (SELECT k, a FROM left_t) l FULL OUTER JOIN (SELECT k, b FROM right_t) r USING (k) ORDER BY k`,
+			want: "a=string:la k=int:1 lk=int:1\na=string:lb b=string:rb k=int:2 lk=int:2 rk=int:2\nb=string:rc k=int:3 rk=int:3",
+		},
+		{
+			name: "natural_disjoint_inner_cross",
+			src:  `SELECT x, y FROM (SELECT k AS x FROM main) l NATURAL JOIN (SELECT k AS y FROM main) r`,
+			want: "x=int:9 y=int:9",
+		},
+		{
+			name: "natural_disjoint_left_empty_right",
+			src:  `SELECT x, y FROM (SELECT k AS x FROM main) l NATURAL LEFT JOIN (SELECT k AS y FROM main WHERE k = 0) r`,
+			want: "x=int:9",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runSQLBoth(t, db, tc.src)
+			if got != tc.want {
+				t.Fatalf("got:\n%s\nwant:\n%s", got, tc.want)
+			}
+		})
+	}
+}

@@ -27,6 +27,11 @@ type relBinding struct {
 	open      bool
 }
 
+type starCol struct {
+	name string
+	expr ir.Expr
+}
+
 // fromScope tracks all relations visible in a SELECT block's FROM clause.
 // Single-table queries (the common case) store the sole relation inline in
 // relsBuf without allocating an aliases map.
@@ -41,7 +46,14 @@ type fromScope struct {
 	// unnestCols maps qualified "alias.col" (and bare "col") produced by
 	// FROM ..., UNNEST(expr) AS alias(col) to the underlying unnested column.
 	unnestCols map[string]ir.Column
-	outer      *fromScope
+	// usingCols maps unqualified column names merged by JOIN ... USING / NATURAL JOIN
+	// to their coalesced post-join expression.
+	usingCols map[string]ir.Expr
+	// starCols holds the ordered SQL wildcard expansion for closed-schema
+	// relations and joins (coalesced USING keys first, then remaining left/right
+	// columns without leaking internal join qualifiers).
+	starCols []starCol
+	outer    *fromScope
 }
 
 func newFromScope(outer *fromScope) *fromScope {
@@ -91,7 +103,51 @@ func (s *fromScope) clone() *fromScope {
 			cp.unnestCols[k] = v
 		}
 	}
+	if len(s.usingCols) > 0 {
+		cp.usingCols = make(map[string]ir.Expr, len(s.usingCols))
+		for k, v := range s.usingCols {
+			cp.usingCols[k] = v
+		}
+	}
+	if len(s.starCols) > 0 {
+		cp.starCols = slices.Clone(s.starCols)
+	}
 	return cp
+}
+
+func (s *fromScope) initClosedStarCols(schema ir.Schema) {
+	if schema.Open {
+		return
+	}
+	s.starCols = make([]starCol, len(schema.Columns))
+	for i, col := range schema.Columns {
+		s.starCols[i] = starCol{
+			name: col.Name,
+			expr: &ir.FieldRef{Name: col.Name, T: col.Type},
+		}
+	}
+}
+
+// hasColumn reports whether name is visible unqualified in s.
+func (s *fromScope) hasColumn(name string) bool {
+	if s == nil {
+		return false
+	}
+	if _, ok := s.usingCols[name]; ok {
+		return true
+	}
+	if _, ok := s.unnestCols[name]; ok {
+		return true
+	}
+	for _, rel := range s.rels {
+		if rel.open {
+			return true
+		}
+		if _, ok := rel.schema.Resolve(name); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *fromScope) addUnnestCol(alias, col string, typ ir.Type) {
@@ -503,6 +559,13 @@ func (b *exprBinder) resolveUnqualifiedName(n *ast.IdentRef, name string, allowA
 	if b.scope != nil && b.scope.unnestCols != nil {
 		if uc, ok := b.scope.unnestCols[name]; ok {
 			return &ir.FieldRef{Name: uc.Name, T: uc.Type}, nil
+		}
+	}
+
+	// Check merged USING / NATURAL JOIN column bindings.
+	if b.scope != nil && b.scope.usingCols != nil {
+		if expr, ok := b.scope.usingCols[name]; ok {
+			return expr, nil
 		}
 	}
 
