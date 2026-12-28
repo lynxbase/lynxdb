@@ -25,7 +25,7 @@ const codeTheme: PrismTheme = {
 const config: Config = {
   title: 'LynxDB',
   tagline: 'S3-native search and analytics in one binary',
-  favicon: 'img/lynxdb-favicon.svg',
+  favicon: 'img/lynxdb-favicon-dark.svg',
   url: docsUrl,
   baseUrl: '/',
   trailingSlash: true,
