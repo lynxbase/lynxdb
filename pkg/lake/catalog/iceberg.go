@@ -107,6 +107,7 @@ type manifestListEntry struct {
 }
 
 type rawDataFile struct {
+	recordCount     int64
 	filePath        string
 	fileSizeInBytes int64
 	sequenceNumber  int64
@@ -114,6 +115,7 @@ type rawDataFile struct {
 }
 
 type rawDeleteFile struct {
+	recordCount        int64
 	filePath           string
 	fileFormat         string
 	content            int32
@@ -247,6 +249,7 @@ func (c *IcebergCatalog) ListFiles(ctx context.Context, tableURI string, snapsho
 					}
 				}
 				dataFiles = append(dataFiles, rawDataFile{
+					recordCount:     toInt64(df["record_count"]),
 					filePath:        canonicalIcebergPath(filePath, bucket),
 					fileSizeInBytes: toInt64(df["file_size_in_bytes"]),
 					sequenceNumber:  seqNum,
@@ -270,6 +273,7 @@ func (c *IcebergCatalog) ListFiles(ctx context.Context, tableURI string, snapsho
 				}
 			}
 			deleteFiles = append(deleteFiles, rawDeleteFile{
+				recordCount:        toInt64(df["record_count"]),
 				filePath:           canonicalIcebergPath(filePath, bucket),
 				fileFormat:         strings.ToUpper(strings.TrimSpace(ff)),
 				content:            content,
@@ -297,6 +301,7 @@ func (c *IcebergCatalog) ListFiles(ctx context.Context, tableURI string, snapsho
 			}
 		}
 		files[i] = LakeFile{
+			RecordCount:     df.recordCount,
 			URI:             df.filePath,
 			Size:            size,
 			ETag:            etag,

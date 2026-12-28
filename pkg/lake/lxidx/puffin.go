@@ -183,6 +183,13 @@ func ParsePuffinFooter(fileBytes []byte) (PuffinFileMetadata, error) {
 	return meta, err
 }
 
+// ParsePuffinFooterFromTail validates the Puffin footer and returns its
+// absolute start offset. If the supplied suffix is too short, the returned
+// offset identifies the beginning of the additional required suffix.
+func ParsePuffinFooterFromTail(tail []byte, tailOff, totalSize int64) (PuffinFileMetadata, int64, error) {
+	return parsePuffinFooterFromTail(tail, tailOff, totalSize)
+}
+
 func parsePuffinFooterFromTail(tail []byte, tailOff, totalSize int64) (meta PuffinFileMetadata, footerStart int64, err error) {
 	if totalSize < puffinMinFileSize || int64(len(tail)) < puffinFooterTailSize || tailOff+int64(len(tail)) != totalSize {
 		return PuffinFileMetadata{}, 0, ErrSidecarInvalid

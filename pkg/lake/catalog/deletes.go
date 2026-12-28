@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
@@ -135,7 +136,7 @@ func LoadPositionDeletes(
 		}
 	}
 
-	// 1. Load Iceberg v3 Puffin deletion vectors (1 ranged GET per blob, cached).
+	// 1. Validate Iceberg v3 Puffin footers and load exact DV ranges (cached).
 	for i := range tasks {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -143,8 +144,14 @@ func LoadPositionDeletes(
 		if tasks[i].DeletionVector == nil {
 			continue
 		}
+		if canonicalIcebergURI(tasks[i].DeletionVector.ReferencedDataFile, bucket) != canonicalIcebergURI(tasks[i].DataFilePath, bucket) {
+			return nil, fmt.Errorf("%w: task/DV data file mismatch", ErrInvalidDeletionVector)
+		}
 		bm, err := LoadDeletionVector(ctx, store, bucket, keyPrefix, metaCache, tasks[i].DeletionVector, budget)
 		if err != nil {
+			return nil, err
+		}
+		if err := validateDVRowCount(bm, tasks[i].RecordCount); err != nil {
 			return nil, err
 		}
 		addBM(tasks[i].DataFilePath, bm)
@@ -475,6 +482,8 @@ func (c *IcebergCatalog) attachDeletes(
 		fileIdxByURI[files[i].URI] = i
 	}
 
+	dvSeen := make(map[int]bool)
+	dvCache := NewMetadataCache(DefaultIcebergMetaCacheBytes, nil, nil)
 	for _, df := range deleteFiles {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -482,7 +491,7 @@ func (c *IcebergCatalog) attachDeletes(
 		switch df.content {
 		case icebergFileContentPosDeletes:
 			if df.fileFormat == "PUFFIN" || df.contentSizeInBytes > 0 || strings.HasSuffix(strings.ToLower(df.filePath), ".puffin") {
-				if err := c.applyPuffinDVEntry(ctx, bucket, df, files, fileIdxByURI); err != nil {
+				if err := c.applyPuffinDVEntry(ctx, bucket, df, files, fileIdxByURI, dvSeen, dvCache); err != nil {
 					return err
 				}
 			} else {
@@ -501,33 +510,35 @@ func (c *IcebergCatalog) attachDeletes(
 		if sf.SnapshotID != snapshotID || sf.StatisticsPath == "" {
 			continue
 		}
-		hasDV := false
 		for _, bm := range sf.BlobMetadata {
-			if bm.Type == PuffinDeletionVectorBlobType {
-				hasDV = true
-
-				break
+			if bm.Type != PuffinDeletionVectorBlobType {
+				continue
 			}
-		}
-		if !hasDV {
-			continue
-		}
-		_, key, err := objectKeyFromURI(sf.StatisticsPath, bucket, c.KeyPrefix)
-		if err != nil {
-			return err
-		}
-		raw, _, err := objstore.GetObject(ctx, c.Store, key, objstore.GetOptions{})
-		if err != nil {
-			return fmt.Errorf("catalog: read puffin stats %q: %w", sf.StatisticsPath, err)
-		}
-		dvs, err := ReadPuffinDeletionVectors(raw, bucket)
-		if err != nil {
-			return err
-		}
-		for uri, bm := range dvs {
-			if idx, ok := fileIdxByURI[uri]; ok {
-				mergeDeleteBitmap(&files[idx].PositionalDeletes, bm)
+			ref := bm.Properties["referenced-data-file"]
+			if ref == "" {
+				return fmt.Errorf("%w: missing statistics DV reference", ErrInvalidDeletionVector)
 			}
+			canon := canonicalIcebergURI(ref, bucket)
+			idx, ok := fileIdxByURI[canon]
+			if !ok {
+				continue
+			}
+			if dvSeen[idx] {
+				return fmt.Errorf("%w: multiple applicable DVs for %q", ErrInvalidDeletionVector, canon)
+			}
+			card, e := strconv.ParseInt(bm.Properties["cardinality"], 10, 64)
+			if e != nil || card < 0 {
+				return fmt.Errorf("%w: invalid statistics DV cardinality", ErrInvalidDeletionVector)
+			}
+			bitmap, e := LoadDeletionVector(ctx, c.Store, bucket, c.KeyPrefix, dvCache, &DeletionVectorRef{FilePath: sf.StatisticsPath, ReferencedDataFile: canon, Cardinality: card}, nil)
+			if e != nil {
+				return e
+			}
+			if err := validateDVRowCount(bitmap, files[idx].RecordCount); err != nil {
+				return err
+			}
+			dvSeen[idx] = true
+			mergeDeleteBitmap(&files[idx].PositionalDeletes, bitmap)
 		}
 	}
 
@@ -540,50 +551,38 @@ func (c *IcebergCatalog) applyPuffinDVEntry(
 	df rawDeleteFile,
 	files []LakeFile,
 	fileIdxByURI map[string]int,
+	dvSeen map[int]bool,
+	dvCache *MetadataCache,
 ) error {
-	_, key, err := objectKeyFromURI(df.filePath, bucket, c.KeyPrefix)
+	if df.referencedDataFile == "" || df.contentOffset < 4 || df.contentSizeInBytes <= 0 || df.recordCount < 0 {
+		return fmt.Errorf("%w: missing or invalid manifest DV metadata", ErrInvalidDeletionVector)
+	}
+	idx, ok := fileIdxByURI[df.referencedDataFile]
+	if !ok || df.sequenceNumber < files[idx].SequenceNumber {
+		return nil
+	}
+	if dvSeen[idx] {
+		return fmt.Errorf("%w: multiple applicable DVs for %q", ErrInvalidDeletionVector, df.referencedDataFile)
+	}
+	bm, err := LoadDeletionVector(ctx, c.Store, bucket, c.KeyPrefix, dvCache, &DeletionVectorRef{
+		FilePath: df.filePath, ContentOffset: df.contentOffset, ContentSizeInBytes: df.contentSizeInBytes, ReferencedDataFile: df.referencedDataFile, Cardinality: df.recordCount,
+	}, nil)
 	if err != nil {
 		return err
 	}
-
-	if df.contentSizeInBytes > 0 && df.referencedDataFile != "" {
-		idx, ok := fileIdxByURI[df.referencedDataFile]
-		if !ok || df.sequenceNumber < files[idx].SequenceNumber {
-			return nil
-		}
-		buf := make([]byte, df.contentSizeInBytes)
-		n, err := c.Store.GetRange(ctx, key, objstore.ByteRange{
-			Offset: df.contentOffset,
-			Length: df.contentSizeInBytes,
-		}, buf, objstore.GetOptions{})
-		if err != nil {
-			return fmt.Errorf("catalog: read puffin dv %q: %w", df.filePath, err)
-		}
-		bm, err := ParseDeletionVectorV1(buf[:n])
-		if err != nil {
-			return fmt.Errorf("catalog: parse puffin dv %q: %w", df.filePath, err)
-		}
-		mergeDeleteBitmap(&files[idx].PositionalDeletes, bm)
-
-		return nil
+	if err := validateDVRowCount(bm, files[idx].RecordCount); err != nil {
+		return err
 	}
+	dvSeen[idx] = true
+	mergeDeleteBitmap(&files[idx].PositionalDeletes, bm)
+	return nil
+}
 
-	raw, _, err := objstore.GetObject(ctx, c.Store, key, objstore.GetOptions{})
-	if err != nil {
-		return fmt.Errorf("catalog: read puffin file %q: %w", df.filePath, err)
+// A zero count can indicate a legacy manifest without record_count.
+func validateDVRowCount(bm *roaring64.Bitmap, count int64) error {
+	if count > 0 && !bm.IsEmpty() && bm.Maximum() >= uint64(count) {
+		return fmt.Errorf("%w: DV row position %d exceeds data file row count %d", ErrInvalidDeletionVector, bm.Maximum(), count)
 	}
-	dvs, err := ReadPuffinDeletionVectors(raw, bucket)
-	if err != nil {
-		return fmt.Errorf("catalog: parse puffin file %q: %w", df.filePath, err)
-	}
-	for uri, bm := range dvs {
-		idx, ok := fileIdxByURI[uri]
-		if !ok || df.sequenceNumber < files[idx].SequenceNumber {
-			continue
-		}
-		mergeDeleteBitmap(&files[idx].PositionalDeletes, bm)
-	}
-
 	return nil
 }
 

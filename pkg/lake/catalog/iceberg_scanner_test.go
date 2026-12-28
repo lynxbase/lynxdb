@@ -434,8 +434,8 @@ func TestPuffinMultiDVPackedRangedGETAndCache(t *testing.T) {
 	if !got.Equals(bm2) {
 		t.Fatalf("DV2 bitmap mismatch: got %v want %v", got.ToArray(), bm2.ToArray())
 	}
-	if store.getRanges.Load() != 1 || store.gets.Load() != 0 {
-		t.Fatalf("expected exactly 1 ranged GET and 0 full GETs, got ranges=%d gets=%d", store.getRanges.Load(), store.gets.Load())
+	if store.getRanges.Load() != 2 || store.gets.Load() != 0 {
+		t.Fatalf("expected 1 footer + 1 DV range GET and 0 full GETs, got ranges=%d gets=%d", store.getRanges.Load(), store.gets.Load())
 	}
 
 	// Second load hits cache -> 0 S3 calls.
@@ -443,7 +443,7 @@ func TestPuffinMultiDVPackedRangedGETAndCache(t *testing.T) {
 	if err != nil || !got2.Equals(bm2) {
 		t.Fatalf("cached LoadDeletionVector failed: err=%v", err)
 	}
-	if store.getRanges.Load() != 1 {
+	if store.getRanges.Load() != 2 {
 		t.Fatalf("expected 0 extra S3 ranged GETs on cache hit, got %d", store.getRanges.Load())
 	}
 
@@ -455,6 +455,7 @@ func TestPuffinMultiDVPackedRangedGETAndCache(t *testing.T) {
 		FilePath:           "s3://lake/dvs/corrupt.puffin",
 		ContentOffset:      offs[0][0],
 		ContentSizeInBytes: offs[0][1],
+		Cardinality:        3,
 		ReferencedDataFile: "s3://lake/d1.parquet",
 	}, nil)
 	if !errors.Is(err, ErrInvalidDeletionVector) {

@@ -498,6 +498,7 @@ const (
 	entryManifest
 	entryPuffinDV
 	entryPosDeleteMap
+	entryPuffinFooter
 )
 
 type metaCacheKey struct {
@@ -642,6 +643,9 @@ func (c *MetadataCache) getPuffinDV(uri string, off, length int64) (*roaring64.B
 
 func (c *MetadataCache) putPuffinDV(uri string, off, length int64, bm *roaring64.Bitmap) {
 	est := int64(bm.GetSizeInBytes()) + 256
+	if c == nil || est > c.maxBytes {
+		return
+	}
 	c.put(metaCacheKey{kind: entryPuffinDV, uri: uri, offset: off, length: length}, bm, est)
 }
 
@@ -740,8 +744,9 @@ func (c *MetadataCache) getImmutableRange(
 	key string,
 	off int64,
 	length int64,
+	etag string,
 ) ([]byte, bool, error) {
-	if length <= 0 || off < 0 {
+	if length <= 0 || off < 0 || length > math.MaxInt64-off {
 		return nil, false, fmt.Errorf("catalog: invalid byte range [%d, +%d)", off, length)
 	}
 	var l1 *cache.L1Cache
@@ -749,7 +754,7 @@ func (c *MetadataCache) getImmutableRange(
 	if c != nil {
 		l1, l2 = c.l1, c.l2
 	}
-	rangeURI := canonicalURI + "#r=" + strconv.FormatInt(off, 10) + "+" + strconv.FormatInt(length, 10)
+	rangeURI := canonicalURI + "#r=" + strconv.FormatInt(off, 10) + "+" + strconv.FormatInt(length, 10) + "#etag=" + etag
 	if l1 != nil || l2 != nil {
 		if raw, ok, _ := readCachedFramedObject(ctx, l1, l2, rangeURI, nil); ok && int64(len(raw)) == length {
 			return raw, true, nil
@@ -759,9 +764,12 @@ func (c *MetadataCache) getImmutableRange(
 	n, err := store.GetRange(ctx, key, objstore.ByteRange{
 		Offset: off,
 		Length: length,
-	}, buf, objstore.GetOptions{Class: objstore.ClassMetadata})
+	}, buf, objstore.GetOptions{Class: objstore.ClassMetadata, IfMatchETag: etag})
 	if err != nil {
 		return nil, false, err
+	}
+	if int64(n) != length {
+		return nil, false, fmt.Errorf("catalog: short immutable range [%d,+%d): %w", off, length, objstore.ErrShortRead)
 	}
 	raw := buf[:n]
 	if (l1 != nil || l2 != nil) && len(raw) > 0 && len(raw) <= maxCachedMeta {
