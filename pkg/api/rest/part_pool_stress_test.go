@@ -48,7 +48,9 @@ func TestBoundedPartPoolEndToEndSQLPPLMetricsAndReload(t *testing.T) {
 	}()
 
 	// Create 520 distinct committed parts across 20 hourly partitions.
-	base := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	// Use open hourly partitions starting in the future so background closedSet
+	// lone-rewrites do not pin parts mid-test when -race setup exceeds closedQuiet.
+	base := time.Now().UTC().Truncate(time.Hour).Add(time.Hour)
 	const numBatches = 520
 	const rowsPerBatch = 4
 	var wantTotal int64
@@ -320,7 +322,9 @@ func TestQueryStreamBoundedActivePeakAndCancellation(t *testing.T) {
 		}
 	}()
 
-	base := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	// Use open hourly partitions starting in the future so background closedSet
+	// lone-rewrites do not pin parts mid-test when -race setup exceeds closedQuiet.
+	base := time.Now().UTC().Truncate(time.Hour).Add(time.Hour)
 	pad := strings.Repeat("x", payloadBytes-16)
 	for i := range numParts {
 		var buf bytes.Buffer

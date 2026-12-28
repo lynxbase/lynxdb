@@ -18,6 +18,12 @@ import (
 
 type SubmitFunc func(context.Context, []*event.Event) error
 
+// SubmitResult reports per-batch ingest outcomes from the storage layer.
+type SubmitResult struct {
+	Accepted int64
+	Expired  int64
+}
+
 type Config struct {
 	Auth               AuthConfig
 	MaxBatchSize       int
@@ -27,6 +33,9 @@ type Config struct {
 	RespondIngestError func(http.ResponseWriter, error)
 	// RecordRefused counts events discarded before submission.
 	RecordRefused func(count int)
+	// SubmitWithStats, when set, is called instead of SubmitFunc and reports
+	// accepted and expired counts so HEC responses and ACKs reflect retention.
+	SubmitWithStats func(context.Context, []*event.Event) (SubmitResult, error)
 }
 
 type Handler struct {
@@ -54,17 +63,22 @@ func (h *Handler) HandleEvent(w http.ResponseWriter, r *http.Request) {
 		respondAuthError(w, ErrForbiddenIndex)
 		return
 	}
-	skipped, err := h.scanObjects(r)
+	skipped, stats, err := h.scanObjects(r)
 	if err != nil {
-		if errors.Is(err, ErrForbiddenIndex) {
+		switch {
+		case errors.Is(err, ErrForbiddenIndex):
 			respondAuthError(w, err)
-			return
+		case errors.Is(err, errMissingEvent):
+			respond(w, http.StatusBadRequest, "Event field is required", 12)
+		case errors.Is(err, errBlankEvent):
+			respond(w, http.StatusBadRequest, "Event field cannot be blank", 13)
+		default:
+			h.respondIngestError(w, err)
 		}
-		h.respondIngestError(w, err)
 		return
 	}
 	resp := map[string]interface{}{"text": "Success", "code": 0}
-	if ackID, err := h.recordAckAfterFlush(r); err != nil {
+	if ackID, err := h.recordAckAfterFlush(r, stats); err != nil {
 		h.respondIngestError(w, err)
 		return
 	} else if ackID > 0 {
@@ -72,6 +86,9 @@ func (h *Handler) HandleEvent(w http.ResponseWriter, r *http.Request) {
 	}
 	if skipped > 0 {
 		resp["skipped_lines"] = skipped
+	}
+	if stats.Expired > 0 {
+		resp["expired"] = stats.Expired
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -94,7 +111,7 @@ func (h *Handler) HandleRaw(w http.ResponseWriter, r *http.Request) {
 		respondAuthError(w, ErrForbiddenIndex)
 		return
 	}
-	_, err = h.scan(r, func(line string) (*event.Event, bool) {
+	_, stats, err := h.scan(r, func(line string) (*event.Event, bool) {
 		return RawEvent(line, source, sourceType, host, index), true
 	})
 	if err != nil {
@@ -106,11 +123,14 @@ func (h *Handler) HandleRaw(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := map[string]interface{}{"text": "Success", "code": 0}
-	if ackID, err := h.recordAckAfterFlush(r); err != nil {
+	if ackID, err := h.recordAckAfterFlush(r, stats); err != nil {
 		h.respondIngestError(w, err)
 		return
 	} else if ackID > 0 {
 		resp["ackId"] = ackID
+	}
+	if stats.Expired > 0 {
+		resp["expired"] = stats.Expired
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -132,16 +152,26 @@ func (h *Handler) HandleAck(w http.ResponseWriter, r *http.Request) {
 		respond(w, http.StatusBadRequest, "Invalid ack request", 5)
 		return
 	}
-	channel := r.Header.Get("X-Splunk-Request-Channel")
+	channel := requestChannel(r)
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"acks": h.cfg.AckStore.Check(channel, req.Acks),
 	})
 }
 
-func (h *Handler) recordAckAfterFlush(r *http.Request) (int, error) {
-	channel := r.Header.Get("X-Splunk-Request-Channel")
+func requestChannel(r *http.Request) string {
+	if ch := strings.TrimSpace(r.Header.Get("X-Splunk-Request-Channel")); ch != "" {
+		return ch
+	}
+	return strings.TrimSpace(r.URL.Query().Get("channel"))
+}
+
+func (h *Handler) recordAckAfterFlush(r *http.Request, stats SubmitResult) (int, error) {
+	channel := requestChannel(r)
 	if channel == "" || h.cfg.AckStore == nil {
 		return 0, nil
+	}
+	if stats.Expired > 0 && stats.Accepted == 0 {
+		return h.cfg.AckStore.Record(channel, false), nil
 	}
 	if h.cfg.AckFlush != nil {
 		if err := h.cfg.AckFlush(r.Context()); err != nil {
@@ -156,6 +186,7 @@ type batcher struct {
 	h     *Handler
 	ctx   context.Context
 	batch []*event.Event
+	stats SubmitResult
 }
 
 func (b *batcher) add(ev *event.Event) error {
@@ -170,7 +201,18 @@ func (b *batcher) flush() error {
 	if len(b.batch) == 0 {
 		return nil
 	}
-	err := b.h.submit(b.ctx, b.batch)
+	var err error
+	if b.h.cfg.SubmitWithStats != nil {
+		var res SubmitResult
+		res, err = b.h.cfg.SubmitWithStats(b.ctx, b.batch)
+		b.stats.Accepted += res.Accepted
+		b.stats.Expired += res.Expired
+	} else {
+		err = b.h.submit(b.ctx, b.batch)
+		if err == nil {
+			b.stats.Accepted += int64(len(b.batch))
+		}
+	}
 	b.batch = b.batch[:0]
 	return err
 }
@@ -189,7 +231,7 @@ func (b *batcher) recordRefused(skipped int) {
 
 // scan reads the body line by line and turns each non-empty line into an
 // event. It returns the number of lines build rejected.
-func (h *Handler) scan(r *http.Request, build func(string) (*event.Event, bool)) (int, error) {
+func (h *Handler) scan(r *http.Request, build func(string) (*event.Event, bool)) (int, SubmitResult, error) {
 	scanner := bufio.NewScanner(r.Body)
 	scanner.Buffer(make([]byte, 64*1024), h.cfg.MaxLineBytes)
 
@@ -207,46 +249,63 @@ func (h *Handler) scan(r *http.Request, build func(string) (*event.Event, bool))
 			continue
 		}
 		if err := b.add(ev); err != nil {
-			return skipped, err
+			return skipped, b.stats, err
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return skipped, err
+		return skipped, b.stats, err
 	}
-	return skipped, b.flush()
+	err := b.flush()
+	return skipped, b.stats, err
 }
 
 // scanObjects accepts concatenated and multiline HEC objects. Only the
 // bytes from the opening brace through its matching brace count toward
 // MaxLineBytes. The request body limit still applies to separators.
-func (h *Handler) scanObjects(r *http.Request) (int, error) {
+func (h *Handler) scanObjects(r *http.Request) (int, SubmitResult, error) {
 	b := &batcher{h: h, ctx: r.Context(), batch: make([]*event.Event, 0, h.cfg.MaxBatchSize)}
 	sc := newObjectScanner(r.Body, h.cfg.MaxLineBytes)
 	skipped := 0
+	validCount := 0
+	var firstEventErr error
 	defer func() { b.recordRefused(skipped) }()
 	for {
 		more, err := sc.skipSpace()
 		if err != nil {
-			return skipped, err
+			return skipped, b.stats, err
 		}
 		if !more {
-			return skipped, b.flush()
+			if validCount == 0 && firstEventErr != nil {
+				return skipped, b.stats, firstEventErr
+			}
+			err := b.flush()
+			return skipped, b.stats, err
 		}
 		if sc.buf[sc.s] != '{' {
 			if err := sc.skipRejected(); err != nil {
-				return skipped, err
+				return skipped, b.stats, err
 			}
 			skipped++
 			continue
 		}
 		ev, err := sc.readEvent()
 		if err != nil {
-			return skipped, err
+			if errors.Is(err, errMissingEvent) || errors.Is(err, errBlankEvent) {
+				if firstEventErr == nil {
+					firstEventErr = err
+				}
+				skipped++
+				continue
+			}
+			return skipped, b.stats, err
 		}
 		if ev == nil {
 			skipped++
-		} else if err := b.add(ev); err != nil {
-			return skipped, err
+		} else {
+			validCount++
+			if err := b.add(ev); err != nil {
+				return skipped, b.stats, err
+			}
 		}
 	}
 }
@@ -259,13 +318,20 @@ func (o *objectScanner) readEvent() (*event.Event, error) {
 		data := o.buf[o.s:o.w]
 		if end := bytes.IndexByte(data, '\n'); end > 0 && end <= o.max {
 			line := bytes.TrimSuffix(data[:end], []byte{'\r'})
-			var hec Event
+			var hec wireEvent
 			if len(line) > 0 && line[len(line)-1] == '}' && json.Unmarshal(line, &hec) == nil {
 				o.s += end + 1
 				if auth.IsSystemIndex(hec.Index) {
 					return nil, ErrForbiddenIndex
 				}
-				return hec.ToEvent(), nil
+				ev, err := hec.toEvent()
+				if err != nil {
+					if errors.Is(err, errMissingEvent) || errors.Is(err, errBlankEvent) {
+						return nil, err
+					}
+					return nil, nil
+				}
+				return ev, nil
 			}
 		}
 	}
@@ -273,14 +339,21 @@ func (o *objectScanner) readEvent() (*event.Event, error) {
 	if err != nil || obj == nil {
 		return nil, err
 	}
-	var hec Event
+	var hec wireEvent
 	if json.Unmarshal(obj, &hec) != nil {
 		return nil, nil
 	}
 	if auth.IsSystemIndex(hec.Index) {
 		return nil, ErrForbiddenIndex
 	}
-	return hec.ToEvent(), nil
+	ev, err := hec.toEvent()
+	if err != nil {
+		if errors.Is(err, errMissingEvent) || errors.Is(err, errBlankEvent) {
+			return nil, err
+		}
+		return nil, nil
+	}
+	return ev, nil
 }
 
 // objectScanner cuts a body into JSON objects without parsing them. It keeps

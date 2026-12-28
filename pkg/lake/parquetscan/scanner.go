@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -673,7 +674,7 @@ func (p *Provider) OpenTable(
 	case load.SchemeLocal:
 		return p.openLocalResolved(ctx, principal, res, opts)
 	case load.SchemeS3:
-		return p.openS3Resolved(ctx, res, spec, opts)
+		return p.openS3Resolved(ctx, principal, res, spec, opts)
 	default:
 		return nil, fmt.Errorf("%w: unsupported external parquet scheme %q", lake.ErrInvalidTable, res.Scheme)
 	}
@@ -710,6 +711,7 @@ func (p *Provider) openLocalResolved(
 
 func (p *Provider) openS3Resolved(
 	ctx context.Context,
+	principal auth.KeyInfo,
 	res load.ResolvedURI,
 	spec lake.ExternalTableSpec,
 	opts SourceOptions,
@@ -719,12 +721,13 @@ func (p *Provider) openS3Resolved(
 		return nil, err
 	}
 	var objects []objstore.ObjectMeta
-	if !res.HasGlob {
-		// Concrete S3 key: 0 HEADs / 0 LISTs — openRemoteParquet fetches tail in 1 GET.
-		objects = []objstore.ObjectMeta{{Key: res.Key, Size: -1}}
-	} else {
+	switch {
+	case res.HasGlob:
 		prefix := staticGlobPrefix(res.Key)
 		err := store.List(ctx, prefix, func(obj objstore.ObjectMeta) error {
+			if strings.HasSuffix(obj.Key, "/") && obj.Size == 0 {
+				return nil
+			}
 			if matchGlobPath(res.Key, obj.Key) {
 				objects = append(objects, obj)
 			}
@@ -739,6 +742,60 @@ func (p *Provider) openS3Resolved(
 		if len(objects) == 0 {
 			_ = store.Close()
 
+			return nil, load.ErrNoMatch
+		}
+	case strings.HasSuffix(res.Key, "/"):
+		err := store.List(ctx, res.Key, func(obj objstore.ObjectMeta) error {
+			if isExternalParquetKey(obj.Key, obj.Size) {
+				objects = append(objects, obj)
+			}
+			return nil
+		})
+		if err != nil {
+			_ = store.Close()
+			return nil, err
+		}
+		if len(objects) == 0 {
+			_ = store.Close()
+			return nil, load.ErrNoMatch
+		}
+	case strings.HasSuffix(strings.ToLower(res.Key), ".parquet"):
+		// Concrete Parquet object key: 0 HEADs / 0 LISTs — openRemoteParquet fetches tail in 1 GET.
+		objects = []objstore.ObjectMeta{{Key: res.Key, Size: -1}}
+	default:
+		// Ambiguous non-glob key without .parquet suffix: check for an exact object
+		// or a bare prefix (key + "/"), re-authorizing prefix expansion against policy.
+		var exact *objstore.ObjectMeta
+		var children []objstore.ObjectMeta
+		childPrefix := res.Key + "/"
+		err := store.List(ctx, res.Key, func(obj objstore.ObjectMeta) error {
+			if obj.Key == res.Key && obj.Size > 0 {
+				cp := obj
+				exact = &cp
+				return nil
+			}
+			if strings.HasPrefix(obj.Key, childPrefix) && isExternalParquetKey(obj.Key, obj.Size) {
+				children = append(children, obj)
+			}
+			return nil
+		})
+		if err != nil {
+			_ = store.Close()
+			return nil, err
+		}
+		switch {
+		case exact != nil:
+			objects = []objstore.ObjectMeta{*exact}
+		case len(children) > 0:
+			if p.guard != nil {
+				if _, aerr := p.guard.AuthorizeSource(ctx, principal, "s3://"+res.Bucket+"/"+childPrefix); aerr != nil {
+					_ = store.Close()
+					return nil, aerr
+				}
+			}
+			objects = children
+		default:
+			_ = store.Close()
 			return nil, load.ErrNoMatch
 		}
 	}
@@ -761,6 +818,24 @@ func (p *Provider) openS3Resolved(
 	})
 
 	return newSource(ctx, targets, opts, store.Close)
+}
+
+func isExternalParquetKey(key string, size int64) bool {
+	if size <= 0 || strings.HasSuffix(key, "/") {
+		return false
+	}
+	for s := key; s != ""; {
+		seg, rest, _ := strings.Cut(s, "/")
+		if strings.HasPrefix(seg, ".") || strings.HasPrefix(seg, "_") {
+			return false
+		}
+		s = rest
+	}
+	base := path.Base(key)
+	if base == "" {
+		return false
+	}
+	return strings.HasSuffix(strings.ToLower(base), ".parquet")
 }
 
 func defaultS3Factory(ctx context.Context, bucket, endpoint, region string, anonymous bool) (objstore.Store, error) {

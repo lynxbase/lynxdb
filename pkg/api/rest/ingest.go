@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
@@ -66,8 +67,8 @@ func respondIngestErrorAfter(w http.ResponseWriter, err error, taken string) boo
 	case errors.Is(err, columnar.ErrMaxIndexes):
 		respondError(w, ErrCodeTooManyRequests, http.StatusTooManyRequests, err.Error()+taken,
 			WithSuggestion("Reuse existing indexes or raise ingest.max_indexes."))
-	case errors.Is(err, context.Canceled):
-		return true
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		respondError(w, ErrCodeInvalidRequest, http.StatusRequestTimeout, err.Error()+taken)
 	case errors.As(err, &memory):
 		respondError(w, ErrCodeMergeMemoryLimit, http.StatusUnprocessableEntity, memory.Error()+taken,
 			WithSuggestion("Increase storage.merge_memory and restart the server."))
@@ -186,12 +187,14 @@ func readLines(w http.ResponseWriter, r io.Reader, fn func(lines []byte) error) 
 	free := make(chan *[]byte, 2)
 	free <- pieces.Get().(*[]byte)
 	free <- pieces.Get().(*[]byte)
-	full, stop := make(chan piece), make(chan struct{})
+	full, stop, readerDone := make(chan piece), make(chan struct{}), make(chan struct{})
 	var readErr error
+	var reachedEOF atomic.Bool
 	go func() {
+		defer close(readerDone)
 		defer close(full)
 		defer panicerr.Recover(&readErr)
-		readErr = fillPieces(r, free, full, stop)
+		readErr = fillPieces(r, free, full, stop, &reachedEOF)
 	}()
 	// A failed append must still stop and join the reader before the
 	// handler returns its body to net/http.
@@ -200,16 +203,28 @@ func readLines(w http.ResponseWriter, r io.Reader, fn func(lines []byte) error) 
 		return fn(lines)
 	}
 	var err error
+	var deadlineSet bool
 	for p := range full {
 		if err == nil {
 			if err = consume(p.lines); err != nil {
 				close(stop)
-				// Closing stop cannot interrupt a Read already waiting for
-				// the client to send the next piece.
-				_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+				if !reachedEOF.Load() {
+					// Closing stop cannot interrupt a Read already waiting for
+					// the client to send the next piece.
+					deadlineSet = true
+					_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+				}
 			}
 		}
 		free <- p.held
+	}
+	<-readerDone
+	if deadlineSet {
+		// Once the connection read deadline has been expired, net/http's
+		// background reader may have observed the timeout and canceled the
+		// connection context; always close the connection cleanly rather than
+		// risking a poisoned keep-alive socket.
+		w.Header().Set("Connection", "close")
 	}
 	close(free)
 	for held := range free {
@@ -230,7 +245,7 @@ func readLines(w http.ResponseWriter, r io.Reader, fn func(lines []byte) error) 
 // fillPieces reads r into the buffers of free and sends the lines of each to
 // full, keeping the line a buffer ends inside for the next; every buffer it
 // takes goes back to free or to full.
-func fillPieces(r io.Reader, free chan *[]byte, full chan<- piece, stop <-chan struct{}) error {
+func fillPieces(r io.Reader, free chan *[]byte, full chan<- piece, stop <-chan struct{}, reachedEOF *atomic.Bool) error {
 	cur, n := <-free, 0
 	defer func() {
 		if cur != nil {
@@ -255,6 +270,7 @@ func fillPieces(r io.Reader, free chan *[]byte, full chan<- piece, stop <-chan s
 		}
 		switch {
 		case err == io.EOF:
+			reachedEOF.Store(true)
 			if n > 0 {
 				select {
 				case full <- piece{cur, buf[:n]}:
@@ -394,7 +410,7 @@ func (s *Server) handleIngestEvents(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if accepted == 0 && rejected > 0 {
+	if accepted == 0 && expired == 0 && rejected > 0 {
 		s.recordIngestOutcome(r.Context(), "native", index, 0, int64(size), rejected+expired, time.Since(ingestStart), errors.New("no valid JSON objects"))
 		respondError(w, ErrCodeInvalidRequest, http.StatusBadRequest,
 			fmt.Sprintf("none of the %d lines is a JSON object", rejected),

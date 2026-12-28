@@ -1,6 +1,7 @@
 package shred
 
 import (
+	"errors"
 	"math"
 	"strconv"
 	"unsafe"
@@ -11,23 +12,132 @@ import (
 
 // EpochFloat converts an epoch with a fraction, in the unit that its size
 // tells as EpochNanos does, to nanoseconds. A float holds about sixteen
-// digits, so the fraction is taken to the microsecond.
+// digits, so the fraction is taken to the microsecond. It returns false when
+// the value overflows the signed int64 nanosecond range.
 func EpochFloat(v float64) (int64, bool) {
 	abs := math.Abs(v)
-	if abs != abs || abs > 9e18 {
+	if math.IsNaN(abs) || math.IsInf(abs, 0) {
 		return 0, false
 	}
 	whole, frac := math.Modf(v)
+	var scale int64
+	var fracPart int64
 	switch {
 	case abs < 1e11:
-		return int64(whole)*1e9 + int64(math.Round(frac*1e6))*1e3, true
+		scale = 1e9
+		fracPart = int64(math.Round(frac*1e6)) * 1e3
 	case abs < 1e14:
-		return int64(whole)*1e6 + int64(math.Round(frac*1e3))*1e3, true
+		scale = 1e6
+		fracPart = int64(math.Round(frac*1e3)) * 1e3
 	case abs < 1e17:
-		return int64(whole)*1e3 + int64(math.Round(frac))*1e3, true
+		scale = 1e3
+		fracPart = int64(math.Round(frac)) * 1e3
+	default:
+		if v < float64(math.MinInt64) || v >= float64(math.MaxInt64) {
+			return 0, false
+		}
+		return int64(whole), true
 	}
+	if whole < float64(math.MinInt64) || whole >= float64(math.MaxInt64) {
+		return 0, false
+	}
+	w := int64(whole)
+	if w > math.MaxInt64/scale || w < math.MinInt64/scale {
+		return 0, false
+	}
+	base := w * scale
+	if (fracPart > 0 && base > math.MaxInt64-fracPart) || (fracPart < 0 && base < math.MinInt64-fracPart) {
+		return 0, false
+	}
+	return base + fracPart, true
+}
 
-	return int64(whole), true
+// parseDecimalEpoch parses a plain decimal epoch string (optional '-', digits,
+// '.' and fractional digits) into exact int64 nanoseconds without float64
+// precision loss. matched reports whether s had plain decimal syntax even when
+// the value overflows int64 nanoseconds.
+func parseDecimalEpoch(s []byte) (ns int64, ok, matched bool) {
+	if len(s) == 0 {
+		return 0, false, false
+	}
+	neg := s[0] == '-'
+	i := 0
+	if neg {
+		i++
+		if i >= len(s) {
+			return 0, false, false
+		}
+	}
+	intStart := i
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == intStart || i >= len(s) || s[i] != '.' {
+		return 0, false, false
+	}
+	intEnd := i
+	i++
+	fracStart := i
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == fracStart || i != len(s) {
+		return 0, false, false
+	}
+	absWhole, err := strconv.ParseUint(unsafe.String(unsafe.SliceData(s[intStart:intEnd]), intEnd-intStart), 10, 64)
+	if err != nil {
+		return 0, false, true
+	}
+	var scale uint64
+	var fracDigits int
+	switch {
+	case absWhole < 1e11:
+		scale, fracDigits = 1_000_000_000, 9
+	case absWhole < 1e14:
+		scale, fracDigits = 1_000_000, 6
+	case absWhole < 1e17:
+		scale, fracDigits = 1_000, 3
+	default:
+		scale, fracDigits = 1, 0
+	}
+	frac := s[fracStart:]
+	var fracScaled uint64
+	for j := 0; j < fracDigits; j++ {
+		fracScaled *= 10
+		if j < len(frac) {
+			fracScaled += uint64(frac[j] - '0')
+		}
+	}
+	if len(frac) > fracDigits && frac[fracDigits] >= '5' {
+		fracScaled++
+		if fracScaled >= scale {
+			fracScaled -= scale
+			if absWhole == math.MaxUint64 {
+				return 0, false, true
+			}
+			absWhole++
+		}
+	}
+	const maxNegMag = uint64(math.MaxInt64) + 1
+	maxMag := uint64(math.MaxInt64)
+	if neg {
+		maxMag = maxNegMag
+	}
+	if absWhole > maxMag/scale {
+		return 0, false, true
+	}
+	mag := absWhole * scale
+	if fracScaled > maxMag-mag {
+		return 0, false, true
+	}
+	mag += fracScaled
+	if neg {
+		if mag == maxNegMag {
+			return math.MinInt64, true, true
+		}
+		return -int64(mag), true, true
+	}
+	return int64(mag), true, true
 }
 
 // ParseTime reads a time as text, in a form that timestamp.Parse reads, or
@@ -41,7 +151,12 @@ func ParseTime(s []byte) (int64, bool) {
 		return 0, false
 	}
 	if n, err := strconv.ParseInt(text, 10, 64); err == nil {
-		return EpochNanos(n), true
+		return EpochNanosChecked(n)
+	} else if errors.Is(err, strconv.ErrRange) {
+		return 0, false
+	}
+	if ns, ok, matched := parseDecimalEpoch(s); matched {
+		return ns, ok
 	}
 	if f, err := strconv.ParseFloat(text, 64); err == nil {
 		return EpochFloat(f)

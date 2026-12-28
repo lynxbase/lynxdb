@@ -10,7 +10,10 @@
 // with any number of digits; digits past the nanosecond are dropped.
 package timestamp
 
-import "time"
+import (
+	"math"
+	"time"
+)
 
 // scanBytes is how far into a line Find looks for the start of a time.
 const scanBytes = 100
@@ -96,7 +99,11 @@ func At(s string, year int) (int64, int, bool) {
 		}
 	}
 
-	return unixNanos(y, month, day, hour*3600+minute*60+second-offset, nanos), at, true
+	ns, ok := unixNanos(y, month, day, hour*3600+minute*60+second-offset, nanos)
+	if !ok {
+		return 0, 0, false
+	}
+	return ns, at, true
 }
 
 // otherForm reads a syslog or an access log time at the start of s.
@@ -113,7 +120,11 @@ func otherForm(s string, year int) (int64, int, bool) {
 	if !ok {
 		return 0, 0, false
 	}
-	return t.UnixNano(), n, true
+	ns, ok := unixNanosChecked(t.Unix(), int64(t.Nanosecond()))
+	if !ok {
+		return 0, 0, false
+	}
+	return ns, n, true
 }
 
 // accessLog reads 02/Jan/2006:15:04:05 -0700, the time of the common and
@@ -145,7 +156,11 @@ func accessLog(s string) (int64, int, bool) {
 		}
 	}
 
-	return unixNanos(year, month, day, hour*3600+minute*60+second-offset, nanos), at, true
+	ns, ok := unixNanos(year, month, day, hour*3600+minute*60+second-offset, nanos)
+	if !ok {
+		return 0, 0, false
+	}
+	return ns, at, true
 }
 
 // Syslog reads a BSD syslog time at the start of s in the zone of now and
@@ -336,10 +351,36 @@ func utcOffset(s string, at int) (offset, next int, ok bool) {
 	return offset, at + width, true
 }
 
+const (
+	// Signed int64 Unix nanosecond limits:
+	//   Min: 1677-09-21T00:12:43.145224192Z (-9223372037s + 145224192ns)
+	//   Max: 2262-04-11T23:47:16.854775807Z (+9223372036s + 854775807ns)
+	minUnixNanoSec = -9223372037
+	minUnixNanoSub = 145224192
+	maxUnixNanoSec = 9223372036
+	maxUnixNanoSub = 854775807
+)
+
+func unixNanosChecked(sec, nanos int64) (int64, bool) {
+	// Single unsigned range check covers all interior seconds [-9223372036, 9223372035]
+	// (years 1677..2262) where sec*1e9 + nanos cannot overflow for 0 <= nanos < 1e9.
+	if uint64(sec+maxUnixNanoSec) < uint64(2*maxUnixNanoSec) {
+		return sec*1e9 + nanos, true
+	}
+	if sec == maxUnixNanoSec && nanos <= maxUnixNanoSub {
+		return sec*1e9 + nanos, true
+	}
+	if sec == minUnixNanoSec && nanos >= minUnixNanoSub {
+		return math.MinInt64 + (nanos - minUnixNanoSub), true
+	}
+	return 0, false
+}
+
 // unixNanos returns the nanoseconds from the Unix epoch to a civil date in
 // UTC and seconds from its midnight, counting the days in eras of 400 years
-// that start in March.
-func unixNanos(year, month, day, seconds int, nanos int64) int64 {
+// that start in March. It reports false when the result falls outside the
+// signed int64 nanosecond range.
+func unixNanos(year, month, day, seconds int, nanos int64) (int64, bool) {
 	m := month - 3
 	if month <= 2 {
 		year--
@@ -349,5 +390,5 @@ func unixNanos(year, month, day, seconds int, nanos int64) int64 {
 	yoe := year - era*400
 	days := era*146097 + yoe*365 + yoe/4 - yoe/100 + (153*m+2)/5 + day - 1 - 719468
 
-	return (int64(days)*86400+int64(seconds))*1e9 + nanos
+	return unixNanosChecked(int64(days)*86400+int64(seconds), nanos)
 }

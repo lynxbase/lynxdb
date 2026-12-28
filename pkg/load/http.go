@@ -11,10 +11,41 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/objstore"
 )
+
+type httpIOStats struct {
+	gets    atomic.Int64
+	retries atomic.Int64
+	bytes   atomic.Int64
+}
+
+func (s *httpIOStats) RecordGet(n int64) {
+	if s == nil {
+		return
+	}
+	s.gets.Add(1)
+	if n > 0 {
+		s.bytes.Add(n)
+	}
+}
+
+func (s *httpIOStats) AddBytes(n int64) {
+	if s == nil || n <= 0 {
+		return
+	}
+	s.bytes.Add(n)
+}
+
+func (s *httpIOStats) AddRetry() {
+	if s == nil {
+		return
+	}
+	s.retries.Add(1)
+}
 
 const (
 	httpMaxAttempts = 6
@@ -28,14 +59,14 @@ const (
 type httpRangeSource struct {
 	client *http.Client
 	uri    string
-	stats  *objstore.IOStats
+	stats  *httpIOStats
 
 	mu   sync.RWMutex
 	size int64
 	etag string
 }
 
-func newHTTPRangeSource(client *http.Client, uri string, stats *objstore.IOStats) *httpRangeSource {
+func newHTTPRangeSource(client *http.Client, uri string, stats *httpIOStats) *httpRangeSource {
 	return &httpRangeSource{
 		client: client,
 		uri:    uri,
@@ -103,7 +134,6 @@ func (h *httpRangeSource) doRange(ctx context.Context, rangeHeader, ifMatchETag 
 			h.stats.AddRetry()
 		}
 
-		start := time.Now()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.uri, nil)
 		if err != nil {
 			return nil, 0, "", err
@@ -194,7 +224,7 @@ func (h *httpRangeSource) doRange(ctx context.Context, rangeHeader, ifMatchETag 
 		}
 
 		etag := objstore.NormalizeETag(resp.Header.Get("ETag"))
-		h.stats.RecordGet(int64(n), time.Since(start).Nanoseconds())
+		h.stats.RecordGet(int64(n))
 		return buf, total, etag, nil
 	}
 	return nil, 0, "", lastErr
@@ -204,13 +234,12 @@ func (h *httpRangeSource) doRange(ctx context.Context, rangeHeader, ifMatchETag 
 // 4 MiB range GET: if the origin supports 206 Partial Content, subsequent chunks
 // stream via rangeStreamReader with If-Match + per-chunk retries; if the origin
 // returns 200 OK, the body streams directly.
-func openHTTPStream(ctx context.Context, client *http.Client, obj *SourceObject, stats *objstore.IOStats, onBytes func(int64)) (io.ReadCloser, error) {
+func openHTTPStream(ctx context.Context, client *http.Client, obj *SourceObject, stats *httpIOStats, onBytes func(int64)) (io.ReadCloser, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, obj.URI, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", streamChunkBytes-1))
-	start := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -236,7 +265,7 @@ func openHTTPStream(ctx context.Context, client *http.Client, obj *SourceObject,
 			return nil, fmt.Errorf("http stream %s: read initial chunk: %w", obj.URI, rerr)
 		}
 		obj.Size = total
-		stats.RecordGet(int64(n), time.Since(start).Nanoseconds())
+		stats.RecordGet(int64(n))
 		rs := newHTTPRangeSource(client, obj.URI, stats)
 		rs.size = total
 		rs.etag = obj.ETag
@@ -246,6 +275,7 @@ func openHTTPStream(ctx context.Context, client *http.Client, obj *SourceObject,
 		if resp.ContentLength >= 0 {
 			obj.Size = resp.ContentLength
 		}
+		stats.RecordGet(0)
 		return &countingReadCloser{rc: resp.Body, onBytes: onBytes, stats: stats}, nil
 
 	default:
@@ -261,18 +291,14 @@ func openHTTPStream(ctx context.Context, client *http.Client, obj *SourceObject,
 type countingReadCloser struct {
 	rc      io.ReadCloser
 	onBytes func(int64)
-	stats   *objstore.IOStats
-	started bool
+	stats   *httpIOStats
 }
 
 func (c *countingReadCloser) Read(p []byte) (int, error) {
 	n, err := c.rc.Read(p)
 	if n > 0 {
-		if !c.started {
-			c.started = true
-			c.stats.RecordGet(int64(n), 0)
-		} else if c.stats != nil {
-			c.stats.S3BytesFetched.Add(int64(n))
+		if c.stats != nil {
+			c.stats.AddBytes(int64(n))
 		}
 		if c.onBytes != nil {
 			c.onBytes(int64(n))

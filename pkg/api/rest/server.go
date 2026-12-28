@@ -774,6 +774,7 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 	mux.HandleFunc("POST /services/collector/raw", s.handleSplunkHECRaw)
 	mux.HandleFunc("POST /services/collector/ack", s.handleSplunkHECAck)
 	mux.HandleFunc("GET /services/collector/health", s.handleSplunkHECHealth)
+	mux.HandleFunc("GET /services/collector/health/1.0", s.handleSplunkHECHealth)
 	// PPL command and function catalog.
 	mux.HandleFunc("GET /api/v1/catalog", s.handleCatalog)
 
@@ -1546,10 +1547,11 @@ func (s *Server) submitOTLPBatch(ctx context.Context, index string, b *shred.Bat
 // submitEvents adds decoded events to the indexes they name using the
 // database's default durability mode.
 func (s *Server) submitEvents(ctx context.Context, protocol string, events []*event.Event) error {
-	return s.submitEventsWithDurability(ctx, protocol, events, s.db.DefaultDurability())
+	_, err := s.submitEventsWithDurability(ctx, protocol, events, s.db.DefaultDurability())
+	return err
 }
 
-func (s *Server) submitEventsWithDurability(ctx context.Context, protocol string, events []*event.Event, dur wal.Durability) error {
+func (s *Server) submitEventsWithDurability(ctx context.Context, protocol string, events []*event.Event, dur wal.Durability) (colstore.IngestTotals, error) {
 	ingestStart := time.Now()
 	var totals colstore.IngestTotals
 	var err error
@@ -1563,22 +1565,24 @@ func (s *Server) submitEventsWithDurability(ctx context.Context, protocol string
 	if err != nil {
 		s.promMetrics.RecordIngestError()
 		if errors.Is(err, database.ErrLowSpace) {
-			return database.ErrLowSpace
+			return totals, database.ErrLowSpace
 		}
-		return err
+		return totals, err
 	}
-	s.promMetrics.RecordIngest(len(events), 0)
+	if totals.Events > 0 {
+		s.promMetrics.RecordIngest(int(totals.Events), 0)
+	}
 
-	return nil
+	return totals, nil
 }
 
-func (s *Server) submitPipelineEventsWithDurability(ctx context.Context, protocol string, events []*event.Event, dur wal.Durability) error {
+func (s *Server) submitPipelineEventsWithDurability(ctx context.Context, protocol string, events []*event.Event, dur wal.Durability) (colstore.IngestTotals, error) {
 	processed, err := ingestPipelineForConfig(s.currentIngestConfig()).Process(events)
 	if err != nil {
 		for _, e := range events {
 			s.recordRefused(protocol, e.Index, 1)
 		}
-		return err
+		return colstore.IngestTotals{}, err
 	}
 	return s.submitEventsWithDurability(ctx, protocol, processed, dur)
 }
@@ -1624,15 +1628,7 @@ func (s *Server) splunkHECHandlerFor(dur wal.Durability) *splunkhec.Handler {
 	if dur == wal.DurabilityMemory {
 		ackFlush = func(context.Context) error { return s.db.Sync() }
 	}
-	return splunkhec.NewHandler(splunkhec.Config{
-		Auth:               s.splunkAuth,
-		MaxBatchSize:       ingestCfg.MaxBatchSize,
-		MaxLineBytes:       ingestCfg.MaxLineBytes,
-		AckStore:           s.splunkAckStore,
-		AckFlush:           ackFlush,
-		RespondIngestError: func(w http.ResponseWriter, err error) { respondIngestError(w, err) },
-		RecordRefused:      func(n int) { s.recordRefused("hec", database.DefaultSource, n) },
-	}, func(ctx context.Context, events []*event.Event) error {
+	submitWithStats := func(ctx context.Context, events []*event.Event) (splunkhec.SubmitResult, error) {
 		for _, ev := range events {
 			idx := ev.Index
 			if idx == "" {
@@ -1645,7 +1641,7 @@ func (s *Server) splunkHECHandlerFor(dur wal.Durability) *splunkhec.Handler {
 					StatusCode: http.StatusForbidden,
 					ErrorCode:  string(ErrCodeForbidden),
 				})
-				return splunkhec.ErrForbiddenIndex
+				return splunkhec.SubmitResult{}, splunkhec.ErrForbiddenIndex
 			}
 		}
 		if s.quotaEnforcer != nil && len(events) > 0 {
@@ -1658,20 +1654,31 @@ func (s *Server) splunkHECHandlerFor(dur wal.Durability) *splunkhec.Handler {
 				idx = database.DefaultSource
 			}
 			if err := s.admitIngestQuota(ctx, nil, idx, totalBytes); err != nil {
-				return fmt.Errorf("%w: %v", colstore.ErrIngestBufferFull, err)
+				return splunkhec.SubmitResult{}, fmt.Errorf("%w: %v", colstore.ErrIngestBufferFull, err)
 			}
 		}
-		if err := s.submitPipelineEventsWithDurability(ctx, "hec", events, dur); err != nil {
-			return err
+		totals, err := s.submitPipelineEventsWithDurability(ctx, "hec", events, dur)
+		if err != nil {
+			return splunkhec.SubmitResult{Accepted: totals.Events, Expired: totals.Expired}, err
 		}
 		s.emitAudit(ctx, nil, auth.AuditEvent{
 			Action:       "ingest.write",
 			Resource:     database.DefaultSource,
 			StatusCode:   http.StatusOK,
-			RowsReturned: int64(len(events)),
+			RowsReturned: totals.Events,
 		})
-		return nil
-	})
+		return splunkhec.SubmitResult{Accepted: totals.Events, Expired: totals.Expired}, nil
+	}
+	return splunkhec.NewHandler(splunkhec.Config{
+		Auth:               s.splunkAuth,
+		MaxBatchSize:       ingestCfg.MaxBatchSize,
+		MaxLineBytes:       ingestCfg.MaxLineBytes,
+		AckStore:           s.splunkAckStore,
+		AckFlush:           ackFlush,
+		RespondIngestError: func(w http.ResponseWriter, err error) { respondIngestError(w, err) },
+		RecordRefused:      func(n int) { s.recordRefused("hec", database.DefaultSource, n) },
+		SubmitWithStats:    submitWithStats,
+	}, nil)
 }
 
 func (s *Server) handleSplunkHECEvent(w http.ResponseWriter, r *http.Request) {

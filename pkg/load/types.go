@@ -164,6 +164,8 @@ type JobSnapshot struct {
 	RowsExpired   int64          `json:"rows_expired"`
 	S3Gets        int64          `json:"s3_gets"`
 	S3Retries     int64          `json:"s3_retries"`
+	HTTPGets      int64          `json:"http_gets,omitempty"`
+	HTTPRetries   int64          `json:"http_retries,omitempty"`
 	ThroughputMBS float64        `json:"throughput_mb_s"`
 	ETASeconds    float64        `json:"eta_seconds,omitempty"`
 	Error         string         `json:"error,omitempty"`

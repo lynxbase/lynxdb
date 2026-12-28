@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/config"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 )
 
 func postESBulk(t *testing.T, addr, body string) *http.Response {
@@ -245,10 +246,13 @@ func TestESBulk_UpdateRejected(t *testing.T) {
 	if result.Items[0].Index == nil || result.Items[0].Index.Status != 201 {
 		t.Fatalf("item 0: expected 201")
 	}
-	if result.Items[1].Index == nil || result.Items[1].Index.Status != 400 {
-		t.Fatalf("item 1: expected 400, got %+v", result.Items[1])
+	if result.Items[1].Update == nil || result.Items[1].Update.Status != 400 {
+		t.Fatalf("item 1: expected update 400, got %+v", result.Items[1])
 	}
-	if result.Items[1].Index.Error == nil || result.Items[1].Index.Error.Type != "action_request_validation_exception" {
+	if result.Items[1].Update.Index != "logs" {
+		t.Fatalf("item 1: _index = %q, want logs", result.Items[1].Update.Index)
+	}
+	if result.Items[1].Update.Error == nil || result.Items[1].Update.Error.Type != "action_request_validation_exception" {
 		t.Fatalf("item 1: wrong error type")
 	}
 	if result.Items[2].Index == nil || result.Items[2].Index.Status != 201 {
@@ -278,8 +282,11 @@ func TestESBulk_DeleteRejected(t *testing.T) {
 	if len(result.Items) != 2 {
 		t.Fatalf("items: got %d, want 2", len(result.Items))
 	}
-	if result.Items[0].Index == nil || result.Items[0].Index.Status != 400 {
-		t.Fatalf("item 0: expected 400 for delete")
+	if result.Items[0].Delete == nil || result.Items[0].Delete.Status != 400 {
+		t.Fatalf("item 0: expected delete 400, got %+v", result.Items[0])
+	}
+	if result.Items[0].Delete.Index != "logs" {
+		t.Fatalf("item 0: _index = %q, want logs", result.Items[0].Delete.Index)
 	}
 	if result.Items[1].Index == nil || result.Items[1].Index.Status != 201 {
 		t.Fatalf("item 1: expected 201")
@@ -1471,4 +1478,198 @@ func queryEventCount(t *testing.T, addr, body string) int {
 	t.Helper()
 
 	return len(queryEvents(t, addr, body))
+}
+
+func TestESBulk_MultiIndexPartial429PreservesSucceededIndex(t *testing.T) {
+	t.Parallel()
+	cfg := Config{
+		DataDir: t.TempDir(),
+		Ingest:  config.DefaultConfig().Ingest,
+	}
+	cfg.Ingest.MaxIndexes = 1
+	srv, cleanup := startTestServerWithConfig(t, cfg)
+	defer cleanup()
+
+	body := "{\"index\":{\"_index\":\"shipok\"}}\n{\"id\":1}\n" +
+		"{\"index\":{\"_index\":\"shipno\"}}\n{\"id\":2}\n"
+	resp := postESBulk(t, srv.Addr(), body)
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("status = %d (%s), want 200 with per-item outcomes", resp.StatusCode, raw)
+	}
+	result := decodeESBulkResponse(t, resp)
+	if !result.Errors || len(result.Items) != 2 {
+		t.Fatalf("result = %+v, want errors=true and 2 items", result)
+	}
+	if result.Items[0].Index == nil || result.Items[0].Index.Status != http.StatusCreated || result.Items[0].Index.Index != "shipok" {
+		t.Fatalf("item 0 = %+v, want 201 for shipok", result.Items[0])
+	}
+	if result.Items[1].Index == nil || result.Items[1].Index.Status != http.StatusTooManyRequests || result.Items[1].Index.Index != "shipno" {
+		t.Fatalf("item 1 = %+v, want 429 for shipno", result.Items[1])
+	}
+	if result.Items[1].Index.Error == nil || result.Items[1].Index.Error.Type != "es_rejected_execution_exception" {
+		t.Fatalf("item 1 error = %+v, want es_rejected_execution_exception", result.Items[1].Index.Error)
+	}
+	if got := queryEventCount(t, srv.Addr(), `{"q":"source=shipok"}`); got != 1 {
+		t.Fatalf("shipok count = %d, want 1", got)
+	}
+}
+
+func TestESBulkAndDoc_ExpiredDocumentsReportedAsErrors(t *testing.T) {
+	t.Parallel()
+	cfg := Config{
+		DataDir:   t.TempDir(),
+		Retention: 7 * 24 * time.Hour,
+		Ingest:    config.DefaultConfig().Ingest,
+	}
+	srv, cleanup := startTestServerWithConfig(t, cfg)
+	defer cleanup()
+
+	body := "{\"index\":{}}\n{\"id\":1}\n" +
+		"{\"create\":{}}\n{\"_time\":\"2000-01-01T00:00:00Z\",\"id\":2}\n"
+	req, err := http.NewRequest(http.MethodPost, "http://"+srv.Addr()+"/exp/_bulk", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/x-ndjson")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("bulk status = %d (%s), want 200", resp.StatusCode, raw)
+	}
+	result := decodeESBulkResponse(t, resp)
+	if !result.Errors || len(result.Items) != 2 {
+		t.Fatalf("result = %+v, want errors=true and 2 items", result)
+	}
+	if result.Items[0].Index == nil || result.Items[0].Index.Status != http.StatusCreated || result.Items[0].Index.Result != "created" {
+		t.Fatalf("item 0 = %+v, want 201 created", result.Items[0])
+	}
+	if result.Items[1].Create == nil || result.Items[1].Create.Status != http.StatusBadRequest || result.Items[1].Create.Error == nil || result.Items[1].Create.Error.Type != esExpiredErrorType {
+		t.Fatalf("item 1 = %+v, want 400 %s", result.Items[1], esExpiredErrorType)
+	}
+
+	docResp, err := http.Post("http://"+srv.Addr()+"/exp/_doc", "application/json", strings.NewReader(`{"_time":"2000-01-01T00:00:00Z","id":3}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	docRaw, _ := io.ReadAll(docResp.Body)
+	docResp.Body.Close()
+	if docResp.StatusCode != http.StatusBadRequest || !strings.Contains(string(docRaw), esExpiredErrorType) {
+		t.Fatalf("_doc expired: %d %s, want 400 %s", docResp.StatusCode, docRaw, esExpiredErrorType)
+	}
+	if got := queryEventCount(t, srv.Addr(), `{"q":"source=exp"}`); got != 1 {
+		t.Fatalf("exp count = %d, want 1", got)
+	}
+}
+
+func TestESBulk_FramingPreservesActionTargetAndRequiresFinalLF(t *testing.T) {
+	t.Parallel()
+	srv, cleanup := startTestServer(t)
+	defer cleanup()
+
+	body := "{\"delete\":{\"_id\":\"d\"}}\n" +
+		"{\"update\":{\"_id\":\"u\"}}\n{\"doc\":{\"tag\":\"D\"}}\n" +
+		"{\"create\":{}}\n[]\n"
+	req, err := http.NewRequest(http.MethodPost, "http://"+srv.Addr()+"/events/_bulk", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/x-ndjson")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := decodeESBulkResponse(t, resp)
+	if !result.Errors || len(result.Items) != 3 {
+		t.Fatalf("result = %+v, want errors=true and 3 items", result)
+	}
+	if result.Items[0].Delete == nil || result.Items[0].Delete.Index != "events" || result.Items[0].Delete.ID != "d" {
+		t.Fatalf("item 0 = %+v, want delete on events/_id=d", result.Items[0])
+	}
+	if result.Items[1].Update == nil || result.Items[1].Update.Index != "events" || result.Items[1].Update.ID != "u" {
+		t.Fatalf("item 1 = %+v, want update on events/_id=u", result.Items[1])
+	}
+	if result.Items[2].Create == nil || result.Items[2].Create.Index != "events" {
+		t.Fatalf("item 2 = %+v, want create on events", result.Items[2])
+	}
+
+	// Non-empty bulk request without a trailing newline must be rejected with 400.
+	noLFReq, err := http.NewRequest(http.MethodPost, "http://"+srv.Addr()+"/events/_bulk", strings.NewReader("{\"index\":{}}\n{\"tag\":\"noLF\"}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	noLFReq.Header.Set("Content-Type", "application/x-ndjson")
+	noLFResp, err := http.DefaultClient.Do(noLFReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noLFRaw, _ := io.ReadAll(noLFResp.Body)
+	noLFResp.Body.Close()
+	if noLFResp.StatusCode != http.StatusBadRequest || !strings.Contains(string(noLFRaw), "illegal_argument_exception") {
+		t.Fatalf("missing LF: %d %s, want 400 illegal_argument_exception", noLFResp.StatusCode, noLFRaw)
+	}
+}
+
+func TestESBulk_SingleIndexPartialPieceReportsExactPerItemOutcome(t *testing.T) {
+	t.Parallel()
+	for _, durability := range []string{"memory", "local_wal"} {
+		t.Run(durability, func(t *testing.T) {
+			t.Parallel()
+			const capBytes int64 = 2048
+			root := mem.NewRootPool(16 << 20)
+			root.ConfigureIngestLimit(capBytes)
+
+			cfg := Config{
+				DataDir:  t.TempDir(),
+				RootPool: root,
+				Ingest:   config.DefaultConfig().Ingest,
+				Storage: config.StorageConfig{
+					FlushInterval: config.Duration(time.Hour),
+					BufferBytes:   config.ByteSize(128 << 10),
+					FlushBytes:    config.ByteSize(64 << 10),
+				},
+			}
+			cfg.Ingest.MaxBufferBytes = config.ByteSize(capBytes)
+			cfg.Ingest.BufferWaitTimeout = config.Duration(5 * time.Millisecond)
+			cfg.Ingest.Durability = durability
+			srv, cleanup := startTestServerWithConfig(t, cfg)
+			defer cleanup()
+
+			// doc0 (600B) exceeds maxPiece (512B) so piece 1 cuts after doc0 and fits
+			// in capBytes (cost 1200 <= 2048). doc1 (1500B, cost 3000 > 2048) cannot
+			// fit and deterministically times out with 429 on piece 2.
+			doc0 := `{"id":1,"pad":"` + strings.Repeat("a", 580) + `"}`
+			doc1 := `{"id":2,"pad":"` + strings.Repeat("b", 1480) + `"}`
+			body := "{\"index\":{\"_index\":\"partidx\"}}\n" + doc0 + "\n" +
+				"{\"index\":{\"_index\":\"partidx\"}}\n" + doc1 + "\n"
+
+			resp := postESBulk(t, srv.Addr(), body)
+			if resp.StatusCode != http.StatusOK {
+				raw, _ := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				t.Fatalf("status = %d (%s), want 200 with per-item partial outcome", resp.StatusCode, raw)
+			}
+			result := decodeESBulkResponse(t, resp)
+			if !result.Errors || len(result.Items) != 2 {
+				t.Fatalf("result = %+v, want errors=true and 2 items", result)
+			}
+			if result.Items[0].Index == nil || result.Items[0].Index.Status != http.StatusCreated {
+				t.Fatalf("item 0 = %+v, want 201 created", result.Items[0])
+			}
+			if result.Items[1].Index == nil || result.Items[1].Index.Status != http.StatusTooManyRequests {
+				t.Fatalf("item 1 = %+v, want 429 rejected", result.Items[1])
+			}
+			if result.Items[1].Index.Error == nil || result.Items[1].Index.Error.Type != "es_rejected_execution_exception" {
+				t.Fatalf("item 1 error = %+v, want es_rejected_execution_exception", result.Items[1].Index.Error)
+			}
+			if got := queryEventCount(t, srv.Addr(), `{"q":"source=partidx"}`); got != 1 {
+				t.Fatalf("partidx count = %d, want 1", got)
+			}
+		})
+	}
 }

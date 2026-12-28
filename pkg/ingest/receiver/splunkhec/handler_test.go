@@ -829,7 +829,7 @@ func TestHandler_Event_RecoveryPreservesQuotedBraces(t *testing.T) {
 			}
 			got, skipped, status := postEvents(t, Config{}, body)
 			if status != http.StatusOK || skipped != float64(want) || len(got) != 1 ||
-				got[0].Host != "outer" || got[0].Raw != `{"details":{"event":"inner"},"message":"} \" { \\"}` {
+				got[0].Host != "outer" || got[0].Raw != `{"message":"} \" { \\","details":{"event":"inner"}}` {
 				t.Fatalf("status %d, skipped %v, stored %q", status, skipped, storedSummary(got))
 			}
 		})

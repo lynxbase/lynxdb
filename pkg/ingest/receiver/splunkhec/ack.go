@@ -32,10 +32,18 @@ func (s *AckStore) Record(channel string, ok bool) int {
 	key := ackKey(channel, id)
 	s.acks[key] = ok
 	s.order = append(s.order, key)
-	for len(s.order) > s.max {
+	for len(s.acks) > s.max && len(s.order) > 0 {
 		delete(s.acks, s.order[0])
-		copy(s.order, s.order[1:])
-		s.order = s.order[:len(s.order)-1]
+		s.order = s.order[1:]
+	}
+	if len(s.order) > 2*s.max {
+		kept := s.order[:0]
+		for _, k := range s.order {
+			if _, exists := s.acks[k]; exists {
+				kept = append(kept, k)
+			}
+		}
+		s.order = kept
 	}
 	return id
 }
@@ -52,7 +60,16 @@ func (s *AckStore) Check(channel string, ids []int) map[int]bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, id := range ids {
-		out[id] = s.acks[ackKey(channel, id)]
+		if _, seen := out[id]; seen {
+			continue
+		}
+		key := ackKey(channel, id)
+		ok := s.acks[key]
+		out[id] = ok
+		if ok {
+			// Splunk indexer acknowledgment consumes a positive status on read.
+			delete(s.acks, key)
+		}
 	}
 	return out
 }

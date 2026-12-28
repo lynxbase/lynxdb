@@ -47,7 +47,7 @@ func TestIngestCreatesOnlyIndexesThatKeepEvents(t *testing.T) {
 		{base + "/api/v1/ingest?index=blank", " \n\t", http.StatusOK},
 		{base + "/api/v1/ingest?index=expired", old, http.StatusOK},
 		{base + "/api/v1/ingest/raw?index=raw", old, http.StatusOK},
-		{base + "/doc/_doc", old, http.StatusCreated},
+		{base + "/doc/_doc", old, http.StatusBadRequest},
 		{base + "/_bulk", `{"index":{"_index":"bulk"}}` + "\n" + old + "\n", http.StatusOK},
 		{base + "/services/collector/event", `{"index":"hec","event":"old","time":946684800}`, http.StatusOK},
 		{"http://" + srv.OTLPHTTPAddr() + "/v1/logs", `{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"946684800000000000","body":{"stringValue":"old"}}]}]}]}`, http.StatusOK},

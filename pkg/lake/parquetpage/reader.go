@@ -2153,7 +2153,7 @@ func emitByteSliceValue(
 ) error {
 	c := t.outCol
 	if conv.Op == OpDecimal {
-		if len(b) > 16 {
+		if len(b) > MaxDecimalBytes {
 			return fmt.Errorf("%w: decimal of %d bytes", ErrCorruptPage, len(b))
 		}
 		small, fits := TwosComplement(b, &sc.bigInt)
@@ -2186,7 +2186,12 @@ func emitByteSliceValue(
 			return nil
 		case OutFloat:
 			markValidRow(t, rowIdx)
-			c.Floats[rowIdx] = float64(small) / math.Pow10(int(conv.Scale))
+			if fits {
+				c.Floats[rowIdx] = float64(small) / math.Pow10(int(conv.Scale))
+			} else {
+				f, _ := sc.bigInt.Float64()
+				c.Floats[rowIdx] = f / math.Pow10(int(conv.Scale))
+			}
 
 			return nil
 		default:
@@ -2740,26 +2745,75 @@ func appendNestedNode(dst []byte, n *Node, streams map[uint32]*nestedLeafStream,
 		}
 		keyNode, valNode := n.Children[0], n.Children[1]
 		kc := streams[keyNode.Leaf.ColIdx]
+		type mapEntry struct {
+			key     []byte
+			val     []byte
+			present bool
+		}
+		var entries []mapEntry
+		var keyBuf, valBuf []byte
+		var keyIdx map[string]int
 		for {
 			_, keyBytes, hasKey, err := kc.next()
 			if err != nil {
 				return dst, false, err
 			}
-			at := len(dst)
-			present := false
 			if hasKey {
-				dst = variant.AppendKey(dst, keyBytes)
-				if dst, present, err = appendNestedNode(dst, valNode, streams, sc); err != nil {
+				vStart := len(valBuf)
+				var present bool
+				valBuf, present, err = appendNestedNode(valBuf, valNode, streams, sc)
+				if err != nil {
 					return dst, false, err
+				}
+				var valSlice []byte
+				if present {
+					valSlice = valBuf[vStart:]
+				} else {
+					valBuf = valBuf[:vStart]
+				}
+				slot := -1
+				if keyIdx != nil {
+					if idx, ok := keyIdx[string(keyBytes)]; ok {
+						slot = idx
+					}
+				} else {
+					for i := range entries {
+						if bytes.Equal(entries[i].key, keyBytes) {
+							slot = i
+							break
+						}
+					}
+				}
+				if slot >= 0 {
+					entries[slot].val = valSlice
+					entries[slot].present = present
+				} else {
+					kStart := len(keyBuf)
+					keyBuf = append(keyBuf, keyBytes...)
+					kSlice := keyBuf[kStart:]
+					slot = len(entries)
+					entries = append(entries, mapEntry{key: kSlice, val: valSlice, present: present})
+					if keyIdx != nil {
+						keyIdx[string(kSlice)] = slot
+					} else if len(entries) > 16 {
+						keyIdx = make(map[string]int, len(entries)*2)
+						for i := range entries {
+							keyIdx[string(entries[i].key)] = i
+						}
+					}
 				}
 			} else if err := skipNestedNode(valNode, streams); err != nil {
 				return dst, false, err
 			}
-			if !present {
-				dst = dst[:at]
-			}
 			rep, _, more := first.peek()
 			if !more || rep < n.Rep {
+				for i := range entries {
+					if !entries[i].present {
+						continue
+					}
+					dst = variant.AppendKey(dst, entries[i].key)
+					dst = append(dst, entries[i].val...)
+				}
 				return variant.End(dst, mark), true, nil
 			}
 		}

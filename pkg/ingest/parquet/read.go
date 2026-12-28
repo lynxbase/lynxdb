@@ -1,6 +1,7 @@
 package parquet
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -418,6 +419,9 @@ type worker struct {
 	scratch  []byte
 	path     []byte
 	key      []byte
+	mapLeafs []mapLeafEntry
+	mapBuf   []byte
+	mapIdx   map[string]int
 	size     int
 	batch    *shred.Batch
 	base     int
@@ -898,8 +902,24 @@ func (w *worker) putList(n *node, f *shred.Field, path []byte, row int) error {
 	return nil
 }
 
+type mapLeafEntry struct {
+	keyStart, keyEnd int
+	valStart, valEnd int
+	i64              int64
+	f64              float64
+	b                bool
+	out              out
+	big              bool
+	present          bool
+	f                *shred.Field
+	hasField         bool
+	skip             bool
+}
+
 // putMap puts the entries of the next value of a map at row, each as the
-// field named by w.path, the map's, and its key.
+// field named by w.path, the map's, and its key. Duplicate keys within one
+// map follow Parquet MAP last-wins semantics (including null overriding an
+// earlier non-null value).
 func (w *worker) putMap(n *node, row int) error {
 	first := w.cursors[n.first.column]
 	_, def, ok, err := first.peek()
@@ -916,46 +936,453 @@ func (w *worker) putMap(n *node, row int) error {
 	key, value := n.children[0], n.children[1]
 	kc := w.cursors[key.column]
 	cache := &w.caches[n.mapID]
+
+	if value.shape == leafShape {
+		return w.putLeafMap(n, first, kc, value, cache, prefix, row)
+	}
+	return w.putNestedMap(n, first, kc, value, prefix, row)
+}
+
+func (w *worker) putLeafMap(n *node, first, kc *cursor, value *node, cache *keyCache, prefix, row int) error {
+	vc := w.cursors[value.column]
+
+	// Read entry 1's key metadata BEFORE calling first.peek(): first and kc
+	// alias the same cursor, so first.peek() can advance kc to the next data
+	// page and release the current page's buffers.
+	_, ki, err := kc.next()
+	if err != nil {
+		return err
+	}
+	var (
+		firstF        *shred.Field
+		firstHasField bool
+		firstSkip     bool
+		firstKey      []byte
+	)
+	if ki >= 0 {
+		if kc.idx != nil {
+			var fullPath []byte
+			firstF, fullPath, firstSkip = w.cachedField(cache, kc, ki, prefix)
+			firstHasField = true
+			if firstF == nil {
+				if len(fullPath) > prefix+1 {
+					w.key = append(w.key[:0], fullPath[prefix+1:]...)
+					firstKey = w.key
+				} else {
+					w.key = appendKey(w.key[:0], kc.vals, ki)
+					firstKey = w.key
+				}
+			}
+			w.path = w.path[:prefix]
+		} else {
+			w.key = appendKey(w.key[:0], kc.vals, ki)
+			firstKey = w.key
+		}
+	}
+
+	rep, _, more, err := first.peek()
+	if err != nil {
+		return err
+	}
+	if !more || rep < n.rep {
+		if ki < 0 {
+			return w.skipNode(value)
+		}
+		if firstHasField {
+			if firstSkip {
+				_, _, err = vc.next()
+				return err
+			}
+			var path []byte
+			if firstF == nil {
+				w.path = append(append(w.path[:prefix], '.'), firstKey...)
+				path = w.path
+			}
+			err = w.putLeaf(value, firstF, path, row)
+			w.path = w.path[:prefix]
+			return err
+		}
+		w.path = append(append(w.path[:prefix], '.'), firstKey...)
+		if w.f.wanted(w.path) {
+			err = w.putLeaf(value, w.batch.FieldOf(w.path), w.path, row)
+		} else {
+			_, _, err = vc.next()
+		}
+		w.path = w.path[:prefix]
+		return err
+	}
+
+	// Multi-entry map: buffer entries for this row so duplicate keys apply
+	// last-wins (including null overriding an earlier non-null value).
+	entries := w.mapLeafs[:0]
+	buf := w.mapBuf[:0]
+	var keyIdx map[string]int
+
+	recordResolvedEntry := func(f *shred.Field, hasField, skip bool, keySlice []byte) error {
+		_, vi, err := vc.next()
+		if err != nil {
+			return err
+		}
+		var e mapLeafEntry
+		e.f, e.hasField, e.skip = f, hasField, skip
+		if vi >= 0 {
+			e.present = true
+			e.out = vc.vals.out
+			switch vc.vals.out {
+			case outInt:
+				e.i64 = vc.vals.ints[vi]
+			case outFloat:
+				e.f64 = vc.vals.floats[vi]
+			case outBool:
+				e.b = vc.vals.bools[vi] == 1
+			case outText:
+				t := vc.vals.text(vi)
+				e.valStart = len(buf)
+				buf = append(buf, t...)
+				e.valEnd = len(buf)
+			case outNumber:
+				if vc.vals.big[vi] {
+					e.big = true
+					t := vc.vals.text(vi)
+					e.valStart = len(buf)
+					buf = append(buf, t...)
+					e.valEnd = len(buf)
+				} else {
+					e.i64 = vc.vals.ints[vi]
+				}
+			}
+		}
+
+		slot := -1
+		if keyIdx != nil {
+			if idx, ok := keyIdx[string(keySlice)]; ok {
+				slot = idx
+			}
+		} else {
+			for i := range entries {
+				if bytes.Equal(buf[entries[i].keyStart:entries[i].keyEnd], keySlice) {
+					slot = i
+					break
+				}
+			}
+		}
+		if slot >= 0 {
+			e.keyStart = entries[slot].keyStart
+			e.keyEnd = entries[slot].keyEnd
+			entries[slot] = e
+			return nil
+		}
+		e.keyStart = len(buf)
+		buf = append(buf, keySlice...)
+		e.keyEnd = len(buf)
+		slot = len(entries)
+		entries = append(entries, e)
+		if keyIdx != nil {
+			keyIdx[string(buf[e.keyStart:e.keyEnd])] = slot
+		} else if len(entries) > 16 {
+			if w.mapIdx == nil {
+				w.mapIdx = make(map[string]int, 32)
+			} else {
+				clear(w.mapIdx)
+			}
+			keyIdx = w.mapIdx
+			for i := range entries {
+				keyIdx[string(buf[entries[i].keyStart:entries[i].keyEnd])] = i
+			}
+		}
+		return nil
+	}
+
+	recordEntry := func(ki int) error {
+		if ki < 0 {
+			return w.skipNode(value)
+		}
+		var (
+			f        *shred.Field
+			hasField bool
+			skip     bool
+			keySlice []byte
+		)
+		if kc.idx != nil {
+			var fullPath []byte
+			f, fullPath, skip = w.cachedField(cache, kc, ki, prefix)
+			hasField = true
+			if f != nil {
+				w.key = append(w.key[:0], f.Path()[prefix+1:]...)
+				keySlice = w.key
+			} else if len(fullPath) > prefix+1 {
+				w.key = append(w.key[:0], fullPath[prefix+1:]...)
+				keySlice = w.key
+			} else {
+				w.key = appendKey(w.key[:0], kc.vals, ki)
+				keySlice = w.key
+			}
+			w.path = w.path[:prefix]
+		} else {
+			w.key = appendKey(w.key[:0], kc.vals, ki)
+			keySlice = w.key
+		}
+		return recordResolvedEntry(f, hasField, skip, keySlice)
+	}
+
+	if ki < 0 {
+		if err := w.skipNode(value); err != nil {
+			return err
+		}
+	} else {
+		if firstF != nil {
+			w.key = append(w.key[:0], firstF.Path()[prefix+1:]...)
+			firstKey = w.key
+		}
+		if err := recordResolvedEntry(firstF, firstHasField, firstSkip, firstKey); err != nil {
+			return err
+		}
+	}
+	for {
+		_, ki, err = kc.next()
+		if err != nil {
+			return err
+		}
+		if err := recordEntry(ki); err != nil {
+			return err
+		}
+		rep, _, more, err = first.peek()
+		if err != nil {
+			return err
+		}
+		if !more || rep < n.rep {
+			break
+		}
+	}
+
+	b := w.batch
+	for i := range entries {
+		e := &entries[i]
+		if !e.present || e.skip {
+			continue
+		}
+		var f *shred.Field
+		var path []byte
+		if e.hasField {
+			f = e.f
+			if f == nil {
+				w.path = append(append(w.path[:prefix], '.'), buf[e.keyStart:e.keyEnd]...)
+				path = w.path
+			}
+		} else {
+			w.path = append(append(w.path[:prefix], '.'), buf[e.keyStart:e.keyEnd]...)
+			if !w.f.wanted(w.path) {
+				continue
+			}
+			path = w.path
+			f = b.FieldOf(path)
+		}
+		if f == nil {
+			w.scratch = appendMapLeafVariant(w.scratch[:0], e, buf)
+			b.PutRest(row, path, w.scratch)
+			w.size += len(w.scratch)
+			continue
+		}
+		switch e.out {
+		case outInt:
+			b.PutInt(f, row, e.i64)
+			w.size += 8
+		case outFloat:
+			b.PutFloat(f, row, e.f64)
+			w.size += 8
+		case outBool:
+			b.PutBool(f, row, e.b)
+			w.size++
+		case outText:
+			t := buf[e.valStart:e.valEnd]
+			b.PutString(f, row, t)
+			w.size += len(t)
+		case outNumber:
+			if e.big {
+				w.scratch = variant.AppendNumber(w.scratch[:0], buf[e.valStart:e.valEnd])
+				b.PutVariant(f, row, w.scratch)
+			} else {
+				b.PutInt(f, row, e.i64)
+			}
+			w.size += 8
+		}
+	}
+	w.path = w.path[:prefix]
+	w.mapLeafs = entries[:0]
+	w.mapBuf = buf[:0]
+	return nil
+}
+
+func appendMapLeafVariant(dst []byte, e *mapLeafEntry, buf []byte) []byte {
+	switch e.out {
+	case outInt:
+		return variant.AppendInt(dst, e.i64)
+	case outFloat:
+		return variant.AppendFloat(dst, e.f64)
+	case outBool:
+		return variant.AppendBool(dst, e.b)
+	case outText:
+		return variant.AppendString(dst, buf[e.valStart:e.valEnd])
+	}
+	if e.big {
+		return variant.AppendNumber(dst, buf[e.valStart:e.valEnd])
+	}
+	return variant.AppendInt(dst, e.i64)
+}
+
+func (w *worker) putNestedMap(n *node, first, kc *cursor, value *node, prefix, row int) error {
+	type nestedEntry struct {
+		key     []byte
+		val     []byte
+		present bool
+	}
+	var entries []nestedEntry
+	var keyBuf, valBuf []byte
+	var keyIdx map[string]int
 	for {
 		_, ki, err := kc.next()
 		if err != nil {
 			return err
 		}
-		if ki < 0 {
-			// A map entry without a key has no field to go to.
-			if err := w.skipNode(value); err != nil {
-				return err
-			}
-		} else if value.shape == leafShape && kc.idx != nil {
-			f, path, skip := w.cachedField(cache, kc, ki, prefix)
-			if skip {
-				_, _, err = w.cursors[value.column].next()
-			} else {
-				err = w.putLeaf(value, f, path, row)
-			}
+		if ki >= 0 {
+			// Save outer key before w.appendNode recurses into nested maps and
+			// overwrites w.key.
+			w.key = appendKey(w.key[:0], kc.vals, ki)
+			kStart := len(keyBuf)
+			keyBuf = append(keyBuf, w.key...)
+			kSlice := keyBuf[kStart:]
+			vStart := len(valBuf)
+			var present bool
+			valBuf, present, err = w.appendNode(valBuf, value)
 			if err != nil {
 				return err
 			}
-		} else {
-			w.path = appendKey(append(w.path[:prefix], '.'), kc.vals, ki)
-			if w.f.wanted(w.path) {
-				err = w.putNode(value, row)
+			var valSlice []byte
+			if present {
+				valSlice = valBuf[vStart:]
 			} else {
-				w.scratch, _, err = w.appendNode(w.scratch[:0], value)
+				valBuf = valBuf[:vStart]
 			}
-			if err != nil {
-				return err
+			slot := -1
+			if keyIdx != nil {
+				if idx, ok := keyIdx[string(kSlice)]; ok {
+					slot = idx
+				}
+			} else {
+				for i := range entries {
+					if bytes.Equal(entries[i].key, kSlice) {
+						slot = i
+						break
+					}
+				}
 			}
+			if slot >= 0 {
+				keyBuf = keyBuf[:kStart]
+				entries[slot].val = valSlice
+				entries[slot].present = present
+			} else {
+				slot = len(entries)
+				entries = append(entries, nestedEntry{key: kSlice, val: valSlice, present: present})
+				if keyIdx != nil {
+					keyIdx[string(kSlice)] = slot
+				} else if len(entries) > 16 {
+					keyIdx = make(map[string]int, len(entries)*2)
+					for i := range entries {
+						keyIdx[string(entries[i].key)] = i
+					}
+				}
+			}
+		} else if err := w.skipNode(value); err != nil {
+			return err
 		}
-		w.path = w.path[:prefix]
 		rep, _, more, err := first.peek()
 		if err != nil {
 			return err
 		}
 		if !more || rep < n.rep {
-			return nil
+			break
 		}
 	}
+
+	for i := range entries {
+		if !entries[i].present {
+			continue
+		}
+		w.path = append(append(w.path[:prefix], '.'), entries[i].key...)
+		if value.shape == listShape {
+			if w.f.wanted(w.path) {
+				f := w.batch.FieldOf(w.path)
+				if f == nil {
+					w.batch.PutRest(row, w.path, entries[i].val)
+				} else {
+					w.batch.PutVariant(f, row, entries[i].val)
+				}
+				w.size += len(entries[i].val)
+			}
+		} else {
+			w.putVariantObject(row, entries[i].val)
+		}
+	}
+	w.path = w.path[:prefix]
+	return nil
+}
+
+// putVariantObject shreds a variant object into w.batch under w.path.
+func (w *worker) putVariantObject(row int, obj []byte) {
+	body, ok := variant.ObjectBody(obj)
+	if !ok {
+		return
+	}
+	prefix := len(w.path)
+	for len(body) > 0 {
+		memberKey, rest, ok := variant.DecodeKey(body)
+		if !ok {
+			return
+		}
+		valStart := rest
+		kind, boolVal, intVal, floatVal, strVal, next := variant.DecodeNext(rest)
+		if kind == variant.ElemInvalid {
+			return
+		}
+		body = next
+		rawVal := valStart[:len(valStart)-len(next)]
+		w.path = append(append(w.path[:prefix], '.'), memberKey...)
+		if kind == variant.ElemComplex {
+			if _, isObj := variant.ObjectBody(rawVal); isObj {
+				w.putVariantObject(row, rawVal)
+				continue
+			}
+		}
+		if !w.f.wanted(w.path) {
+			continue
+		}
+		f := w.batch.FieldOf(w.path)
+		if f == nil {
+			if kind != variant.ElemNull {
+				w.batch.PutRest(row, w.path, rawVal)
+				w.size += len(rawVal)
+			}
+			continue
+		}
+		switch kind {
+		case variant.ElemInt:
+			w.batch.PutInt(f, row, intVal)
+			w.size += 8
+		case variant.ElemFloat:
+			w.batch.PutFloat(f, row, floatVal)
+			w.size += 8
+		case variant.ElemBool:
+			w.batch.PutBool(f, row, boolVal)
+			w.size++
+		case variant.ElemString:
+			w.batch.PutString(f, row, strVal)
+			w.size += len(strVal)
+		case variant.ElemComplex:
+			w.batch.PutVariant(f, row, rawVal)
+			w.size += len(rawVal)
+		}
+	}
+	w.path = w.path[:prefix]
 }
 
 // cachedField returns the field of the key at index ki of the key column's
@@ -1024,36 +1451,6 @@ func appendKey(dst []byte, v *values, vi int) []byte {
 	}
 
 	return strconv.AppendInt(dst, v.ints[vi], 10)
-}
-
-// putNode puts the next value of a node inside a map at row, as the fields
-// under w.path.
-func (w *worker) putNode(n *node, row int) error {
-	switch n.shape {
-	case leafShape:
-		return w.putLeaf(n, w.batch.FieldOf(w.path), w.path, row)
-	case listShape:
-		return w.putList(n, w.batch.FieldOf(w.path), w.path, row)
-	case mapShape:
-		return w.putMap(n, row)
-	}
-	_, def, ok, err := w.cursors[n.first.column].peek()
-	if err != nil || !ok {
-		return err
-	}
-	if def < n.defined {
-		return w.skipNode(n)
-	}
-	prefix := len(w.path)
-	for _, c := range n.children {
-		w.path = append(append(w.path[:prefix], '.'), c.name...)
-		if err := w.putNode(c, row); err != nil {
-			return err
-		}
-	}
-	w.path = w.path[:prefix]
-
-	return nil
 }
 
 // skipNode takes the one entry of each leaf of a node that is null or
@@ -1135,30 +1532,81 @@ func (w *worker) appendNode(dst []byte, n *node) ([]byte, bool, error) {
 	}
 	key, value := n.children[0], n.children[1]
 	kc := w.cursors[key.column]
+	type mapEntry struct {
+		key     []byte
+		val     []byte
+		present bool
+	}
+	var entries []mapEntry
+	var keyBuf, valBuf []byte
+	var keyIdx map[string]int
 	for {
 		_, ki, err := kc.next()
 		if err != nil {
 			return dst, false, err
 		}
-		at := len(dst)
-		present := false
 		if ki >= 0 {
+			// Save outer key before recursive w.appendNode overwrites w.key.
 			w.key = appendKey(w.key[:0], kc.vals, ki)
-			dst = variant.AppendKey(dst, w.key)
-			if dst, present, err = w.appendNode(dst, value); err != nil {
+			kStart := len(keyBuf)
+			keyBuf = append(keyBuf, w.key...)
+			kSlice := keyBuf[kStart:]
+			vStart := len(valBuf)
+			var present bool
+			valBuf, present, err = w.appendNode(valBuf, value)
+			if err != nil {
 				return dst, false, err
+			}
+			var valSlice []byte
+			if present {
+				valSlice = valBuf[vStart:]
+			} else {
+				valBuf = valBuf[:vStart]
+			}
+			slot := -1
+			if keyIdx != nil {
+				if idx, ok := keyIdx[string(kSlice)]; ok {
+					slot = idx
+				}
+			} else {
+				for i := range entries {
+					if bytes.Equal(entries[i].key, kSlice) {
+						slot = i
+						break
+					}
+				}
+			}
+			if slot >= 0 {
+				keyBuf = keyBuf[:kStart]
+				entries[slot].val = valSlice
+				entries[slot].present = present
+			} else {
+				slot = len(entries)
+				entries = append(entries, mapEntry{key: kSlice, val: valSlice, present: present})
+				if keyIdx != nil {
+					keyIdx[string(kSlice)] = slot
+				} else if len(entries) > 16 {
+					keyIdx = make(map[string]int, len(entries)*2)
+					for i := range entries {
+						keyIdx[string(entries[i].key)] = i
+					}
+				}
 			}
 		} else if err := w.skipNode(value); err != nil {
 			return dst, false, err
-		}
-		if !present {
-			dst = dst[:at]
 		}
 		rep, _, more, err := first.peek()
 		if err != nil {
 			return dst, false, err
 		}
 		if !more || rep < n.rep {
+			for i := range entries {
+				if !entries[i].present {
+					continue
+				}
+				dst = variant.AppendKey(dst, entries[i].key)
+				dst = append(dst, entries[i].val...)
+			}
 			return variant.End(dst, mark), true, nil
 		}
 	}

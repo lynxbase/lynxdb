@@ -602,6 +602,11 @@ func (db *DB) AppendLinesContext(ctx context.Context, index string, lines []byte
 	return db.appendRows(ctx, index, lines, colstore.Intake{Text: true})
 }
 
+// AppendLinesWithIntakeContext is AppendLinesContext with explicit intake options.
+func (db *DB) AppendLinesWithIntakeContext(ctx context.Context, index string, lines []byte, in colstore.Intake) (colstore.Appended, error) {
+	return db.appendRows(ctx, index, lines, in)
+}
+
 func (db *DB) appendRows(ctx context.Context, index string, lines []byte, in colstore.Intake) (colstore.Appended, error) {
 	if index == "" {
 		index = DefaultSource

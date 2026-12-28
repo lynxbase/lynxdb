@@ -1074,14 +1074,20 @@ type Intake struct {
 	// unix nanoseconds: the rows that DropBefore(Since) would remove at
 	// once. Zero keeps every row.
 	Since int64
+	// TrackExpired records the zero-based non-empty line indices of expired
+	// rows in Appended.ExpiredLines so callers like ES bulk can report
+	// per-item retention outcomes.
+	TrackExpired bool
 }
 
 // Appended counts what AppendRows did with the lines of a call: Rows became
 // rows, Rejected are not JSON objects and were not kept as text, and Expired
 // were dropped for Intake.Since. Unprocessed counts nonblank lines that
-// an error prevented the store from reading.
+// an error prevented the store from reading. ExpiredLines holds zero-based
+// non-empty line indices when Intake.TrackExpired is true.
 type Appended struct {
 	Rows, Rejected, Expired, Unprocessed int64
+	ExpiredLines                         []int
 }
 
 // FirstRow returns the lines starting at the first row a new store would
@@ -1098,12 +1104,19 @@ func (o *StoreOptions) FirstRow(lines []byte, at int64, in Intake) ([]byte, Appe
 	how := shred.Intake{Text: in.Text, Since: o.partitionStart(in.Since)}
 	var skipped Appended
 	var errs []shred.LineError
+	lineIdx := 0
 	for len(lines) > 0 {
 		line, rest := shred.SplitLines(lines, 1)
 		var expired int
 		errs, expired = b.AddNDJSON(line, at, how, errs[:0])
 		if b.Rows != 0 {
 			break
+		}
+		if len(errs) > 0 || expired > 0 {
+			if in.TrackExpired && expired > 0 {
+				skipped.ExpiredLines = append(skipped.ExpiredLines, lineIdx)
+			}
+			lineIdx++
 		}
 		skipped.Rejected += int64(len(errs))
 		skipped.Expired += int64(expired)
@@ -1387,6 +1400,7 @@ func (s *Store) AppendRowsWithSeq(ctx context.Context, lines []byte, at int64, i
 	}
 	how := shred.Intake{Text: in.Text, Since: s.opts.partitionStart(in.Since)}
 	budget := s.opts.IngestBudget
+	lineOffset := 0
 	for len(lines) > 0 {
 		// Full buffers, or rows that a failed flush left, are written
 		// before more lines are taken, so that a caller told of a failure
@@ -1425,10 +1439,16 @@ func (s *Store) AppendRowsWithSeq(ctx context.Context, lines []byte, at int64, i
 				return done, err
 			}
 		}
-		taken := s.appendPieceWithSeq(piece, at, how, cost, walSeq, walSeq != 0 && len(piece) == len(lines))
+		taken := s.appendPieceWithSeq(piece, at, how, in.TrackExpired, cost, walSeq, walSeq != 0 && len(piece) == len(lines))
 		done.Rows += taken.Rows
 		done.Rejected += taken.Rejected
 		done.Expired += taken.Expired
+		if in.TrackExpired {
+			for _, idx := range taken.ExpiredLines {
+				done.ExpiredLines = append(done.ExpiredLines, lineOffset+idx)
+			}
+			lineOffset += int(taken.Rows + taken.Rejected + taken.Expired)
+		}
 		lines = lines[len(piece):]
 		if len(lines) > 0 && s.flushDue() {
 			s.askFlush()
@@ -1753,10 +1773,10 @@ func (s *Store) makeRoom(ctx context.Context) error {
 }
 
 func (s *Store) appendPiece(lines []byte, at int64, in shred.Intake, cost int64) Appended {
-	return s.appendPieceWithSeq(lines, at, in, cost, 0, false)
+	return s.appendPieceWithSeq(lines, at, in, false, cost, 0, false)
 }
 
-func (s *Store) appendPieceWithSeq(lines []byte, at int64, in shred.Intake, cost int64, walSeq uint64, finalWALPiece bool) Appended {
+func (s *Store) appendPieceWithSeq(lines []byte, at int64, in shred.Intake, trackExpired bool, cost int64, walSeq uint64, finalWALPiece bool) Appended {
 	sh := s.acquireShard()
 	defer sh.mu.Unlock()
 	if sh.batch == nil {
@@ -1778,7 +1798,12 @@ func (s *Store) appendPieceWithSeq(lines []byte, at int64, in shred.Intake, cost
 		}
 	}()
 	var expired int
-	sh.errs, expired = sh.batch.AddNDJSON(lines, at, in, sh.errs[:0])
+	var expiredLines []int
+	if trackExpired {
+		sh.errs, expired, expiredLines = sh.batch.AddNDJSONTrackExpired(lines, at, in, sh.errs[:0], nil)
+	} else {
+		sh.errs, expired = sh.batch.AddNDJSON(lines, at, in, sh.errs[:0])
+	}
 	decoded = true
 	if spilled := sh.batch.TakeRestSpilled(); spilled > 0 {
 		s.recordRestSpill(spilled)
@@ -1810,7 +1835,7 @@ func (s *Store) appendPieceWithSeq(lines []byte, at int64, in shred.Intake, cost
 	s.buffered.Add(int64(len(lines)))
 	s.appended.Add(1)
 
-	return Appended{Rows: added, Rejected: int64(len(sh.errs)), Expired: int64(expired)}
+	return Appended{Rows: added, Rejected: int64(len(sh.errs)), Expired: int64(expired), ExpiredLines: expiredLines}
 }
 
 func (sh *appendShard) recordWALSeq(seq uint64) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -209,9 +210,11 @@ type batchMapper struct {
 	nestedHints []fieldHint
 	nestedIdx   int
 
-	resEntries []resEntry
-	resBuf     []byte
-	folder     shred.IndexedFolder
+	resEntries   []resEntry
+	resBuf       []byte
+	scopeEntries []resEntry
+	scopeBuf     []byte
+	folder       shred.IndexedFolder
 
 	// Cached canonical folded trace target fields for activeBatch.
 	fTraceInputMsgs  *shred.Field
@@ -284,6 +287,11 @@ func putMapper(m *batchMapper) {
 	} else {
 		m.resBuf = m.resBuf[:0]
 	}
+	if cap(m.scopeBuf) > maxPooledScratchBytes {
+		m.scopeBuf = nil
+	} else {
+		m.scopeBuf = m.scopeBuf[:0]
+	}
 	clear(m.attrSmall)
 	m.attrSmall = m.attrSmall[:0]
 	if m.attrMap != nil {
@@ -306,6 +314,8 @@ func putMapper(m *batchMapper) {
 	}
 	clear(m.resEntries)
 	m.resEntries = m.resEntries[:0]
+	clear(m.scopeEntries)
+	m.scopeEntries = m.scopeEntries[:0]
 	mapperPool.Put(m)
 }
 
@@ -635,13 +645,25 @@ func MapLogsToBatchesWithOptions(dst []IndexBatch, resourceLogs []*logspb.Resour
 				}
 			}
 
-			// Skip leading vacuous records before acquiring a batch target so
-			// empty-only resources do not consume pooled batches or index slots.
+			// Skip leading vacuous or out-of-range-timestamp records before acquiring
+			// a batch target so empty/invalid-only scopes do not consume pooled batches
+			// or index slots.
 			first := 0
-			for first < len(records) && !isNonVacuous(records[first]) {
-				stats.EmptyRecords++
-				stats.Rejected++
-				first++
+			for first < len(records) {
+				rec := records[first]
+				if !isNonVacuous(rec) {
+					stats.EmptyRecords++
+					stats.Rejected++
+					first++
+					continue
+				}
+				if !logRecordHasValidTime(rec) {
+					stats.InvalidRecords++
+					stats.Rejected++
+					first++
+					continue
+				}
+				break
 			}
 			if first == len(records) {
 				continue
@@ -660,6 +682,7 @@ func MapLogsToBatchesWithOptions(dst []IndexBatch, resourceLogs []*logspb.Resour
 				source, host, _ = m.resolveResource(batch, resAttrs)
 				resResolvedBatch = batch
 			}
+			m.resolveScopeAttributes(batch, scope.GetAttributes())
 			m.appendScopeRecords(t, batch, records[first:], source, host, scopeName, scopeVersion, now, opts.FoldIndexedAttributes || opts.Shred.FoldIndexedAttributes, &stats)
 		}
 	}
@@ -751,6 +774,10 @@ func (m *batchMapper) appendScopeRecords(t *batchTarget, batch *shred.Batch, rec
 	for _, rec := range records {
 		if !isNonVacuous(rec) {
 			emptyCount++
+			continue
+		}
+		if !logRecordHasValidTime(rec) {
+			invalidCount++
 			continue
 		}
 
@@ -853,7 +880,7 @@ func (m *batchMapper) appendScopeRecords(t *batchTarget, batch *shred.Batch, rec
 			}
 		}
 
-		if tid := rec.GetTraceId(); len(tid) > 0 {
+		if tid := rec.GetTraceId(); len(tid) == 16 {
 			if fTraceID == nil {
 				fTraceID = lookupFieldCold(batch, "trace_id")
 			}
@@ -864,7 +891,7 @@ func (m *batchMapper) appendScopeRecords(t *batchTarget, batch *shred.Batch, rec
 			}
 		}
 
-		if sid := rec.GetSpanId(); len(sid) > 0 {
+		if sid := rec.GetSpanId(); len(sid) == 8 {
 			if fSpanID == nil {
 				fSpanID = lookupFieldCold(batch, "span_id")
 			}
@@ -894,6 +921,8 @@ func (m *batchMapper) appendScopeRecords(t *batchTarget, batch *shred.Batch, rec
 				rowBytes += len("scope.version") + len(scopeVersion)
 			}
 		}
+
+		rowBytes += m.emitScopeEntries(batch, row)
 
 		if fSource != nil && !batch.Holds(fSource, row) {
 			batch.PutStr(fSource, row, source)
@@ -955,8 +984,8 @@ func isNonVacuous(rec *logspb.LogRecord) bool {
 	return hasBodyValue(rec.GetBody()) ||
 		len(rec.GetAttributes()) > 0 ||
 		rec.GetEventName() != "" ||
-		len(rec.GetTraceId()) > 0 ||
-		len(rec.GetSpanId()) > 0 ||
+		len(rec.GetTraceId()) == 16 ||
+		len(rec.GetSpanId()) == 8 ||
 		rec.GetSeverityNumber() != 0 ||
 		rec.GetSeverityText() != ""
 }
@@ -1487,6 +1516,13 @@ func (m *batchMapper) appendVariantAnyValue(dst []byte, v *commonpb.AnyValue, de
 	}
 }
 
+func logRecordHasValidTime(rec *logspb.LogRecord) bool {
+	if rec == nil {
+		return false
+	}
+	return rec.GetTimeUnixNano() <= math.MaxInt64 && rec.GetObservedTimeUnixNano() <= math.MaxInt64
+}
+
 func (m *batchMapper) resolveResource(b *shred.Batch, attrs []*commonpb.KeyValue) (source, host, serviceName string) {
 	clear(m.resEntries)
 	m.resEntries = m.resEntries[:0]
@@ -1503,13 +1539,30 @@ func (m *batchMapper) resolveResource(b *shred.Batch, attrs []*commonpb.KeyValue
 		}
 		m.pathBuf = append(m.pathBuf[:0], "resource."...)
 		m.pathBuf = append(m.pathBuf, attr.Key...)
-		m.collectResourceValue(b, attr.Value, 1)
+		m.collectPrefixedValue(b, &m.resEntries, &m.resBuf, attr.Value, 1)
 	}
 	source = firstNonEmpty(serviceName, host, "otlp")
 	return source, host, serviceName
 }
 
-func (m *batchMapper) collectResourceValue(b *shred.Batch, val *commonpb.AnyValue, depth int) {
+func (m *batchMapper) resolveScopeAttributes(b *shred.Batch, attrs []*commonpb.KeyValue) {
+	clear(m.scopeEntries)
+	m.scopeEntries = m.scopeEntries[:0]
+	m.scopeBuf = m.scopeBuf[:0]
+	if len(attrs) == 0 {
+		return
+	}
+	for _, attr := range attrs {
+		if attr == nil {
+			continue
+		}
+		m.pathBuf = append(m.pathBuf[:0], "scope.attributes."...)
+		m.pathBuf = append(m.pathBuf, attr.Key...)
+		m.collectPrefixedValue(b, &m.scopeEntries, &m.scopeBuf, attr.Value, 1)
+	}
+}
+
+func (m *batchMapper) collectPrefixedValue(b *shred.Batch, entries *[]resEntry, buf *[]byte, val *commonpb.AnyValue, depth int) {
 	if val != nil {
 		if sub, ok := val.Value.(*commonpb.AnyValue_KvlistValue); ok && sub.KvlistValue != nil && len(sub.KvlistValue.Values) > 0 && depth < maxFlattenDepth {
 			baseLen := len(m.pathBuf)
@@ -1520,7 +1573,7 @@ func (m *batchMapper) collectResourceValue(b *shred.Batch, val *commonpb.AnyValu
 				m.pathBuf = m.pathBuf[:baseLen]
 				m.pathBuf = append(m.pathBuf, '.')
 				m.pathBuf = append(m.pathBuf, kv.Key...)
-				m.collectResourceValue(b, kv.Value, depth+1)
+				m.collectPrefixedValue(b, entries, buf, kv.Value, depth+1)
 			}
 			m.pathBuf = m.pathBuf[:baseLen]
 			return
@@ -1537,11 +1590,11 @@ func (m *batchMapper) collectResourceValue(b *shred.Batch, val *commonpb.AnyValu
 
 	if val == nil || val.Value == nil {
 		if f != nil {
-			m.resEntries = append(m.resEntries, resEntry{field: f, path: pathStr, kind: resNull})
+			*entries = append(*entries, resEntry{field: f, path: pathStr, kind: resNull})
 		} else {
-			start := len(m.resBuf)
-			m.resBuf = variant.AppendNull(m.resBuf)
-			m.resEntries = append(m.resEntries, resEntry{path: pathStr, kind: resVariant, bufStart: start, bufEnd: len(m.resBuf)})
+			start := len(*buf)
+			*buf = variant.AppendNull(*buf)
+			*entries = append(*entries, resEntry{path: pathStr, kind: resVariant, bufStart: start, bufEnd: len(*buf)})
 		}
 		return
 	}
@@ -1549,62 +1602,73 @@ func (m *batchMapper) collectResourceValue(b *shred.Batch, val *commonpb.AnyValu
 	switch x := val.Value.(type) {
 	case *commonpb.AnyValue_StringValue:
 		if f != nil {
-			m.resEntries = append(m.resEntries, resEntry{field: f, path: pathStr, kind: resString, s: x.StringValue})
+			*entries = append(*entries, resEntry{field: f, path: pathStr, kind: resString, s: x.StringValue})
 		} else {
-			start := len(m.resBuf)
-			m.resBuf = variant.AppendStr(m.resBuf, x.StringValue)
-			m.resEntries = append(m.resEntries, resEntry{path: pathStr, kind: resVariant, bufStart: start, bufEnd: len(m.resBuf)})
+			start := len(*buf)
+			*buf = variant.AppendStr(*buf, x.StringValue)
+			*entries = append(*entries, resEntry{path: pathStr, kind: resVariant, bufStart: start, bufEnd: len(*buf)})
 		}
 	case *commonpb.AnyValue_IntValue:
 		if f != nil {
-			m.resEntries = append(m.resEntries, resEntry{field: f, path: pathStr, kind: resInt, i: x.IntValue})
+			*entries = append(*entries, resEntry{field: f, path: pathStr, kind: resInt, i: x.IntValue})
 		} else {
-			start := len(m.resBuf)
-			m.resBuf = variant.AppendInt(m.resBuf, x.IntValue)
-			m.resEntries = append(m.resEntries, resEntry{path: pathStr, kind: resVariant, bufStart: start, bufEnd: len(m.resBuf)})
+			start := len(*buf)
+			*buf = variant.AppendInt(*buf, x.IntValue)
+			*entries = append(*entries, resEntry{path: pathStr, kind: resVariant, bufStart: start, bufEnd: len(*buf)})
 		}
 	case *commonpb.AnyValue_DoubleValue:
 		if f != nil {
-			m.resEntries = append(m.resEntries, resEntry{field: f, path: pathStr, kind: resFloat, f: x.DoubleValue})
+			*entries = append(*entries, resEntry{field: f, path: pathStr, kind: resFloat, f: x.DoubleValue})
 		} else {
-			start := len(m.resBuf)
-			m.resBuf = variant.AppendFloat(m.resBuf, x.DoubleValue)
-			m.resEntries = append(m.resEntries, resEntry{path: pathStr, kind: resVariant, bufStart: start, bufEnd: len(m.resBuf)})
+			start := len(*buf)
+			*buf = variant.AppendFloat(*buf, x.DoubleValue)
+			*entries = append(*entries, resEntry{path: pathStr, kind: resVariant, bufStart: start, bufEnd: len(*buf)})
 		}
 	case *commonpb.AnyValue_BoolValue:
 		if f != nil {
-			m.resEntries = append(m.resEntries, resEntry{field: f, path: pathStr, kind: resBool, b: x.BoolValue})
+			*entries = append(*entries, resEntry{field: f, path: pathStr, kind: resBool, b: x.BoolValue})
 		} else {
-			start := len(m.resBuf)
-			m.resBuf = variant.AppendBool(m.resBuf, x.BoolValue)
-			m.resEntries = append(m.resEntries, resEntry{path: pathStr, kind: resVariant, bufStart: start, bufEnd: len(m.resBuf)})
+			start := len(*buf)
+			*buf = variant.AppendBool(*buf, x.BoolValue)
+			*entries = append(*entries, resEntry{path: pathStr, kind: resVariant, bufStart: start, bufEnd: len(*buf)})
 		}
 	case *commonpb.AnyValue_BytesValue:
 		hexBytes := m.encodeHex(x.BytesValue)
-		start := len(m.resBuf)
+		start := len(*buf)
 		if f != nil {
-			m.resBuf = append(m.resBuf, hexBytes...)
-			m.resEntries = append(m.resEntries, resEntry{field: f, path: pathStr, kind: resBytesHex, bufStart: start, bufEnd: len(m.resBuf)})
+			*buf = append(*buf, hexBytes...)
+			*entries = append(*entries, resEntry{field: f, path: pathStr, kind: resBytesHex, bufStart: start, bufEnd: len(*buf)})
 		} else {
-			m.resBuf = variant.AppendString(m.resBuf, hexBytes)
-			m.resEntries = append(m.resEntries, resEntry{path: pathStr, kind: resVariant, bufStart: start, bufEnd: len(m.resBuf)})
+			*buf = variant.AppendString(*buf, hexBytes)
+			*entries = append(*entries, resEntry{path: pathStr, kind: resVariant, bufStart: start, bufEnd: len(*buf)})
 		}
 	case *commonpb.AnyValue_ArrayValue, *commonpb.AnyValue_KvlistValue:
-		start := len(m.resBuf)
+		start := len(*buf)
 		var err error
-		m.resBuf, err = m.appendVariantAnyValue(m.resBuf, val, 0)
+		*buf, err = m.appendVariantAnyValue(*buf, val, 0)
 		if err != nil {
-			m.resBuf = m.resBuf[:start]
+			*buf = (*buf)[:start]
 			return
 		}
-		m.resEntries = append(m.resEntries, resEntry{field: f, path: pathStr, kind: resVariant, bufStart: start, bufEnd: len(m.resBuf)})
+		*entries = append(*entries, resEntry{field: f, path: pathStr, kind: resVariant, bufStart: start, bufEnd: len(*buf)})
 	}
 }
 
 func (m *batchMapper) emitResourceEntries(b *shred.Batch, row int) int {
+	return emitPrefixedEntries(b, row, m.resEntries, m.resBuf)
+}
+
+func (m *batchMapper) emitScopeEntries(b *shred.Batch, row int) int {
+	if len(m.scopeEntries) == 0 {
+		return 0
+	}
+	return emitPrefixedEntries(b, row, m.scopeEntries, m.scopeBuf)
+}
+
+func emitPrefixedEntries(b *shred.Batch, row int, entries []resEntry, buf []byte) int {
 	total := 0
-	for i := range m.resEntries {
-		e := &m.resEntries[i]
+	for i := range entries {
+		e := &entries[i]
 		if e.field != nil {
 			if b.Holds(e.field, row) {
 				continue
@@ -1626,16 +1690,16 @@ func (m *batchMapper) emitResourceEntries(b *shred.Batch, row int) int {
 				b.PutBool(e.field, row, e.b)
 				total += len(e.path) + 1
 			case resBytesHex:
-				raw := m.resBuf[e.bufStart:e.bufEnd]
+				raw := buf[e.bufStart:e.bufEnd]
 				b.PutString(e.field, row, raw)
 				total += len(e.path) + len(raw)
 			case resVariant:
-				raw := m.resBuf[e.bufStart:e.bufEnd]
+				raw := buf[e.bufStart:e.bufEnd]
 				b.PutVariant(e.field, row, raw)
 				total += len(e.path) + len(raw)
 			}
 		} else {
-			raw := m.resBuf[e.bufStart:e.bufEnd]
+			raw := buf[e.bufStart:e.bufEnd]
 			b.PutRestStr(row, e.path, raw)
 			total += len(e.path) + len(raw)
 		}

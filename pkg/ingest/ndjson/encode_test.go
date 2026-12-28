@@ -26,3 +26,20 @@ func TestAppendEvent(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestAppendEvent_RawJSONObjectsPrecedenceAndWithinObjectDuplicates(t *testing.T) {
+	ev := event.NewEvent(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), `{"env":"prod","id":1,"id":2}`)
+	ev.RawJSONObjects = []json.RawMessage{
+		json.RawMessage(`{"env":"prod","id":1,"id":2}`),
+		json.RawMessage(`{"env":"staging","extra":42}`),
+		json.RawMessage(`{"bad":}`),
+	}
+	got := string(AppendEvent(nil, ev))
+	want := `{"_time":"2026-01-01T00:00:00Z","_raw":"{\"env\":\"prod\",\"id\":1,\"id\":2}","env":"prod","id":1,"id":2,"extra":42}`
+	if got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+	if !json.Valid([]byte(got)) {
+		t.Fatalf("invalid JSON emitted: %s", got)
+	}
+}

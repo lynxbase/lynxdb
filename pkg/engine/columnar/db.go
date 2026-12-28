@@ -1370,6 +1370,15 @@ func (db *DB) AppendRowsWithSeq(ctx context.Context, index string, lines []byte,
 		return colstore.Appended{Unprocessed: colstore.UnprocessedLines(lines)}, err
 	}
 	done, err := s.AppendRowsWithSeq(ctx, rest, at, in, walSeq)
+	if in.TrackExpired && (len(skipped.ExpiredLines) > 0 || len(done.ExpiredLines) > 0) {
+		shift := int(skipped.Rejected + skipped.Expired)
+		merged := make([]int, 0, len(skipped.ExpiredLines)+len(done.ExpiredLines))
+		merged = append(merged, skipped.ExpiredLines...)
+		for _, idx := range done.ExpiredLines {
+			merged = append(merged, shift+idx)
+		}
+		done.ExpiredLines = merged
+	}
 	done.Rejected += skipped.Rejected
 	done.Expired += skipped.Expired
 	s.RecordIngest(done.IngestTotals(len(lines)))

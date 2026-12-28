@@ -197,13 +197,19 @@ func FuzzParse(f *testing.F) {
 		if err != nil || want.Year() < 1 || want.Year() > 9999 {
 			return
 		}
+		minT := time.Unix(0, -1<<63).UTC()
+		maxT := time.Unix(0, 1<<63-1).UTC()
+		inRange := !want.Before(minT) && !want.After(maxT)
 		if !ok {
-			if strictRFC3339(s) {
+			if strictRFC3339(s) && inRange {
 				t.Fatalf("%q is %d for the time package and not read", s, want.UnixNano())
 			}
 			return
 		}
-		if lo, hi := time.Date(1700, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2250, 1, 1, 0, 0, 0, 0, time.UTC); want.After(lo) && want.Before(hi) && got != want.UnixNano() {
+		if !inRange {
+			t.Fatalf("%q is outside int64 nanosecond range but read as %d", s, got)
+		}
+		if got != want.UnixNano() {
 			t.Fatalf("%q read as %d, the time package says %d", s, got, want.UnixNano())
 		}
 	})

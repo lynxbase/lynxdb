@@ -9,11 +9,11 @@ import (
 
 const spillLogInterval = 30 * time.Second
 
-// IngestTotals counts accepted rows, input bytes, refused rows, and fields
-// spilled to _rest. Bytes measures input to the store, including rows rejected
-// by the decoder.
+// IngestTotals counts accepted rows, input bytes, refused rows, expired rows,
+// and fields spilled to _rest. Bytes measures input to the store, including
+// rows rejected by the decoder.
 type IngestTotals struct {
-	Events, Bytes, Refused, RestSpilled int64
+	Events, Bytes, Refused, Expired, RestSpilled int64
 }
 
 // UnprocessedLines counts only the suffix an append left unread on error.
@@ -30,7 +30,12 @@ func UnprocessedLines(lines []byte) int64 {
 
 // IngestTotals includes the unread suffix in the refusal count.
 func (a Appended) IngestTotals(size int) IngestTotals {
-	return IngestTotals{Events: a.Rows, Bytes: int64(size), Refused: a.Expired + a.Rejected + a.Unprocessed}
+	return IngestTotals{
+		Events:  a.Rows,
+		Bytes:   int64(size),
+		Refused: a.Expired + a.Rejected + a.Unprocessed,
+		Expired: a.Expired,
+	}
 }
 
 type ingestCounters struct {

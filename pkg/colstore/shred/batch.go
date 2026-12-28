@@ -754,7 +754,9 @@ func (b *Batch) rowTime() (int64, bool) {
 	row := int32(b.Rows)
 	for _, pc := range b.timeCols {
 		if c := pc.byKind[vec.KindInt]; c != nil && c.lastRow == row {
-			return EpochNanos(c.Ints[c.Count-1]), true
+			if t, ok := EpochNanosChecked(c.Ints[c.Count-1]); ok {
+				return t, true
+			}
 		}
 		if c := pc.byKind[vec.KindFloat]; c != nil && c.lastRow == row {
 			if t, ok := EpochFloat(c.Floats[c.Count-1]); ok {
@@ -774,18 +776,40 @@ func (b *Batch) rowTime() (int64, bool) {
 // EpochNanos converts an epoch in seconds, milliseconds, microseconds or
 // nanoseconds to nanoseconds, telling them apart by magnitude.
 func EpochNanos(v int64) int64 {
+	if ns, ok := EpochNanosChecked(v); ok {
+		return ns
+	}
+	return v
+}
+
+// EpochNanosChecked converts an epoch in seconds, milliseconds, microseconds
+// or nanoseconds to signed int64 nanoseconds, returning false when scaling
+// would overflow the int64 nanosecond range.
+func EpochNanosChecked(v int64) (int64, bool) {
+	if v == math.MinInt64 {
+		return math.MinInt64, true
+	}
 	abs := v
 	if abs < 0 {
 		abs = -abs
 	}
 	switch {
 	case abs < 1e11:
-		return v * 1e9
+		if abs > math.MaxInt64/1_000_000_000 {
+			return 0, false
+		}
+		return v * 1_000_000_000, true
 	case abs < 1e14:
-		return v * 1e6
+		if abs > math.MaxInt64/1_000_000 {
+			return 0, false
+		}
+		return v * 1_000_000, true
 	case abs < 1e17:
-		return v * 1e3
+		if abs > math.MaxInt64/1_000 {
+			return 0, false
+		}
+		return v * 1_000, true
 	}
 
-	return v
+	return v, true
 }

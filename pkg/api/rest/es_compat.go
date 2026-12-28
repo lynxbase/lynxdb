@@ -3,7 +3,6 @@ package rest
 import (
 	"bufio"
 	"bytes"
-	"compress/gzip"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/colstore/wal"
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/database"
@@ -23,24 +23,17 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
 )
 
+var errESBulkMissingNewline = errors.New(`the bulk request must be terminated by a newline [\n]`)
+
+const (
+	esExpiredErrorType = "document_expired_exception"
+	esExpiredReason    = "document timestamp is older than index retention"
+)
+
 // setESHeaders sets standard Elasticsearch compatibility headers.
 // Filebeat 8.x checks X-Elastic-Product and rejects responses without it.
 func setESHeaders(w http.ResponseWriter) {
 	w.Header().Set("X-Elastic-Product", "Elasticsearch")
-}
-
-// decompressBody returns an io.ReadCloser that decompresses the request body
-// if Content-Encoding is gzip, or returns r.Body unchanged otherwise.
-// The caller must close the returned reader.
-func decompressBody(r *http.Request) (io.ReadCloser, error) {
-	if r.Header.Get("Content-Encoding") != "gzip" {
-		return r.Body, nil
-	}
-	gz, err := gzip.NewReader(r.Body)
-	if err != nil {
-		return nil, fmt.Errorf("gzip decode: %w", err)
-	}
-	return gz, nil
 }
 
 type esBulkAction struct {
@@ -112,6 +105,8 @@ type esBulkResponse struct {
 type esBulkItemResult struct {
 	Index  *esBulkItemStatus `json:"index,omitempty"`
 	Create *esBulkItemStatus `json:"create,omitempty"`
+	Update *esBulkItemStatus `json:"update,omitempty"`
+	Delete *esBulkItemStatus `json:"delete,omitempty"`
 }
 
 type esBulkItemStatus struct {
@@ -245,26 +240,30 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 		defaultIndex = name
 	}
 
-	body, err := decompressBody(r)
-	if err != nil {
-		respondESError(w, http.StatusBadRequest, "mapper_parsing_exception",
-			fmt.Sprintf("failed to decompress request body: %v", err))
-		return
-	}
-	defer body.Close()
-
 	maxLineBytes := s.currentIngestConfig().MaxLineBytes
 	if maxLineBytes <= 0 {
 		maxLineBytes = 1 << 20
 	}
-	scanner := bufio.NewScanner(body)
+	scanner := bufio.NewScanner(r.Body)
 	scanner.Buffer(make([]byte, 64*1024), maxLineBytes+2) // allow CRLF after a full line
 	scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
-		n, line, err := bufio.ScanLines(data, atEOF)
-		if len(line) > maxLineBytes {
+		if len(data) == 0 {
+			return 0, nil, nil
+		}
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			line := bytes.TrimSuffix(data[:i], []byte{'\r'})
+			if len(line) > maxLineBytes {
+				return 0, nil, bufio.ErrTooLong
+			}
+			return i + 1, line, nil
+		}
+		if len(data) > maxLineBytes+1 {
 			return 0, nil, bufio.ErrTooLong
 		}
-		return n, line, err
+		if atEOF {
+			return 0, nil, errESBulkMissingNewline
+		}
+		return 0, nil, nil
 	})
 
 	var items []esBulkItemResult
@@ -281,6 +280,12 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 			s.recordRefused("bulk", index, n)
 		}
 	}()
+	resolveIndex := func(meta *esBulkActionMeta) string {
+		if meta != nil && meta.indexSet {
+			return meta.Index
+		}
+		return defaultIndex
+	}
 	reject := func(action, index, id string, status int, errType, reason string) {
 		target := index
 		if target == "" {
@@ -300,43 +305,44 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 
 		var action esBulkAction
 		if err := json.Unmarshal(actionLine, &action); err != nil {
-			reject("index", "", "", http.StatusBadRequest, "mapper_parsing_exception",
+			reject("index", defaultIndex, "", http.StatusBadRequest, "mapper_parsing_exception",
 				fmt.Sprintf("malformed action line: %v", err))
 			scanner.Scan()
 			continue
 		}
 		meta, actionName := action.meta()
+		targetIndex := resolveIndex(meta)
 		switch {
 		case meta == nil:
-			reject("index", "", "", http.StatusBadRequest, "mapper_parsing_exception", "no recognized action")
+			reject("index", defaultIndex, "", http.StatusBadRequest, "mapper_parsing_exception", "no recognized action")
 			scanner.Scan()
 			continue
 		case actionName == "update":
-			reject("index", meta.Index, meta.ID, http.StatusBadRequest,
+			reject("update", targetIndex, meta.ID, http.StatusBadRequest,
 				"action_request_validation_exception", "update action is not supported")
 			scanner.Scan()
 			continue
 		case actionName == "delete":
-			reject("index", meta.Index, meta.ID, http.StatusBadRequest,
+			reject("delete", targetIndex, meta.ID, http.StatusBadRequest,
 				"action_request_validation_exception", "delete action is not supported")
 			continue
 		}
 
 		if !scanner.Scan() {
-			reject(actionName, meta.Index, meta.ID, http.StatusBadRequest,
+			if scanner.Err() != nil {
+				break
+			}
+			reject(actionName, targetIndex, meta.ID, http.StatusBadRequest,
 				"mapper_parsing_exception", "missing data line after action")
 			continue
 		}
 		doc := bytes.TrimSpace(scanner.Bytes())
 		if !esDocument(doc) {
-			reject(actionName, meta.Index, meta.ID, http.StatusBadRequest,
+			reject(actionName, targetIndex, meta.ID, http.StatusBadRequest,
 				"mapper_parsing_exception", "data line is not a JSON object")
 			continue
 		}
-		index := defaultIndex
-		if meta.indexSet {
-			index = meta.Index
-		}
+		index := targetIndex
 		if _, err := validateESIndexName(index); err != nil {
 			reject(actionName, index, meta.ID, http.StatusBadRequest, "invalid_index_name_exception", err.Error())
 			continue
@@ -378,11 +384,15 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 		for index, d := range byIndex {
 			refused[index] += len(d.items)
 		}
-		if limits.IsTooLarge(err) {
+		var maxBytesErr *http.MaxBytesError
+		switch {
+		case errors.Is(err, errESBulkMissingNewline):
+			respondESError(w, http.StatusBadRequest, "illegal_argument_exception", err.Error())
+		case limits.IsTooLarge(err), errors.As(err, &maxBytesErr):
 			respondESError(w, http.StatusRequestEntityTooLarge, "request_entity_too_large", err.Error())
-			return
+		default:
+			respondESError(w, http.StatusBadRequest, "mapper_parsing_exception", err.Error())
 		}
-		respondESError(w, http.StatusBadRequest, "mapper_parsing_exception", err.Error())
 		return
 	}
 	if len(order) == 0 && forbiddenCount > 0 && forbiddenCount == len(items) {
@@ -399,28 +409,103 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	esAppendItemError := func(err error) (int, string, string) {
+		switch {
+		case colstore.IngestRetryAfter(err) > 0 || errors.Is(err, columnar.ErrMaxIndexes):
+			return http.StatusTooManyRequests, "es_rejected_execution_exception", err.Error()
+		case errors.Is(err, columnar.ErrIndexUnavailable),
+			errors.Is(err, database.ErrLowSpace),
+			errors.Is(err, manifest.ErrFenced),
+			errors.Is(err, wal.ErrFenced),
+			errors.Is(err, wal.ErrUnavailable),
+			errors.Is(err, colstore.ErrStagingFull),
+			errors.Is(err, colstore.ErrS3Unavailable),
+			errors.Is(err, columnar.ErrClosed),
+			errors.Is(err, colstore.ErrClosed):
+			return http.StatusServiceUnavailable, "service_unavailable", err.Error()
+		case errors.Is(err, columnar.ErrIndexName):
+			return http.StatusBadRequest, "invalid_index_name_exception", err.Error()
+		default:
+			return http.StatusInternalServerError, "ingest_exception", err.Error()
+		}
+	}
+
+	var acceptedCount int64
+	applyIndexOutcome := func(index string, d *esIndexDocs, done colstore.Appended, failErr error) {
+		processed := len(d.items)
+		if failErr != nil || done.Unprocessed > 0 {
+			processed = min(len(d.items), int(done.Rows+done.Expired+done.Rejected))
+		}
+		allExpired := processed > 0 && done.Expired >= int64(processed) && done.Rows == 0
+		expPos := 0
+		for idx := 0; idx < processed; idx++ {
+			p := d.items[idx]
+			expired := allExpired
+			if !expired && expPos < len(done.ExpiredLines) && done.ExpiredLines[expPos] == idx {
+				expired = true
+				expPos++
+			}
+			if expired {
+				items[p.itemIdx] = makeErrorItem(p.action, index, p.docID,
+					http.StatusBadRequest, esExpiredErrorType, esExpiredReason)
+				s.recordESBulkItem(p.action, "rejected")
+				hasErrors = true
+				continue
+			}
+			items[p.itemIdx] = makeSuccessItem(p.action, index, p.docID)
+			s.recordESBulkItem(p.action, "ok")
+			acceptedCount++
+		}
+		if processed < len(d.items) {
+			itemStatus, itemType, itemReason := http.StatusInternalServerError, "ingest_exception", "document not processed"
+			if failErr != nil {
+				itemStatus, itemType, itemReason = esAppendItemError(failErr)
+			}
+			for _, p := range d.items[processed:] {
+				items[p.itemIdx] = makeErrorItem(p.action, index, p.docID,
+					itemStatus, itemType, itemReason)
+				s.recordESBulkItem(p.action, "rejected")
+			}
+			hasErrors = true
+		}
+	}
+
 	if dur != wal.DurabilityMemory && len(order) > 0 {
 		inputs := make([]database.DurableIndexInput, len(order))
 		for i, index := range order {
 			inputs[i] = database.DurableIndexInput{
-				Index: index,
-				Lines: byIndex[index].docs,
-				Text:  true,
+				Index:        index,
+				Lines:        byIndex[index].docs,
+				Text:         true,
+				TrackExpired: true,
 			}
 		}
 		results, _, err := s.db.AppendMultiWithDurability(r.Context(), inputs, dur)
 		elapsed := time.Since(start)
+		var anyStored bool
 		for i, done := range results {
 			s.promMetrics.recordProtocol("bulk", done.IngestTotals(len(inputs[i].Lines)))
-			s.recordIngestOutcome(r.Context(), "native", inputs[i].Index, done.Rows, int64(len(inputs[i].Lines)), done.Rejected+done.Expired, elapsed, err)
+			s.recordIngestOutcome(r.Context(), "bulk", inputs[i].Index, done.Rows, int64(len(inputs[i].Lines)), done.Rejected+done.Expired, elapsed, err)
+			if done.Rows > 0 {
+				anyStored = true
+			}
 		}
 		if err != nil {
 			s.promMetrics.RecordIngestError()
-			if wait := colstore.IngestRetryAfter(err); wait > 0 || errors.Is(err, columnar.ErrMaxIndexes) {
-				if wait > 0 {
-					w.Header().Set("Retry-After", ingestRetryAfterHeader(wait))
+			if !anyStored {
+				if wait := colstore.IngestRetryAfter(err); wait > 0 || errors.Is(err, columnar.ErrMaxIndexes) {
+					if wait > 0 {
+						w.Header().Set("Retry-After", ingestRetryAfterHeader(wait))
+					}
+					respondESError(w, http.StatusTooManyRequests, "es_rejected_execution_exception", err.Error())
+					for _, index := range order {
+						for _, p := range byIndex[index].items {
+							s.recordESBulkItem(p.action, "rejected")
+						}
+					}
+					return
 				}
-				respondESError(w, http.StatusTooManyRequests, "es_rejected_execution_exception", err.Error())
+				respondIngestError(w, err)
 				for _, index := range order {
 					for _, p := range byIndex[index].items {
 						s.recordESBulkItem(p.action, "rejected")
@@ -428,82 +513,98 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
-			respondIngestError(w, err)
-			for _, index := range order {
-				for _, p := range byIndex[index].items {
-					s.recordESBulkItem(p.action, "rejected")
+			for i, index := range order {
+				d := byIndex[index]
+				var done colstore.Appended
+				if i < len(results) {
+					done = results[i]
 				}
+				if done.Rows > 0 {
+					s.promMetrics.RecordIngest(int(done.Rows), len(d.docs))
+				}
+				applyIndexOutcome(index, d, done, err)
 			}
-			return
-		}
-		for _, index := range order {
-			d := byIndex[index]
-			s.promMetrics.RecordIngest(len(d.items), len(d.docs))
-			for _, p := range d.items {
-				items[p.itemIdx] = makeSuccessItem(p.action, index, p.docID)
-				s.recordESBulkItem(p.action, "ok")
+		} else {
+			for i, index := range order {
+				d := byIndex[index]
+				done := results[i]
+				s.promMetrics.RecordIngest(int(done.Rows), len(d.docs))
+				applyIndexOutcome(index, d, done, nil)
 			}
 		}
 	} else {
 		appended := 0
+		doneByIndex := make(map[string]colstore.Appended, len(order))
+		errByIndex := make(map[string]error)
 		for i, index := range order {
 			d := byIndex[index]
 			idxStart := time.Now()
-			done, err := s.db.AppendLinesContext(r.Context(), index, d.docs)
+			done, err := s.db.AppendLinesWithIntakeContext(r.Context(), index, d.docs, colstore.Intake{
+				Text:         true,
+				TrackExpired: true,
+			})
 			s.promMetrics.recordProtocol("bulk", done.IngestTotals(len(d.docs)))
-			s.recordIngestOutcome(r.Context(), "native", index, done.Rows, int64(len(d.docs)), done.Rejected+done.Expired, time.Since(idxStart), err)
+			s.recordIngestOutcome(r.Context(), "bulk", index, done.Rows, int64(len(d.docs)), done.Rejected+done.Expired, time.Since(idxStart), err)
+			if done.Rows > 0 {
+				appended += int(done.Rows)
+				s.promMetrics.RecordIngest(int(done.Rows), len(d.docs))
+			}
 			if err == nil {
-				appended += len(d.items)
-				s.promMetrics.RecordIngest(len(d.items), len(d.docs))
+				doneByIndex[index] = done
 				continue
 			}
 			s.promMetrics.RecordIngestError()
-			if wait := colstore.IngestRetryAfter(err); wait > 0 || errors.Is(err, columnar.ErrMaxIndexes) {
+			if appended == 0 {
 				for _, pending := range order[i+1:] {
 					refused[pending] += len(byIndex[pending].items)
 				}
-				if wait > 0 {
-					w.Header().Set("Retry-After", ingestRetryAfterHeader(wait))
+				if wait := colstore.IngestRetryAfter(err); wait > 0 || errors.Is(err, columnar.ErrMaxIndexes) {
+					if wait > 0 {
+						w.Header().Set("Retry-After", ingestRetryAfterHeader(wait))
+					}
+					respondESError(w, http.StatusTooManyRequests, "es_rejected_execution_exception", err.Error())
+				} else {
+					respondIngestError(w, err)
 				}
-				respondESError(w, http.StatusTooManyRequests, "es_rejected_execution_exception", err.Error())
 				for _, p := range d.items {
 					s.recordESBulkItem(p.action, "rejected")
 				}
+				for _, pending := range order[i+1:] {
+					for _, p := range byIndex[pending].items {
+						s.recordESBulkItem(p.action, "rejected")
+					}
+				}
 				return
 			}
-			if appended == 0 || errors.Is(err, database.ErrLowSpace) {
+			doneByIndex[index] = done
+			errByIndex[index] = err
+			if errors.Is(err, database.ErrLowSpace) {
 				for _, pending := range order[i+1:] {
 					refused[pending] += len(byIndex[pending].items)
+					errByIndex[pending] = err
 				}
-				respondIngestError(w, err)
-				for _, p := range d.items {
-					s.recordESBulkItem(p.action, "rejected")
-				}
-				return
+				break
 			}
-			itemStatus, itemType := http.StatusInternalServerError, "ingest_exception"
-			if errors.Is(err, columnar.ErrIndexUnavailable) {
-				itemStatus, itemType = http.StatusServiceUnavailable, "service_unavailable"
-			}
-			for _, p := range d.items {
-				items[p.itemIdx] = makeErrorItem(p.action, index, p.docID,
-					itemStatus, itemType, err.Error())
-				s.recordESBulkItem(p.action, "rejected")
-			}
-			d.items = nil
-			hasErrors = true
 		}
 		// Shippers count a 200 as stored, so the documents are durable first.
+		var syncedAny bool
 		for _, index := range order {
-			if len(byIndex[index].items) > 0 && respondIngestError(w, s.db.SyncIndex(index)) {
-				return
+			if doneByIndex[index].Rows == 0 {
+				continue
 			}
+			if syncErr := s.db.SyncIndex(index); syncErr != nil {
+				if !syncedAny {
+					respondIngestError(w, syncErr)
+					return
+				}
+				doneByIndex[index] = colstore.Appended{Unprocessed: int64(len(byIndex[index].items))}
+				errByIndex[index] = syncErr
+				continue
+			}
+			syncedAny = true
 		}
 		for _, index := range order {
-			for _, p := range byIndex[index].items {
-				items[p.itemIdx] = makeSuccessItem(p.action, index, p.docID)
-				s.recordESBulkItem(p.action, "ok")
-			}
+			applyIndexOutcome(index, byIndex[index], doneByIndex[index], errByIndex[index])
 		}
 	}
 
@@ -520,7 +621,7 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 			Action:       "ingest.write",
 			Resource:     strings.Join(order, ","),
 			StatusCode:   http.StatusOK,
-			RowsReturned: int64(len(items) - forbiddenCount),
+			RowsReturned: acceptedCount,
 		})
 	}
 	respondJSON(w, http.StatusOK, esBulkResponse{
@@ -586,6 +687,10 @@ func makeErrorItem(action, index, id string, httpStatus int, errType, reason str
 	switch action {
 	case "create":
 		return esBulkItemResult{Create: status}
+	case "update":
+		return esBulkItemResult{Update: status}
+	case "delete":
+		return esBulkItemResult{Delete: status}
 	default:
 		return esBulkItemResult{Index: status}
 	}
@@ -637,16 +742,13 @@ func (s *Server) handleESIndexDoc(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := decompressBody(r)
+	raw, err := io.ReadAll(r.Body)
 	if err != nil {
-		respondESError(w, http.StatusBadRequest, "mapper_parsing_exception",
-			fmt.Sprintf("failed to decompress request body: %v", err))
-		return
-	}
-	defer body.Close()
-
-	raw, err := io.ReadAll(body)
-	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if limits.IsTooLarge(err) || errors.As(err, &maxBytesErr) {
+			respondESError(w, http.StatusRequestEntityTooLarge, "request_entity_too_large", err.Error())
+			return
+		}
 		respondESError(w, http.StatusBadRequest, "mapper_parsing_exception", fmt.Sprintf("read body: %v", err))
 		return
 	}
@@ -670,7 +772,7 @@ func (s *Server) handleESIndexDoc(w http.ResponseWriter, r *http.Request) {
 		done, _, err = s.db.AppendWithDurability(r.Context(), indexName, line.Bytes(), colstore.Intake{Text: true}, dur)
 	}
 	s.promMetrics.recordProtocol("bulk", done.IngestTotals(line.Len()))
-	s.recordIngestOutcome(r.Context(), "native", indexName, done.Rows, int64(line.Len()), done.Rejected+done.Expired, time.Since(ingestStart), err)
+	s.recordIngestOutcome(r.Context(), "bulk", indexName, done.Rows, int64(line.Len()), done.Rejected+done.Expired, time.Since(ingestStart), err)
 	if err != nil {
 		s.promMetrics.RecordIngestError()
 		if wait := colstore.IngestRetryAfter(err); wait > 0 || errors.Is(err, columnar.ErrMaxIndexes) {
@@ -683,7 +785,11 @@ func (s *Server) handleESIndexDoc(w http.ResponseWriter, r *http.Request) {
 		respondIngestError(w, err)
 		return
 	}
-	s.promMetrics.RecordIngest(1, line.Len())
+	if done.Expired > 0 && done.Rows == 0 {
+		respondESError(w, http.StatusBadRequest, esExpiredErrorType, esExpiredReason)
+		return
+	}
+	s.promMetrics.RecordIngest(int(done.Rows), line.Len())
 
 	respondJSON(w, http.StatusCreated, esIndexDocResponse{
 		ID:     generateESDocID(),

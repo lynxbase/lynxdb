@@ -12,6 +12,7 @@ import (
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
 	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
+	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 )
 
 func strVal(v string) *commonpb.AnyValue {
@@ -453,5 +454,67 @@ func TestLogsToEvents_PreservesBodylessAndStructured(t *testing.T) {
 	arr := ev.GetField("arr").AsString()
 	if !bytes.Equal([]byte(arr), []byte(`["a",1]`)) {
 		t.Fatalf("arr = %q, want [\"a\",1]", arr)
+	}
+}
+
+func TestShortProtobufTraceAndSpanIDsRejectedOrIgnored(t *testing.T) {
+	// Log record with only a short 2-byte TraceId must be treated as vacuous/empty.
+	logBatches, logStats := MapLogsToBatches([]*logspb.ResourceLogs{{
+		ScopeLogs: []*logspb.ScopeLogs{{
+			LogRecords: []*logspb.LogRecord{
+				{TraceId: []byte{0xab, 0xcd}},
+				{SpanId: []byte{0xab, 0xcd}},
+			},
+		}},
+	}}, shred.Options{})
+	defer ReleaseBatches(logBatches)
+	if logStats.Accepted != 0 || logStats.EmptyRecords != 2 {
+		t.Fatalf("short log IDs stats = %+v, want Accepted=0 EmptyRecords=2", logStats)
+	}
+
+	// LogsToEvents must also ignore non-canonical trace/span ID lengths.
+	evs := LogsToEvents([]*logspb.ResourceLogs{{
+		ScopeLogs: []*logspb.ScopeLogs{{
+			LogRecords: []*logspb.LogRecord{{
+				Body:    strVal("hello"),
+				TraceId: []byte{0xab, 0xcd},
+				SpanId:  []byte{0x12, 0x34},
+			}},
+		}},
+	}})
+	if len(evs) != 1 || !evs[0].GetField("trace_id").IsNull() || !evs[0].GetField("span_id").IsNull() {
+		t.Fatalf("LogsToEvents stored invalid short IDs: %+v", evs)
+	}
+
+	// Span with only short TraceId/SpanId is vacuous; span with name and short IDs omits trace_id/span_id/parent_span_id.
+	spanBatches, spanStats := MapTracesToBatches([]*tracepb.ResourceSpans{{
+		ScopeSpans: []*tracepb.ScopeSpans{{
+			Spans: []*tracepb.Span{
+				{TraceId: []byte{0xab, 0xcd}, SpanId: []byte{0x12}},
+				{
+					Name:         "op",
+					TraceId:      []byte{0xab, 0xcd},
+					SpanId:       []byte{0x12},
+					ParentSpanId: []byte{0x34},
+					Links:        []*tracepb.Span_Link{{TraceId: []byte{0xab}, SpanId: []byte{0xcd}}},
+				},
+			},
+		}},
+	}}, shred.Options{})
+	defer ReleaseBatches(spanBatches)
+	if spanStats.Accepted != 1 || spanStats.EmptyRecords != 1 {
+		t.Fatalf("short span IDs stats = %+v, want Accepted=1 EmptyRecords=1", spanStats)
+	}
+	b := spanBatches[0].Batch
+	for _, field := range []string{"trace_id", "span_id", "parent_span_id"} {
+		if c := b.Lookup(field, vec.KindString); c != nil {
+			if _, ok := c.ValueAt(0); ok {
+				t.Fatalf("span stored invalid short %s", field)
+			}
+		}
+	}
+	links := lookupVariantJSON(t, b, "span.links", 0)
+	if strings.Contains(links, "trace_id") || strings.Contains(links, "span_id") {
+		t.Fatalf("span links stored invalid short IDs: %s", links)
 	}
 }

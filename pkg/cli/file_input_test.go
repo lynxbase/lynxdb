@@ -74,6 +74,19 @@ func TestMalformedJSON(t *testing.T) {
 	}
 }
 
+func TestCSVRejectsDuplicateHeadersAndRaggedRows(t *testing.T) {
+	for name, content := range map[string]string{
+		"dupe.csv":  "id,k,k\n1,red,blue\n",
+		"wide.csv":  "id,s\na,1,extra\n",
+		"short.csv": "id,s\nb\n",
+	} {
+		path := writeTemp(t, name, content)
+		if _, _, err := runCmd(t, "query", "--file", path, "stats count()"); err == nil {
+			t.Errorf("%s: expected error for malformed CSV, got nil", name)
+		}
+	}
+}
+
 func TestQueryInputFormat(t *testing.T) {
 	path := writeTemp(t, "events.txt", "name\tage\nJane\t25\nJohn\t30\n")
 	out, _, err := runCmd(t, "query", "--file", path, "--input-format", "tsv", "--format", "json", "stats avg(age) as average")

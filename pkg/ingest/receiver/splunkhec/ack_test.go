@@ -28,3 +28,17 @@ func TestAckStore_LRUEviction(t *testing.T) {
 		t.Fatalf("ack %d = false, want true", second)
 	}
 }
+
+func TestAckStore_DuplicateIDInSingleCheck(t *testing.T) {
+	store := NewAckStore(10)
+	id := store.Record("channel-a", true)
+
+	acks := store.Check("channel-a", []int{id, id})
+	if !acks[id] {
+		t.Fatalf("ack %d = false when duplicated in one check, want true", id)
+	}
+	again := store.Check("channel-a", []int{id})
+	if again[id] {
+		t.Fatalf("ack %d = true on second check, want false after consumption", id)
+	}
+}

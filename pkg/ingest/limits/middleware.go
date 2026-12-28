@@ -27,6 +27,9 @@ type Config struct {
 	// the limits, for the error that a rejected body gets.
 	CompressedSetting   string
 	DecompressedSetting string
+	// WriteError optionally overrides the default JSON error envelope (used by
+	// OTLP/HTTP to return serialized google.rpc.Status responses).
+	WriteError func(w http.ResponseWriter, r *http.Request, status int, msg string)
 }
 
 type Hook interface {
@@ -64,10 +67,18 @@ func DualLimitMiddleware(cfg Config, hook Hook) func(http.Handler) http.Handler 
 				return
 			}
 
+			writeErr := func(dst http.ResponseWriter, status int, msg string) {
+				if cfg.WriteError != nil {
+					cfg.WriteError(dst, r, status, msg)
+					return
+				}
+				writeError(dst, status, msg)
+			}
+
 			encoding := normalizeEncoding(r.Header.Get("Content-Encoding"))
 			if cfg.MaxCompressedBytes > 0 && r.ContentLength > cfg.MaxCompressedBytes {
 				recordReject(hook, StageCompressed, encoding)
-				writeError(w, http.StatusRequestEntityTooLarge, (&TooLargeError{
+				writeErr(w, http.StatusRequestEntityTooLarge, (&TooLargeError{
 					Stage:    StageCompressed,
 					Encoding: encoding,
 					Limit:    cfg.MaxCompressedBytes,
@@ -83,25 +94,33 @@ func DualLimitMiddleware(cfg Config, hook Hook) func(http.Handler) http.Handler 
 				if IsTooLarge(err) {
 					status = http.StatusRequestEntityTooLarge
 				}
-				writeError(w, status, err.Error())
+				writeErr(w, status, err.Error())
 				return
 			}
 
+			defer wrapped.Close()
 			r.Body = wrapped
-			r.ContentLength = -1
 			r.Header.Del("Content-Encoding")
 
 			if encoding == "" || encoding == "identity" {
 				next.ServeHTTP(w, r)
 				return
 			}
+			r.ContentLength = -1
 
 			rw := newCaptureResponseWriter(w)
 			next.ServeHTTP(rw, r)
-			// A handler that answered the limit itself keeps its reply,
-			// which may say what it took of the body before the limit.
-			if tooLarge := state.tooLarge(); tooLarge != nil && rw.code != http.StatusRequestEntityTooLarge {
-				writeError(w, http.StatusRequestEntityTooLarge, tooLarge.Error())
+			// A handler that answered the limit, backpressure, or service
+			// availability itself keeps its reply, which may say what it took
+			// of the body before stopping.
+			if tooLarge := state.tooLarge(); tooLarge != nil &&
+				rw.code != http.StatusRequestEntityTooLarge &&
+				rw.code != http.StatusTooManyRequests &&
+				rw.code != http.StatusServiceUnavailable {
+				if conn := rw.header.Get("Connection"); conn != "" {
+					w.Header().Set("Connection", conn)
+				}
+				writeErr(w, http.StatusRequestEntityTooLarge, tooLarge.Error())
 				return
 			}
 			rw.flush()
@@ -197,6 +216,9 @@ func (r *capReadCloser) Read(p []byte) (int, error) {
 	}
 	n, err := r.r.Read(p)
 	if n == 0 {
+		if tooLarge := r.state.tooLarge(); tooLarge != nil {
+			return 0, tooLarge
+		}
 		return 0, err
 	}
 	if r.read+int64(n) > r.limit {

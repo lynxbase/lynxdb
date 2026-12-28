@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/config"
 )
@@ -335,7 +336,7 @@ func TestIntegration_HEC_AckAfterUnfinishedLines(t *testing.T) {
 	if answer["skipped_lines"] != float64(10) {
 		t.Errorf("answer = %v, want 10 skipped lines", answer)
 	}
-	ev := requireSingleEvent(t, srv, `{"code":200,"details":{"event":"inside","host":"wrong"}}`)
+	ev := requireSingleEvent(t, srv, `{"details":{"event":"inside","host":"wrong"},"code":200}`)
 	if ev["host"] != "web-01" {
 		t.Fatalf("host = %v, want web-01", ev["host"])
 	}
@@ -352,7 +353,7 @@ func TestIntegration_HEC_MultilineObject_SameAsOneLine(t *testing.T) {
 	if status != http.StatusOK || answer["skipped_lines"] != nil {
 		t.Fatalf("one line: status = %d, answer = %v; want 200 and no skips", status, answer)
 	}
-	want := requireStored(t, srv, `{"code":200,"details":{"event":"inside","host":"wrong"}}`)[0]
+	want := requireStored(t, srv, `{"details":{"event":"inside","host":"wrong"},"code":200}`)[0]
 
 	srv2, cleanup2 := startHECTestServer(t)
 	defer cleanup2()
@@ -360,7 +361,7 @@ func TestIntegration_HEC_MultilineObject_SameAsOneLine(t *testing.T) {
 	if status != http.StatusOK || answer["skipped_lines"] != nil {
 		t.Fatalf("several lines: status = %d, answer = %v; want 200 and no skips", status, answer)
 	}
-	got := requireStored(t, srv2, `{"code":200,"details":{"event":"inside","host":"wrong"}}`)[0]
+	got := requireStored(t, srv2, `{"details":{"event":"inside","host":"wrong"},"code":200}`)[0]
 	if got["host"] != "web-01" || got["host"] != want["host"] || got["_raw"] != want["_raw"] {
 		t.Fatalf("several lines stored %v, want the fields of %v", got, want)
 	}
@@ -451,5 +452,253 @@ func TestIntegration_HEC_TruncatedGzip_FailsWithoutAck(t *testing.T) {
 	}
 	if got := storedRows(srv); got != 0 {
 		t.Fatalf("stored rows = %d, want 0", got)
+	}
+}
+
+func TestIntegration_HEC_HealthVersioned(t *testing.T) {
+	srv, cleanup := startHECTestServer(t)
+	defer cleanup()
+
+	for _, path := range []string{"/services/collector/health", "/services/collector/health/1.0"} {
+		resp, err := http.Get("http://" + srv.Addr() + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || body["code"] != float64(17) {
+			t.Fatalf("GET %s: status=%d body=%v, want 200 code 17", path, resp.StatusCode, body)
+		}
+	}
+}
+
+func TestIntegration_HEC_QueryChannelAndOneShotAck(t *testing.T) {
+	srv, cleanup := startHECTestServer(t)
+	defer cleanup()
+
+	const ch = "FE0ECFAD-13D5-401B-847D-77833BD77131"
+	status, evResp := postHEC(t, srv, "/services/collector/event?channel="+ch, `{"event":"via-url"}`)
+	if status != http.StatusOK || evResp["ackId"] == nil {
+		t.Fatalf("event via ?channel=: status=%d body=%v, want ackId", status, evResp)
+	}
+	ackID := int(evResp["ackId"].(float64))
+
+	// First ACK poll via ?channel= returns true and consumes it.
+	status, ackResp := postHEC(t, srv, "/services/collector/ack?channel="+ch, fmt.Sprintf(`{"acks":[%d,9999]}`, ackID))
+	if status != http.StatusOK {
+		t.Fatalf("first ack status = %d", status)
+	}
+	acks := ackResp["acks"].(map[string]any)
+	if acks[fmt.Sprint(ackID)] != true || acks["9999"] != false {
+		t.Fatalf("first acks = %v, want %d=true, 9999=false", acks, ackID)
+	}
+
+	// Second ACK poll must return false (consumed on first read).
+	status, ackResp2 := postHEC(t, srv, "/services/collector/ack?channel="+ch, fmt.Sprintf(`{"acks":[%d]}`, ackID))
+	if status != http.StatusOK {
+		t.Fatalf("second ack status = %d", status)
+	}
+	if ackResp2["acks"].(map[string]any)[fmt.Sprint(ackID)] != false {
+		t.Fatalf("second ack = %v, want false (one-shot)", ackResp2)
+	}
+}
+
+func TestIntegration_HEC_RetentionReportsExpiredAndNegativeAck(t *testing.T) {
+	cfg := Config{
+		DataDir:   t.TempDir(),
+		Retention: 7 * 24 * time.Hour,
+		Ingest:    config.DefaultConfig().Ingest,
+	}
+	srv, cleanup := startTestServerWithConfig(t, cfg)
+	defer cleanup()
+
+	const ch = "FE0ECFAD-13D5-401B-847D-77833BD77131"
+	req, _ := http.NewRequest(http.MethodPost, "http://"+srv.Addr()+"/services/collector/event",
+		strings.NewReader(`{"event":"expired","time":946684800}`))
+	req.Header.Set("X-Splunk-Request-Channel", ch)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || body["expired"] != float64(1) {
+		t.Fatalf("expired HEC event: status=%d body=%v, want 200 with expired=1", resp.StatusCode, body)
+	}
+	ackID := int(body["ackId"].(float64))
+	status, ackResp := postHEC(t, srv, "/services/collector/ack?channel="+ch, fmt.Sprintf(`{"acks":[%d]}`, ackID))
+	if status != http.StatusOK || ackResp["acks"].(map[string]any)[fmt.Sprint(ackID)] != false {
+		t.Fatalf("expired ACK = %d %v, want false", status, ackResp)
+	}
+	if got := storedRows(srv); got != 0 {
+		t.Fatalf("stored rows = %d, want 0", got)
+	}
+}
+
+func TestIntegration_HEC_MissingAndBlankEventsRejected(t *testing.T) {
+	srv, cleanup := startHECTestServer(t)
+	defer cleanup()
+
+	status, body := postHEC(t, srv, "/services/collector/event", `{"source":"missing"}`)
+	if status != http.StatusBadRequest || body["code"] != float64(12) {
+		t.Fatalf("missing event: status=%d body=%v, want 400 code 12", status, body)
+	}
+	status, body = postHEC(t, srv, "/services/collector/event", `{"event":"","source":"empty"}`)
+	if status != http.StatusBadRequest || body["code"] != float64(13) {
+		t.Fatalf("blank event: status=%d body=%v, want 400 code 13", status, body)
+	}
+	// Mixed batch skips empty object and stores valid siblings.
+	status, body = postHEC(t, srv, "/services/collector/event", `{"event":"ok"}{}{"event":"ok2"}`)
+	if status != http.StatusOK || body["skipped_lines"] != float64(1) {
+		t.Fatalf("mixed batch: status=%d body=%v, want 200 skipped_lines=1", status, body)
+	}
+	requireStored(t, srv, "ok", "ok2")
+}
+
+func TestIntegration_HEC_ExactInt64DuplicateKeysNestedFieldsAndTimestamps(t *testing.T) {
+	srv, cleanup := startHECTestServer(t)
+	defer cleanup()
+
+	// QA 08: Exact 64-bit integers in event, fields, and _raw.
+	intBody := `{"event":{"a":9007199254740993,"b":9223372036854775807,"c":-9223372036854775808},"fields":{"id":9007199254740993}}`
+	status, body := postHEC(t, srv, "/services/collector/event", intBody)
+	if status != http.StatusOK {
+		t.Fatalf("int64 post: %d %v", status, body)
+	}
+
+	// QA 09: Duplicate keys and nested/dotted collisions.
+	for _, b := range []string{
+		`{"event":{"id":1,"id":2}}`,
+		`{"event":{"a.b":"flat","a":{"b":1},"arr":[1,2],"kid":{"n":3}}}`,
+	} {
+		status, body = postHEC(t, srv, "/services/collector/event", b)
+		if status != http.StatusOK {
+			t.Fatalf("nested post: %d %v", status, body)
+		}
+	}
+
+	// QA 10: Fractional seconds and integer s/ms/us/ns epochs.
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{`1798416000.123`, "2026-12-28T00:00:00.123Z"},
+		{`"1798416000.123456789"`, "2026-12-28T00:00:00.123456789Z"},
+		{`1798416000123`, "2026-12-28T00:00:00.123Z"},
+		{`1798416000123456`, "2026-12-28T00:00:00.123456Z"},
+		{`1798416000123456789`, "2026-12-28T00:00:00.123456789Z"},
+	} {
+		payload := fmt.Sprintf(`{"event":"ts-%s","time":%s}`, strings.Trim(tc.raw, `"`), tc.raw)
+		status, body = postHEC(t, srv, "/services/collector/event", payload)
+		if status != http.StatusOK {
+			t.Fatalf("time %s: %d %v", tc.raw, status, body)
+		}
+	}
+
+	// Query back using NDJSON format with json.Number to preserve 64-bit precision.
+	resp, err := http.Get("http://" + srv.Addr() + "/api/v1/query?q=source%3Dmain&lang=ppl&format=ndjson&no_cache=true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("query status %d: %s", resp.StatusCode, raw)
+	}
+
+	var rows []map[string]any
+	for _, line := range bytes.Split(bytes.TrimSpace(raw), []byte("\n")) {
+		dec := json.NewDecoder(bytes.NewReader(line))
+		dec.UseNumber()
+		var row map[string]any
+		if err := dec.Decode(&row); err != nil {
+			t.Fatalf("decode row %q: %v", line, err)
+		}
+		if _, isMeta := row["__meta"]; isMeta {
+			continue
+		}
+		rows = append(rows, row)
+	}
+	if len(rows) != 8 {
+		t.Fatalf("got %d rows, want 8", len(rows))
+	}
+
+	foundInt, foundDup, foundNested := false, false, false
+	timesByRaw := map[string]string{}
+	for _, r := range rows {
+		rawStr, _ := r["_raw"].(string)
+		switch {
+		case strings.Contains(rawStr, "9007199254740993"):
+			foundInt = true
+			if r["a"] != json.Number("9007199254740993") ||
+				r["b"] != json.Number("9223372036854775807") ||
+				r["c"] != json.Number("-9223372036854775808") ||
+				r["id"] != json.Number("9007199254740993") {
+				t.Fatalf("int64 row corrupted: %+v", r)
+			}
+			if rawStr != `{"a":9007199254740993,"b":9223372036854775807,"c":-9223372036854775808}` {
+				t.Fatalf("int64 _raw corrupted: %q", rawStr)
+			}
+		case rawStr == `{"id":1,"id":2}`:
+			foundDup = true
+			ids, ok := r["id"].([]any)
+			if !ok || len(ids) != 2 || ids[0] != json.Number("1") || ids[1] != json.Number("2") {
+				t.Fatalf("duplicate key row = %+v, want id=[1,2]", r)
+			}
+		case strings.Contains(rawStr, `"kid"`):
+			foundNested = true
+			ab, ok := r["a.b"].([]any)
+			if !ok || len(ab) != 2 || ab[0] != "flat" || ab[1] != json.Number("1") {
+				t.Fatalf("nested collision a.b = %+v, want [flat, 1]", r["a.b"])
+			}
+			if r["kid.n"] != json.Number("3") {
+				t.Fatalf("kid.n = %+v, want 3", r["kid.n"])
+			}
+			arr, ok := r["arr"].([]any)
+			if !ok || len(arr) != 2 {
+				t.Fatalf("arr = %+v, want [1, 2]", r["arr"])
+			}
+		case strings.HasPrefix(rawStr, "ts-"):
+			timesByRaw[rawStr], _ = r["_time"].(string)
+		}
+	}
+	if !foundInt || !foundDup || !foundNested {
+		t.Fatalf("missing expected rows: int=%v dup=%v nested=%v", foundInt, foundDup, foundNested)
+	}
+	for rawKey, wantTime := range map[string]string{
+		"ts-1798416000.123":       "2026-12-28T00:00:00.123Z",
+		"ts-1798416000.123456789": "2026-12-28T00:00:00.123456789Z",
+		"ts-1798416000123":        "2026-12-28T00:00:00.123Z",
+		"ts-1798416000123456":     "2026-12-28T00:00:00.123456Z",
+		"ts-1798416000123456789":  "2026-12-28T00:00:00.123456789Z",
+	} {
+		if got := timesByRaw[rawKey]; got != wantTime {
+			t.Errorf("%s: _time = %q, want %q", rawKey, got, wantTime)
+		}
+	}
+}
+
+func TestHEC_EventAndFieldsOverlapPreservesScalar(t *testing.T) {
+	t.Parallel()
+	srv, cleanup := startHECTestServer(t)
+	defer cleanup()
+
+	body := `{"event":{"env":"prod","only_event":1},"fields":{"env":"prod","only_fields":2}}` + "\n"
+	status, resp := postHEC(t, srv, "/services/collector/event", body)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d (%v), want 200", status, resp)
+	}
+
+	events := queryEvents(t, srv.Addr(), `{"q":"source=main"}`)
+	if len(events) != 1 {
+		t.Fatalf("events = %d, want 1", len(events))
+	}
+	if got, ok := events[0]["env"].(string); !ok || got != "prod" {
+		t.Fatalf("env = %#v (%T), want scalar string \"prod\"", events[0]["env"], events[0]["env"])
+	}
+	if events[0]["only_fields"] != float64(2) {
+		t.Fatalf("only_fields = %#v, want 2", events[0]["only_fields"])
 	}
 }

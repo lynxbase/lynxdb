@@ -272,10 +272,12 @@ func buildTimesFromColumn(dst []int64, col *vec.Column, leaf *parquetpage.Leaf, 
 	case vec.KindInt:
 		for i := 0; i < rows; i++ {
 			if col.IsValid(i) {
-				dst[i] = shred.EpochNanos(col.Int(i))
-			} else {
-				dst[i] = 0
+				if ns, ok := shred.EpochNanosChecked(col.Int(i)); ok {
+					dst[i] = ns
+					continue
+				}
 			}
+			dst[i] = 0
 		}
 	case vec.KindFloat:
 		for i := 0; i < rows; i++ {
@@ -550,6 +552,8 @@ func lookupVariantObjectKey(obj, wantKey []byte) ([]byte, bool) {
 		return nil, false
 	}
 	pos := 5
+	var found []byte
+	var matched bool
 	for pos < end {
 		kLen, n := binary.Uvarint(obj[pos:end])
 		if n <= 0 || pos+n+int(kLen) > end {
@@ -563,12 +567,13 @@ func lookupVariantObjectKey(obj, wantKey []byte) ([]byte, bool) {
 			return nil, false
 		}
 		if len(wantKey) == int(kLen) && string(obj[kStart:kEnd]) == string(wantKey) {
-			return obj[vStart:vEnd], true
+			found = obj[vStart:vEnd]
+			matched = true
 		}
 		pos = vEnd
 	}
 
-	return nil, false
+	return found, matched
 }
 
 func skipVariantValue(b []byte, pos, end int) (int, bool) {

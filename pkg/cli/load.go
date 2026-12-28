@@ -238,9 +238,11 @@ func renderLoadProgress(snap *load.JobSnapshot) {
 	if snap.ETASeconds > 0 {
 		eta = fmt.Sprintf(" eta=%s", (time.Duration(snap.ETASeconds) * time.Second).Round(time.Second))
 	}
+	remoteGets := snap.S3Gets + snap.HTTPGets
+	remoteRetries := snap.S3Retries + snap.HTTPRetries
 	fmt.Fprintf(os.Stderr, "\r  %s  files %d/%d (skip %d fail %d)  rows %d  %.1f MB/s  gets %d (retries %d)%s   ",
 		snap.ID, snap.FilesDone, snap.FilesTotal, snap.FilesSkipped, snap.FilesFailed,
-		snap.RowsLoaded, snap.ThroughputMBS, snap.S3Gets, snap.S3Retries, eta)
+		snap.RowsLoaded, snap.ThroughputMBS, remoteGets, remoteRetries, eta)
 }
 
 func clearProgressLine() {
@@ -266,8 +268,10 @@ func printLoadSnapshot(snap *load.JobSnapshot) error {
 		fmt.Printf(", %d failed", snap.RowsFailed)
 	}
 	fmt.Println()
-	if snap.S3Gets > 0 || snap.S3Retries > 0 {
-		fmt.Printf("Remote:   %d GETs, %d retries\n", snap.S3Gets, snap.S3Retries)
+	remoteGets := snap.S3Gets + snap.HTTPGets
+	remoteRetries := snap.S3Retries + snap.HTTPRetries
+	if remoteGets > 0 || remoteRetries > 0 {
+		fmt.Printf("Remote:   %d GETs, %d retries\n", remoteGets, remoteRetries)
 	}
 	if snap.ThroughputMBS > 0 {
 		fmt.Printf("Rate:     %.1f MB/s\n", snap.ThroughputMBS)

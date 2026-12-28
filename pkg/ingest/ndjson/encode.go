@@ -38,6 +38,13 @@ func AppendEvent(dst []byte, ev *event.Event) []byte {
 			written[f.k] = true
 		}
 	}
+	for _, rawObj := range ev.RawJSONObjects {
+		var objWritten []string
+		dst, n, objWritten = appendRawJSONObjectMembers(dst, rawObj, n, written)
+		for _, k := range objWritten {
+			written[k] = true
+		}
+	}
 	names := make([]string, 0, len(ev.Fields))
 	for k, v := range ev.Fields {
 		if !v.IsNull() && !written[k] {
@@ -51,6 +58,146 @@ func AppendEvent(dst []byte, ev *event.Event) []byte {
 	}
 
 	return append(dst, '}')
+}
+
+// appendRawJSONObjectMembers streams top-level key:value members from a valid
+// JSON object byte slice directly into dst, preserving exact number literals,
+// duplicate keys within the same object, and nested structure while skipping
+// keys already emitted by the event envelope or an earlier raw JSON object.
+func appendRawJSONObjectMembers(dst, obj []byte, count int, skipKeys map[string]bool) ([]byte, int, []string) {
+	pos := skipJSONSpace(obj, 0)
+	if pos >= len(obj) || obj[pos] != '{' {
+		return dst, count, nil
+	}
+	pos = skipJSONSpace(obj, pos+1)
+	if pos < len(obj) && obj[pos] == '}' {
+		return dst, count, nil
+	}
+	var added []string
+	for pos < len(obj) {
+		if obj[pos] != '"' {
+			return dst, count, added
+		}
+		keyEnd, hasEscape := scanJSONString(obj, pos)
+		if keyEnd < 0 {
+			return dst, count, added
+		}
+		rawKey := obj[pos:keyEnd]
+		var keyName string
+		if !hasEscape {
+			keyName = string(rawKey[1 : len(rawKey)-1])
+		} else if err := json.Unmarshal(rawKey, &keyName); err != nil {
+			return dst, count, added
+		}
+		pos = skipJSONSpace(obj, keyEnd)
+		if pos >= len(obj) || obj[pos] != ':' {
+			return dst, count, added
+		}
+		valStart := skipJSONSpace(obj, pos+1)
+		valEnd := skipJSONValue(obj, valStart)
+		if valEnd <= valStart {
+			return dst, count, added
+		}
+		if !skipKeys[keyName] {
+			if count > 0 {
+				dst = append(dst, ',')
+			}
+			count++
+			dst = append(dst, rawKey...)
+			dst = append(dst, ':')
+			dst = append(dst, obj[valStart:valEnd]...)
+			added = append(added, keyName)
+		}
+		pos = skipJSONSpace(obj, valEnd)
+		if pos >= len(obj) {
+			return dst, count, added
+		}
+		if obj[pos] == ',' {
+			pos = skipJSONSpace(obj, pos+1)
+			continue
+		}
+		if obj[pos] == '}' {
+			return dst, count, added
+		}
+		return dst, count, added
+	}
+	return dst, count, added
+}
+
+func skipJSONSpace(b []byte, pos int) int {
+	for pos < len(b) {
+		switch b[pos] {
+		case ' ', '\t', '\r', '\n':
+			pos++
+		default:
+			return pos
+		}
+	}
+	return pos
+}
+
+func scanJSONString(b []byte, pos int) (end int, hasEscape bool) {
+	if pos >= len(b) || b[pos] != '"' {
+		return -1, false
+	}
+	pos++
+	for pos < len(b) {
+		switch b[pos] {
+		case '\\':
+			hasEscape = true
+			pos += 2
+		case '"':
+			return pos + 1, hasEscape
+		default:
+			pos++
+		}
+	}
+	return -1, hasEscape
+}
+
+func skipJSONValue(b []byte, pos int) int {
+	if pos >= len(b) {
+		return -1
+	}
+	switch b[pos] {
+	case '"':
+		end, _ := scanJSONString(b, pos)
+		return end
+	case '{', '[':
+		depth := 0
+		for pos < len(b) {
+			switch b[pos] {
+			case '"':
+				end, _ := scanJSONString(b, pos)
+				if end < 0 {
+					return -1
+				}
+				pos = end
+			case '{', '[':
+				depth++
+				pos++
+			case '}', ']':
+				depth--
+				pos++
+				if depth == 0 {
+					return pos
+				}
+			default:
+				pos++
+			}
+		}
+		return -1
+	default:
+		for pos < len(b) {
+			switch b[pos] {
+			case ',', '}', ']', ' ', '\t', '\r', '\n':
+				return pos
+			default:
+				pos++
+			}
+		}
+		return pos
+	}
 }
 
 func appendValue(dst []byte, v event.Value) []byte {

@@ -331,10 +331,10 @@ func (c *conversion) convertTimes(v *values, r *raw, n int) error {
 		ok := false
 		switch c.out {
 		case outInt:
-			t, ok = shred.EpochNanos(conv.ints[i]), true
+			t, ok = shred.EpochNanosChecked(conv.ints[i])
 		case outNumber:
 			if !conv.big[i] {
-				t, ok = shred.EpochNanos(conv.ints[i]), true
+				t, ok = shred.EpochNanosChecked(conv.ints[i])
 			}
 		case outFloat:
 			t, ok = shred.EpochFloat(conv.floats[i])
@@ -379,7 +379,7 @@ func (c *conversion) decimals(v *values, r *raw, n int) error {
 			small = r.i64[i]
 		default:
 			b := r.bytesAt(i)
-			if len(b) > 16 {
+			if len(b) > parquetpage.MaxDecimalBytes {
 				return fmt.Errorf("parquet: decimal of %d bytes", len(b))
 			}
 			small, fits = parquetpage.TwosComplement(b, &scratch)
@@ -394,7 +394,12 @@ func (c *conversion) decimals(v *values, r *raw, n int) error {
 		case outFloat:
 			// A precision of at most maxFloatDigits keeps the unscaled
 			// value below 2^53, so the quotient is the decimal rounded once.
-			v.floats[i] = float64(small) / math.Pow10(int(c.scale))
+			if fits {
+				v.floats[i] = float64(small) / math.Pow10(int(c.scale))
+			} else {
+				f, _ := scratch.Float64()
+				v.floats[i] = f / math.Pow10(int(c.scale))
+			}
 		default:
 			if fits {
 				scratch.SetInt64(small)

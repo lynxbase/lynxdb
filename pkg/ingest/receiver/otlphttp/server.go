@@ -24,8 +24,13 @@ import (
 	tracecollector "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	statuspb "google.golang.org/genproto/googleapis/rpc/status"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 const maxPooledReadBufBytes = 4 << 20
@@ -108,10 +113,38 @@ func New(cfg Config, submit otlpcommon.SubmitBatchFunc, logger *slog.Logger, met
 	}
 	r.router.Store(router)
 	mux := http.NewServeMux()
-	// Logs and traces are served; metrics still returns 404.
-	mux.HandleFunc("POST /v1/logs", r.handleLogs)
-	mux.HandleFunc("POST /v1/traces", r.handleTraces)
-	handler := limits.DualLimitMiddleware(cfg.Limits, metrics)(mux)
+	// Logs and traces are served; unsupported signals and methods return
+	// google.rpc.Status errors matching the request Content-Type.
+	mux.HandleFunc("/v1/logs", func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			WriteStatusError(w, RequestEncodingForHeader(req.Header.Get("Content-Type")), http.StatusMethodNotAllowed, codes.Unimplemented, "method not allowed", 0)
+			return
+		}
+		r.handleLogs(w, req)
+	})
+	mux.HandleFunc("/v1/traces", func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			WriteStatusError(w, RequestEncodingForHeader(req.Header.Get("Content-Type")), http.StatusMethodNotAllowed, codes.Unimplemented, "method not allowed", 0)
+			return
+		}
+		r.handleTraces(w, req)
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, req *http.Request) {
+		WriteStatusError(w, RequestEncodingForHeader(req.Header.Get("Content-Type")), http.StatusNotFound, codes.Unimplemented, "not found", 0)
+	})
+	limitsCfg := cfg.Limits
+	if limitsCfg.WriteError == nil {
+		limitsCfg.WriteError = func(w http.ResponseWriter, req *http.Request, status int, msg string) {
+			grpcCode := codes.InvalidArgument
+			if status == http.StatusRequestEntityTooLarge {
+				grpcCode = codes.ResourceExhausted
+			}
+			WriteStatusError(w, RequestEncodingForHeader(req.Header.Get("Content-Type")), status, grpcCode, msg, 0)
+		}
+	}
+	handler := limits.DualLimitMiddleware(limitsCfg, metrics)(mux)
 	if cfg.Middleware != nil {
 		handler = cfg.Middleware(handler)
 	}
@@ -193,17 +226,17 @@ func (r *Receiver) handleLogs(w http.ResponseWriter, req *http.Request) {
 		var err error
 		headerIdx, err = extractHTTPHeaderIndex(req.Header, router)
 		if err != nil {
-			http.Error(w, "invalid index header: "+err.Error(), http.StatusBadRequest)
+			WriteStatusError(w, encoding, http.StatusBadRequest, codes.InvalidArgument, "invalid index header: "+err.Error(), 0)
 			return
 		}
 		if headerIdx != "" && r.cfg.AuthorizeIndex != nil && !r.cfg.AuthorizeIndex(req.Context(), headerIdx) {
-			http.Error(w, "the API key is not authorized for index "+headerIdx, http.StatusForbidden)
+			WriteStatusError(w, encoding, http.StatusForbidden, codes.PermissionDenied, "the API key is not authorized for index "+headerIdx, 0)
 			return
 		}
 	}
 	submitCtx, durErr := parseOTLPHTTPDurability(req)
 	if durErr != nil {
-		http.Error(w, durErr.Error(), http.StatusBadRequest)
+		WriteStatusError(w, encoding, http.StatusBadRequest, codes.InvalidArgument, durErr.Error(), 0)
 		return
 	}
 
@@ -214,7 +247,7 @@ func (r *Receiver) handleLogs(w http.ResponseWriter, req *http.Request) {
 			if r.cfg.RecordRefused != nil {
 				r.cfg.RecordRefused(otlpcommon.CountLogRecords(export.GetResourceLogs()))
 			}
-			http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+			WriteStatusError(w, encoding, http.StatusBadRequest, codes.InvalidArgument, "invalid JSON: "+err.Error(), 0)
 			ok = false
 		}
 	}
@@ -255,7 +288,7 @@ func (r *Receiver) handleLogs(w http.ResponseWriter, req *http.Request) {
 	if mapStats.UnauthorizedRecords > 0 {
 		r.recordDropped("otlp", "unauthorized_index", mapStats.UnauthorizedRecords)
 		if len(batches) == 0 && mapStats.UnauthorizedRecords == mapStats.Rejected {
-			http.Error(w, "the API key is not authorized for the target index", http.StatusForbidden)
+			WriteStatusError(w, encoding, http.StatusForbidden, codes.PermissionDenied, "the API key is not authorized for the target index", 0)
 			return
 		}
 	}
@@ -270,13 +303,10 @@ func (r *Receiver) handleLogs(w http.ResponseWriter, req *http.Request) {
 		res, err := r.submit(submitCtx, ib.Index, ib.Batch)
 		if err != nil {
 			if wait := colstore.IngestRetryAfter(err); wait > 0 {
-				secs := max(1, int((wait+time.Second-1)/time.Second))
-				w.Header().Set("Retry-After", strconv.Itoa(secs))
-				http.Error(w, err.Error(), http.StatusTooManyRequests)
+				WriteStatusError(w, encoding, http.StatusTooManyRequests, codes.ResourceExhausted, err.Error(), wait)
 				return
 			}
-			w.Header().Set("Retry-After", "1")
-			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			WriteStatusError(w, encoding, http.StatusServiceUnavailable, codes.Unavailable, err.Error(), time.Second)
 			return
 		}
 		accepted += res.Accepted
@@ -312,17 +342,17 @@ func (r *Receiver) handleTraces(w http.ResponseWriter, req *http.Request) {
 		var err error
 		headerIdx, err = extractHTTPHeaderIndex(req.Header, router)
 		if err != nil {
-			http.Error(w, "invalid index header: "+err.Error(), http.StatusBadRequest)
+			WriteStatusError(w, encoding, http.StatusBadRequest, codes.InvalidArgument, "invalid index header: "+err.Error(), 0)
 			return
 		}
 		if headerIdx != "" && r.cfg.AuthorizeIndex != nil && !r.cfg.AuthorizeIndex(req.Context(), headerIdx) {
-			http.Error(w, "the API key is not authorized for index "+headerIdx, http.StatusForbidden)
+			WriteStatusError(w, encoding, http.StatusForbidden, codes.PermissionDenied, "the API key is not authorized for index "+headerIdx, 0)
 			return
 		}
 	}
 	submitCtx, durErr := parseOTLPHTTPDurability(req)
 	if durErr != nil {
-		http.Error(w, durErr.Error(), http.StatusBadRequest)
+		WriteStatusError(w, encoding, http.StatusBadRequest, codes.InvalidArgument, durErr.Error(), 0)
 		return
 	}
 	submitCtx = otlpcommon.WithSignal(submitCtx, otlpcommon.SignalTraces)
@@ -334,7 +364,7 @@ func (r *Receiver) handleTraces(w http.ResponseWriter, req *http.Request) {
 			if r.cfg.RecordRefused != nil {
 				r.cfg.RecordRefused(otlpcommon.CountSpans(export.GetResourceSpans()))
 			}
-			http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+			WriteStatusError(w, encoding, http.StatusBadRequest, codes.InvalidArgument, "invalid JSON: "+err.Error(), 0)
 			ok = false
 		}
 	}
@@ -380,7 +410,7 @@ func (r *Receiver) handleTraces(w http.ResponseWriter, req *http.Request) {
 	if mapStats.UnauthorizedRecords > 0 {
 		r.recordDropped("otlp", "unauthorized_index", mapStats.UnauthorizedRecords)
 		if len(batches) == 0 && mapStats.UnauthorizedRecords == mapStats.Rejected {
-			http.Error(w, "the API key is not authorized for the target index", http.StatusForbidden)
+			WriteStatusError(w, encoding, http.StatusForbidden, codes.PermissionDenied, "the API key is not authorized for the target index", 0)
 			return
 		}
 	}
@@ -394,13 +424,10 @@ func (r *Receiver) handleTraces(w http.ResponseWriter, req *http.Request) {
 		res, err := r.submit(submitCtx, ib.Index, ib.Batch)
 		if err != nil {
 			if wait := colstore.IngestRetryAfter(err); wait > 0 {
-				secs := max(1, int((wait+time.Second-1)/time.Second))
-				w.Header().Set("Retry-After", strconv.Itoa(secs))
-				http.Error(w, err.Error(), http.StatusTooManyRequests)
+				WriteStatusError(w, encoding, http.StatusTooManyRequests, codes.ResourceExhausted, err.Error(), wait)
 				return
 			}
-			w.Header().Set("Retry-After", "1")
-			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			WriteStatusError(w, encoding, http.StatusServiceUnavailable, codes.Unavailable, err.Error(), time.Second)
 			return
 		}
 		accepted += res.Accepted
@@ -431,7 +458,7 @@ func decodeRequest(w http.ResponseWriter, req *http.Request, encoding string, ms
 	}()
 
 	if encoding != "protobuf" && encoding != "json" {
-		http.Error(w, "unsupported content type", http.StatusUnsupportedMediaType)
+		WriteStatusError(w, "json", http.StatusUnsupportedMediaType, codes.InvalidArgument, "unsupported content type", 0)
 		return 0, false
 	}
 
@@ -447,7 +474,11 @@ func decodeRequest(w http.ResponseWriter, req *http.Request, encoding string, ms
 		buf.Grow(int(req.ContentLength))
 	}
 	if _, err := buf.ReadFrom(body); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		if limits.IsTooLarge(err) {
+			WriteStatusError(w, encoding, http.StatusRequestEntityTooLarge, codes.ResourceExhausted, err.Error(), 0)
+		} else {
+			WriteStatusError(w, encoding, http.StatusBadRequest, codes.InvalidArgument, err.Error(), 0)
+		}
 		return buf.Len(), false
 	}
 	data := buf.Bytes()
@@ -455,17 +486,61 @@ func decodeRequest(w http.ResponseWriter, req *http.Request, encoding string, ms
 	switch encoding {
 	case "protobuf":
 		if err := proto.Unmarshal(data, msg); err != nil {
-			http.Error(w, "invalid protobuf: "+err.Error(), http.StatusBadRequest)
+			WriteStatusError(w, encoding, http.StatusBadRequest, codes.InvalidArgument, "invalid protobuf: "+err.Error(), 0)
 			return len(data), false
 		}
 		return len(data), true
 	default:
 		if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(data, msg); err != nil {
-			http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+			WriteStatusError(w, encoding, http.StatusBadRequest, codes.InvalidArgument, "invalid JSON: "+err.Error(), 0)
 			return len(data), false
 		}
 		return len(data), true
 	}
+}
+
+// RequestEncodingForHeader classifies an OTLP/HTTP Content-Type header as
+// "protobuf", "json", or "unsupported".
+func RequestEncodingForHeader(contentType string) string {
+	ct := strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
+	switch ct {
+	case "", "application/x-protobuf":
+		return "protobuf"
+	case "application/json":
+		return "json"
+	default:
+		return "unsupported"
+	}
+}
+
+// WriteStatusError writes an OTLP/HTTP failure response whose body is a
+// google.rpc.Status serialized in the request's encoding (protobuf or JSON).
+func WriteStatusError(w http.ResponseWriter, encoding string, httpStatus int, grpcCode codes.Code, msg string, retryAfter time.Duration) {
+	st := &statuspb.Status{
+		Code:    int32(grpcCode),
+		Message: msg,
+	}
+	if retryAfter > 0 {
+		secs := max(1, int((retryAfter+time.Second-1)/time.Second))
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		if detail, err := anypb.New(&errdetails.RetryInfo{RetryDelay: durationpb.New(retryAfter)}); err == nil {
+			st.Details = append(st.Details, detail)
+		}
+	}
+	var (
+		payload []byte
+		ct      string
+	)
+	if encoding == "protobuf" {
+		ct = "application/x-protobuf"
+		payload, _ = proto.Marshal(st)
+	} else {
+		ct = "application/json"
+		payload, _ = protojson.Marshal(st)
+	}
+	w.Header().Set("Content-Type", ct)
+	w.WriteHeader(httpStatus)
+	_, _ = w.Write(payload)
 }
 
 // idsFromHex sets the trace and span IDs of records read from OTLP/JSON to
@@ -477,11 +552,14 @@ func idsFromHex(resourceLogs []*logspb.ResourceLogs) error {
 	for _, rl := range resourceLogs {
 		for _, sl := range rl.GetScopeLogs() {
 			for _, rec := range sl.GetLogRecords() {
+				if rec == nil {
+					continue
+				}
 				var err error
-				if rec.TraceId, err = hexID(rec.TraceId); err != nil {
+				if rec.TraceId, err = hexIDExact(rec.TraceId, 16); err != nil {
 					return fmt.Errorf("traceId: %w", err)
 				}
-				if rec.SpanId, err = hexID(rec.SpanId); err != nil {
+				if rec.SpanId, err = hexIDExact(rec.SpanId, 8); err != nil {
 					return fmt.Errorf("spanId: %w", err)
 				}
 			}

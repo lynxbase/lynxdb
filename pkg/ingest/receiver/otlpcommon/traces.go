@@ -170,13 +170,19 @@ func MapTracesToBatchesWithOptions(dst []IndexBatch, resourceSpans []*tracepb.Re
 				}
 			}
 
-			// Skip leading vacuous or oversized spans before acquiring a pooled
-			// batch or consuming a destination index slot.
+			// Skip leading vacuous, oversized, or out-of-range-timestamp spans before
+			// acquiring a pooled batch or consuming a destination index slot.
 			first := 0
 			for first < len(spans) {
 				sp := spans[first]
 				if !isNonVacuousSpan(sp) {
 					stats.EmptyRecords++
+					stats.Rejected++
+					first++
+					continue
+				}
+				if !spanHasValidTime(sp) {
+					stats.InvalidRecords++
 					stats.Rejected++
 					first++
 					continue
@@ -206,6 +212,7 @@ func MapTracesToBatchesWithOptions(dst []IndexBatch, resourceSpans []*tracepb.Re
 				source, host, serviceName = m.resolveResource(batch, resAttrs)
 				resResolvedBatch = batch
 			}
+			m.resolveScopeAttributes(batch, scope.GetAttributes())
 			m.appendScopeSpans(t, batch, spans[first:], source, host, serviceName, scopeName, scopeVersion, now, maxSpanBytes, &stats)
 		}
 	}
@@ -481,6 +488,10 @@ func (m *batchMapper) appendScopeSpans(
 			emptyCount++
 			continue
 		}
+		if !spanHasValidTime(span) {
+			invalidCount++
+			continue
+		}
 		if maxSpanBytes > 0 && spanExceedsBytes(span, maxSpanBytes) {
 			oversizedCount++
 			continue
@@ -586,21 +597,21 @@ func (m *batchMapper) appendScopeSpans(
 		}
 
 		// 3. Emit canonical span envelope columns (without clobbering explicit attributes).
-		if tid := span.GetTraceId(); len(tid) > 0 {
+		if tid := span.GetTraceId(); len(tid) == 16 {
 			if fTraceID != nil && !batch.Holds(fTraceID, row) {
 				hexBytes := m.encodeIDHex(tid, &idBuf)
 				batch.PutString(fTraceID, row, hexBytes)
 				rowBytes += len("trace_id") + len(hexBytes)
 			}
 		}
-		if sid := span.GetSpanId(); len(sid) > 0 {
+		if sid := span.GetSpanId(); len(sid) == 8 {
 			if fSpanID != nil && !batch.Holds(fSpanID, row) {
 				hexBytes := m.encodeIDHex(sid, &idBuf)
 				batch.PutString(fSpanID, row, hexBytes)
 				rowBytes += len("span_id") + len(hexBytes)
 			}
 		}
-		if pid := span.GetParentSpanId(); len(pid) > 0 {
+		if pid := span.GetParentSpanId(); len(pid) == 8 {
 			if fParentSpanID == nil {
 				fParentSpanID = lookupFieldCold(batch, "parent_span_id")
 			}
@@ -816,6 +827,7 @@ func (m *batchMapper) appendScopeSpans(
 				rowBytes += len("scope.version") + len(scopeVersion)
 			}
 		}
+		rowBytes += m.emitScopeEntries(batch, row)
 		if serviceName != "" {
 			if fServiceName == nil {
 				fServiceName = lookupFieldCold(batch, "service.name")
@@ -1009,6 +1021,21 @@ func (m *batchMapper) projectEvalLogAttributes(
 	return total
 }
 
+func spanHasValidTime(sp *tracepb.Span) bool {
+	if sp == nil {
+		return false
+	}
+	if sp.GetStartTimeUnixNano() > math.MaxInt64 || sp.GetEndTimeUnixNano() > math.MaxInt64 {
+		return false
+	}
+	for _, ev := range sp.GetEvents() {
+		if ev != nil && ev.GetTimeUnixNano() > math.MaxInt64 {
+			return false
+		}
+	}
+	return true
+}
+
 func (m *batchMapper) appendVariantSpanEvents(dst []byte, events []*tracepb.Span_Event) ([]byte, error) {
 	dst, arrMark := variant.BeginArray(dst)
 	for _, ev := range events {
@@ -1061,11 +1088,11 @@ func (m *batchMapper) appendVariantSpanLinks(dst []byte, links []*tracepb.Span_L
 		}
 		var objMark int
 		dst, objMark = variant.BeginObject(dst)
-		if len(lk.TraceId) > 0 {
+		if len(lk.TraceId) == 16 {
 			dst = variant.AppendKeyStr(dst, "trace_id")
 			dst = variant.AppendString(dst, m.encodeIDHex(lk.TraceId, idBuf))
 		}
-		if len(lk.SpanId) > 0 {
+		if len(lk.SpanId) == 8 {
 			dst = variant.AppendKeyStr(dst, "span_id")
 			dst = variant.AppendString(dst, m.encodeIDHex(lk.SpanId, idBuf))
 		}
@@ -1103,8 +1130,8 @@ func isNonVacuousSpan(sp *tracepb.Span) bool {
 	if sp == nil {
 		return false
 	}
-	return len(sp.TraceId) > 0 ||
-		len(sp.SpanId) > 0 ||
+	return len(sp.TraceId) == 16 ||
+		len(sp.SpanId) == 8 ||
 		sp.Name != "" ||
 		len(sp.Attributes) > 0 ||
 		len(sp.Events) > 0 ||

@@ -46,3 +46,23 @@ func TestMapper_FieldsObject_Mapped(t *testing.T) {
 		t.Fatalf("ok = false, want true")
 	}
 }
+
+func TestParseHECTimeNanos_OverflowBoundaries(t *testing.T) {
+	for _, raw := range []string{
+		`18446744073709551615.5`,
+		`-18446744073709551615.5`,
+		`9223372036854776.0`,
+		`-9223372036854776.0`,
+		`9.223372036854776e15`,
+		`-9.223372036854776e15`,
+	} {
+		if ns, err := parseHECTimeNanos([]byte(raw)); err == nil {
+			t.Errorf("parseHECTimeNanos(%s) = %d, want overflow error", raw, ns)
+		}
+	}
+	for _, v := range []float64{9223372036854776.0, -9223372036854776.0} {
+		if ns, err := scaleEpochFloatNanos(v); err == nil {
+			t.Errorf("scaleEpochFloatNanos(%g) = %d, want overflow error", v, ns)
+		}
+	}
+}
