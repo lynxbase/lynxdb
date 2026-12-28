@@ -106,8 +106,9 @@ type PartEntry struct {
 	RawBytes    uint64
 	MinTime     int64
 	MaxTime     int64
-	Tail        TailHint
-	Location    Location
+	Tail            TailHint
+	Location        Location
+	DeferredIndexes bool
 }
 
 // KeyRange returns the optional encoded (FirstKey, LastKey) bounds of e, or
@@ -155,6 +156,10 @@ const (
 	ExtTagPartTimeFolds uint64 = 12
 	// ExtTagPartImpacts carries the optional .lxidx size, tail length and ETag.
 	ExtTagPartImpacts uint64 = 14
+	// ExtTagPartDeferredIndexes records the sparse indices of added parts written
+	// with CompatDeferredIndexes so unopened remote handles preserve rewrite debt.
+	// Even tag (bit0 == 0) keeps LXMF v1 forward-compatible with older readers.
+	ExtTagPartDeferredIndexes uint64 = 16
 )
 
 // EncodeWALCommittedSeqs encodes seqs as delta-uvarints in an optional LXMF v1

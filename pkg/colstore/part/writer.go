@@ -91,6 +91,10 @@ type Options struct {
 	// and sort keys then use a cheaper word-index budget search, while blocks
 	// a later merge can copy verbatim keep the full search.
 	Intermediate bool
+	// DeferredIndexes marks a shallow merge tier whose word indexes, n-gram
+	// filters, and dictionaries were intentionally deferred until a higher
+	// tier or final compaction rewrites it.
+	DeferredIndexes bool
 	// BlobTier enables physical hot/cold separation (flagBlob) for large flat
 	// string and variant columns, storing compressed payload frames in
 	// [COLD REGION] (or an immutable .lxblob sidecar).
@@ -1963,7 +1967,7 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 	}
 	ent.enc = encFlat
 	w.ix.id, w.ix.idKind = 0, 1
-	if !w.dry && w.opts.NoWordIndex && !w.opts.NoTokenFilter && !w.wordless && !w.singleToken &&
+	if !w.dry && w.opts.NoWordIndex && !w.opts.DeferredIndexes && !w.opts.NoTokenFilter && !w.wordless && !w.singleToken &&
 		len(w.opts.SortKey) > 0 && c.Kind == vec.KindString && stride <= 0 && len(c.Data) >= wordRowsMinBytes {
 		w.wordRows.sample(c)
 	}
@@ -2940,6 +2944,9 @@ func (w *Writer) Close() error {
 	}
 	if w.hasWordRows {
 		compatFlags |= CompatWordRows
+	}
+	if w.opts.DeferredIndexes {
+		compatFlags |= CompatDeferredIndexes
 	}
 	if w.opts.NoWordIndex {
 		compatFlags |= CompatNoWordIndex

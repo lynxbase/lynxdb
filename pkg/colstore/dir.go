@@ -1125,8 +1125,9 @@ func buildPartEntry(name string, loc manifest.Location, meta PartMeta, p *part.P
 			DirsOff:   p.DirsOff(),
 			DirsLen:   p.DirsLen(),
 		},
-		KeyBounds:   kb,
-		BlobSidecar: blobSidecar,
+		KeyBounds:       kb,
+		BlobSidecar:     blobSidecar,
+		DeferredIndexes: p.DeferredIndexes(),
 	}
 }
 
