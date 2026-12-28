@@ -840,8 +840,21 @@ func refSameSort(a, b exec.Value) (int, bool) {
 	if n, ok := refNumeric(b); ok {
 		b = n
 	}
-	if a.Kind == vec.KindInt && b.Kind == vec.KindInt {
+	switch {
+	case a.Kind == vec.KindInt && b.Kind == vec.KindInt:
 		return cmpInt(a.Int, b.Int), true
+	case a.Kind == vec.KindInt && b.Kind == vec.KindFloat:
+		if math.IsNaN(b.Float) {
+			return 0, false
+		}
+
+		return refCompareIntFloat(a.Int, b.Float), true
+	case a.Kind == vec.KindFloat && b.Kind == vec.KindInt:
+		if math.IsNaN(a.Float) {
+			return 0, false
+		}
+
+		return -refCompareIntFloat(b.Int, a.Float), true
 	}
 	x, okx := refNumber(a)
 	y, oky := refNumber(b)
@@ -855,6 +868,32 @@ func refSameSort(a, b exec.Value) (int, bool) {
 	}
 
 	return 0, true
+}
+
+func refCompareIntFloat(i int64, f float64) int {
+	const limit = 9223372036854775808.0
+	if f < -limit {
+		return 1
+	}
+	if f >= limit {
+		return -1
+	}
+	t := math.Trunc(f)
+	ti := int64(t)
+	if i < ti {
+		return -1
+	}
+	if i > ti {
+		return 1
+	}
+	if f > t {
+		return -1
+	}
+	if f < t {
+		return 1
+	}
+
+	return 0
 }
 
 // refNumeric reads a string that holds a number, with white space around

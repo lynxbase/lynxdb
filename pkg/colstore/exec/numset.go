@@ -27,8 +27,8 @@ func KeyOf(v Value) (NumberKey, bool) {
 		if v.Float != v.Float {
 			return NumberKey{}, false
 		}
-		if v.Float == math.Trunc(v.Float) && math.Abs(v.Float) < 1<<63 {
-			return NumberKey{N: int64(v.Float)}, true
+		if i, ok := whole(v.Float); ok {
+			return NumberKey{N: i}, true
 		}
 
 		return NumberKey{N: int64(math.Float64bits(v.Float)), Float: true}, true
@@ -165,8 +165,8 @@ func (s *NumberSet) HasFloat(f float64) bool {
 	if s == nil || f != f {
 		return false
 	}
-	if f == math.Trunc(f) && math.Abs(f) < 1<<63 {
-		_, ok := s.ints[int64(f)]
+	if i, ok := whole(f); ok {
+		_, ok := s.ints[i]
 
 		return ok
 	}

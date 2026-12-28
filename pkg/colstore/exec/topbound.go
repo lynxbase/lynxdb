@@ -1164,11 +1164,19 @@ func (w *worker) filterByTopBound(n int, idx []uint32) (int, []uint32, bool, err
 		return w.filterIntTopBound(path, n, idx, lo, hi, nullsFirst)
 	case only == vec.KindFloat && plan.castKind != vec.KindInt && (snap.worst.Kind == vec.KindFloat || snap.worst.Kind == vec.KindInt):
 		worst := snap.worst.Float
+		fstrict := strict
 		if snap.worst.Kind == vec.KindInt {
 			worst = float64(snap.worst.Int)
+			if cmp := compareIntFloat(snap.worst.Int, worst); cmp != 0 {
+				if o.desc {
+					fstrict = cmp > 0
+				} else {
+					fstrict = cmp < 0
+				}
+			}
 		}
 
-		return w.filterFloatTopBound(path, n, idx, worst, o.desc, strict, nullsFirst)
+		return w.filterFloatTopBound(path, n, idx, worst, o.desc, fstrict, nullsFirst)
 	case only == vec.KindString && plan.castKind == 0:
 		ref := w.ref(path, vec.KindString)
 		if ref == nil {
@@ -1246,7 +1254,7 @@ func intRangeForIntBound(worst int64, desc, strict bool) (lo, hi int64, ok bool)
 }
 
 // intRangeForFloatBound returns the exact inclusive int64 range of integers v
-// whose float64(v) beats worst under (desc, strict), matching compareNumbers.
+// that beat worst under (desc, strict), matching compareNumbers.
 func intRangeForFloatBound(worst float64, desc, strict bool) (lo, hi int64, ok bool) {
 	if math.IsNaN(worst) {
 		if desc {
@@ -1255,80 +1263,23 @@ func intRangeForFloatBound(worst float64, desc, strict bool) (lo, hi int64, ok b
 
 		return math.MinInt64, math.MaxInt64, true
 	}
-	const exactLimit = 1 << 53
-	if worst > -exactLimit && worst < exactLimit {
-		whole := worst == math.Floor(worst)
-		if desc {
-			var bound int64
-			if strict && whole {
-				bound = int64(worst) + 1
-			} else {
-				bound = int64(math.Ceil(worst))
-			}
-
-			return bound, math.MaxInt64, true
-		}
-		var bound int64
-		if strict && whole {
-			bound = int64(worst) - 1
-		} else {
-			bound = int64(math.Floor(worst))
-		}
-
-		return math.MinInt64, bound, true
-	}
-	// Outside +-2^53, float64(int64) rounds monotonically; binary search over
-	// int64 finds the exact boundary including +-2^63 and +-Inf.
+	var p pred
+	op := OpLe
 	if desc {
-		matches := func(v int64) bool {
-			if strict {
-				return float64(v) > worst
-			}
-
-			return float64(v) >= worst
-		}
-		if !matches(math.MaxInt64) {
-			return 0, 0, false
-		}
-		if matches(math.MinInt64) {
-			return math.MinInt64, math.MaxInt64, true
-		}
-		l, r := int64(math.MinInt64), int64(math.MaxInt64)
-		for l < r {
-			mid := l + int64(uint64(r-l)>>1)
-			if matches(mid) {
-				r = mid
-			} else {
-				l = mid + 1
-			}
-		}
-
-		return l, math.MaxInt64, true
-	}
-	matches := func(v int64) bool {
 		if strict {
-			return float64(v) < worst
+			op = OpGt
+		} else {
+			op = OpGe
 		}
-
-		return float64(v) <= worst
+	} else if strict {
+		op = OpLt
 	}
-	if !matches(math.MinInt64) {
+	p.floatRange(op, worst)
+	if p.none {
 		return 0, 0, false
 	}
-	if matches(math.MaxInt64) {
-		return math.MinInt64, math.MaxInt64, true
-	}
-	l, r := int64(math.MinInt64), int64(math.MaxInt64)
-	for l < r {
-		mid := l + int64(uint64(r-l)>>1) + 1
-		if matches(mid) {
-			l = mid
-		} else {
-			r = mid - 1
-		}
-	}
 
-	return math.MinInt64, l, true
+	return p.lo, p.hi, true
 }
 
 func (w *worker) filterIntTopBound(path, n int, idx []uint32, lo, hi int64, nullsFirst bool) (int, []uint32, bool, error) {

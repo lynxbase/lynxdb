@@ -38,17 +38,16 @@ func init() {
 		if !a[0].isNum() || !a[1].isNum() {
 			return null
 		}
-		if a[0].k == kInt && a[1].k == kInt {
+		switch {
+		case a[0].k == kInt && a[1].k == kInt:
 			return boolVal(a[0].n == a[1].n)
+		case a[0].k == kInt:
+			return boolVal(intEqualsFloat(a[0].n, a[1].f))
+		case a[1].k == kInt:
+			return boolVal(intEqualsFloat(a[1].n, a[0].f))
+		default:
+			return boolVal(a[0].f == a[1].f)
 		}
-		x, y := a[0].f, a[1].f
-		if a[0].k == kInt {
-			x = float64(a[0].n)
-		}
-		if a[1].k == kInt {
-			y = float64(a[1].n)
-		}
-		return boolVal(x == y)
 	})
 	fixed("at_least", func(_ *ctx, a []val) val {
 		// The conditions that are not known may still make up the number.

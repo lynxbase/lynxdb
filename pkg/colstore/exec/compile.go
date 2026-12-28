@@ -2269,11 +2269,16 @@ func (q *query) numberComparison(op Op, col *Expr, v Value) *pred {
 		return nil
 	}
 	if v.Kind == vec.KindInt {
-		p.f = float64(v.Int)
 		p.intRange(op, v.Int)
+		if p.onFloat {
+			p.floatFromInt(op, v.Int)
+		}
 	} else {
 		p.f = v.Float
 		p.floatRange(op, v.Float)
+	}
+	if !p.onInt && !p.onFloat {
+		return nil
 	}
 
 	return p
@@ -2314,6 +2319,37 @@ func (p *pred) intRange(op Op, v int64) {
 		p.lo = v + 1
 	case OpGe:
 		p.lo = v
+	}
+}
+
+// floatFromInt configures the float-column predicate (p.op, p.f, p.onFloat)
+// so float values x satisfy x op v under exact mathematical comparison.
+func (p *pred) floatFromInt(op Op, v int64) {
+	f := float64(v)
+	cmp := compareIntFloat(v, f)
+	if cmp == 0 {
+		p.op, p.f = op, f
+
+		return
+	}
+	switch op {
+	case OpEq:
+		p.onFloat = false
+	case OpNe:
+		// No float64 equals v; NaN literal with OpNe matches all floats.
+		p.op, p.f = OpNe, math.NaN()
+	case OpLt, OpLe:
+		if cmp > 0 {
+			p.op, p.f = OpLe, f
+		} else {
+			p.op, p.f = OpLt, f
+		}
+	case OpGt, OpGe:
+		if cmp > 0 {
+			p.op, p.f = OpGt, f
+		} else {
+			p.op, p.f = OpGe, f
+		}
 	}
 }
 

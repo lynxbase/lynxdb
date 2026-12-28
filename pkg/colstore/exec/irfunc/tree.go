@@ -1,6 +1,7 @@
 package irfunc
 
 import (
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -302,10 +303,53 @@ func strictCompare(a, b val) (cmp int, null bool) {
 		}
 	}
 	if a.isNum() && b.isNum() {
-		af, _ := numFloat(a)
-		bf, _ := numFloat(b)
-		return cmpInts(af, bf), false
+		switch {
+		case a.k == kInt && b.k == kFloat:
+			if math.IsNaN(b.f) {
+				return 0, true
+			}
+			return compareIntFloat(a.n, b.f), false
+		case a.k == kFloat && b.k == kInt:
+			if math.IsNaN(a.f) {
+				return 0, true
+			}
+			return -compareIntFloat(b.n, a.f), false
+		}
 	}
 
 	return 0, true
+}
+
+func compareIntFloat(i int64, f float64) int {
+	const limit = 9223372036854775808.0 // 2^63
+	if f < -limit {
+		return 1
+	}
+	if f >= limit {
+		return -1
+	}
+	t := math.Trunc(f)
+	ti := int64(t)
+	if i < ti {
+		return -1
+	}
+	if i > ti {
+		return 1
+	}
+	if f > t {
+		return -1
+	}
+	if f < t {
+		return 1
+	}
+
+	return 0
+}
+
+func intEqualsFloat(i int64, f float64) bool {
+	if f != f {
+		return false
+	}
+
+	return compareIntFloat(i, f) == 0
 }

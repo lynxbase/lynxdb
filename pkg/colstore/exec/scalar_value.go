@@ -36,16 +36,27 @@ func compareScalar(a, b Value) (c int, ok bool) {
 	if b, ok = numeric(b); !ok {
 		return 0, false
 	}
-	if a.Kind == vec.KindInt && b.Kind == vec.KindInt {
+	switch {
+	case a.Kind == vec.KindInt && b.Kind == vec.KindInt:
 		return order(a.Int, b.Int), true
+	case a.Kind == vec.KindInt:
+		if b.Float != b.Float {
+			return 0, false
+		}
+
+		return compareIntFloat(a.Int, b.Float), true
+	case b.Kind == vec.KindInt:
+		if a.Float != a.Float {
+			return 0, false
+		}
+
+		return -compareIntFloat(b.Int, a.Float), true
 	}
-	x, _ := number(a)
-	y, _ := number(b)
-	if x != x || y != y {
+	if a.Float != a.Float || b.Float != b.Float {
 		return 0, false
 	}
 
-	return order(x, y), true
+	return order(a.Float, b.Float), true
 }
 
 // numberText reads text that holds a number, with white space around it: an

@@ -2592,9 +2592,14 @@ func (w *worker) numeric(e *sexpr, args []operand, n int, idx []uint32) (o opera
 		c = out(vec.KindBool)
 		mask := sized(s.buf, n)
 		s.buf = mask
-		if a.ints != nil && b.ints != nil {
+		switch {
+		case a.ints != nil && b.ints != nil:
 			compareInts(mask, e.op, a.ints, b.ints)
-		} else {
+		case a.ints != nil:
+			compareIntFloats(mask, own, e.op, a.ints, b.asFloats(s, 1))
+		case b.ints != nil:
+			compareIntFloats(mask, own, flip(e.op), b.ints, a.asFloats(s, 0))
+		default:
 			x, y := a.asFloats(s, 0), b.asFloats(s, 1)
 			compareFloats(mask, e.op, x, y)
 			// A NaN compares with nothing.
@@ -2775,6 +2780,93 @@ func compareFloats(mask []uint8, op Op, x, y []float64) {
 		}
 		if op == OpNe {
 			vec.MaskNot(mask, mask)
+		}
+	}
+}
+
+// compareIntFloats sets mask where ints[i] op floats[i] holds under exact
+// mathematical comparison, clearing validity on NaN elements.
+func compareIntFloats(mask []uint8, own func() []uint8, op Op, ints []int64, floats []float64) {
+	ints = ints[:len(mask)]
+	floats = floats[:len(mask)]
+	switch op {
+	case OpEq:
+		for i := range mask {
+			f := floats[i]
+			if f != f {
+				mask[i], own()[i] = 0, 0
+				continue
+			}
+			var m uint8
+			if compareIntFloat(ints[i], f) == 0 {
+				m = 0xFF
+			}
+			mask[i] = m
+		}
+	case OpNe:
+		for i := range mask {
+			f := floats[i]
+			if f != f {
+				mask[i], own()[i] = 0, 0
+				continue
+			}
+			var m uint8
+			if compareIntFloat(ints[i], f) != 0 {
+				m = 0xFF
+			}
+			mask[i] = m
+		}
+	case OpLt:
+		for i := range mask {
+			f := floats[i]
+			if f != f {
+				mask[i], own()[i] = 0, 0
+				continue
+			}
+			var m uint8
+			if compareIntFloat(ints[i], f) < 0 {
+				m = 0xFF
+			}
+			mask[i] = m
+		}
+	case OpLe:
+		for i := range mask {
+			f := floats[i]
+			if f != f {
+				mask[i], own()[i] = 0, 0
+				continue
+			}
+			var m uint8
+			if compareIntFloat(ints[i], f) <= 0 {
+				m = 0xFF
+			}
+			mask[i] = m
+		}
+	case OpGt:
+		for i := range mask {
+			f := floats[i]
+			if f != f {
+				mask[i], own()[i] = 0, 0
+				continue
+			}
+			var m uint8
+			if compareIntFloat(ints[i], f) > 0 {
+				m = 0xFF
+			}
+			mask[i] = m
+		}
+	default: // OpGe
+		for i := range mask {
+			f := floats[i]
+			if f != f {
+				mask[i], own()[i] = 0, 0
+				continue
+			}
+			var m uint8
+			if compareIntFloat(ints[i], f) >= 0 {
+				m = 0xFF
+			}
+			mask[i] = m
 		}
 	}
 }
