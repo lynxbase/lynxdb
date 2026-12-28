@@ -222,44 +222,28 @@ func PlanScan(
 		switch del.content {
 		case icebergFileContentPosDeletes:
 			if del.fileFormat == "PUFFIN" || del.contentSizeInBytes > 0 || strings.HasSuffix(strings.ToLower(del.filePath), ".puffin") {
-				if del.referencedDataFile != "" {
-					idx, ok := taskByPath[del.referencedDataFile]
-					if !ok || del.sequenceNumber < tasks[idx].SequenceNumber {
-						continue
-					}
-					tasks[idx].DeletionVector = &DeletionVectorRef{
-						FilePath:           del.filePath,
-						ContentOffset:      del.contentOffset,
-						ContentSizeInBytes: del.contentSizeInBytes,
-						Cardinality:        del.recordCount,
-						SequenceNumber:     del.sequenceNumber,
-						ReferencedDataFile: del.referencedDataFile,
-					}
-					stats.DeleteFilesMatched++
-				} else {
-					// Puffin file without referenced_data_file in manifest entry: attach to eligible tasks.
-					matched := false
-					for i := range tasks {
-						if del.sequenceNumber < tasks[i].SequenceNumber {
-							continue
-						}
-						if !deletePartitionsCompatible(del, survivingData[i]) {
-							continue
-						}
-						tasks[i].DeletionVector = &DeletionVectorRef{
-							FilePath:           del.filePath,
-							ContentOffset:      del.contentOffset,
-							ContentSizeInBytes: del.contentSizeInBytes,
-							Cardinality:        del.recordCount,
-							SequenceNumber:     del.sequenceNumber,
-							ReferencedDataFile: tasks[i].DataFilePath,
-						}
-						matched = true
-					}
-					if matched {
-						stats.DeleteFilesMatched++
-					}
+				if del.referencedDataFile == "" || del.contentOffset < 4 || del.contentSizeInBytes <= 0 || del.recordCount < 0 {
+					return nil, stats, fmt.Errorf("%w: missing or invalid manifest DV metadata", ErrInvalidDeletionVector)
 				}
+				idx, ok := taskByPath[del.referencedDataFile]
+				if !ok || del.sequenceNumber < tasks[idx].SequenceNumber {
+					continue
+				}
+				if !deletePartitionsCompatible(del, survivingData[idx]) {
+					return nil, stats, fmt.Errorf("%w: DV partition mismatch for %q", ErrInvalidDeletionVector, del.referencedDataFile)
+				}
+				if tasks[idx].DeletionVector != nil {
+					return nil, stats, fmt.Errorf("%w: multiple applicable DVs for %q", ErrInvalidDeletionVector, del.referencedDataFile)
+				}
+				tasks[idx].DeletionVector = &DeletionVectorRef{
+					FilePath:           del.filePath,
+					ContentOffset:      del.contentOffset,
+					ContentSizeInBytes: del.contentSizeInBytes,
+					Cardinality:        del.recordCount,
+					SequenceNumber:     del.sequenceNumber,
+					ReferencedDataFile: del.referencedDataFile,
+				}
+				stats.DeleteFilesMatched++
 
 				continue
 			}
@@ -333,12 +317,20 @@ func PlanScan(
 			}
 			refPath := bm.Properties["referenced-data-file"]
 			if refPath == "" {
-				continue
+				return nil, stats, fmt.Errorf("%w: missing statistics DV reference", ErrInvalidDeletionVector)
 			}
 			canon := canonicalIcebergURI(refPath, bucket)
-			if idx, ok := taskByPath[canon]; ok && tasks[idx].DeletionVector == nil {
+			if idx, ok := taskByPath[canon]; ok {
+				if tasks[idx].DeletionVector != nil {
+					return nil, stats, fmt.Errorf("%w: multiple applicable DVs for %q", ErrInvalidDeletionVector, canon)
+				}
+				card, err := strconv.ParseInt(bm.Properties["cardinality"], 10, 64)
+				if err != nil || card < 0 {
+					return nil, stats, fmt.Errorf("%w: invalid statistics DV cardinality", ErrInvalidDeletionVector)
+				}
 				tasks[idx].DeletionVector = &DeletionVectorRef{
 					FilePath:           canonicalIcebergURI(sf.StatisticsPath, bucket),
+					Cardinality:        card,
 					SequenceNumber:     bm.SequenceNumber,
 					ReferencedDataFile: canon,
 				}

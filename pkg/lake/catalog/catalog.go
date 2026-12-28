@@ -48,6 +48,7 @@ type EqualityDeleteSet struct {
 // prefix or Apache Iceberg snapshot, along with its schema evolution map and
 // active delete metadata.
 type LakeFile struct {
+	RecordCount        int64 // Iceberg manifest row count; zero may mean unavailable
 	URI                string
 	Size               int64
 	ETag               string

@@ -5,10 +5,13 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	lakecatalog "github.com/lynxbase/lynxdb/pkg/lake/catalog"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/lynxbase/parquet-go"
@@ -29,7 +32,7 @@ func TestIcebergDirectS3AndRESTCatalogExternalTables(t *testing.T) {
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "db")
 
-	// Build a two-snapshot Iceberg v2 table in MemStore.
+	// Build historical data-only snapshots and v3 DV snapshots in MemStore.
 	type logRow struct {
 		Service string `parquet:"service"`
 		Status  int64  `parquet:"status"`
@@ -144,8 +147,67 @@ func TestIcebergDirectS3AndRESTCatalogExternalTables(t *testing.T) {
 		encML("s3://test-bucket/warehouse/otel/logs/metadata/m2.avro", 2),
 	}))
 
+	// Two same-sized valid DVs in a single Puffin. Snapshot 300 uses the
+	// correct blob, while snapshot 400 points at the other data file's blob.
+	a, b := roaring64.New(), roaring64.New()
+	a.Add(0)
+	b.Add(1)
+	target := "s3://test-bucket/warehouse/otel/logs/data/f1.parquet"
+	puffin, offs, err := lakecatalog.EncodePuffinDeletionVectors([]lakecatalog.PuffinDeletionVectorEntry{
+		{ReferencedDataFile: target, SnapshotID: -1, SequenceNumber: -1, Bitmap: a},
+		{ReferencedDataFile: "s3://test-bucket/warehouse/otel/logs/data/f2.parquet", SnapshotID: -1, SequenceNumber: -1, Bitmap: b},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if offs[0][1] != offs[1][1] {
+		t.Fatal("expected equal-sized test DVs")
+	}
+	put("warehouse/otel/logs/data/dv.puffin", puffin)
+	dvSchema := `{"type":"record","name":"manifest_entry","fields":[
+		{"name":"status","type":"int"},{"name":"sequence_number","type":"long"},
+		{"name":"data_file","type":{"type":"record","name":"dv_file","fields":[
+			{"name":"content","type":"int"},{"name":"file_path","type":"string"},{"name":"file_format","type":"string"},
+			{"name":"record_count","type":"long"},{"name":"file_size_in_bytes","type":"long"},
+			{"name":"referenced_data_file","type":"string"},{"name":"content_offset","type":"long"},{"name":"content_size_in_bytes","type":"long"}
+		]}}
+	]}`
+	encDV := func(off [2]int64) []byte {
+		var r []byte
+		r = binary.AppendVarint(r, 1)
+		r = binary.AppendVarint(r, 3)
+		r = binary.AppendVarint(r, 1)
+		r = encStr(r, "s3://test-bucket/warehouse/otel/logs/data/dv.puffin")
+		r = encStr(r, "PUFFIN")
+		r = binary.AppendVarint(r, 1)
+		r = binary.AppendVarint(r, int64(len(puffin)))
+		r = encStr(r, target)
+		r = binary.AppendVarint(r, off[0])
+		r = binary.AppendVarint(r, off[1])
+		return r
+	}
+	put("warehouse/otel/logs/metadata/dv-valid.avro", writeOCF(dvSchema, [][]byte{encDV(offs[0])}))
+	put("warehouse/otel/logs/metadata/dv-invalid.avro", writeOCF(dvSchema, [][]byte{encDV(offs[1])}))
+	put("warehouse/otel/logs/metadata/dv-duplicate.avro", writeOCF(dvSchema, [][]byte{encDV(offs[0]), encDV(offs[0])}))
+	encDeleteML := func(p string) []byte {
+		r := encStr(nil, p)
+		r = binary.AppendVarint(r, 1)
+		r = binary.AppendVarint(r, 3)
+		return r
+	}
+	for _, s := range []struct {
+		id   string
+		name string
+	}{{"300", "dv-valid"}, {"400", "dv-invalid"}, {"500", "dv-duplicate"}} {
+		put("warehouse/otel/logs/metadata/snap-"+s.id+".avro", writeOCF(mlSchema, [][]byte{
+			encML("s3://test-bucket/warehouse/otel/logs/metadata/m1.avro", 1),
+			encML("s3://test-bucket/warehouse/otel/logs/metadata/m2.avro", 2),
+			encDeleteML("s3://test-bucket/warehouse/otel/logs/metadata/" + s.name + ".avro"),
+		}))
+	}
+
 	metaDoc := map[string]any{
-		"format-version":      2,
+		"format-version":      3,
 		"table-uuid":          "rest-e2e-uuid",
 		"location":            "s3://test-bucket/warehouse/otel/logs",
 		"current-schema-id":   0,
@@ -161,6 +223,9 @@ func TestIcebergDirectS3AndRESTCatalogExternalTables(t *testing.T) {
 		"snapshots": []map[string]any{
 			{"snapshot-id": 100, "sequence-number": 1, "schema-id": 0, "manifest-list": "s3://test-bucket/warehouse/otel/logs/metadata/snap-100.avro"},
 			{"snapshot-id": 200, "sequence-number": 2, "schema-id": 0, "manifest-list": "s3://test-bucket/warehouse/otel/logs/metadata/snap-200.avro"},
+			{"snapshot-id": 300, "sequence-number": 3, "schema-id": 0, "manifest-list": "s3://test-bucket/warehouse/otel/logs/metadata/snap-300.avro"},
+			{"snapshot-id": 400, "sequence-number": 4, "schema-id": 0, "manifest-list": "s3://test-bucket/warehouse/otel/logs/metadata/snap-400.avro"},
+			{"snapshot-id": 500, "sequence-number": 5, "schema-id": 0, "manifest-list": "s3://test-bucket/warehouse/otel/logs/metadata/snap-500.avro"},
 		},
 	}
 	metaRaw, _ := json.Marshal(metaDoc)
@@ -271,6 +336,42 @@ func TestIcebergDirectS3AndRESTCatalogExternalTables(t *testing.T) {
 	}
 	if got := runPPLCount(`source="otel_iceberg@snapshot=100" | stats count()`); got != 2 {
 		t.Fatalf("registered iceberg @snapshot=100 count = %v, want 2", got)
+	}
+
+	// Verify both direct and REST entrypoints reject bad metadata (same
+	// cardinality, same frame size, valid CRC). Query good first to warm caches.
+	for _, uri := range []string{"iceberg://test-bucket/warehouse/otel/logs", "iceberg:rest://catalog.internal:8181/otel.logs", "otel_iceberg"} {
+		if got := runPPLCount(`source="` + uri + `@snapshot=300" | stats count()`); got != 2 {
+			t.Fatalf("valid DV %s count=%v", uri, got)
+		}
+		for _, snap := range []string{"400", "500"} {
+			q, _ := json.Marshal(map[string]string{"query": `source="` + uri + `@snapshot=` + snap + `" | stats count()`})
+			r := doReq(http.MethodPost, "/api/v1/query", q)
+			if r.Code == http.StatusOK || !strings.Contains(r.Body.String(), "deletion-vector") {
+				t.Fatalf("bad DV %s snapshot %s status=%d body=%s", uri, snap, r.Code, r.Body.String())
+			}
+		}
+	}
+
+	for _, uri := range []string{"iceberg://test-bucket/warehouse/otel/logs", "iceberg:rest://catalog.internal:8181/otel.logs", "otel_iceberg"} {
+		for _, snap := range []string{"300", "400"} {
+			q, _ := json.Marshal(map[string]string{"query": `SELECT count(*) FROM "` + uri + `@snapshot=` + snap + `"`})
+			r := doReq(http.MethodPost, "/api/v1/sql", q)
+			if snap == "400" {
+				if r.Code == http.StatusOK || !strings.Contains(r.Body.String(), "deletion-vector") {
+					t.Fatalf("SQL bad DV %s status=%d body=%s", uri, r.Code, r.Body.String())
+				}
+				continue
+			}
+			var out struct {
+				Data struct {
+					Rows [][]any `json:"rows"`
+				} `json:"data"`
+			}
+			if r.Code != http.StatusOK || json.Unmarshal(r.Body.Bytes(), &out) != nil || len(out.Data.Rows) != 1 || out.Data.Rows[0][0] != float64(2) {
+				t.Fatalf("SQL valid DV %s status=%d body=%s", uri, r.Code, r.Body.String())
+			}
+		}
 	}
 
 	// 4. PolicyGuard rejections (403 Forbidden) & unknown snapshot (404 Not Found).

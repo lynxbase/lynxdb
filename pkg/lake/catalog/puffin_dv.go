@@ -8,10 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
-	"io"
+	"math"
+	"strconv"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
-	"github.com/pierrec/lz4/v4"
 
 	"github.com/lynxbase/lynxdb/pkg/lake/lxidx"
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -50,8 +50,8 @@ func ParseDeletionVectorV1(blob []byte) (*roaring64.Bitmap, error) {
 	if len(blob) < 4+4+4 {
 		return nil, fmt.Errorf("%w: truncated blob (%d bytes)", ErrInvalidDeletionVector, len(blob))
 	}
-	payloadLen := int(binary.BigEndian.Uint32(blob[0:4]))
-	if payloadLen < 4 || 4+payloadLen+4 > len(blob) {
+	payloadLen := uint64(binary.BigEndian.Uint32(blob[0:4]))
+	if payloadLen < 4 || payloadLen != uint64(len(blob)-8) {
 		return nil, fmt.Errorf("%w: length %d out of range for %d-byte blob", ErrInvalidDeletionVector, payloadLen, len(blob))
 	}
 	payload := blob[4 : 4+payloadLen]
@@ -63,9 +63,21 @@ func ParseDeletionVectorV1(blob []byte) (*roaring64.Bitmap, error) {
 		return nil, fmt.Errorf("%w: crc32 mismatch got %#x want %#x", ErrInvalidDeletionVector, gotCRC, wantCRC)
 	}
 
+	// A bucket requires at least a key and the 32-bit bitmap header.
+	// Reject impossible counts before the library reserves its container array.
+	if len(payload) < 12 || binary.LittleEndian.Uint64(payload[4:12]) > uint64((len(payload)-12)/8) {
+		return nil, fmt.Errorf("%w: impossible roaring64 bucket count", ErrInvalidDeletionVector)
+	}
 	bm := roaring64.New()
-	if err := bm.UnmarshalBinary(payload[4:]); err != nil {
-		return nil, fmt.Errorf("%w: roaring64 decode: %v", ErrInvalidDeletionVector, err)
+	r := bytes.NewReader(payload[4:])
+	if _, err := bm.ReadFrom(r); err != nil || r.Len() != 0 {
+		return nil, fmt.Errorf("%w: invalid roaring64 payload: %v", ErrInvalidDeletionVector, err)
+	}
+	if err := bm.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: invalid roaring64 structure: %v", ErrInvalidDeletionVector, err)
+	}
+	if !bm.IsEmpty() && bm.Maximum() > math.MaxInt64 {
+		return nil, fmt.Errorf("%w: row position exceeds signed int64", ErrInvalidDeletionVector)
 	}
 
 	return bm, nil
@@ -126,14 +138,13 @@ func EncodePuffinDeletionVectors(entries []PuffinDeletionVectorEntry) (fileBytes
 			"cardinality":          fmt.Sprintf("%d", e.Bitmap.GetCardinality()),
 		}
 		blobs = append(blobs, lxidx.PuffinBlobMetadata{
-			Type:             PuffinDeletionVectorBlobType,
-			SnapshotID:       e.SnapshotID,
-			SequenceNumber:   e.SequenceNumber,
-			Fields:           []int32{-1},
-			Offset:           off,
-			Length:           length,
-			CompressionCodec: "none",
-			Properties:       props,
+			Type:           PuffinDeletionVectorBlobType,
+			SnapshotID:     e.SnapshotID,
+			SequenceNumber: e.SequenceNumber,
+			Fields:         []int32{-1},
+			Offset:         off,
+			Length:         length,
+			Properties:     props,
 		})
 	}
 
@@ -152,110 +163,274 @@ func EncodePuffinDeletionVectors(entries []PuffinDeletionVectorEntry) (fileBytes
 	return buf.Bytes(), offsets, nil
 }
 
-// ReadPuffinDeletionVectors extracts all deletion-vector-v1 bitmaps keyed by
-// their referenced-data-file URI from a Puffin (PFA1) file.
-func ReadPuffinDeletionVectors(puffinBytes []byte, defaultBucket string) (map[string]*roaring64.Bitmap, error) {
-	meta, err := lxidx.ParsePuffinFooter(puffinBytes)
+// Deletion vectors are uncompressed. Keep the range and decoded footer
+// bounded even when the caller has no query budget.
+const maxDVBlobBytes int64 = 256 << 20
+
+func puffinCardinality(b lxidx.PuffinBlobMetadata) (uint64, error) {
+	n, err := strconv.ParseUint(b.Properties["cardinality"], 10, 63)
 	if err != nil {
-		return nil, fmt.Errorf("catalog: parse puffin footer: %w", err)
+		return 0, fmt.Errorf("%w: missing or invalid footer cardinality", ErrInvalidDeletionVector)
+	}
+	return n, nil
+}
+
+func validateDVMetadata(b lxidx.PuffinBlobMetadata, footerStart int64) error {
+	if b.Offset < 4 || b.Offset > footerStart || b.Length < 12 || b.Length > footerStart-b.Offset || b.Length > maxDVBlobBytes {
+		return fmt.Errorf("%w: invalid blob range [%d,+%d)", ErrInvalidDeletionVector, b.Offset, b.Length)
+	}
+	if b.CompressionCodec != "" && b.CompressionCodec != "none" {
+		return fmt.Errorf("%w: unsupported DV codec %q", ErrInvalidDeletionVector, b.CompressionCodec)
+	}
+	if b.Properties["referenced-data-file"] == "" {
+		return fmt.Errorf("%w: missing referenced-data-file", ErrInvalidDeletionVector)
+	}
+	_, err := puffinCardinality(b)
+	return err
+}
+
+// A selected DV cannot overlap any other blob, even one whose type we do
+// not understand. Checking only the selected range avoids rejecting obsolete
+// vectors for the same target when the manifest unambiguously picks one.
+func validateDVRange(blobs []lxidx.PuffinBlobMetadata, match *lxidx.PuffinBlobMetadata, footerStart int64) error {
+	for i := range blobs {
+		b := &blobs[i]
+		if b == match {
+			continue
+		}
+		if b.Offset < 4 || b.Offset > footerStart || b.Length < 0 || b.Length > footerStart-b.Offset {
+			return fmt.Errorf("%w: invalid footer range", ErrInvalidDeletionVector)
+		}
+		if b.Length > 0 && b.Offset < match.Offset+match.Length && match.Offset < b.Offset+b.Length {
+			return fmt.Errorf("%w: overlapping Puffin blob ranges", ErrInvalidDeletionVector)
+		}
+	}
+	return nil
+}
+
+func verifyDVCardinality(b lxidx.PuffinBlobMetadata, bm *roaring64.Bitmap) error {
+	n, err := puffinCardinality(b)
+	if err != nil {
+		return err
+	}
+	if bm.GetCardinality() != n {
+		return fmt.Errorf("%w: bitmap cardinality %d differs from footer %d", ErrInvalidDeletionVector, bm.GetCardinality(), n)
+	}
+	return nil
+}
+
+// ReadPuffinDeletionVectors extracts all deletion-vector-v1 bitmaps keyed by
+// their referenced-data-file URI from a complete Puffin (PFA1) file.
+func ReadPuffinDeletionVectors(puffinBytes []byte, defaultBucket string) (map[string]*roaring64.Bitmap, error) {
+	if len(puffinBytes) < 20 || string(puffinBytes[:4]) != lxidx.PuffinMagic {
+		return nil, fmt.Errorf("%w: invalid Puffin header", ErrInvalidDeletionVector)
+	}
+	meta, footerStart, err := lxidx.ParsePuffinFooterFromTail(puffinBytes, 0, int64(len(puffinBytes)))
+	if err != nil {
+		return nil, fmt.Errorf("%w: parse puffin footer: %v", ErrInvalidDeletionVector, err)
 	}
 	out := make(map[string]*roaring64.Bitmap)
-	for _, b := range meta.Blobs {
+	for i := range meta.Blobs {
+		b := &meta.Blobs[i]
 		if b.Type != PuffinDeletionVectorBlobType {
 			continue
 		}
-		if b.Offset < 4 || b.Length <= 0 || b.Offset+b.Length > int64(len(puffinBytes)) {
-			return nil, fmt.Errorf("%w: blob [%d,+%d) out of bounds", ErrInvalidDeletionVector, b.Offset, b.Length)
+		if err := validateDVMetadata(*b, footerStart); err != nil {
+			return nil, err
 		}
-		raw := puffinBytes[b.Offset : b.Offset+b.Length]
-		if b.CompressionCodec == "lz4" {
-			zr := lz4.NewReader(bytes.NewReader(raw))
-			dec, err := io.ReadAll(io.LimitReader(zr, 64<<20))
-			if err != nil {
-				return nil, fmt.Errorf("%w: lz4 decompress: %v", ErrInvalidDeletionVector, err)
-			}
-			raw = dec
-		} else if b.CompressionCodec != "" && b.CompressionCodec != "none" {
-			return nil, fmt.Errorf("%w: unsupported codec %q", ErrInvalidDeletionVector, b.CompressionCodec)
+		if err := validateDVRange(meta.Blobs, b, footerStart); err != nil {
+			return nil, err
 		}
-		bm, err := ParseDeletionVectorV1(raw)
+		ref := canonicalIcebergURI(b.Properties["referenced-data-file"], defaultBucket)
+		if out[ref] != nil {
+			return nil, fmt.Errorf("%w: duplicate DV for %q", ErrInvalidDeletionVector, ref)
+		}
+		bm, err := ParseDeletionVectorV1(puffinBytes[b.Offset : b.Offset+b.Length])
 		if err != nil {
 			return nil, err
 		}
-		ref := b.Properties["referenced-data-file"]
-		if ref == "" {
-			continue
+		if err := verifyDVCardinality(*b, bm); err != nil {
+			return nil, err
 		}
-		canon := canonicalIcebergURI(ref, defaultBucket)
-		if existing := out[canon]; existing != nil {
-			existing.Or(bm)
-		} else {
-			out[canon] = bm
-		}
+		out[ref] = bm
 	}
-
 	return out, nil
 }
 
-// LoadDeletionVector loads and verifies a single Iceberg v3 Puffin
-// deletion-vector-v1 blob into a *roaring64.Bitmap. When ContentSizeInBytes > 0,
-// it issues exactly 1 ranged GET (cached in MetadataCache + L1/NVMe) without
-// reading the Puffin footer.
-func LoadDeletionVector(
-	ctx context.Context,
-	store objstore.Store,
-	bucket string,
-	keyPrefix string,
-	metaCache *MetadataCache,
-	dv *DeletionVectorRef,
-	budget *mem.Budget,
-) (*roaring64.Bitmap, error) {
-	if dv == nil || dv.FilePath == "" {
-		return nil, nil
+type puffinDVFooter struct {
+	meta  lxidx.PuffinFileMetadata
+	start int64
+	etag  string
+}
+
+// Load only a bounded suffix, not the entire Puffin object. Header verification
+// is an extra 4-byte read when the suffix doesn't contain it. Parsed metadata
+// is shared by all DVs in the immutable file.
+func loadDVFooter(ctx context.Context, store objstore.Store, uri, key string, mc *MetadataCache, budget *mem.Budget) (*puffinDVFooter, error) {
+	ck := metaCacheKey{kind: entryPuffinFooter, uri: uri}
+	if v, ok := mc.get(ck); ok {
+		return v.(*puffinDVFooter), nil
 	}
-	canonURI := canonicalIcebergURI(dv.FilePath, bucket)
-	if metaCache != nil && dv.ContentSizeInBytes > 0 {
-		if bm, ok := metaCache.getPuffinDV(canonURI, dv.ContentOffset, dv.ContentSizeInBytes); ok {
-			return bm, nil
+	obj, err := store.Head(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	if obj.Size < 20 {
+		return nil, fmt.Errorf("%w: truncated Puffin", ErrInvalidDeletionVector)
+	}
+	read := func(off, n int64) ([]byte, error) {
+		if err := budget.Reserve(n, "iceberg.puffin.footer"); err != nil {
+			return nil, budget.Check(err)
+		}
+		raw, _, err := mc.getImmutableRange(ctx, store, uri, key, off, n, obj.ETag)
+		if err != nil {
+			budget.Release(n)
+		}
+		return raw, err
+	}
+	tailOff := max(int64(0), obj.Size-(64<<10))
+	tail, err := read(tailOff, obj.Size-tailOff)
+	if err != nil {
+		return nil, err
+	}
+	if tailOff > 0 {
+		header, e := read(0, 4)
+		if e != nil {
+			budget.Release(int64(len(tail)))
+			return nil, e
+		}
+		ok := string(header) == lxidx.PuffinMagic
+		budget.Release(4)
+		if !ok {
+			budget.Release(int64(len(tail)))
+			return nil, fmt.Errorf("%w: invalid Puffin header", ErrInvalidDeletionVector)
+		}
+	} else if string(tail[:4]) != lxidx.PuffinMagic {
+		budget.Release(int64(len(tail)))
+		return nil, fmt.Errorf("%w: invalid Puffin header", ErrInvalidDeletionVector)
+	}
+	meta, start, err := lxidx.ParsePuffinFooterFromTail(tail, tailOff, obj.Size)
+	budget.Release(int64(len(tail)))
+	if err != nil && start >= 4 && start < tailOff {
+		tail, err = read(start, obj.Size-start)
+		if err != nil {
+			return nil, err
+		}
+		meta, start, err = lxidx.ParsePuffinFooterFromTail(tail, start, obj.Size)
+		budget.Release(int64(len(tail)))
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: parse Puffin footer: %v", ErrInvalidDeletionVector, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f := &puffinDVFooter{meta: meta, start: start, etag: obj.ETag}
+	// Estimate decoded metadata, not compressed footer bytes. Do not retain
+	// an oversized entry in the metadata cache.
+	est := int64(4096)
+	for _, b := range meta.Blobs {
+		est += 256 + int64(len(b.Type)+len(b.CompressionCodec)+4*len(b.Fields))
+		for k, v := range b.Properties {
+			est += 64 + int64(len(k)+len(v))
 		}
 	}
+	for k, v := range meta.Properties {
+		est += 64 + int64(len(k)+len(v))
+	}
+	if mc != nil && est <= mc.maxBytes {
+		mc.put(ck, f, est)
+	}
+	return f, nil
+}
+
+// LoadDeletionVector verifies the manifest against the Puffin footer before
+// fetching the exact blob. Cached bitmaps never bypass reference/cardinality
+// validation. A zero offset AND size is reserved for statistics metadata.
+func LoadDeletionVector(ctx context.Context, store objstore.Store, bucket, keyPrefix string, metaCache *MetadataCache, dv *DeletionVectorRef, budget *mem.Budget) (*roaring64.Bitmap, error) {
+	if dv == nil {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if dv.FilePath == "" || dv.ReferencedDataFile == "" || dv.ContentOffset < 0 || dv.ContentSizeInBytes < 0 || (dv.ContentSizeInBytes == 0 && dv.ContentOffset != 0) || dv.Cardinality < 0 {
+		return nil, fmt.Errorf("%w: invalid deletion vector reference", ErrInvalidDeletionVector)
+	}
+	canon := canonicalIcebergURI(dv.FilePath, bucket)
 	_, key, err := storeKeyFromURI(dv.FilePath, bucket, keyPrefix)
 	if err != nil {
 		return nil, err
 	}
-
-	// Fast path: 1 ranged GET of the exact deletion-vector-v1 blob bytes.
-	if dv.ContentSizeInBytes > 0 {
-		raw, _, err := metaCache.getImmutableRange(ctx, store, canonURI, key, dv.ContentOffset, dv.ContentSizeInBytes)
-		if err != nil {
-			return nil, fmt.Errorf("catalog: read puffin dv %q [%d,+%d): %w", dv.FilePath, dv.ContentOffset, dv.ContentSizeInBytes, err)
+	f, err := loadDVFooter(ctx, store, canon, key, metaCache, budget)
+	if err != nil {
+		return nil, err
+	}
+	target := canonicalIcebergURI(dv.ReferencedDataFile, bucket)
+	var match *lxidx.PuffinBlobMetadata
+	for i := range f.meta.Blobs {
+		b := &f.meta.Blobs[i]
+		if b.Type != PuffinDeletionVectorBlobType {
+			continue
 		}
-		bm, err := ParseDeletionVectorV1(raw)
-		if err != nil {
-			return nil, fmt.Errorf("catalog: parse puffin dv %q: %w", dv.FilePath, err)
+		if err := validateDVMetadata(*b, f.start); err != nil {
+			return nil, err
 		}
-		if metaCache != nil {
-			metaCache.putPuffinDV(canonURI, dv.ContentOffset, dv.ContentSizeInBytes, bm)
+		if dv.ContentSizeInBytes > 0 && (b.Offset != dv.ContentOffset || b.Length != dv.ContentSizeInBytes) {
+			continue
 		}
-
+		if canonicalIcebergURI(b.Properties["referenced-data-file"], bucket) != target {
+			if dv.ContentSizeInBytes > 0 {
+				return nil, fmt.Errorf("%w: referenced data file differs for range", ErrInvalidDeletionVector)
+			}
+			continue
+		}
+		if match != nil {
+			return nil, fmt.Errorf("%w: duplicate DV for %q", ErrInvalidDeletionVector, target)
+		}
+		match = b
+	}
+	if match == nil {
+		return nil, fmt.Errorf("%w: no DV for %q", ErrInvalidDeletionVector, target)
+	}
+	if err := validateDVRange(f.meta.Blobs, match, f.start); err != nil {
+		return nil, err
+	}
+	card, err := puffinCardinality(*match)
+	if err != nil {
+		return nil, err
+	}
+	if uint64(dv.Cardinality) != card {
+		return nil, fmt.Errorf("%w: manifest and footer cardinalities differ for %q", ErrInvalidDeletionVector, target)
+	}
+	bitmapURI := canon + "#etag=" + f.etag
+	if bm, ok := metaCache.getPuffinDV(bitmapURI, match.Offset, match.Length); ok {
+		if err := verifyDVCardinality(*match, bm); err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		return bm, nil
 	}
-
-	// Fallback when manifest/statistics entry omits content_offset/content_size_in_bytes.
-	raw, _, err := metaCache.getImmutableObject(ctx, store, canonURI, key, budget, 0)
+	if err := budget.Reserve(match.Length, "iceberg.puffin.dv"); err != nil {
+		return nil, budget.Check(err)
+	}
+	defer budget.Release(match.Length)
+	raw, _, err := metaCache.getImmutableRange(ctx, store, canon, key, match.Offset, match.Length, f.etag)
 	if err != nil {
-		return nil, fmt.Errorf("catalog: read puffin file %q: %w", dv.FilePath, err)
+		return nil, err
 	}
-	defer budget.Release(int64(len(raw)))
-	dvs, err := ReadPuffinDeletionVectors(raw, bucket)
+	bm, err := ParseDeletionVectorV1(raw)
 	if err != nil {
-		return nil, fmt.Errorf("catalog: parse puffin file %q: %w", dv.FilePath, err)
+		return nil, err
 	}
-	if dv.ReferencedDataFile != "" {
-		ref := canonicalIcebergURI(dv.ReferencedDataFile, bucket)
-
-		return dvs[ref], nil
+	if err := verifyDVCardinality(*match, bm); err != nil {
+		return nil, err
 	}
-
-	return nil, nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	metaCache.putPuffinDV(bitmapURI, match.Offset, match.Length, bm)
+	return bm, nil
 }

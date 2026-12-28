@@ -190,6 +190,7 @@ func TestIcebergCatalogSchemaEvolutionAndDeletes(t *testing.T) {
 				{"name":"file_path","type":"string"},
 				{"name":"file_format","type":"string"},
 				{"name":"file_size_in_bytes","type":"long"},
+				{"name":"record_count","type":"long","default":0},
 				{"name":"equality_ids","type":["null",{"type":"array","items":"int"}]},
 				{"name":"referenced_data_file","type":["null","string"]},
 				{"name":"content_offset","type":["null","long"]},
@@ -240,7 +241,7 @@ func TestIcebergCatalogSchemaEvolutionAndDeletes(t *testing.T) {
 			"sequence_number": int64(3),
 			"data_file": map[string]any{
 				"content": int32(1), "file_path": "s3://lake/tbl/data/dv-1.puffin",
-				"file_format": "PUFFIN", "file_size_in_bytes": int64(len(puffinBytes)),
+				"file_format": "PUFFIN", "file_size_in_bytes": int64(len(puffinBytes)), "record_count": int64(1),
 				"equality_ids": nil, "referenced_data_file": "s3://lake/tbl/data/f1.parquet",
 				"content_offset": dvOffs[0][0], "content_size_in_bytes": dvOffs[0][1],
 			},
