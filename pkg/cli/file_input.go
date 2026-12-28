@@ -281,7 +281,7 @@ func (in fileInput) readCSV(r *recordReader, emit func([]byte) error) error {
 	start := r.offset - int64(br.Buffered())
 	reader := csv.NewReader(br)
 	reader.LazyQuotes = true
-	reader.FieldsPerRecord = -1
+	reader.FieldsPerRecord = 0
 	reader.Comma, _ = csvDelimiter(in.delimiter)
 
 	header, err := reader.Read()
@@ -294,6 +294,14 @@ func (in fileInput) readCSV(r *recordReader, emit func([]byte) error) error {
 	if r.skip(0, start+reader.InputOffset()) {
 		return fmt.Errorf("CSV header exceeds 1 MiB")
 	}
+	seenHeaders := make(map[string]struct{}, len(header))
+	for _, col := range header {
+		if _, dup := seenHeaders[col]; dup {
+			return fmt.Errorf("duplicate CSV header column %q", col)
+		}
+		seenHeaders[col] = struct{}{}
+	}
+	reader.FieldsPerRecord = len(header)
 
 	for {
 		record, err := reader.Read()

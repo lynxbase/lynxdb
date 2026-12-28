@@ -223,6 +223,24 @@ func (m *Manager) Submit(ctx context.Context, principal auth.KeyInfo, spec Sourc
 		closeClients()
 		return nil, ErrNoMatch
 	}
+	if len(expanded) > 1 {
+		seen := make(map[string]int, len(expanded))
+		deduped := make([]SourceObject, 0, len(expanded))
+		for _, obj := range expanded {
+			if idx, ok := seen[obj.URI]; ok {
+				if deduped[idx].Size < 0 && obj.Size >= 0 {
+					deduped[idx].Size = obj.Size
+				}
+				if deduped[idx].ETag == "" && obj.ETag != "" {
+					deduped[idx].ETag = obj.ETag
+				}
+				continue
+			}
+			seen[obj.URI] = len(deduped)
+			deduped = append(deduped, obj)
+		}
+		expanded = deduped
+	}
 
 	// 3. Diff expanded objects against persisted LXMF v1 LoadLedger.
 	ledger := buildLedgerIndex(m.target.LoadedEntries(spec.Index))
@@ -281,6 +299,7 @@ func (m *Manager) Submit(ctx context.Context, principal auth.KeyInfo, spec Sourc
 		s3Clients:  s3Clients,
 		ledger:     ledger,
 		ioStats:    &objstore.IOStats{},
+		httpStats:  &httpIOStats{},
 		cancel:     cancel,
 		doneCh:     make(chan struct{}),
 		guard:      guard,
@@ -510,7 +529,7 @@ func (m *Manager) runParquetFile(ctx context.Context, job *loadJob, jf *jobFile)
 		hintKey = "s3://" + jf.obj.Bucket + "/" + path.Dir(jf.obj.Key)
 	case SchemeHTTP, SchemeHTTPS:
 		httpClient := newSafeHTTPClient(job.guard, job.principal, m.allowLoopback)
-		src = newHTTPRangeSource(httpClient, jf.obj.URI, job.ioStats)
+		src = newHTTPRangeSource(httpClient, jf.obj.URI, job.httpStats)
 		hintKey = path.Dir(jf.obj.URI)
 	default:
 		jf.setStatus(FileFailed, fmt.Sprintf("unsupported scheme %q", jf.obj.Scheme))
@@ -568,6 +587,7 @@ func (m *Manager) runParquetFile(ctx context.Context, job *loadJob, jf *jobFile)
 			RGStart: manifest.WholeFileRG,
 			RGEnd:   manifest.WholeFileRG,
 		}
+		var committedRGs atomic.Int64
 		err := m.loadWithLedger(ctx, job.spec.Index, cores, &entry, func(l *colstore.Loader) (colstore.IngestTotals, error) {
 			sum, rerr := parquet.ReadRemote(ctx, rf, parquet.Options{
 				TimeFields:     l.TimeFields(),
@@ -576,8 +596,9 @@ func (m *Manager) runParquetFile(ctx context.Context, job *loadJob, jf *jobFile)
 				BinaryAsString: job.spec.BinaryAsString,
 				Workers:        cores,
 				Prefetch:       prefetchCfg,
-				OnRowGroupDone: func(_ int, compBytes, rows, expired int64) {
-					jf.addProgress(compBytes, 1, rows, 0, expired)
+				OnRowGroupDone: func(_ int, compBytes, _, _ int64) {
+					committedRGs.Add(1)
+					jf.addProgress(compBytes, 0, 0, 0, 0)
 				},
 			}, l)
 			entry.Rows = uint64(sum.Rows)
@@ -592,6 +613,7 @@ func (m *Manager) runParquetFile(ctx context.Context, job *loadJob, jf *jobFile)
 			jf.setStatus(FileFailed, err.Error())
 			return
 		}
+		jf.addProgress(0, committedRGs.Load(), int64(entry.Rows), 0, int64(entry.Expired))
 		jf.setBytesReadAtLeast(discoveredSize)
 		jf.setStatus(FileDone, "")
 		return
@@ -622,6 +644,7 @@ func (m *Manager) runParquetFile(ctx context.Context, job *loadJob, jf *jobFile)
 			RGEnd:   sl.end,
 		}
 		var sliceBytes atomic.Int64
+		var sliceRGs atomic.Int64
 		err := m.loadWithLedger(ctx, job.spec.Index, cores, &entry, func(l *colstore.Loader) (colstore.IngestTotals, error) {
 			sum, rerr := parquet.ReadRemote(ctx, rf, parquet.Options{
 				TimeFields:     l.TimeFields(),
@@ -632,9 +655,10 @@ func (m *Manager) runParquetFile(ctx context.Context, job *loadJob, jf *jobFile)
 				RGStart:        rgStart,
 				RGEnd:          rgEnd,
 				Prefetch:       prefetchCfg,
-				OnRowGroupDone: func(_ int, compBytes, rows, expired int64) {
+				OnRowGroupDone: func(_ int, compBytes, _, _ int64) {
 					sliceBytes.Add(compBytes)
-					jf.addProgress(compBytes, 1, rows, 0, expired)
+					sliceRGs.Add(1)
+					jf.addProgress(compBytes, 0, 0, 0, 0)
 				},
 			}, l)
 			entry.Rows = uint64(sum.Rows)
@@ -649,6 +673,7 @@ func (m *Manager) runParquetFile(ctx context.Context, job *loadJob, jf *jobFile)
 			jf.setStatus(FileFailed, err.Error())
 			return
 		}
+		jf.addProgress(0, sliceRGs.Load(), int64(entry.Rows), 0, int64(entry.Expired))
 	}
 	jf.setBytesReadAtLeast(discoveredSize)
 	jf.setStatus(FileDone, "")
@@ -690,6 +715,7 @@ func (m *Manager) runLocalParquetFile(ctx context.Context, job *loadJob, jf *job
 			RGStart: manifest.WholeFileRG,
 			RGEnd:   manifest.WholeFileRG,
 		}
+		var committedRGs atomic.Int64
 		err := m.loadWithLedger(ctx, job.spec.Index, cores, &entry, func(l *colstore.Loader) (colstore.IngestTotals, error) {
 			sum, rerr := parquet.ReadLocal(ctx, lf, parquet.Options{
 				TimeFields:     l.TimeFields(),
@@ -697,8 +723,9 @@ func (m *Manager) runLocalParquetFile(ctx context.Context, job *loadJob, jf *job
 				At:             l.At,
 				BinaryAsString: job.spec.BinaryAsString,
 				Workers:        cores,
-				OnRowGroupDone: func(_ int, compBytes, rows, expired int64) {
-					jf.addProgress(compBytes, 1, rows, 0, expired)
+				OnRowGroupDone: func(_ int, compBytes, _, _ int64) {
+					committedRGs.Add(1)
+					jf.addProgress(compBytes, 0, 0, 0, 0)
 				},
 			}, l)
 			entry.Rows = uint64(sum.Rows)
@@ -713,6 +740,7 @@ func (m *Manager) runLocalParquetFile(ctx context.Context, job *loadJob, jf *job
 			jf.setStatus(FileFailed, err.Error())
 			return
 		}
+		jf.addProgress(0, committedRGs.Load(), int64(entry.Rows), 0, int64(entry.Expired))
 		jf.setBytesReadAtLeast(size)
 		jf.setStatus(FileDone, "")
 		return
@@ -741,6 +769,7 @@ func (m *Manager) runLocalParquetFile(ctx context.Context, job *loadJob, jf *job
 			RGEnd:   sl.end,
 		}
 		var sliceBytes atomic.Int64
+		var sliceRGs atomic.Int64
 		err := m.loadWithLedger(ctx, job.spec.Index, cores, &entry, func(l *colstore.Loader) (colstore.IngestTotals, error) {
 			sum, rerr := parquet.ReadLocal(ctx, lf, parquet.Options{
 				TimeFields:     l.TimeFields(),
@@ -750,9 +779,10 @@ func (m *Manager) runLocalParquetFile(ctx context.Context, job *loadJob, jf *job
 				Workers:        cores,
 				RGStart:        rgStart,
 				RGEnd:          rgEnd,
-				OnRowGroupDone: func(_ int, compBytes, rows, expired int64) {
+				OnRowGroupDone: func(_ int, compBytes, _, _ int64) {
 					sliceBytes.Add(compBytes)
-					jf.addProgress(compBytes, 1, rows, 0, expired)
+					sliceRGs.Add(1)
+					jf.addProgress(compBytes, 0, 0, 0, 0)
 				},
 			}, l)
 			entry.Rows = uint64(sum.Rows)
@@ -767,6 +797,7 @@ func (m *Manager) runLocalParquetFile(ctx context.Context, job *loadJob, jf *job
 			jf.setStatus(FileFailed, err.Error())
 			return
 		}
+		jf.addProgress(0, sliceRGs.Load(), int64(entry.Rows), 0, int64(entry.Expired))
 	}
 	jf.setBytesReadAtLeast(size)
 	jf.setStatus(FileDone, "")
@@ -816,7 +847,7 @@ func (m *Manager) runTextFile(ctx context.Context, job *loadJob, jf *jobFile) {
 		closer = stream.Close
 	case SchemeHTTP, SchemeHTTPS:
 		httpClient := newSafeHTTPClient(job.guard, job.principal, m.allowLoopback)
-		stream, err := openHTTPStream(ctx, httpClient, &jf.obj, job.ioStats, onBytes)
+		stream, err := openHTTPStream(ctx, httpClient, &jf.obj, job.httpStats, onBytes)
 		if err != nil {
 			jf.setStatus(FileFailed, err.Error())
 			return
@@ -1103,6 +1134,7 @@ type loadJob struct {
 	s3Clients map[string]objstore.Store
 	ledger    *ledgerIndex
 	ioStats   *objstore.IOStats
+	httpStats *httpIOStats
 	cancel    context.CancelFunc
 	doneCh    chan struct{}
 	guard     PolicyGuard
@@ -1209,6 +1241,8 @@ func (j *loadJob) snapshot() *JobSnapshot {
 	}
 	snap.S3Gets = j.ioStats.S3GetsTotal.Load()
 	snap.S3Retries = j.ioStats.S3RetriesTotal.Load()
+	snap.HTTPGets = j.httpStats.gets.Load()
+	snap.HTTPRetries = j.httpStats.retries.Load()
 
 	elapsed := time.Since(snap.StartedAt).Seconds()
 	if snap.CompletedAt != nil {

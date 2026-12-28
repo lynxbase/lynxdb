@@ -397,6 +397,12 @@ func streamJSONRecords(ctx context.Context, r io.Reader, emit func([]byte) error
 		if _, err := dec.Token(); err != nil {
 			return fmt.Errorf("read end of JSON array: %w", err)
 		}
+		if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+			if err == nil {
+				return errors.New("unexpected data after JSON array")
+			}
+			return fmt.Errorf("read after JSON array: %w", err)
+		}
 	}
 	if buf.Len() > 0 {
 		return emit(buf.Bytes())
@@ -432,7 +438,7 @@ func streamCSVRecords(ctx context.Context, r io.Reader, delimiter string, emit f
 	}
 	cr := csv.NewReader(br)
 	cr.LazyQuotes = true
-	cr.FieldsPerRecord = -1
+	cr.FieldsPerRecord = 0
 	cr.Comma = comma
 
 	header, err := cr.Read()
@@ -442,6 +448,14 @@ func streamCSVRecords(ctx context.Context, r io.Reader, delimiter string, emit f
 	if err != nil {
 		return fmt.Errorf("read CSV header: %w", err)
 	}
+	seenHeaders := make(map[string]struct{}, len(header))
+	for _, col := range header {
+		if _, dup := seenHeaders[col]; dup {
+			return fmt.Errorf("duplicate CSV header column %q", col)
+		}
+		seenHeaders[col] = struct{}{}
+	}
+	cr.FieldsPerRecord = len(header)
 
 	var buf bytes.Buffer
 	buf.Grow(textChunkThreshold)
@@ -459,7 +473,7 @@ func streamCSVRecords(ctx context.Context, r io.Reader, delimiter string, emit f
 		}
 		clear(obj)
 		for i, val := range rec {
-			if i >= len(header) || val == "" {
+			if val == "" {
 				continue
 			}
 			if csvJSONNumber.MatchString(val) {

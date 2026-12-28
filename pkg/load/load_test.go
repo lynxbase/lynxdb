@@ -689,5 +689,181 @@ func TestLocalFormatsCompressedAndZeroSpoolCopy(t *testing.T) {
 	}
 }
 
+func TestLoadJSONArrayTrailingDataRejected(t *testing.T) {
+	srcDir := t.TempDir()
+	dataDir := t.TempDir()
+	p := filepath.Join(srcDir, "tail.json")
+	if err := os.WriteFile(p, []byte(`[{"id":1}]{"id":2}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db := openTestDB(t, dataDir)
+	defer db.Close()
+	mgr := load.NewManager(load.ManagerOptions{
+		Config: config.LoadConfig{AllowedLocalPaths: []string{srcDir}},
+		Target: db,
+	})
+	defer mgr.Close()
+
+	snap, err := mgr.Submit(t.Context(), auth.KeyInfo{}, load.SourceSpec{
+		Sources: []string{p},
+		Index:   "tail",
+		Format:  "json",
+	})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	final := waitJob(t, mgr, snap.ID)
+	if final.Status != load.StatusError || final.FilesFailed != 1 || final.RowsLoaded != 0 {
+		t.Fatalf("expected failed job with 0 rows, got %+v", final)
+	}
+	if rows := countIndexRows(t, db, "tail"); rows != 0 {
+		t.Fatalf("tail rows = %d, want 0", rows)
+	}
+}
+
+func TestLoadOverlappingSourcesDeduplicated(t *testing.T) {
+	srcDir := t.TempDir()
+	dataDir := t.TempDir()
+	p := filepath.Join(srcDir, "overlap.parquet")
+	if err := os.WriteFile(p, makeTestParquet(t, 1, 5, 0), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db := openTestDB(t, dataDir)
+	defer db.Close()
+	mgr := load.NewManager(load.ManagerOptions{
+		Config: config.LoadConfig{AllowedLocalPaths: []string{srcDir}},
+		Target: db,
+	})
+	defer mgr.Close()
+
+	snap, err := mgr.Submit(t.Context(), auth.KeyInfo{}, load.SourceSpec{
+		Sources: []string{p, filepath.Join(srcDir, "overlap*.parquet"), p},
+		Index:   "twice",
+	})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	final := waitJob(t, mgr, snap.ID)
+	if final.Status != load.StatusDone || final.FilesTotal != 1 || final.FilesDone != 1 || final.RowsLoaded != 5 {
+		t.Fatalf("expected 1 deduped file with 5 rows, got %+v", final)
+	}
+	if rows := countIndexRows(t, db, "twice"); rows != 5 {
+		t.Fatalf("twice rows = %d, want 5", rows)
+	}
+}
+
+func TestLoadFailedParquetReportsZeroCommittedRows(t *testing.T) {
+	srcDir := t.TempDir()
+	dataDir := t.TempDir()
+	// Two row groups: corrupt row group 1's first column page header so RG 0 decodes
+	// 2 rows via OnRowGroupDone before RG 1 fails and rolls back the whole file.
+	raw := makeTestParquet(t, 2, 2, 0)
+	pf, err := pq.OpenFile(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupt := append([]byte(nil), raw...)
+	rg1Off := pf.Metadata().RowGroups[1].Columns[0].MetaData.DataPageOffset
+	corrupt[rg1Off] = 0
+	p := filepath.Join(srcDir, "bad.parquet")
+	if err := os.WriteFile(p, corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db := openTestDB(t, dataDir)
+	defer db.Close()
+	mgr := load.NewManager(load.ManagerOptions{
+		Config: config.LoadConfig{AllowedLocalPaths: []string{srcDir}},
+		Target: db,
+	})
+	defer mgr.Close()
+
+	snap, err := mgr.Submit(t.Context(), auth.KeyInfo{}, load.SourceSpec{
+		Sources: []string{p},
+		Index:   "bad",
+		Cores:   1,
+	})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	final := waitJob(t, mgr, snap.ID)
+	if final.Status != load.StatusError || final.FilesFailed != 1 || final.RowsLoaded != 0 {
+		t.Fatalf("failed parquet should report 0 loaded rows, got %+v", final)
+	}
+	if rows := countIndexRows(t, db, "bad"); rows != 0 {
+		t.Fatalf("bad rows = %d, want 0", rows)
+	}
+}
+
+func TestLoadCSVRejectsDuplicateHeadersAndRaggedRows(t *testing.T) {
+	srcDir := t.TempDir()
+	dataDir := t.TempDir()
+	db := openTestDB(t, dataDir)
+	defer db.Close()
+	mgr := load.NewManager(load.ManagerOptions{
+		Config: config.LoadConfig{AllowedLocalPaths: []string{srcDir}},
+		Target: db,
+	})
+	defer mgr.Close()
+
+	for name, content := range map[string]string{
+		"dupe.csv":   "id,k,k\n1,red,blue\n",
+		"wide.csv":   "id,s\na,1,extra\n",
+		"short.csv":  "id,s\nb\n",
+	} {
+		p := filepath.Join(srcDir, name)
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		snap, err := mgr.Submit(t.Context(), auth.KeyInfo{}, load.SourceSpec{
+			Sources: []string{p},
+			Index:   strings.TrimSuffix(name, ".csv"),
+		})
+		if err != nil {
+			t.Fatalf("%s Submit: %v", name, err)
+		}
+		final := waitJob(t, mgr, snap.ID)
+		if final.Status != load.StatusError || final.FilesFailed != 1 || final.RowsLoaded != 0 {
+			t.Fatalf("%s: expected error with 0 rows, got %+v", name, final)
+		}
+	}
+}
+
+func TestLoadHTTPLoadDoesNotIncrementS3Gets(t *testing.T) {
+	dataDir := t.TempDir()
+	pqBytes := makeTestParquet(t, 3, 2, 0)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"probe-etag"`)
+		http.ServeContent(w, r, "probe.parquet", time.Unix(1700000000, 0), bytes.NewReader(pqBytes))
+	}))
+	defer ts.Close()
+
+	db := openTestDB(t, dataDir)
+	defer db.Close()
+	mgr := load.NewManager(load.ManagerOptions{
+		Config:            config.LoadConfig{AllowedHTTPPrefixes: []string{ts.URL + "/"}},
+		Target:            db,
+		AllowLoopbackHTTP: true,
+	})
+	defer mgr.Close()
+
+	snap, err := mgr.Submit(t.Context(), auth.KeyInfo{}, load.SourceSpec{
+		Sources: []string{ts.URL + "/probe.parquet"},
+		Index:   "probe",
+	})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	final := waitJob(t, mgr, snap.ID)
+	if final.Status != load.StatusDone || final.RowsLoaded != 6 {
+		t.Fatalf("HTTP load failed: %+v", final)
+	}
+	if final.S3Gets != 0 || final.S3Retries != 0 {
+		t.Fatalf("HTTP-only load incremented S3 counters: s3_gets=%d s3_retries=%d", final.S3Gets, final.S3Retries)
+	}
+	if final.HTTPGets == 0 {
+		t.Fatalf("HTTP-only load reported http_gets=0, want > 0")
+	}
+}
+
 // Keep io import referenced if needed.
 var _ = io.EOF
