@@ -362,16 +362,18 @@ const (
 )
 
 func unixNanosChecked(sec, nanos int64) (int64, bool) {
-	if sec > maxUnixNanoSec || (sec == maxUnixNanoSec && nanos > maxUnixNanoSub) {
-		return 0, false
+	// Single unsigned range check covers all interior seconds [-9223372036, 9223372035]
+	// (years 1677..2262) where sec*1e9 + nanos cannot overflow for 0 <= nanos < 1e9.
+	if uint64(sec+maxUnixNanoSec) < uint64(2*maxUnixNanoSec) {
+		return sec*1e9 + nanos, true
 	}
-	if sec < minUnixNanoSec || (sec == minUnixNanoSec && nanos < minUnixNanoSub) {
-		return 0, false
+	if sec == maxUnixNanoSec && nanos <= maxUnixNanoSub {
+		return sec*1e9 + nanos, true
 	}
-	if sec == minUnixNanoSec {
+	if sec == minUnixNanoSec && nanos >= minUnixNanoSub {
 		return math.MinInt64 + (nanos - minUnixNanoSub), true
 	}
-	return sec*1e9 + nanos, true
+	return 0, false
 }
 
 // unixNanos returns the nanoseconds from the Unix epoch to a civil date in
