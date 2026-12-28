@@ -139,7 +139,7 @@ func newServerCmd(app *App) *cobra.Command {
 	serverCmd.Flags().IntVar(&flagStorageLoneRewriteWorkers, "storage-lone-rewrite-workers", 0, "Concurrent single-run rewrites across indexes (0 = up to 2)")
 	serverCmd.Flags().IntVar(&flagStorageMergeDeferWordIndexTier, "storage-merge-defer-word-index-tier", 0, "Build word lists, n-grams, and dicts at this output tier or on final rewrite (0 = always)")
 	serverCmd.Flags().IntVar(&flagStorageMaxOpenFDs, "storage-max-open-fds", 0, "Max open local part and sidecar file descriptors across all indexes (0 = unlimited)")
-	serverCmd.Flags().IntVar(&flagStorageMaxMappedParts, "storage-max-mapped-parts", 0, "Max active local mapped parts and sidecars across all indexes (0 = unlimited)")
+	serverCmd.Flags().IntVar(&flagStorageMaxMappedParts, "storage-max-mapped-parts", 0, "Bounded admission target for active local mapped parts and sidecars; merges/sidecars may temporarily overshoot (0 = unlimited)")
 	serverCmd.Flags().StringVar(&flagStorageFlushInterval, "storage-flush-interval", "", "Max wait before timed flush (0 = 1s)")
 	serverCmd.Flags().StringVar(&flagStorageFlushBytes, "storage-flush-bytes", "", "Buffered input byte threshold triggering an async flush (0 = follow buffer_bytes)")
 	serverCmd.Flags().StringVar(&flagStorageBufferBytes, "storage-buffer-bytes", "", "Per-index buffered input cap before backpressure (0 = 8 * flush_bytes, clamped to ingest pool)")
