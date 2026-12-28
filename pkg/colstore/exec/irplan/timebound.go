@@ -219,15 +219,9 @@ func narrowScanFromFilter(scan *ir.Scan, cond ir.Expr, now time.Time) (*ir.Scan,
 		return scan, false
 	}
 
-	curLo, curHi := scan.Time.Resolve(now)
-	hasFinalLo := !curLo.IsZero()
-	hasFinalHi := !curHi.IsZero()
-	var finalLo, finalHi int64
-	if hasFinalLo {
-		finalLo = curLo.UnixNano()
-	}
-	if hasFinalHi {
-		finalHi = curHi.UnixNano()
+	hasFinalLo, finalLo, hasFinalHi, finalHi, curEmpty := scan.Time.ResolveNanos(now)
+	if curEmpty {
+		return scan, false
 	}
 
 	narrowed := false

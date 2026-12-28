@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec/irplan"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/query"
+	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
 func TestBindScanTimeAndFoldNow(t *testing.T) {
@@ -350,4 +352,57 @@ func TestScanTimeRangeZeroAlloc(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMaxNanoTimeRangePushdown(t *testing.T) {
+	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+	for _, q := range []string{
+		`source=logs | where _time = timestamp('2262-04-11T23:47:16.854775807Z')`,
+		`source=logs | where _time <= timestamp('2262-04-11T23:47:16.854775807Z')`,
+	} {
+		c, err := query.Compile(q)
+		if err != nil {
+			t.Fatalf("compile %q: %v", q, err)
+		}
+		plan, err := irplan.Plan(c.Plan, irplan.Options{Now: now})
+		if err != nil {
+			t.Fatalf("irplan.Plan(%q): %v", q, err)
+		}
+		var scan *exec.Scan
+		for n := plan; n != nil; {
+			switch x := n.(type) {
+			case *exec.Scan:
+				scan = x
+				n = nil
+			case *exec.Sort:
+				n = x.Input
+			case *exec.Project:
+				n = x.Input
+			case *exec.Filter:
+				n = x.Input
+			default:
+				n = nil
+			}
+		}
+		if scan == nil || scan.Filter == nil {
+			t.Fatalf("%q: expected scan with filter", q)
+		}
+		re := exec.NewRowExpr(scan.Filter)
+		if !re.True(maxTimeRow(math.MaxInt64)) {
+			t.Fatalf("%q: filter rejected MaxInt64 timestamp", q)
+		}
+	}
+}
+
+type maxTimeRow int64
+
+func (r maxTimeRow) Field(path string) exec.Value {
+	if path == "_time" {
+		return exec.Value{Kind: vec.KindInt, Int: int64(r)}
+	}
+	return exec.Value{}
+}
+
+func (r maxTimeRow) Values(fn func(exec.Value) bool) {
+	fn(exec.Value{Kind: vec.KindInt, Int: int64(r)})
 }

@@ -43,10 +43,21 @@ type val struct {
 
 var null = val{}
 
-func intVal(n int64) val          { return val{k: kInt, n: n} }
-func floatVal(f float64) val      { return val{k: kFloat, f: f} }
-func strVal(s string) val         { return val{k: kStr, s: s} }
-func timeVal(t time.Time) val     { return val{k: kTime, n: t.UnixNano()} }
+var (
+	minNanoTime = time.Unix(0, math.MinInt64).UTC()
+	maxNanoTime = time.Unix(0, math.MaxInt64).UTC()
+)
+
+func intVal(n int64) val     { return val{k: kInt, n: n} }
+func floatVal(f float64) val { return val{k: kFloat, f: f} }
+func strVal(s string) val    { return val{k: kStr, s: s} }
+func timeVal(t time.Time) val {
+	if t.Before(minNanoTime) || t.After(maxNanoTime) {
+		return null
+	}
+
+	return val{k: kTime, n: t.UnixNano()}
+}
 func durVal(d time.Duration) val  { return val{k: kDur, n: int64(d)} }
 func boolVal(b bool) val          { return val{k: kBool, n: b2i(b)} }
 func (v val) isNull() bool        { return v.k == kNull }

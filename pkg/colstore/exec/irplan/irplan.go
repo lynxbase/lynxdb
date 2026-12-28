@@ -200,12 +200,16 @@ func (t *translator) node(n ir.Node) error {
 	switch n := n.(type) {
 	case *ir.Scan:
 		t.scanCols = n.Columns
-		earliest, latest := n.Time.Resolve(t.now)
-		if !earliest.IsZero() {
-			t.filter = append(t.filter, exec.Ge(exec.Time(), exec.Int(earliest.UnixNano())))
-		}
-		if !latest.IsZero() {
-			t.filter = append(t.filter, exec.Lt(exec.Time(), exec.Int(latest.UnixNano())))
+		hasLo, lo, hasHi, hi, empty := n.Time.ResolveNanos(t.now)
+		if empty {
+			t.filter = append(t.filter, exec.Bool(false))
+		} else {
+			if hasLo {
+				t.filter = append(t.filter, exec.Ge(exec.Time(), exec.Int(lo)))
+			}
+			if hasHi {
+				t.filter = append(t.filter, exec.Lt(exec.Time(), exec.Int(hi)))
+			}
 		}
 	case *ir.Hide:
 		// A predicate below Hide may itself search every field. It needs a
@@ -1698,23 +1702,6 @@ func (t *translator) operationCall(c *ir.Call) (*exec.Expr, error) {
 		}
 
 		return timePartExpr(extractTimePartName(c), a), nil
-	case name == "timestampdiff" && len(c.Args) == 3 &&
-		c.Args[1].Type().Kind == ir.KindTimestamp && c.Args[2].Type().Kind == ir.KindTimestamp:
-		unit, _ := text(c.Args[0])
-		width, ok := diffUnits[unit]
-		if !ok {
-			return nil, refused
-		}
-		from, err := t.expr(c.Args[1])
-		if err != nil {
-			return nil, err
-		}
-		to, err := t.expr(c.Args[2])
-		if err != nil {
-			return nil, err
-		}
-
-		return exec.Div(exec.Sub(to, from), exec.Int(int64(width))), nil
 	case name == "json_extract" && len(c.Args) >= 1:
 		var rawPaths []string
 		if len(c.Args) > 1 {
@@ -1892,12 +1879,6 @@ func hasTemporalArg(args []ir.Expr) bool {
 	}
 
 	return false
-}
-
-// diffUnits holds the units of a difference of times that have one length.
-var diffUnits = map[string]time.Duration{
-	"microsecond": time.Microsecond, "millisecond": time.Millisecond, "second": time.Second,
-	"minute": time.Minute, "hour": time.Hour, "day": 24 * time.Hour, "week": 7 * 24 * time.Hour,
 }
 
 func extractTimePartName(c *ir.Call) string {

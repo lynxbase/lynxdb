@@ -135,23 +135,76 @@ func addMonthsClamped(t time.Time, months int) time.Time {
 	return time.Date(first.Year(), first.Month(), d, t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
 }
 
+func checkedDurationSub(a, b time.Time) (time.Duration, bool) {
+	dsec := a.Unix() - b.Unix()
+	dnsec := int64(a.Nanosecond() - b.Nanosecond())
+	if dsec > 0 && dnsec < 0 {
+		dsec--
+		dnsec += 1_000_000_000
+	} else if dsec < 0 && dnsec > 0 {
+		dsec++
+		dnsec -= 1_000_000_000
+	}
+	const (
+		nsPerSec = 1_000_000_000
+		maxSec   = math.MaxInt64 / nsPerSec
+		minSec   = math.MinInt64 / nsPerSec
+	)
+	if dsec > maxSec || (dsec == maxSec && dnsec > math.MaxInt64%nsPerSec) {
+		return 0, false
+	}
+	if dsec < minSec || (dsec == minSec && dnsec < math.MinInt64%nsPerSec) {
+		return 0, false
+	}
+
+	return time.Duration(dsec*nsPerSec + dnsec), true
+}
+
 func diffUnits(a, b time.Time, unit string) (int64, bool) {
-	d := b.Sub(a)
+	dsec := b.Unix() - a.Unix()
+	dnsec := int64(b.Nanosecond() - a.Nanosecond())
+	if dsec > 0 && dnsec < 0 {
+		dsec--
+		dnsec += 1_000_000_000
+	} else if dsec < 0 && dnsec > 0 {
+		dsec++
+		dnsec -= 1_000_000_000
+	}
 	switch unit {
 	case "microsecond":
-		return int64(d / time.Microsecond), true
+		const (
+			usPerSec = 1_000_000
+			maxSec   = math.MaxInt64 / usPerSec
+			minSec   = math.MinInt64 / usPerSec
+		)
+		us := dnsec / 1_000
+		if dsec > maxSec || (dsec == maxSec && us > math.MaxInt64%usPerSec) ||
+			dsec < minSec || (dsec == minSec && us < math.MinInt64%usPerSec) {
+			return 0, false
+		}
+		return dsec*usPerSec + us, true
 	case "millisecond":
-		return int64(d / time.Millisecond), true
+		const (
+			msPerSec = 1_000
+			maxSec   = math.MaxInt64 / msPerSec
+			minSec   = math.MinInt64 / msPerSec
+		)
+		ms := dnsec / 1_000_000
+		if dsec > maxSec || (dsec == maxSec && ms > math.MaxInt64%msPerSec) ||
+			dsec < minSec || (dsec == minSec && ms < math.MinInt64%msPerSec) {
+			return 0, false
+		}
+		return dsec*msPerSec + ms, true
 	case "second":
-		return int64(d / time.Second), true
+		return dsec, true
 	case "minute":
-		return int64(d / time.Minute), true
+		return dsec / 60, true
 	case "hour":
-		return int64(d / time.Hour), true
+		return dsec / 3600, true
 	case "day":
-		return int64(d / (24 * time.Hour)), true
+		return dsec / 86400, true
 	case "week":
-		return int64(d / (7 * 24 * time.Hour)), true
+		return dsec / (7 * 86400), true
 	case "month", "quarter", "year":
 		months := int64(b.Year()-a.Year())*12 + int64(b.Month()-a.Month())
 		if months > 0 && addMonthsClamped(a, int(months)).After(b) {
@@ -264,11 +317,13 @@ func init() {
 	constant("curtime", func(now time.Time) val { return durVal(now.Sub(dayStart(now))) })
 	defEnv("unix_timestamp", func(call *ir.Call, env Env) (func() impl, error) {
 		if len(call.Args) == 0 {
-			v := floatVal(float64(env.Now.UnixNano()) / 1e9)
+			v := floatVal(float64(env.Now.Unix()) + float64(env.Now.Nanosecond())/1e9)
 			return func() impl { return func(*ctx, []val) val { return v } }, nil
 		}
 		return func() impl {
-			return timeFn(func(_ *ctx, t time.Time) val { return floatVal(float64(t.UnixNano()) / 1e9) })
+			return timeFn(func(_ *ctx, t time.Time) val {
+				return floatVal(float64(t.Unix()) + float64(t.Nanosecond())/1e9)
+			})
 		}, nil
 	})
 	fixed("date", timeFn(func(_ *ctx, t time.Time) val { return timeVal(dayStart(t)) }))
@@ -370,7 +425,7 @@ func init() {
 		t, ok := timeArg(a[0])
 		if !ok {
 			if f, isNum := numFloat(a[0]); isNum && a[0].k != kStr {
-				t, ok = secondsTime(f), true
+				t, ok = secondsTime(f)
 			}
 		}
 		format, ok2 := c.str(a[1])
@@ -411,13 +466,19 @@ func init() {
 		return intVal(toDays(x) - toDays(y))
 	}))
 	fixed("timediff", strict(func(_ *ctx, a []val) val {
-		if a[0].k == kTime || a[1].k == kTime {
-			x, ok := timeArg(a[0])
-			y, ok2 := timeArg(a[1])
-			if !ok || !ok2 {
+		if x, ok := timeOf(a[0]); ok {
+			y, ok2 := timeOf(a[1])
+			if !ok2 {
 				return null
 			}
-			return durVal(x.Sub(y))
+			d, ok := checkedDurationSub(x, y)
+			if !ok {
+				return null
+			}
+			return durVal(d)
+		}
+		if a[1].k == kTime {
+			return null
 		}
 		x, ok := timeOfDay(a[0])
 		y, ok2 := timeOfDay(a[1])
@@ -464,7 +525,7 @@ func init() {
 	part("dayofyear", func(t time.Time) int64 { return int64(t.YearDay()) })
 	part("to_days", toDays)
 	part("to_seconds", func(t time.Time) int64 {
-		return (toDays(t)-1)*86400 + int64(t.Sub(dayStart(t))/time.Second)
+		return toDays(t)*86400 + int64(t.Hour())*3600 + int64(t.Minute())*60 + int64(t.Second())
 	})
 	clock := func(name string, f func(d time.Duration) int64) {
 		fixed(name, clockFn(func(d time.Duration) val { return intVal(f(d)) }))
@@ -526,7 +587,10 @@ func init() {
 		if !ok {
 			return null
 		}
-		t := secondsTime(f)
+		t, ok := secondsTime(f)
+		if !ok {
+			return null
+		}
 		if len(a) > 1 {
 			format, _ := c.str(a[1])
 			start := len(c.out)
@@ -538,7 +602,7 @@ func init() {
 	fixed("makedate", strict(func(_ *ctx, a []val) val {
 		y, ok := numFloat(a[0])
 		doy, ok2 := numFloat(a[1])
-		if !ok || !ok2 || doy < 1 {
+		if !ok || !ok2 || math.IsNaN(y) || math.IsInf(y, 0) || math.IsNaN(doy) || math.IsInf(doy, 0) || doy < 1 {
 			return null
 		}
 		return timeVal(time.Date(int(toInt(math.Round(y))), 1, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, int(toInt(math.Round(doy)))-1))

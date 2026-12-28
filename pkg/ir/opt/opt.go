@@ -626,17 +626,21 @@ func timeRangeToScan(n ir.Node, _ *Options) (ir.Node, bool) {
 				tr.Latest, changed = bound, true
 			}
 		case ir.OpLe:
-			next := bound.Abs.Add(1)
-			if tr.Latest == nil || (tr.Latest.Abs != nil && next.Before(*tr.Latest.Abs)) {
-				tr.Latest, changed = ir.AbsoluteBound(next), true
+			if bound.Abs.Before(ir.MaxNanoTime) {
+				next := bound.Abs.Add(1)
+				if tr.Latest == nil || (tr.Latest.Abs != nil && next.Before(*tr.Latest.Abs)) {
+					tr.Latest, changed = ir.AbsoluteBound(next), true
+				}
 			}
 		case ir.OpEq:
 			if tr.Earliest == nil || (tr.Earliest.Abs != nil && bound.Abs.After(*tr.Earliest.Abs)) {
 				tr.Earliest, changed = bound, true
 			}
-			next := bound.Abs.Add(1)
-			if tr.Latest == nil || (tr.Latest.Abs != nil && next.Before(*tr.Latest.Abs)) {
-				tr.Latest, changed = ir.AbsoluteBound(next), true
+			if bound.Abs.Before(ir.MaxNanoTime) {
+				next := bound.Abs.Add(1)
+				if tr.Latest == nil || (tr.Latest.Abs != nil && next.Before(*tr.Latest.Abs)) {
+					tr.Latest, changed = ir.AbsoluteBound(next), true
+				}
 			}
 		}
 	}

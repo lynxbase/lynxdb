@@ -355,7 +355,10 @@ func (r *run) missingColdWarnings(n ir.Node) ([]string, bool) {
 		if !isScan || scan.TableFunc != nil || (len(scan.Sources) == 1 && strings.HasPrefix(scan.Sources[0].Name, pushedSource)) {
 			return true
 		}
-		earliest, latest := scan.Time.Resolve(r.opts.Now)
+		hasLo, lo, hasHi, hi, empty := scan.Time.ResolveNanos(r.opts.Now)
+		if empty {
+			return true
+		}
 		names, _ := r.sources(scan)
 		for _, name := range names {
 			if warnedIdx[name] {
@@ -368,10 +371,10 @@ func (r *run) missingColdWarnings(n ir.Node) ([]string, bool) {
 			overlap := 0
 			for i := range missing {
 				p := &missing[i]
-				if !earliest.IsZero() && p.MaxTime < earliest.UnixNano() {
+				if hasLo && p.MaxTime < lo {
 					continue
 				}
-				if !latest.IsZero() && p.MinTime >= latest.UnixNano() {
+				if hasHi && p.MinTime >= hi {
 					continue
 				}
 				overlap++

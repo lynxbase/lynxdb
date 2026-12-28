@@ -136,8 +136,12 @@ func init() {
 		if !ok || !ok2 {
 			return null
 		}
+		t, ok := secondsTime(f)
+		if !ok {
+			return null
+		}
 		start := len(c.out)
-		c.out = posixFormat(c.out, secondsTime(f), format)
+		c.out = posixFormat(c.out, t, format)
 		return c.result(start)
 	}))
 	fixed("mktime", strict(func(c *ctx, a []val) val {
@@ -208,7 +212,9 @@ func castTo(to ir.Type) (impl, bool) {
 				return timeVal(t)
 			}
 			if f, ok := numFloat(a[0]); ok && a[0].k != kStr && a[0].k != kBool {
-				return timeVal(secondsTime(f))
+				if t, ok := secondsTime(f); ok {
+					return timeVal(t)
+				}
 			}
 			return null
 		}, true

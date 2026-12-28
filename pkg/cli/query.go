@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -424,14 +425,21 @@ func (t localParquetTables) External(ctx context.Context, _ string, scan *ir.Sca
 		Budget:  mem.BudgetFrom(ctx),
 	}
 	if scan.Time != nil && !scan.Time.IsZero() {
-		earliest, latest := scan.Time.Resolve(now)
-		if !earliest.IsZero() {
-			filter.MinTime = earliest.UnixNano()
+		hasLo, lo, hasHi, hi, empty := scan.Time.ResolveNanos(now)
+		if empty {
+			filter.MinTime = math.MaxInt64
+			filter.MaxTime = math.MinInt64
 			filter.HasMinTime = true
-		}
-		if !latest.IsZero() {
-			filter.MaxTime = latest.UnixNano() - 1
 			filter.HasMaxTime = true
+		} else {
+			if hasLo {
+				filter.MinTime = lo
+				filter.HasMinTime = true
+			}
+			if hasHi {
+				filter.MaxTime = hi - 1
+				filter.HasMaxTime = true
+			}
 		}
 	}
 	src, err := parquetscan.OpenLocal(ctx, t.paths, parquetscan.SourceOptions{
