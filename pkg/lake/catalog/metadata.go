@@ -657,8 +657,8 @@ func (c *MetadataCache) putManifestList(uri string, recs []manifestListRecord, r
 	c.put(metaCacheKey{kind: entryManifestList, uri: uri}, recs, max(rawBytes*2, 4096))
 }
 
-func (c *MetadataCache) getManifest(uri string) (*decodedManifest, bool) {
-	v, ok := c.get(metaCacheKey{kind: entryManifest, uri: uri})
+func (c *MetadataCache) getManifest(uri string, specID int32) (*decodedManifest, bool) {
+	v, ok := c.get(metaCacheKey{kind: entryManifest, uri: uri, offset: int64(specID)})
 	if !ok {
 		return nil, false
 	}
@@ -666,8 +666,8 @@ func (c *MetadataCache) getManifest(uri string) (*decodedManifest, bool) {
 	return v.(*decodedManifest), true
 }
 
-func (c *MetadataCache) putManifest(uri string, dm *decodedManifest, rawBytes int64) {
-	c.put(metaCacheKey{kind: entryManifest, uri: uri}, dm, max(rawBytes*2, 4096))
+func (c *MetadataCache) putManifest(uri string, specID int32, dm *decodedManifest, rawBytes int64) {
+	c.put(metaCacheKey{kind: entryManifest, uri: uri, offset: int64(specID)}, dm, max(rawBytes*2, 4096))
 }
 
 func (c *MetadataCache) getPuffinFooter(uri string) (*parsedPuffinFooter, bool) {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net/http"
 	"strings"
@@ -1587,6 +1588,121 @@ func TestIcebergV3DVValidationSemanticsAndFormatVersions(t *testing.T) {
 			})
 		}
 	})
+
+	// 4. Reject DV whose partition_spec_id or partition tuple disagrees with referenced_data_file.
+	t.Run("reject_dv_partition_spec_or_tuple_mismatch", func(t *testing.T) {
+		t.Parallel()
+		bm := roaring64.New()
+		bm.Add(0)
+		puffinBytes, offs, err := EncodePuffinDeletionVectors([]PuffinDeletionVectorEntry{
+			{ReferencedDataFile: "s3://spec-lake/tbl/data/a.parquet", SnapshotID: 1, SequenceNumber: 2, Bitmap: bm},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		mSchemaPart := `{
+			"type":"record","name":"manifest_entry","fields":[
+				{"name":"status","type":"int"},
+				{"name":"sequence_number","type":["null","long"]},
+				{"name":"data_file","type":{"type":"record","name":"r2","fields":[
+					{"name":"content","type":"int"},
+					{"name":"file_path","type":"string"},
+					{"name":"file_format","type":"string"},
+					{"name":"partition","type":{"type":"record","name":"r102","fields":[
+						{"name":"p","field-id":1000,"type":["null","string"]}
+					]}},
+					{"name":"record_count","type":"long"},
+					{"name":"file_size_in_bytes","type":"long"},
+					{"name":"referenced_data_file","type":["null","string"]},
+					{"name":"content_offset","type":["null","long"]},
+					{"name":"content_size_in_bytes","type":["null","long"]}
+				]}}
+			]
+		}`
+		mlSchema := `{"type":"record","name":"manifest_file","fields":[
+			{"name":"manifest_path","type":"string"},
+			{"name":"manifest_length","type":"long"},
+			{"name":"partition_spec_id","type":"int"},
+			{"name":"content","type":"int"},
+			{"name":"sequence_number","type":"long"}
+		]}`
+
+		for _, tc := range []struct {
+			name      string
+			delSpecID int32
+			delPartP  string
+		}{
+			{"different_spec_id", 1, "a"},
+			{"different_partition_tuple", 0, "b"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				store := objstore.NewMemStore()
+				putMemBytes(t, store, "tbl/data/dv.puffin", puffinBytes)
+				mData, err := encodeAvroOCF(mSchemaPart, "null", []map[string]any{{
+					"status": int32(1), "sequence_number": int64(1),
+					"data_file": map[string]any{
+						"content": int32(0), "file_path": "s3://spec-lake/tbl/data/a.parquet",
+						"file_format": "PARQUET", "partition": map[string]any{"p": "a"},
+						"record_count": int64(5), "file_size_in_bytes": int64(128),
+						"referenced_data_file": nil, "content_offset": nil, "content_size_in_bytes": nil,
+					},
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				mDel, err := encodeAvroOCF(mSchemaPart, "null", []map[string]any{{
+					"status": int32(1), "sequence_number": int64(2),
+					"data_file": map[string]any{
+						"content": int32(1), "file_path": "s3://spec-lake/tbl/data/dv.puffin",
+						"file_format": "PUFFIN", "partition": map[string]any{"p": tc.delPartP},
+						"record_count": int64(1), "file_size_in_bytes": int64(len(puffinBytes)),
+						"referenced_data_file": "s3://spec-lake/tbl/data/a.parquet",
+						"content_offset":       offs[0][0], "content_size_in_bytes": offs[0][1],
+					},
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				putMemBytes(t, store, "tbl/metadata/m-data.avro", mData)
+				putMemBytes(t, store, "tbl/metadata/m-del.avro", mDel)
+				ml, err := encodeAvroOCF(mlSchema, "null", []map[string]any{
+					{"manifest_path": "s3://spec-lake/tbl/metadata/m-data.avro", "manifest_length": int64(len(mData)), "partition_spec_id": int32(0), "content": int32(0), "sequence_number": int64(1)},
+					{"manifest_path": "s3://spec-lake/tbl/metadata/m-del.avro", "manifest_length": int64(len(mDel)), "partition_spec_id": tc.delSpecID, "content": int32(1), "sequence_number": int64(2)},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				putMemBytes(t, store, "tbl/metadata/snap-1.avro", ml)
+				metaRaw, _ := json.Marshal(map[string]any{
+					"format-version": 3, "table-uuid": "spec-dv", "location": "s3://spec-lake/tbl",
+					"current-schema-id": 0, "current-snapshot-id": 1, "default-spec-id": 0,
+					"schemas": []map[string]any{{"schema-id": 0, "type": "struct", "fields": []map[string]any{
+						{"id": 1, "name": "id", "required": true, "type": "long"},
+						{"id": 2, "name": "p", "required": false, "type": "string"},
+					}}},
+					"partition-specs": []map[string]any{
+						{"spec-id": 0, "fields": []map[string]any{{"source-id": 2, "field-id": 1000, "name": "p", "transform": "identity"}}},
+						{"spec-id": 1, "fields": []map[string]any{{"source-id": 2, "field-id": 1000, "name": "p", "transform": "identity"}}},
+					},
+					"snapshots": []map[string]any{{"snapshot-id": 1, "sequence-number": 2, "schema-id": 0, "manifest-list": "s3://spec-lake/tbl/metadata/snap-1.avro"}},
+				})
+				putMemBytes(t, store, "tbl/metadata/v1.metadata.json", metaRaw)
+				putMemBytes(t, store, "tbl/metadata/version-hint.text", []byte("1\n"))
+
+				snap, err := (&DirectS3Catalog{Store: store, Bucket: "spec-lake"}).LoadTable(ctx, TableIdent{Location: "s3://spec-lake/tbl"}, LoadOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := PlanScan(ctx, snap, store, "spec-lake", "", nil, LoadOptions{}); !errors.Is(err, ErrInvalidDeletionVector) {
+					t.Fatalf("PlanScan: expected ErrInvalidDeletionVector, got %v", err)
+				}
+				if _, err := (&AutoCatalog{Store: store, Bucket: "spec-lake"}).ListFiles(ctx, "s3://spec-lake/tbl", 0); !errors.Is(err, ErrInvalidDeletionVector) {
+					t.Fatalf("AutoCatalog: expected ErrInvalidDeletionVector, got %v", err)
+				}
+			})
+		}
+	})
 }
 
 func TestPuffinLargeMultiBlobFooterAmortizationAndCache(t *testing.T) {
@@ -1670,5 +1786,287 @@ func TestPuffinLargeMultiBlobFooterAmortizationAndCache(t *testing.T) {
 	}
 	if !gotWarm["s3://lake/f0.parquet"].Equals(bm0) {
 		t.Fatal("warm bitmap mismatch")
+	}
+}
+
+func TestEqualityDeletePartitionTupleEdgeCases(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Unit-level checks on decimal two's-complement & float signed-zero helpers.
+	if !decimalBytesEqual([]byte{0xF9}, []byte{0xFF, 0xF9}) {
+		t.Fatal("-7 (1-byte) must equal -7 (2-byte)")
+	}
+	if !decimalBytesEqual([]byte{0x08}, []byte{0x00, 0x08}) {
+		t.Fatal("+8 (1-byte) must equal +8 (2-byte)")
+	}
+	if !decimalBytesEqual([]byte{0x00}, []byte{0x00, 0x00, 0x00}) {
+		t.Fatal("0 (1-byte) must equal 0 (3-byte)")
+	}
+	if !decimalBytesEqual([]byte{0x80}, []byte{0xFF, 0x80}) {
+		t.Fatal("-128 (1-byte) must equal -128 (2-byte)")
+	}
+	if decimalBytesEqual([]byte{0x00, 0x80}, []byte{0x80}) {
+		t.Fatal("+128 (2-byte) must NOT equal -128 (1-byte)")
+	}
+	if decimalBytesEqual([]byte{0xFF, 0x7F}, []byte{0x7F}) {
+		t.Fatal("-129 (2-byte) must NOT equal +127 (1-byte)")
+	}
+	if partitionValueEqual([]byte{0x08}, []byte{0x00, 0x08}, false) {
+		t.Fatal("non-decimal binary/fixed values must NOT ignore leading zero bytes")
+	}
+	negZero := math.Copysign(0, -1)
+	if floatValuesEqual(negZero, 0.0) {
+		t.Fatal("-0.0 and +0.0 must be distinct Iceberg partition values")
+	}
+	if !floatValuesEqual(negZero, float64(float32(negZero))) {
+		t.Fatal("float32(-0.0) promoted to float64 must equal float64(-0.0)")
+	}
+	if !floatValuesEqual(math.NaN(), math.NaN()) {
+		t.Fatal("NaN must equal NaN for Iceberg partition matching")
+	}
+
+	type eqRow struct {
+		ID int64 `parquet:"id"`
+	}
+	eqSchema := parquet.NewSchema("eq", parquet.Group{
+		"id": parquet.FieldID(parquet.Int(64), 1),
+	})
+	eqBytes := writeTestParquetBytes(t, []eqRow{{ID: 7}}, eqSchema)
+	dataBytes := writeTestParquetBytes(t, []eqRow{{ID: 7}, {ID: 8}}, eqSchema)
+
+	mlSchema := `{
+		"type":"record","name":"manifest_file","fields":[
+			{"name":"manifest_path","type":"string"},
+			{"name":"manifest_length","type":"long"},
+			{"name":"partition_spec_id","type":"int"},
+			{"name":"content","type":"int"},
+			{"name":"sequence_number","type":"long"}
+		]
+	}`
+
+	makeManifestSchema := func(partFieldJSON string) string {
+		return fmt.Sprintf(`{
+			"type":"record","name":"manifest_entry","fields":[
+				{"name":"status","type":"int"},
+				{"name":"sequence_number","type":["null","long"]},
+				{"name":"data_file","type":{"type":"record","name":"r2","fields":[
+					{"name":"content","type":"int"},
+					{"name":"file_path","type":"string"},
+					{"name":"file_format","type":"string"},
+					{"name":"partition","type":{"type":"record","name":"r102","fields":[%s]}},
+					{"name":"record_count","type":"long"},
+					{"name":"file_size_in_bytes","type":"long"},
+					{"name":"equality_ids","type":["null",{"type":"array","items":"int"}]}
+				]}}
+			]
+		}`, partFieldJSON)
+	}
+
+	cases := []struct {
+		name          string
+		partSpecName  string
+		oldSchemaType string
+		newSchemaType string
+		oldAvroField  string
+		newAvroField  string
+		oldAvroKey    string
+		newAvroKey    string
+		valA          any
+		valB          any
+		delValA       any
+	}{
+		{
+			name:          "signed-zero",
+			partSpecName:  "p",
+			oldSchemaType: "double",
+			newSchemaType: "double",
+			oldAvroField:  `{"name":"p","field-id":1000,"type":["null","double"]}`,
+			newAvroField:  `{"name":"p","field-id":1000,"type":["null","double"]}`,
+			oldAvroKey:    "p",
+			newAvroKey:    "p",
+			valA:          negZero,
+			valB:          0.0,
+			delValA:       negZero,
+		},
+		{
+			name:          "decimal-widen",
+			partSpecName:  "p",
+			oldSchemaType: "decimal(2, 1)",
+			newSchemaType: "decimal(4, 1)",
+			oldAvroField:  `{"name":"p","field-id":1000,"type":["null",{"type":"fixed","name":"fixed_1","size":1,"logicalType":"decimal","precision":2,"scale":1}]}`,
+			newAvroField:  `{"name":"p","field-id":1000,"type":["null",{"type":"fixed","name":"fixed_2","size":2,"logicalType":"decimal","precision":4,"scale":1}]}`,
+			oldAvroKey:    "p",
+			newAvroKey:    "p",
+			valA:          []byte{0xF9},       // -0.7 in 1-byte two's complement
+			valB:          []byte{0x08},       // +0.8 in 1-byte two's complement
+			delValA:       []byte{0xFF, 0xF9}, // -0.7 in 2-byte two's complement
+		},
+		{
+			name:          "avro-sanitized-field-id",
+			partSpecName:  "p-name",
+			oldSchemaType: "string",
+			newSchemaType: "string",
+			oldAvroField:  `{"name":"p_x2Dname","field-id":1000,"type":["null","string"]}`,
+			newAvroField:  `{"name":"p_x2Dname","field-id":1000,"type":["null","string"]}`,
+			oldAvroKey:    "p_x2Dname",
+			newAvroKey:    "p_x2Dname",
+			valA:          "a",
+			valB:          "b",
+			delValA:       "a",
+		},
+		{
+			name:          "avro-aliases-without-field-id",
+			partSpecName:  "p-name",
+			oldSchemaType: "string",
+			newSchemaType: "string",
+			oldAvroField:  `{"name":"p_x2Dname","aliases":["p-name"],"type":["null","string"]}`,
+			newAvroField:  `{"name":"p_x2Dname","aliases":["p-name"],"type":["null","string"]}`,
+			oldAvroKey:    "p_x2Dname",
+			newAvroKey:    "p_x2Dname",
+			valA:          "a",
+			valB:          "b",
+			delValA:       "a",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store := objstore.NewMemStore()
+			bucket := "eq-" + tc.name
+			putMemBytes(t, store, "tbl/data/a.parquet", dataBytes)
+			putMemBytes(t, store, "tbl/data/b.parquet", dataBytes)
+			putMemBytes(t, store, "tbl/data/equality-a.parquet", eqBytes)
+
+			mData, err := encodeAvroOCF(makeManifestSchema(tc.oldAvroField), "null", []map[string]any{
+				{
+					"status": int32(1), "sequence_number": int64(1),
+					"data_file": map[string]any{
+						"content": int32(0), "file_path": "s3://" + bucket + "/tbl/data/a.parquet",
+						"file_format": "PARQUET", "partition": map[string]any{tc.oldAvroKey: tc.valA},
+						"record_count": int64(2), "file_size_in_bytes": int64(len(dataBytes)), "equality_ids": nil,
+					},
+				},
+				{
+					"status": int32(1), "sequence_number": int64(1),
+					"data_file": map[string]any{
+						"content": int32(0), "file_path": "s3://" + bucket + "/tbl/data/b.parquet",
+						"file_format": "PARQUET", "partition": map[string]any{tc.oldAvroKey: tc.valB},
+						"record_count": int64(2), "file_size_in_bytes": int64(len(dataBytes)), "equality_ids": nil,
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("encode mData: %v", err)
+			}
+			mDel, err := encodeAvroOCF(makeManifestSchema(tc.newAvroField), "null", []map[string]any{
+				{
+					"status": int32(1), "sequence_number": int64(2),
+					"data_file": map[string]any{
+						"content": int32(2), "file_path": "s3://" + bucket + "/tbl/data/equality-a.parquet",
+						"file_format": "PARQUET", "partition": map[string]any{tc.newAvroKey: tc.delValA},
+						"record_count": int64(1), "file_size_in_bytes": int64(len(eqBytes)), "equality_ids": []int32{1},
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("encode mDel: %v", err)
+			}
+			putMemBytes(t, store, "tbl/metadata/m-data.avro", mData)
+			putMemBytes(t, store, "tbl/metadata/m-deletes.avro", mDel)
+
+			ml100, err := encodeAvroOCF(mlSchema, "null", []map[string]any{
+				{"manifest_path": "s3://" + bucket + "/tbl/metadata/m-data.avro", "manifest_length": int64(len(mData)), "partition_spec_id": int32(0), "content": int32(0), "sequence_number": int64(1)},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ml200, err := encodeAvroOCF(mlSchema, "null", []map[string]any{
+				{"manifest_path": "s3://" + bucket + "/tbl/metadata/m-data.avro", "manifest_length": int64(len(mData)), "partition_spec_id": int32(0), "content": int32(0), "sequence_number": int64(1)},
+				{"manifest_path": "s3://" + bucket + "/tbl/metadata/m-deletes.avro", "manifest_length": int64(len(mDel)), "partition_spec_id": int32(0), "content": int32(1), "sequence_number": int64(2)},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			putMemBytes(t, store, "tbl/metadata/snap-100.avro", ml100)
+			putMemBytes(t, store, "tbl/metadata/snap-200.avro", ml200)
+
+			metaRaw, _ := json.Marshal(map[string]any{
+				"format-version":      2,
+				"table-uuid":          "uuid-" + tc.name,
+				"location":            "s3://" + bucket + "/tbl",
+				"current-schema-id":   1,
+				"current-snapshot-id": 200,
+				"default-spec-id":     0,
+				"schemas": []map[string]any{
+					{
+						"schema-id": 0, "type": "struct",
+						"fields": []map[string]any{
+							{"id": 1, "name": "id", "required": true, "type": "long"},
+							{"id": 2, "name": "p", "required": true, "type": tc.oldSchemaType},
+							{"id": 3, "name": "marker", "required": true, "type": "string"},
+						},
+					},
+					{
+						"schema-id": 1, "type": "struct",
+						"fields": []map[string]any{
+							{"id": 1, "name": "id", "required": true, "type": "long"},
+							{"id": 2, "name": "p", "required": true, "type": tc.newSchemaType},
+							{"id": 3, "name": "marker", "required": true, "type": "string"},
+						},
+					},
+				},
+				"partition-specs": []map[string]any{{
+					"spec-id": 0,
+					"fields": []map[string]any{
+						{"source-id": 2, "field-id": 1000, "name": tc.partSpecName, "transform": "identity"},
+					},
+				}},
+				"snapshots": []map[string]any{
+					{"snapshot-id": 100, "sequence-number": 1, "schema-id": 0, "manifest-list": "s3://" + bucket + "/tbl/metadata/snap-100.avro"},
+					{"snapshot-id": 200, "sequence-number": 2, "schema-id": 1, "manifest-list": "s3://" + bucket + "/tbl/metadata/snap-200.avro"},
+				},
+			})
+			putMemBytes(t, store, "tbl/metadata/v1.metadata.json", metaRaw)
+			putMemBytes(t, store, "tbl/metadata/version-hint.text", []byte("1\n"))
+
+			// Verify PlanScan (DirectS3Catalog) attaches equality delete ONLY to a.parquet.
+			snap200, err := (&DirectS3Catalog{Store: store, Bucket: bucket}).LoadTable(ctx, TableIdent{Location: "s3://" + bucket + "/tbl"}, LoadOptions{SnapshotID: 200})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tasks, _, err := PlanScan(ctx, snap200, store, bucket, "", nil, LoadOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(tasks) != 2 {
+				t.Fatalf("got %d tasks, want 2", len(tasks))
+			}
+			if len(tasks[0].EqDeleteFiles) != 1 || len(tasks[1].EqDeleteFiles) != 0 {
+				t.Fatalf("PlanScan eq deletes mismatch: a=%d b=%d (want 1, 0)", len(tasks[0].EqDeleteFiles), len(tasks[1].EqDeleteFiles))
+			}
+			if _, ok := tasks[0].PartitionByName[tc.partSpecName]; !ok {
+				t.Fatalf("expected canonical partition key %q in PartitionByName, got %+v", tc.partSpecName, tasks[0].PartitionByName)
+			}
+
+			// Verify AutoCatalog/IcebergCatalog parity on Snapshot 200 and Snapshot 100.
+			autoCat := &AutoCatalog{Store: store, Bucket: bucket}
+			files200, err := autoCat.ListFiles(ctx, "s3://"+bucket+"/tbl", 200)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !files200[0].HasEqualityDeletes || files200[1].HasEqualityDeletes {
+				t.Fatalf("AutoCatalog snap200 eq deletes mismatch: a=%v b=%v (want true, false)",
+					files200[0].HasEqualityDeletes, files200[1].HasEqualityDeletes)
+			}
+			files100, err := autoCat.ListFiles(ctx, "s3://"+bucket+"/tbl", 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if files100[0].HasEqualityDeletes || files100[1].HasEqualityDeletes {
+				t.Fatalf("AutoCatalog snap100 must have no equality deletes")
+			}
+		})
 	}
 }
