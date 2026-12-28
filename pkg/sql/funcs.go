@@ -1512,10 +1512,16 @@ func (b *exprBinder) constQuantile(e ast.Expr) (float64, error) {
 func (b *exprBinder) constFloat(e ast.Expr) (float64, error) {
 	switch x := e.(type) {
 	case *ast.IntLit:
+		if x.Overflow {
+			return 0, typeErr(x, "integer literal %s overflows int64", x.Raw)
+		}
 		return float64(x.Value), nil
 	case *ast.FloatLit:
 		return x.Value, nil
 	case *ast.UnaryExpr:
+		if x.Op == ast.UnaryMinus && isMinInt64Magnitude(x.Expr) {
+			return float64(math.MinInt64), nil
+		}
 		v, err := b.constFloat(x.Expr)
 		if err != nil {
 			return 0, err

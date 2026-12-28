@@ -166,6 +166,26 @@ func TestSQLSelectAliasDoesNotOverwriteQualifiedInput(t *testing.T) {
 			want: "k=int:1 y=int:6",
 		},
 		{
+			name: "unaliased_lateral_alias_ref",
+			src:  `SELECT 1 AS k, k FROM main m ORDER BY m.i LIMIT 1`,
+			want: "k=int:1 k_2=int:1",
+		},
+		{
+			name: "unaliased_lateral_alias_expr_name",
+			src:  `SELECT 1 AS k, k + 1 FROM main m ORDER BY m.i LIMIT 1`,
+			want: "k=int:1 k + 1=int:2",
+		},
+		{
+			name: "open_star_alias_order_by_qualified",
+			src:  `SELECT 1 AS k, m.k AS orig_k, * FROM main m ORDER BY m.k, m.i LIMIT 1`,
+			want: "_time=timestamp:2026-01-01 00:00:01 +0000 UTC a=int:30 b=int:40 i=int:2 k=int:1 orig_k=int:1",
+		},
+		{
+			name: "greatest_widens_int_to_float_before_div",
+			src:  `SELECT greatest(1, 0.0) / 2 AS g, least(1, 2.0) / 2 AS l FROM main m ORDER BY m.i LIMIT 1`,
+			want: "g=float:0.5 l=float:0.5",
+		},
+		{
 			name: "group_by_pos_order_by_qualified",
 			src:  `SELECT m.k AS x, count(*) AS c FROM main m GROUP BY 1 ORDER BY m.k`,
 			want: "c=int:1 x=int:1\nc=int:1 x=int:2",
@@ -254,6 +274,11 @@ func TestSQLUsingAndNaturalJoin(t *testing.T) {
 			name: "natural_disjoint_left_empty_right",
 			src:  `SELECT x, y FROM (SELECT k AS x FROM main) l NATURAL LEFT JOIN (SELECT k AS y FROM main WHERE k = 0) r`,
 			want: "x=int:9",
+		},
+		{
+			name: "group_by_on_full_using_join",
+			src:  `SELECT k, count(*) AS c FROM (SELECT k FROM left_t) l FULL OUTER JOIN (SELECT k FROM right_t) r USING (k) GROUP BY k ORDER BY k`,
+			want: "c=int:1 k=int:1\nc=int:1 k=int:2\nc=int:1 k=int:3",
 		},
 	}
 
