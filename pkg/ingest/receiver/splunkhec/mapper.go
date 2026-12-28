@@ -112,6 +112,9 @@ func parseHECTimeNanos(b []byte) (int64, error) {
 			fracScaled++
 			if fracScaled >= scale {
 				fracScaled -= scale
+				if absWhole == math.MaxUint64 {
+					return 0, fmt.Errorf("splunkhec: time %q out of int64 nanosecond range", string(b))
+				}
 				absWhole++
 			}
 		}
@@ -159,11 +162,13 @@ func scaleEpochFloatNanos(v float64) (int64, error) {
 		}
 		return int64(v), nil
 	}
-	maxWhole := float64(math.MaxInt64 / scale)
-	if math.Abs(whole) > maxWhole {
+	if whole < float64(math.MinInt64) || whole >= float64(math.MaxInt64) {
 		return 0, fmt.Errorf("splunkhec: time out of int64 nanosecond range")
 	}
 	w := int64(whole)
+	if w > math.MaxInt64/scale || w < math.MinInt64/scale {
+		return 0, fmt.Errorf("splunkhec: time out of int64 nanosecond range")
+	}
 	f := int64(math.Round(frac * float64(scale)))
 	ns := w * scale
 	if (f > 0 && ns > math.MaxInt64-f) || (f < 0 && ns < math.MinInt64-f) {

@@ -60,6 +60,9 @@ func (s *AckStore) Check(channel string, ids []int) map[int]bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, id := range ids {
+		if _, seen := out[id]; seen {
+			continue
+		}
 		key := ackKey(channel, id)
 		ok := s.acks[key]
 		out[id] = ok

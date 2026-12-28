@@ -63,10 +63,11 @@ func (p *JSONParser) Process(events []*event.Event) ([]*event.Event, error) {
 		}
 		// Preserve the exact compacted JSON object so NDJSON/shred keeps exact
 		// 64-bit integers, duplicate keys, dotted/nested collisions, and nested
-		// fields on a single line.
+		// fields on a single line. Prepend before any envelope fields objects so
+		// event members take precedence on cross-object key collisions.
 		var compact bytes.Buffer
 		if err := json.Compact(&compact, []byte(raw)); err == nil {
-			e.RawJSONObjects = append(e.RawJSONObjects, json.RawMessage(compact.Bytes()))
+			e.RawJSONObjects = append([]json.RawMessage{json.RawMessage(compact.Bytes())}, e.RawJSONObjects...)
 		}
 		for k, v := range fields {
 			switch val := v.(type) {

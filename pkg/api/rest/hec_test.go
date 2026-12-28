@@ -679,3 +679,26 @@ func TestIntegration_HEC_ExactInt64DuplicateKeysNestedFieldsAndTimestamps(t *tes
 		}
 	}
 }
+
+func TestHEC_EventAndFieldsOverlapPreservesScalar(t *testing.T) {
+	t.Parallel()
+	srv, cleanup := startHECTestServer(t)
+	defer cleanup()
+
+	body := `{"event":{"env":"prod","only_event":1},"fields":{"env":"prod","only_fields":2}}` + "\n"
+	status, resp := postHEC(t, srv, "/services/collector/event", body)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d (%v), want 200", status, resp)
+	}
+
+	events := queryEvents(t, srv.Addr(), `{"q":"source=main"}`)
+	if len(events) != 1 {
+		t.Fatalf("events = %d, want 1", len(events))
+	}
+	if got, ok := events[0]["env"].(string); !ok || got != "prod" {
+		t.Fatalf("env = %#v (%T), want scalar string \"prod\"", events[0]["env"], events[0]["env"])
+	}
+	if events[0]["only_fields"] != float64(2) {
+		t.Fatalf("only_fields = %#v, want 2", events[0]["only_fields"])
+	}
+}

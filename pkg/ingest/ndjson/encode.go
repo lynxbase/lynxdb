@@ -25,24 +25,25 @@ func AppendEvent(dst []byte, ev *event.Event) []byte {
 		dst = appendString(dst, k)
 		dst = append(dst, ':')
 	}
-	envelopeWritten := map[string]bool{}
 	written := map[string]bool{}
 	if !ev.Time.IsZero() {
 		key("_time")
 		dst = appendString(dst, ev.Time.UTC().Format(time.RFC3339Nano))
-		envelopeWritten["_time"] = true
 		written["_time"] = true
 	}
 	for _, f := range [...]struct{ k, v string }{{"_raw", ev.Raw}, {"host", ev.Host}, {"source", ev.Source}, {"sourcetype", ev.SourceType}} {
 		if f.v != "" {
 			key(f.k)
 			dst = appendString(dst, f.v)
-			envelopeWritten[f.k] = true
 			written[f.k] = true
 		}
 	}
 	for _, rawObj := range ev.RawJSONObjects {
-		dst, n = appendRawJSONObjectMembers(dst, rawObj, n, envelopeWritten, written)
+		var objWritten []string
+		dst, n, objWritten = appendRawJSONObjectMembers(dst, rawObj, n, written)
+		for _, k := range objWritten {
+			written[k] = true
+		}
 	}
 	names := make([]string, 0, len(ev.Fields))
 	for k, v := range ev.Fields {
@@ -61,42 +62,43 @@ func AppendEvent(dst []byte, ev *event.Event) []byte {
 
 // appendRawJSONObjectMembers streams top-level key:value members from a valid
 // JSON object byte slice directly into dst, preserving exact number literals,
-// duplicate keys, and nested structure while skipping keys already emitted by
-// the event envelope.
-func appendRawJSONObjectMembers(dst, obj []byte, count int, envelopeWritten, written map[string]bool) ([]byte, int) {
+// duplicate keys within the same object, and nested structure while skipping
+// keys already emitted by the event envelope or an earlier raw JSON object.
+func appendRawJSONObjectMembers(dst, obj []byte, count int, skipKeys map[string]bool) ([]byte, int, []string) {
 	pos := skipJSONSpace(obj, 0)
 	if pos >= len(obj) || obj[pos] != '{' {
-		return dst, count
+		return dst, count, nil
 	}
 	pos = skipJSONSpace(obj, pos+1)
 	if pos < len(obj) && obj[pos] == '}' {
-		return dst, count
+		return dst, count, nil
 	}
+	var added []string
 	for pos < len(obj) {
 		if obj[pos] != '"' {
-			return dst, count
+			return dst, count, added
 		}
 		keyEnd, hasEscape := scanJSONString(obj, pos)
 		if keyEnd < 0 {
-			return dst, count
+			return dst, count, added
 		}
 		rawKey := obj[pos:keyEnd]
 		var keyName string
 		if !hasEscape {
 			keyName = string(rawKey[1 : len(rawKey)-1])
 		} else if err := json.Unmarshal(rawKey, &keyName); err != nil {
-			return dst, count
+			return dst, count, added
 		}
 		pos = skipJSONSpace(obj, keyEnd)
 		if pos >= len(obj) || obj[pos] != ':' {
-			return dst, count
+			return dst, count, added
 		}
 		valStart := skipJSONSpace(obj, pos+1)
 		valEnd := skipJSONValue(obj, valStart)
-		if valEnd < 0 {
-			return dst, count
+		if valEnd <= valStart {
+			return dst, count, added
 		}
-		if !envelopeWritten[keyName] {
+		if !skipKeys[keyName] {
 			if count > 0 {
 				dst = append(dst, ',')
 			}
@@ -104,22 +106,22 @@ func appendRawJSONObjectMembers(dst, obj []byte, count int, envelopeWritten, wri
 			dst = append(dst, rawKey...)
 			dst = append(dst, ':')
 			dst = append(dst, obj[valStart:valEnd]...)
-			written[keyName] = true
+			added = append(added, keyName)
 		}
 		pos = skipJSONSpace(obj, valEnd)
 		if pos >= len(obj) {
-			return dst, count
+			return dst, count, added
 		}
 		if obj[pos] == ',' {
 			pos = skipJSONSpace(obj, pos+1)
 			continue
 		}
 		if obj[pos] == '}' {
-			return dst, count
+			return dst, count, added
 		}
-		return dst, count
+		return dst, count, added
 	}
-	return dst, count
+	return dst, count, added
 }
 
 func skipJSONSpace(b []byte, pos int) int {
