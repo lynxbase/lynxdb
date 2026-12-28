@@ -52,8 +52,7 @@ func TestIngestMetricsMixedBatches(t *testing.T) {
 		t.Fatalf("reported %d indexes, want 2", n)
 	}
 	assertHistogramCount(t, m, "lynxdb_ingest_request_duration_seconds", 5)
-	// The original bulk counter includes the expired document.
-	assertCounterValue(t, m, "lynxdb_ingest_events_total", 6)
+	assertCounterValue(t, m, "lynxdb_ingest_events_total", 5)
 	assertCounterValue(t, m, "lynxdb_ingest_bytes_total", float64(len(native)+4*len(doc)+len(old)))
 	assertCounterValue(t, m, "lynxdb_ingest_events_expired_total", 2)
 }

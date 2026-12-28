@@ -36,6 +36,17 @@ func SplitLines(data []byte, maxLines int) (chunk, rest []byte) {
 // reported in errs otherwise; SplitLines keeps a chunk within the batch's
 // remaining rows.
 func (b *Batch) AddNDJSON(data []byte, ts int64, in Intake, errs []LineError) ([]LineError, int) {
+	errs, expired, _ := b.addNDJSON(data, ts, in, errs, nil, false)
+	return errs, expired
+}
+
+// AddNDJSONTrackExpired is AddNDJSON that also appends the zero-based non-empty
+// line index of each expired row to expiredLines.
+func (b *Batch) AddNDJSONTrackExpired(data []byte, ts int64, in Intake, errs []LineError, expiredLines []int) ([]LineError, int, []int) {
+	return b.addNDJSON(data, ts, in, errs, expiredLines, true)
+}
+
+func (b *Batch) addNDJSON(data []byte, ts int64, in Intake, errs []LineError, expiredLines []int, trackExpired bool) ([]LineError, int, []int) {
 	since, expired := in.Since, 0
 	if since == 0 {
 		since = math.MinInt64
@@ -62,11 +73,14 @@ func (b *Batch) AddNDJSON(data []byte, ts int64, in Intake, errs []LineError) ([
 		}
 		if !kept {
 			expired++
+			if trackExpired {
+				expiredLines = append(expiredLines, line)
+			}
 		}
 		line++
 	}
 
-	return errs, expired
+	return errs, expired, expiredLines
 }
 
 // AppendBatchNDJSON encodes every row of b as one NDJSON object line appended

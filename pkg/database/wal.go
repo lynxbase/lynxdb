@@ -536,15 +536,16 @@ func (db *DB) AppendWithDurability(
 	if since == 0 {
 		since = db.core.ResolveRetentionSince(index, at)
 	}
-	effectiveIn := colstore.Intake{Text: in.Text, Since: since}
+	effectiveIn := colstore.Intake{Text: in.Text, Since: since, TrackExpired: in.TrackExpired}
 
 	asyncWAL, hasAsync := w.(wal.AsyncAppender)
 	shredOpts, partWidth, canPreShred := db.core.ShredOptions(index)
 
 	var (
-		total  colstore.Appended
-		maxSeq uint64
-		rest   = lines
+		total      colstore.Appended
+		maxSeq     uint64
+		rest       = lines
+		lineOffset int
 	)
 	for len(rest) > 0 {
 		chunk := rest
@@ -570,7 +571,14 @@ func (db *DB) AppendWithDurability(
 			// WAL fdatasync / S3 PUT; rows never touch Store until waitDurable succeeds.
 			b := shred.Get(shredOpts)
 			cutoff := walPartitionCutoff(since, partWidth)
-			errs, expired := b.AddNDJSON(chunk, at, shred.Intake{Text: in.Text, Since: cutoff}, nil)
+			var errs []shred.LineError
+			var expired int
+			var expiredLines []int
+			if in.TrackExpired {
+				errs, expired, expiredLines = b.AddNDJSONTrackExpired(chunk, at, shred.Intake{Text: in.Text, Since: cutoff}, nil, nil)
+			} else {
+				errs, expired = b.AddNDJSON(chunk, at, shred.Intake{Text: in.Text, Since: cutoff}, nil)
+			}
 			if werr := waitDurable(); werr != nil {
 				shred.Put(b)
 				total.Unprocessed += colstore.UnprocessedLines(rest)
@@ -587,6 +595,12 @@ func (db *DB) AppendWithDurability(
 			total.Rejected += int64(len(errs))
 			total.Expired += int64(expired) + done.Expired
 			total.Unprocessed += done.Unprocessed
+			if in.TrackExpired {
+				for _, idx := range expiredLines {
+					total.ExpiredLines = append(total.ExpiredLines, lineOffset+idx)
+				}
+				lineOffset += int(done.Rows) + len(errs) + expired + int(done.Expired)
+			}
 			if seq > maxSeq {
 				maxSeq = seq
 			}
@@ -613,6 +627,12 @@ func (db *DB) AppendWithDurability(
 		total.Rejected += done.Rejected
 		total.Expired += done.Expired
 		total.Unprocessed += done.Unprocessed
+		if in.TrackExpired {
+			for _, idx := range done.ExpiredLines {
+				total.ExpiredLines = append(total.ExpiredLines, lineOffset+idx)
+			}
+			lineOffset += int(done.Rows + done.Rejected + done.Expired)
+		}
 		if seq > maxSeq {
 			maxSeq = seq
 		}
@@ -643,9 +663,10 @@ func walPartitionCutoff(t, width int64) int64 {
 // DurableIndexInput pairs an index name and NDJSON payload for multi-index
 // atomic group-commit batching (used by ES _bulk and Splunk HEC).
 type DurableIndexInput struct {
-	Index string
-	Lines []byte
-	Text  bool
+	Index        string
+	Lines        []byte
+	Text         bool
+	TrackExpired bool
 }
 
 // AppendMultiWithDurability commits multiple index payloads from one request
@@ -659,13 +680,19 @@ func (db *DB) AppendMultiWithDurability(
 		return nil, 0, nil
 	}
 	if len(inputs) == 1 {
-		done, seq, err := db.AppendWithDurability(ctx, inputs[0].Index, inputs[0].Lines, colstore.Intake{Text: inputs[0].Text}, dur)
+		done, seq, err := db.AppendWithDurability(ctx, inputs[0].Index, inputs[0].Lines, colstore.Intake{
+			Text:         inputs[0].Text,
+			TrackExpired: inputs[0].TrackExpired,
+		}, dur)
 		return []colstore.Appended{done}, seq, err
 	}
 	if dur == wal.DurabilityMemory {
 		results := make([]colstore.Appended, len(inputs))
 		for i, in := range inputs {
-			done, err := db.appendRows(ctx, in.Index, in.Lines, colstore.Intake{Text: in.Text})
+			done, err := db.appendRows(ctx, in.Index, in.Lines, colstore.Intake{
+				Text:         in.Text,
+				TrackExpired: in.TrackExpired,
+			})
 			results[i] = done
 			if err != nil {
 				return results, 0, err
@@ -734,8 +761,9 @@ func (db *DB) AppendMultiWithDurability(
 			maxSeq = seq
 		}
 		done, aerr := db.core.AppendRowsWithSeq(ctx, rec.Index, rec.Lines, rec.AtNS, colstore.Intake{
-			Text:  rec.Text,
-			Since: rec.Since,
+			Text:         rec.Text,
+			Since:        rec.Since,
+			TrackExpired: inputs[i].TrackExpired,
 		}, seq)
 		db.walTracker.Complete(rec.Index, seq)
 		results[i] = done
