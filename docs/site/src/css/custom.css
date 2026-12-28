@@ -125,7 +125,6 @@ kbd {
 .navbar__logo img {
   height: 2rem;
   width: auto;
-  filter: brightness(0) invert(96%) sepia(6%) saturate(1154%) hue-rotate(320deg);
 }
 
 .navbar__title {
