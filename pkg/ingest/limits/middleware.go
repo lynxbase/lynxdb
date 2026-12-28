@@ -87,20 +87,25 @@ func DualLimitMiddleware(cfg Config, hook Hook) func(http.Handler) http.Handler 
 				return
 			}
 
+			defer wrapped.Close()
 			r.Body = wrapped
-			r.ContentLength = -1
 			r.Header.Del("Content-Encoding")
 
 			if encoding == "" || encoding == "identity" {
 				next.ServeHTTP(w, r)
 				return
 			}
+			r.ContentLength = -1
 
 			rw := newCaptureResponseWriter(w)
 			next.ServeHTTP(rw, r)
-			// A handler that answered the limit itself keeps its reply,
-			// which may say what it took of the body before the limit.
-			if tooLarge := state.tooLarge(); tooLarge != nil && rw.code != http.StatusRequestEntityTooLarge {
+			// A handler that answered the limit, backpressure, or service
+			// availability itself keeps its reply, which may say what it took
+			// of the body before stopping.
+			if tooLarge := state.tooLarge(); tooLarge != nil &&
+				rw.code != http.StatusRequestEntityTooLarge &&
+				rw.code != http.StatusTooManyRequests &&
+				rw.code != http.StatusServiceUnavailable {
 				writeError(w, http.StatusRequestEntityTooLarge, tooLarge.Error())
 				return
 			}
@@ -197,6 +202,9 @@ func (r *capReadCloser) Read(p []byte) (int, error) {
 	}
 	n, err := r.r.Read(p)
 	if n == 0 {
+		if tooLarge := r.state.tooLarge(); tooLarge != nil {
+			return 0, tooLarge
+		}
 		return 0, err
 	}
 	if r.read+int64(n) > r.limit {

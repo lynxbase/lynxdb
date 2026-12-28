@@ -3,12 +3,16 @@ package rest
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/klauspost/compress/gzip"
+	"github.com/klauspost/compress/zstd"
 
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -283,6 +287,92 @@ func TestPrepareServerPreservesDefaultBackpressureWaitTimeout(t *testing.T) {
 			defer srv.db.Close()
 			if got := srv.runtimeCfg.Ingest.BackpressureWaitTimeout; got != want {
 				t.Fatalf("BackpressureWaitTimeout = %v, want default %v", got, want)
+			}
+		})
+	}
+}
+
+func TestNativeIngestKeepAliveAfterBackpressure429(t *testing.T) {
+	t.Parallel()
+	cfg := Config{
+		DataDir: t.TempDir(),
+		Ingest:  config.DefaultConfig().Ingest,
+		Storage: config.StorageConfig{
+			FlushInterval: config.Duration(time.Hour),
+			BufferBytes:   config.ByteSize(128 << 10),
+			FlushBytes:    config.ByteSize(32 << 10),
+		},
+	}
+	cfg.Ingest.MaxParts = 2
+	cfg.Ingest.BackpressureWaitTimeout = config.Duration(1 * time.Millisecond)
+	srv, cleanup := startTestServerWithConfig(t, cfg)
+	defer cleanup()
+
+	base := "http://" + srv.Addr()
+	// Create 2 parts to saturate MaxParts and hold admission closed.
+	for i := range 2 {
+		body := `{"index":{}}` + "\n" + `{"id":` + string(rune('0'+i)) + `}` + "\n"
+		resp, err := http.Post(base+"/shippad/_bulk", "application/x-ndjson", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("seed bulk %d: %d %s", i, resp.StatusCode, out)
+		}
+	}
+
+	rawPayload := []byte("{\"id\":1}\n")
+	var gzBuf, zstdBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	_, _ = gw.Write(rawPayload)
+	_ = gw.Close()
+	zw, err := zstd.NewWriter(&zstdBuf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = zw.Write(rawPayload)
+	_ = zw.Close()
+
+	for _, tc := range []struct {
+		name     string
+		encoding string
+		payload  []byte
+	}{
+		{"identity", "", rawPayload},
+		{"gzip", "gzip", gzBuf.Bytes()},
+		{"zstd", "zstd", zstdBuf.Bytes()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := &http.Transport{
+				MaxIdleConns:        1,
+				MaxIdleConnsPerHost: 1,
+				DisableKeepAlives:   false,
+			}
+			defer tr.CloseIdleConnections()
+			client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+
+			for attempt := range 4 {
+				req, err := http.NewRequest(http.MethodPost, base+"/api/v1/ingest?index=lost", bytes.NewReader(tc.payload))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.encoding != "" {
+					req.Header.Set("Content-Encoding", tc.encoding)
+				}
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Fatalf("attempt %d: %v", attempt, err)
+				}
+				body, _ := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusTooManyRequests {
+					t.Fatalf("attempt %d: status %d (body=%q), want 429", attempt, resp.StatusCode, string(body))
+				}
+				if resp.Header.Get("Retry-After") == "" {
+					t.Fatalf("attempt %d: missing Retry-After header", attempt)
+				}
 			}
 		})
 	}
