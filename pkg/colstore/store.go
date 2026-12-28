@@ -288,8 +288,10 @@ type Store struct {
 	unwrittenMinWALSeq uint64
 	unwrittenMaxWALSeq uint64
 	committedMaxWALSeq uint64
-	buffered           atomic.Int64
-	inflight           atomic.Int64
+	buffered         atomic.Int64
+	inflight         atomic.Int64
+	uncommittedRows  atomic.Int64
+	uncommittedBytes atomic.Int64
 	// pending holds the flushes, by number, from the first whose rows are
 	// not durable yet; pendingMu guards it and ended tells of a flush that
 	// ended.
@@ -350,8 +352,10 @@ type Store struct {
 	startupQuiet map[int64]bool
 	// coldQuietSince tracks first observation time for cold partitions that
 	// had pre-existing deltas on startup (when arrived[p] == 0).
-	coldQuietSince map[int64]int64
-	removed        RemovalTotals
+	coldQuietSince    map[int64]int64
+	removedEvents     atomic.Uint64
+	removedPartitions atomic.Uint64
+	removedBytes      atomic.Int64
 	// heldPartition selects the partitions a removal has reserved under
 	// dropping. The merger skips them until the removal ends.
 	heldPartition func(int64) bool
@@ -909,6 +913,8 @@ func (s *Store) releaseAllBuffers() {
 	}
 	s.takeMu.Unlock()
 	s.buffered.Store(0)
+	s.uncommittedRows.Store(0)
+	s.uncommittedBytes.Store(0)
 	s.opts.IngestBudget.Release(release)
 	s.spare.discard(s.opts.IngestBudget)
 	s.cut.discard(s.opts.IngestBudget)
@@ -1263,6 +1269,7 @@ func (s *Store) appendBatchPiece(src *shred.Batch, from, to int, cutoff int64, p
 		if sh.batch.Bytes == size {
 			sh.batch.Bytes += pieceBytes
 		}
+		bytesDelta := int64(sh.batch.Bytes - size)
 		if sh.buffered == 0 {
 			sh.since = time.Now()
 		}
@@ -1274,6 +1281,8 @@ func (s *Store) appendBatchPiece(src *shred.Batch, from, to int, cutoff int64, p
 		if walSeq != 0 {
 			sh.recordWALSeq(walSeq)
 		}
+		s.uncommittedRows.Add(added)
+		s.uncommittedBytes.Add(bytesDelta)
 		s.buffered.Add(int64(pieceBytes))
 		s.appended.Add(1)
 	} else if cost > 0 {
@@ -1396,6 +1405,50 @@ func (o *StoreOptions) partitionStart(t int64) int64 {
 // BufferedBytes returns the raw input bytes currently held in append shards
 // and failed-flush retry buffers without locking shards.
 func (s *Store) BufferedBytes() int64 { return s.buffered.Load() }
+
+// UncommittedBytes returns accepted input bytes awaiting a committed flush
+// (across append shards and in-flight flushes) without taking any locks.
+func (s *Store) UncommittedBytes() int64 { return max(s.uncommittedBytes.Load(), 0) }
+
+// ActiveMerges returns the number of merges currently executing without taking s.mu.
+func (s *Store) ActiveMerges() int { return int(s.activeJobs.Load()) }
+
+// StoreMetrics holds lock-free O(1) aggregate storage counters for Prometheus
+// /metrics scrapes.
+type StoreMetrics struct {
+	Rows           uint64
+	Bytes          int64
+	LocalHotBytes  int64
+	LocalColdBytes int64
+	S3Bytes        int64
+	Parts          int
+	Merges         int
+	RunsToMerge    int
+	BufferedBytes  int64
+	Ingested       IngestTotals
+	Removed        RemovalTotals
+}
+
+// MetricsSnapshot returns aggregate storage metrics in O(1) time without
+// acquiring s.mu, takeMu, or any appendShard.mu.
+func (s *Store) MetricsSnapshot() StoreMetrics {
+	sum := s.Table().Summary()
+	uncommittedRows := max(s.uncommittedRows.Load(), 0)
+	uncommittedBytes := max(s.uncommittedBytes.Load(), 0)
+	return StoreMetrics{
+		Rows:           sum.Rows + uint64(uncommittedRows),
+		Bytes:          sum.Bytes,
+		LocalHotBytes:  sum.LocalHotBytes,
+		LocalColdBytes: sum.LocalColdBytes,
+		S3Bytes:        sum.S3Bytes,
+		Parts:          sum.Parts,
+		Merges:         int(s.activeJobs.Load()),
+		RunsToMerge:    int(s.due.Load()),
+		BufferedBytes:  uncommittedBytes,
+		Ingested:       s.Ingested(),
+		Removed:        s.Removed(),
+	}
+}
 
 // InFlightBytes returns the raw input bytes currently being sorted and written
 // by active flushes.
@@ -1578,10 +1631,15 @@ func (s *Store) appendPieceWithSeq(lines []byte, at int64, in shred.Intake, cost
 	sh.events.Bytes = int64(sh.batch.Bytes)
 	sh.buffered += len(lines)
 	added := int64(sh.batch.Rows - before)
+	bytesDelta := int64(sh.batch.Bytes - size)
 	if added > 0 {
 		sh.reserved += cost
 		if walSeq != 0 {
 			sh.recordWALSeq(walSeq)
+		}
+		s.uncommittedRows.Add(added)
+		if bytesDelta != 0 {
+			s.uncommittedBytes.Add(bytesDelta)
 		}
 	} else if cost > 0 {
 		s.opts.IngestBudget.Release(cost)
@@ -2236,12 +2294,14 @@ type RemovalTotals struct {
 	Bytes              int64
 }
 
-// Removed reports totals since the store opened. Explicit drops of
-// individual partitions do not count toward retention.
+// Removed reports totals since the store opened without acquiring s.mu.
+// Explicit drops of individual partitions do not count toward retention.
 func (s *Store) Removed() RemovalTotals {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.removed
+	return RemovalTotals{
+		Events:     s.removedEvents.Load(),
+		Partitions: s.removedPartitions.Load(),
+		Bytes:      s.removedBytes.Load(),
+	}
 }
 
 // DropStoredBefore removes committed partitions ending at or before cutoff
@@ -2273,16 +2333,20 @@ func (s *Store) DropStoredBefore(cutoff time.Time) ([]PartitionStats, error) {
 		return nil, err
 	}
 	parts := s.partitionStats(old)
+	var removedEvents uint64
+	var removedBytes int64
 	s.mu.Lock()
 	for _, h := range old {
 		delete(s.arrived, h.Partition)
 		delete(s.startupQuiet, h.Partition)
 		delete(s.coldQuietSince, h.Partition)
-		s.removed.Events += h.MetaRows()
-		s.removed.Bytes += int64(h.MetaSize())
+		removedEvents += h.MetaRows()
+		removedBytes += int64(h.MetaSize())
 	}
-	s.removed.Partitions += uint64(len(parts))
 	s.mu.Unlock()
+	s.removedEvents.Add(removedEvents)
+	s.removedBytes.Add(removedBytes)
+	s.removedPartitions.Add(uint64(len(parts)))
 	s.countRuns()
 	return parts, nil
 }

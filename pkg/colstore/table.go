@@ -529,6 +529,37 @@ func (h *Handle) unref() {
 	}
 }
 
+// VersionSummary holds precomputed aggregate statistics for an immutable Table
+// version so Prometheus /metrics scrapes read committed counters in O(1) time
+// without iterating parts, pinning snapshots, or taking locks.
+type VersionSummary struct {
+	Rows           uint64
+	Bytes          int64
+	LocalHotBytes  int64
+	LocalColdBytes int64
+	S3Bytes        int64
+	Parts          int
+}
+
+func summarizeParts(parts []*Handle) VersionSummary {
+	var sum VersionSummary
+	sum.Parts = len(parts)
+	for _, h := range parts {
+		sum.Rows += h.MetaRows()
+		sz := int64(h.MetaSize())
+		sum.Bytes += sz
+		switch h.Entry.Location {
+		case manifest.LocationLocalCold:
+			sum.LocalColdBytes += sz
+		case manifest.LocationS3:
+			sum.S3Bytes += sz
+		default:
+			sum.LocalHotBytes += sz
+		}
+	}
+	return sum
+}
+
 // version is one immutable state of the part set, kept alive by the table's
 // own pointer and by every snapshot taken from it.
 type version struct {
@@ -537,6 +568,7 @@ type version struct {
 	refs     atomic.Int64
 	parts    []*Handle
 	pool     *PartPool
+	summary  VersionSummary
 }
 
 // tryRef takes a reference unless the version has already been released.
@@ -615,6 +647,7 @@ func (t *Table) Apply(add, remove []*Handle) error {
 		return ErrUnknownPart
 	}
 	next.parts = append(next.parts, add...)
+	next.summary = summarizeParts(next.parts)
 	for _, h := range next.parts {
 		h.refs.Add(1)
 	}
@@ -623,6 +656,13 @@ func (t *Table) Apply(add, remove []*Handle) error {
 	old.unref()
 
 	return nil
+}
+
+// Summary returns the precomputed aggregate statistics of the current
+// committed table version in O(1) time without locks, allocations, or snapshot
+// pinning.
+func (t *Table) Summary() VersionSummary {
+	return t.current.Load().summary
 }
 
 // Close drops every part, which stays usable by snapshots taken earlier.

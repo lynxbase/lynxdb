@@ -736,6 +736,12 @@ func (db *DB) LargestIndexes(limit int) ([]columnar.IndexStats, int) {
 	return db.core.LargestIndexes(limit)
 }
 
+// LargestIndexMetrics returns lock-free O(1) aggregate metrics for up to limit
+// indexes ordered by committed bytes descending and reports how many were omitted.
+func (db *DB) LargestIndexMetrics(limit int) ([]columnar.IndexMetrics, int) {
+	return db.core.LargestIndexMetrics(limit)
+}
+
 // Stats describes every index in the order of their names.
 func (db *DB) Stats() []columnar.IndexStats { return db.core.Stats() }
 

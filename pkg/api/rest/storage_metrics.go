@@ -202,7 +202,7 @@ func (c indexCollector) Describe(ch chan<- *prometheus.Desc) {
 }
 
 func (c indexCollector) Collect(ch chan<- prometheus.Metric) {
-	stats, omitted := c.db.LargestIndexes(maxMetricIndexes)
+	stats, omitted := c.db.LargestIndexMetrics(maxMetricIndexes)
 	ch <- prometheus.MustNewConstMetric(indexesOmitted, prometheus.GaugeValue, float64(omitted))
 	for _, st := range stats {
 		ch <- prometheus.MustNewConstMetric(indexEvents, prometheus.GaugeValue, float64(st.Rows), st.Name)

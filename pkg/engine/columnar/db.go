@@ -2010,16 +2010,65 @@ type IndexStats struct {
 	Settings Settings
 }
 
+// IndexMetrics holds lock-free O(1) aggregate metrics for one index,
+// dedicated to Prometheus /metrics scrapes without O(parts) work or lock contention.
+type IndexMetrics struct {
+	Name string
+	colstore.StoreMetrics
+}
+
 // BufferedBytes counts accepted input awaiting a committed flush across
-// all indexes, including those with no disk parts.
+// all indexes, including those with no disk parts, without locking shards.
 func (db *DB) BufferedBytes() int64 {
 	var total int64
 	for _, s := range db.all() {
-		snap, buffered := s.StatsSnapshot()
-		snap.Release()
-		total += buffered.Bytes
+		total += s.UncommittedBytes()
 	}
 	return total
+}
+
+// LargestIndexMetrics returns lock-free O(1) aggregate metrics for up to limit
+// indexes ordered by committed bytes descending (ties broken by name ascending)
+// and reports how many indexes were omitted.
+func (db *DB) LargestIndexMetrics(limit int) ([]IndexMetrics, int) {
+	type namedStore struct {
+		name  string
+		store *colstore.Store
+	}
+	db.mu.RLock()
+	if db.closed || len(db.stores) == 0 {
+		db.mu.RUnlock()
+		return nil, 0
+	}
+	total := len(db.stores)
+	if limit <= 0 {
+		db.mu.RUnlock()
+		return nil, total
+	}
+	items := make([]namedStore, 0, total)
+	for name, s := range db.stores {
+		items = append(items, namedStore{name: name, store: s})
+	}
+	db.mu.RUnlock()
+
+	metrics := make([]IndexMetrics, len(items))
+	for i, it := range items {
+		metrics[i] = IndexMetrics{
+			Name:         it.name,
+			StoreMetrics: it.store.MetricsSnapshot(),
+		}
+	}
+	if len(metrics) <= limit {
+		sort.Slice(metrics, func(i, j int) bool { return metrics[i].Name < metrics[j].Name })
+		return metrics, 0
+	}
+	sort.Slice(metrics, func(i, j int) bool {
+		if metrics[i].Bytes != metrics[j].Bytes {
+			return metrics[i].Bytes > metrics[j].Bytes
+		}
+		return metrics[i].Name < metrics[j].Name
+	})
+	return metrics[:limit], len(metrics) - limit
 }
 
 // LargestIndexes describes up to limit indexes by committed bytes and
@@ -2246,14 +2295,8 @@ func (db *DB) Compact(index string) (Compaction, bool, error) {
 }
 
 func partsAndBytes(s *colstore.Store) (parts int, bytes int64) {
-	snap := s.Table().Snapshot()
-	defer snap.Release()
-	for _, h := range snap.Parts() {
-		parts++
-		bytes += int64(h.MetaSize())
-	}
-
-	return parts, bytes
+	sum := s.Table().Summary()
+	return sum.Parts, sum.Bytes
 }
 
 // ExplainColumn tells, for the string column of path, what an even sample
