@@ -9,6 +9,8 @@ import (
 	"time"
 )
 
+const admissionCacheLinePad = 64
+
 // BackpressureConfig applies the same watermarks to every index and their
 // sum. Zero disables a watermark. A zero timeout skips pacing and fails fast.
 type BackpressureConfig struct {
@@ -51,40 +53,47 @@ func IngestRetryAfter(err error) time.Duration {
 // IngestAdmission publishes pressure at commit time. Since all counts are
 // nonnegative and limits are identical, the server sum dominates every
 // index. A writer needs only one load, even for an index being created.
+// Padding isolates the read-mostly active flag from mutex and counter writes.
 type IngestAdmission struct {
-	active      atomic.Bool
-	runsDue     atomic.Int64
-	mu          sync.Mutex
-	config      BackpressureConfig
-	parts, runs debt
-	wake        chan struct{}
-	closed      bool
-	workers     *MergeWorkerPool
-	observer    BackpressureObserver
+	active atomic.Bool
+	_      [admissionCacheLinePad - 1]byte
+
+	runsDue atomic.Int64
+	_       [admissionCacheLinePad - 8]byte
+
+	mu       sync.Mutex
+	config   BackpressureConfig
+	parts    debt
+	runs     debt
+	wake     chan struct{}
+	closed   bool
+	workers  *MergeWorkerPool
+	observer BackpressureObserver
 }
 
 type debt struct {
 	count int
 	hard  bool
-	last  time.Time
-	// EWMA of seconds per retired unit. Weighting time per unit avoids
-	// outsized rate spikes from two merges finishing almost simultaneously.
+	// EWMA of seconds per retired unit from completed merge commits only.
 	seconds float64
 }
 
-func (d *debt) update(delta int, now time.Time) {
-	if d.count == 0 {
-		d.last = now
-	}
+func (d *debt) add(delta int) {
 	d.count += delta
-	if delta < 0 {
-		sample := now.Sub(d.last).Seconds() / float64(-delta)
-		if d.seconds == 0 {
-			d.seconds = sample
-		} else {
-			d.seconds += (sample - d.seconds) / 8
-		}
-		d.last = now
+	if d.count < 0 {
+		d.count = 0
+	}
+}
+
+func (d *debt) observeDrain(elapsed time.Duration, retired int) {
+	if elapsed <= 0 || retired <= 0 {
+		return
+	}
+	sample := min(maxRetryAfter.Seconds(), elapsed.Seconds()/float64(retired))
+	if d.seconds == 0 {
+		d.seconds = sample
+	} else {
+		d.seconds += (sample - d.seconds) / 8
 	}
 }
 
@@ -97,22 +106,34 @@ func (d *debt) pressured(soft, limit int) bool {
 	return d.hard || soft > 0 && d.count > soft
 }
 
-func (d *debt) delay(soft int) time.Duration {
-	if soft == 0 || d.count <= soft {
+func (d *debt) delay(soft, limit int, maxWait time.Duration) time.Duration {
+	if soft <= 0 || d.count <= soft || maxWait <= 0 {
 		return 0
 	}
-	// Spread the estimated catch-up time over a window of append batches.
-	// Until the first drain, ramp from zero to the cap at twice the watermark.
-	const capDelay = 25 * time.Millisecond
-	perUnit := d.seconds / 128
-	if perUnit <= 0 {
-		perUnit = capDelay.Seconds() / float64(soft)
+	excess := float64(d.count - soft)
+	span := float64(soft)
+	if limit > soft {
+		span = float64(limit - soft)
 	}
-	return time.Duration(min(capDelay.Seconds(), float64(d.count-soft)*perUnit) * float64(time.Second))
+	ratio := min(1.0, excess/span)
+	var secs float64
+	if d.seconds > 0 {
+		// Scale from a small fraction at soft+1 up to the estimated catch-up
+		// duration as count approaches the ceiling.
+		secs = excess * d.seconds * ratio
+	} else {
+		// Before any merge completes, ramp proportionally up to min(maxWait, 250ms).
+		secs = min(maxWait.Seconds(), 0.25) * ratio
+	}
+	delay := time.Duration(min(maxWait.Seconds(), secs) * float64(time.Second))
+	if delay < time.Millisecond {
+		return min(time.Millisecond, maxWait)
+	}
+	return delay
 }
 
 func (d *debt) rejection(reason string, limit int) *BackpressureError {
-	seconds := float64(d.count-resume(limit)) * d.seconds
+	seconds := float64(max(1, d.count-resume(limit))) * d.seconds
 	retry := time.Duration(min(maxRetryAfter.Seconds(), max(minRetryAfter.Seconds(), seconds)) * float64(time.Second))
 	return &BackpressureError{Reason: reason, Count: d.count, Limit: limit, RetryAfter: retry}
 }
@@ -136,16 +157,30 @@ func (a *IngestAdmission) Configure(cfg BackpressureConfig) {
 	a.publish(true)
 }
 
+// ObserveMergeDrain updates the EWMA drain-rate estimators from a completed
+// merge commit so idle intervals, index drops, and retention deletes cannot
+// skew pacing delays or Retry-After hints.
+func (a *IngestAdmission) ObserveMergeDrain(elapsed time.Duration, partsRetired, runsRetired int) {
+	if a == nil || elapsed <= 0 || (partsRetired <= 0 && runsRetired <= 0) {
+		return
+	}
+	a.mu.Lock()
+	a.parts.observeDrain(elapsed, partsRetired)
+	a.runs.observeDrain(elapsed, runsRetired)
+	a.mu.Unlock()
+}
+
 func (a *IngestAdmission) change(parts, runs int) {
 	if a == nil || parts == 0 && runs == 0 {
 		return
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	now := time.Now()
-	a.parts.update(parts, now)
-	a.runs.update(runs, now)
-	a.runsDue.Store(int64(a.runs.count))
+	a.parts.add(parts)
+	a.runs.add(runs)
+	if runs != 0 {
+		a.runsDue.Store(int64(a.runs.count))
+	}
 	a.publish(parts < 0 || runs < 0)
 }
 
@@ -153,8 +188,13 @@ func (a *IngestAdmission) publish(wake bool) {
 	c := a.config
 	parts := a.parts.pressured(c.ThrottleParts, c.MaxParts)
 	runs := a.runs.pressured(c.ThrottleRunsToMerge, c.MaxRunsToMerge)
-	if !a.active.Swap(parts || runs) && (parts || runs) {
-		a.workers.Notify()
+	next := parts || runs
+	// Avoid writing the read-mostly active cache line when the state is unchanged.
+	if a.active.Load() != next {
+		a.active.Store(next)
+		if next {
+			a.workers.Notify()
+		}
 	}
 	if wake && a.wake != nil {
 		close(a.wake)
@@ -216,27 +256,34 @@ func (a *IngestAdmission) wait(ctx context.Context) (err error) {
 			return ErrClosed
 		}
 		c := a.config
-		remaining := c.WaitTimeout - time.Since(start)
+		elapsed := time.Since(start)
+		budgetLeft := c.WaitTimeout - elapsed
+		var remaining time.Duration
 		if !a.parts.hard && !a.runs.hard {
-			// A drain notification ends the soft delay immediately. Always recheck
-			// both hard latches before admitting a previously paced batch.
-			if timer != nil {
+			softDelay := max(
+				a.parts.delay(c.ThrottleParts, c.MaxParts, c.WaitTimeout),
+				a.runs.delay(c.ThrottleRunsToMerge, c.MaxRunsToMerge, c.WaitTimeout),
+			)
+			if softDelay <= 0 || budgetLeft <= 0 {
 				a.mu.Unlock()
 				return nil
 			}
-			remaining = min(remaining, max(a.parts.delay(c.ThrottleParts), a.runs.delay(c.ThrottleRunsToMerge)))
+			remaining = min(budgetLeft, softDelay-elapsed)
 			if remaining <= 0 {
 				a.mu.Unlock()
 				return nil
 			}
-		} else if remaining <= 0 {
-			if a.parts.hard {
-				err = a.parts.rejection("max_parts", c.MaxParts)
-			} else {
-				err = a.runs.rejection("merge_backlog", c.MaxRunsToMerge)
+		} else {
+			if budgetLeft <= 0 {
+				if a.parts.hard {
+					err = a.parts.rejection("max_parts", c.MaxParts)
+				} else {
+					err = a.runs.rejection("merge_backlog", c.MaxRunsToMerge)
+				}
+				a.mu.Unlock()
+				return err
 			}
-			a.mu.Unlock()
-			return err
+			remaining = budgetLeft
 		}
 		if a.wake == nil {
 			a.wake = make(chan struct{})

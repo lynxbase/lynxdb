@@ -471,6 +471,7 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 		s.roomCh = make(chan struct{})
 		s.roomMu.Unlock()
 	})
+	dir.SetOnDrain(s.countRuns)
 	s.rewriteWaiter.wake = s.kick
 	s.idle = sync.NewCond(&s.mu)
 	s.busy = map[uint64]int64{}
@@ -1798,13 +1799,9 @@ func (s *Store) flushBuffers(age time.Duration, full bool) (*flushRecord, error)
 		}
 		s.takeMu.Unlock()
 	} else {
-		if len(taken) > 0 {
-			s.countRuns()
-			s.kick()
-		}
 		// Clear batch rows and release the in-flight reservation before
-		// keeping spare batches so TryReserveSpare sees post-flush occupancy
-		// and waiters never see premature release before slabs clear.
+		// keeping spare batches and scanning committed debt so TryReserveSpare
+		// sees post-flush occupancy and waiters do not block behind countRuns.
 		for _, b := range taken {
 			b.Reset()
 		}
@@ -1814,6 +1811,10 @@ func (s *Store) flushBuffers(age time.Duration, full bool) (*flushRecord, error)
 		}
 		for _, b := range taken {
 			s.spare.keep(b, s.maxShards, s.opts.IngestBudget)
+		}
+		if len(taken) > 0 {
+			s.countRuns()
+			s.kick()
 		}
 	}
 	s.endFlush(rec, covers, err, size, again)
@@ -2073,6 +2074,7 @@ func (s *Store) flushLoop() {
 			// Partitions close as time passes, with or without new rows.
 			if s.opts.Partition > 0 && time.Since(looked) >= closedLook {
 				looked = time.Now()
+				s.countRuns()
 				s.kick()
 			}
 			s.launch(func() {
@@ -3155,6 +3157,11 @@ func (s *Store) mergeRuns(runs []sortedRun, intermediate, lone bool) (err error)
 	rm.files = nil
 	added, err := s.dir.Commit(files, inputs)
 	if err == nil {
+		runsRetired := max(0, len(runs)-1)
+		if lone && runsRetired == 0 {
+			runsRetired = 1
+		}
+		s.opts.Admission.ObserveMergeDrain(time.Since(started), max(0, len(inputs)-len(added)), runsRetired)
 		s.countRuns()
 	}
 	if s.opts.WriteObserver != nil {

@@ -182,6 +182,7 @@ type Dir struct {
 	failed   atomic.Pointer[error] // read by health probes without waiting for a manifest sync
 	onRetire func(cacheID uint64)
 	onFence  func(error)
+	onDrain  func()
 	closed   bool
 
 	// walWatermarkSeq is the highest WAL sequence number guaranteed committed in
@@ -1518,6 +1519,14 @@ func (d *Dir) SetOnRetire(fn func(cacheID uint64)) {
 func (d *Dir) SetOnFence(fn func(error)) {
 	d.mu.Lock()
 	d.onFence = fn
+	d.mu.Unlock()
+}
+
+// SetOnDrain registers a callback invoked after a staged S3 part finishes
+// draining to LocationS3 and replaces its local staged handle.
+func (d *Dir) SetOnDrain(fn func()) {
+	d.mu.Lock()
+	d.onDrain = fn
 	d.mu.Unlock()
 }
 

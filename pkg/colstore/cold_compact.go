@@ -653,6 +653,7 @@ func (s *Store) mergeColdOverlap(job coldCompactJob) (err error) {
 		s.recordColdCompaction(partsSkipped, 0, elapsed, 0, 0)
 		s.emitPartHandles("cold_recompact", promoted, job.deltaInputs, elapsed, 0, nil)
 		s.clearColdQuietSince(job.partition)
+		s.opts.Admission.ObserveMergeDrain(elapsed, 0, len(job.deltaRuns))
 		s.countRuns()
 		return nil
 	}
@@ -761,6 +762,7 @@ func (s *Store) mergeColdOverlap(job coldCompactJob) (err error) {
 	s.recordColdCompaction(partsSkipped, coldBytesRead, elapsed, readBytes, writtenBytes)
 	s.emitPartHandles("cold_recompact", added, inputs, elapsed, 0, nil)
 	s.clearColdQuietSince(job.partition)
+	s.opts.Admission.ObserveMergeDrain(elapsed, max(0, len(inputs)-len(added)), len(job.deltaRuns))
 	s.countRuns()
 
 	return nil

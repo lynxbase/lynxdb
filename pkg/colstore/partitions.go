@@ -512,6 +512,7 @@ func (s *Store) MovePartition(ctx context.Context, start time.Time, target manif
 		return PartitionStats{}, err
 	}
 	committed = true
+	s.countRuns()
 
 	updated := s.partitionSnapshot(id)
 	defer updated.Release()
@@ -581,6 +582,7 @@ func (s *Store) offloadPartitionToS3(
 	if _, _, err := s.dir.CommitS3Offload(ctx, toMove, s3Entries, srcPaths, opt.Hooks); err != nil {
 		return PartitionStats{}, err
 	}
+	s.countRuns()
 
 	updated := s.partitionSnapshot(id)
 	defer updated.Release()

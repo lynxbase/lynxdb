@@ -599,7 +599,11 @@ func (q *s3StagingQueue) drainItem(ctx context.Context, it *stagedItem) error {
 		d.mu.Unlock()
 		return failure
 	}
+	onDrain := d.onDrain
 	d.mu.Unlock()
+	if onDrain != nil {
+		onDrain()
+	}
 
 	q.mu.Lock()
 	if len(q.items) > 0 && q.items[0] == it {
