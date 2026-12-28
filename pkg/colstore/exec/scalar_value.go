@@ -279,6 +279,16 @@ func scalarValue(op Op, pat *tokenfilter.Pattern, args []Value, buf []byte) (Val
 		}
 
 		return arith(op, a, b), buf
+	case OpNeg:
+		n, ok := numeric(a)
+		if !ok {
+			return Value{}, buf
+		}
+		if n.Kind == vec.KindInt {
+			return Value{Kind: vec.KindInt, Int: -n.Int}, buf
+		}
+
+		return Value{Kind: vec.KindFloat, Float: -n.Float}, buf
 	case OpSub, OpMul, OpDiv:
 		return arith(op, a, b), buf
 	case OpMod:

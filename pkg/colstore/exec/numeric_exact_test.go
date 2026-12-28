@@ -167,3 +167,38 @@ func TestPredFloatFromIntExact(t *testing.T) {
 		}
 	}
 }
+
+type testRow map[string]Value
+
+func (r testRow) Field(path string) Value { return r[path] }
+func (r testRow) Values(fn func(Value) bool) {
+	for _, v := range r {
+		if !fn(v) {
+			return
+		}
+	}
+}
+
+func TestUnaryNegPreservesNegativeZero(t *testing.T) {
+	t.Parallel()
+	// Constant evaluation
+	v, ok := EvalConst(Neg(Float(0.0)))
+	if !ok || v.Kind != vec.KindFloat || v.Float != 0 || !math.Signbit(v.Float) {
+		t.Fatalf("EvalConst(Neg(0.0)) = (%+v, %v), want -0.0", v, ok)
+	}
+	v, ok = EvalConst(Neg(Float(math.Copysign(0, -1))))
+	if !ok || v.Kind != vec.KindFloat || v.Float != 0 || math.Signbit(v.Float) {
+		t.Fatalf("EvalConst(Neg(-0.0)) = (%+v, %v), want +0.0", v, ok)
+	}
+	v, ok = EvalConst(Neg(Int(42)))
+	if !ok || v.Kind != vec.KindInt || v.Int != -42 {
+		t.Fatalf("EvalConst(Neg(42)) = (%+v, %v), want -42", v, ok)
+	}
+
+	// Row evaluation
+	re := NewRowExpr(Neg(Col("x", KindAny)))
+	rowVal := re.Value(testRow{"x": {Kind: vec.KindFloat, Float: 0.0}})
+	if rowVal.Kind != vec.KindFloat || rowVal.Float != 0 || !math.Signbit(rowVal.Float) {
+		t.Fatalf("RowExpr(Neg(0.0)) = %+v, want -0.0", rowVal)
+	}
+}

@@ -27,7 +27,7 @@ const (
 func arity(op Op) (least, most int) {
 	switch op {
 	case OpHourOfDay, OpMinuteOfHour, OpSecondOfMinute, OpDayOfMonth, OpMonthOfYear, OpYear,
-		OpIsNull, OpIsMissing, OpNot, OpMatch, OpExtract, OpLength, OpByteLength, OpRegexpReplace, OpJSONExtract, OpLower, OpUpper:
+		OpIsNull, OpIsMissing, OpNot, OpNeg, OpMatch, OpExtract, OpLength, OpByteLength, OpRegexpReplace, OpJSONExtract, OpLower, OpUpper:
 		return 1, 1
 	case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpBin, OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpIndexOf:
 		return 2, 2
@@ -55,6 +55,14 @@ func resultKinds(op Op, args []*sexpr) uint8 {
 		return k &^ nullBit
 	}
 	switch op {
+	case OpNeg:
+		a := args[0].kinds
+		k := a & numericKinds
+		if a&kindBit(vec.KindString) != 0 {
+			k |= numericKinds
+		}
+
+		return k
 	case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpBin:
 		a, b := args[0].kinds, args[1].kinds
 		var k uint8
@@ -2514,9 +2522,51 @@ func (w *worker) boolean(e *sexpr, args []operand, n int, idx []uint32) (o opera
 	return o, true
 }
 
-// numeric computes arithmetic and comparisons of two operands that each hold
+// numeric computes arithmetic and comparisons of operands that each hold
 // numbers of one kind; ok is false when it does not apply.
 func (w *worker) numeric(e *sexpr, args []operand, n int, idx []uint32) (o operand, ok bool) {
+	if e.op == OpNeg {
+		if args[0].cols[vec.KindString] != nil {
+			return o, false
+		}
+		s := &w.outs[e.slot]
+		a, okA := w.dense(&args[0], s, 0, n, idx)
+		if !okA {
+			return o, false
+		}
+		bld := &s.row
+		bld.begin(n)
+		var c *vec.Column
+		if a.ints != nil {
+			c = &bld.cols[vec.KindInt]
+			c.Kind, c.Layout, c.Rows, c.Valid = vec.KindInt, vec.Flat, n, nil
+			c.Ints = sized(c.Ints, n)
+			x, z := a.ints[:n], c.Ints[:n]
+			for i := range z {
+				z[i] = -x[i]
+			}
+		} else {
+			c = &bld.cols[vec.KindFloat]
+			c.Kind, c.Layout, c.Rows, c.Valid = vec.KindFloat, vec.Flat, n, nil
+			c.Floats = sized(c.Floats, n)
+			x, z := a.floats[:n], c.Floats[:n]
+			for i := range z {
+				z[i] = -x[i]
+			}
+		}
+		if a.valid != nil {
+			vec.BitmapFromMask(c.UseValid(n), a.valid)
+			if c.Valid.Count() == n {
+				c.Valid = nil
+			}
+		}
+		o.dense, o.computed = true, true
+		if c.Valid == nil || c.Valid.Count() > 0 {
+			o.cols[c.Kind] = c
+		}
+
+		return o, true
+	}
 	compare := false
 	switch e.op {
 	case OpAdd, OpSub, OpMul, OpDiv, OpBin:

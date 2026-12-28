@@ -1367,7 +1367,7 @@ func (t *translator) operations(e ir.Expr) (*exec.Expr, error) {
 			return exec.Not(a), nil
 		}
 
-		return exec.Sub(exec.Int(0), a), nil
+		return exec.Neg(a), nil
 	case *ir.Binary:
 		if e.Op == ir.OpXor {
 			a, err := t.expr(e.L)
@@ -1406,6 +1406,7 @@ func (t *translator) operations(e ir.Expr) (*exec.Expr, error) {
 		return &exec.Expr{Op: op, Args: []*exec.Expr{a, b}}, nil
 	case *ir.Case:
 		var args []*exec.Expr
+		widen := e.T.Kind == ir.KindFloat
 		for _, w := range e.Whens {
 			cond, err := t.expr(w.Cond)
 			if err != nil {
@@ -1415,12 +1416,18 @@ func (t *translator) operations(e ir.Expr) (*exec.Expr, error) {
 			if err != nil {
 				return nil, err
 			}
+			if widen {
+				then = widenFloatExpr(then, w.Then.Type())
+			}
 			args = append(args, cond, then)
 		}
 		if e.Else != nil {
 			other, err := t.expr(e.Else)
 			if err != nil {
 				return nil, err
+			}
+			if widen {
+				other = widenFloatExpr(other, e.Else.Type())
 			}
 			args = append(args, other)
 		}
@@ -1855,10 +1862,26 @@ func (t *translator) operationCall(c *ir.Call) (*exec.Expr, error) {
 		if err != nil {
 			return nil, err
 		}
+		if op == exec.OpCoalesce && c.T.Kind == ir.KindFloat {
+			e = widenFloatExpr(e, a.Type())
+		}
 		args[i] = e
 	}
 
 	return &exec.Expr{Op: op, Args: args}, nil
+}
+
+// widenFloatExpr converts an integer-typed expression to float64 when an
+// enclosing CASE or COALESCE unified its result type to float.
+func widenFloatExpr(e *exec.Expr, typ ir.Type) *exec.Expr {
+	if typ.Kind != ir.KindInt {
+		return e
+	}
+	if e.Op == exec.OpLiteral && e.Value.Kind == vec.KindInt {
+		return exec.Float(float64(e.Value.Int))
+	}
+
+	return exec.Add(e, exec.Float(0))
 }
 
 func hasTemporalArg(args []ir.Expr) bool {

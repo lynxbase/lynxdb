@@ -107,3 +107,14 @@ func TestUnsupportedCommandsFailExplicitly(t *testing.T) {
 		}
 	}
 }
+
+func TestFoldNumericWideningAndUnaryNeg(t *testing.T) {
+	got := optimized(t, "source=logs | eval n = coalesce(1, 0.0) / 2")
+	if !strings.Contains(got, "n = 0.5") {
+		t.Fatalf("expected coalesce(1, 0.0)/2 to fold to 0.5:\n%s", got)
+	}
+	got = optimized(t, "source=logs | eval n = cast(-0.0 as string)")
+	if !strings.Contains(got, `n = "-0.0"`) {
+		t.Fatalf("expected cast(-0.0 as string) to fold to \"-0.0\":\n%s", got)
+	}
+}

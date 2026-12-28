@@ -83,6 +83,7 @@ const (
 	OpYear
 	OpAdd
 	OpSub
+	OpNeg
 	OpMul
 	OpDiv
 	OpMod
@@ -477,6 +478,9 @@ func Add(a, b *Expr) *Expr { return pair(OpAdd, a, b) }
 
 // Sub is a - b.
 func Sub(a, b *Expr) *Expr { return pair(OpSub, a, b) }
+
+// Neg is -a, preserving IEEE-754 sign negation for floats (so -0.0 stays -0.0).
+func Neg(a *Expr) *Expr { return &Expr{Op: OpNeg, Args: []*Expr{a}} }
 
 // Mul is a * b.
 func Mul(a, b *Expr) *Expr { return pair(OpMul, a, b) }

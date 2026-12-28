@@ -554,6 +554,16 @@ func refApply(e *exec.Expr, args []exec.Value) exec.Value {
 		}
 
 		return refArith(e.Op, a, b)
+	case exec.OpNeg:
+		n, ok := refNumeric(a)
+		if !ok {
+			return null
+		}
+		if n.Kind == vec.KindInt {
+			return exec.Value{Kind: vec.KindInt, Int: -n.Int}
+		}
+
+		return exec.Value{Kind: vec.KindFloat, Float: -n.Float}
 	case exec.OpSub, exec.OpMul, exec.OpDiv:
 		return refArith(e.Op, a, b)
 	case exec.OpMod:
