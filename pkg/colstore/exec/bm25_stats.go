@@ -56,7 +56,7 @@ func (p *scorePlan) localStats(ctx context.Context, snap *colstore.Snapshot, sca
 	if w != nil {
 		total := 0
 		for _, h := range snap.Parts() {
-			total += h.NumBlocks()
+			total += h.MetaNumBlocks()
 		}
 		if err := acct.ReserveNow(int64(total) * (32 + 2*int64(len(p.terms)))); err != nil {
 			return nil, err
@@ -68,25 +68,32 @@ func (p *scorePlan) localStats(ctx context.Context, snap *colstore.Snapshot, sca
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		pt, lease, err := snap.PinPart(ctx, h)
+		if err != nil {
+			return nil, err
+		}
 		for f, field := range p.fields {
-			path, ok := h.PathID(field)
+			path, ok := pt.PathID(field)
 			if !ok {
 				continue
 			}
 			if w != nil {
-				used, err := w.remoteStats(ctx, h.Part, ord, path, stats, df, acct)
+				used, err := w.remoteStats(ctx, pt, ord, path, stats, df, acct)
 				if err != nil {
+					lease.Release()
 					return nil, err
 				}
 				if used {
 					continue
 				}
 			}
-			for block := range h.NumBlocks() {
+			for block := range pt.NumBlocks() {
 				if err := ctx.Err(); err != nil {
+					lease.Release()
 					return nil, err
 				}
-				if err := h.OpenBlock(block, b); err != nil {
+				if err := pt.OpenBlock(block, b); err != nil {
+					lease.Release()
 					return nil, err
 				}
 				for _, kind := range []vec.Kind{vec.KindString, vec.KindVariant} {
@@ -105,6 +112,8 @@ func (p *scorePlan) localStats(ctx context.Context, snap *colstore.Snapshot, sca
 					if !scanText {
 						done, err := p.indexStats(b, ref, f, impacts, stats, df)
 						if err != nil {
+							b.Release()
+							lease.Release()
 							return nil, err
 						}
 						if done {
@@ -112,10 +121,14 @@ func (p *scorePlan) localStats(ctx context.Context, snap *colstore.Snapshot, sca
 						}
 					}
 					if err := b.Decode(ref, &col); err != nil {
+						b.Release()
+						lease.Release()
 						return nil, err
 					}
 					if size := int64(col.Retained()); size > charged {
 						if err := acct.ReserveNow(size - charged); err != nil {
+							b.Release()
+							lease.Release()
 							return nil, err
 						}
 						charged = size
@@ -144,8 +157,10 @@ func (p *scorePlan) localStats(ctx context.Context, snap *colstore.Snapshot, sca
 						}
 					}
 				}
+				b.Release()
 			}
 		}
+		lease.Release()
 	}
 	for i := range p.terms {
 		t := &p.terms[i]

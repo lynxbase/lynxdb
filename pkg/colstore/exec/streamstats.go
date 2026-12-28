@@ -468,7 +468,7 @@ func (s *streamWorkerScratch) held() int {
 // state needed by Phase 3 to evaluate the block independently in parallel.
 type streamBlockSummary struct {
 	orderKey  uint64 // (partOrd << 32) | blockIdx
-	p         *part.Part
+	partIdx   int32
 	blockIdx  int
 	allRows   bool
 	idx       []uint32
@@ -876,6 +876,7 @@ func (x *execution) runStreamStats(ctx context.Context, snap *colstore.Snapshot,
 	if x.q.agg == nil && len(x.q.order) == 0 && x.q.limit > 0 && sp.postFilter != nil {
 		nWorkers = 1
 	}
+	parts := snap.Parts()
 	err = forEachChecked(ctx, x.budget, nWorkers, nWorkers, func(_, i int) error {
 		start := i * len(summaries) / nWorkers
 		end := (i + 1) * len(summaries) / nWorkers
@@ -890,15 +891,30 @@ func (x *execution) runStreamStats(ctx context.Context, snap *colstore.Snapshot,
 		blk := &w.stream.blk
 		blk.SetContext(ctx)
 		defer blk.Release()
+		var lastIdx int32 = -1
+		var lastPart *part.Part
+		var lastLease colstore.PartLease
+		defer func() { lastLease.Release() }()
 		for bi := start; bi < end; bi++ {
 			if err := x.check(); err != nil {
 				return err
 			}
 			sum := summaries[bi]
-			if err := sum.p.OpenBlock(sum.blockIdx, blk); err != nil {
+			if sum.partIdx != lastIdx {
+				blk.Release()
+				lastLease.Release()
+				p, lease, perr := snap.PinPart(ctx, parts[sum.partIdx])
+				if perr != nil {
+					return perr
+				}
+				lastIdx = sum.partIdx
+				lastPart = p
+				lastLease = lease
+			}
+			if err := lastPart.OpenBlock(sum.blockIdx, blk); err != nil {
 				return err
 			}
-			w.open(sum.p, blk)
+			w.open(lastPart, blk)
 			if w.filtered < len(w.wants) {
 				blk.Ahead(w.wants[w.filtered:])
 			}
@@ -917,9 +933,10 @@ func (x *execution) runStreamStats(ctx context.Context, snap *colstore.Snapshot,
 
 func (x *execution) streamSummarizeBlock(w *worker, p *part.Part, b *part.Block, count int, idx []uint32) (*streamBlockSummary, error) {
 	sp := x.q.stream
+	partOrd := x.ords[p.CacheID()]
 	sum := &streamBlockSummary{
-		orderKey: uint64(x.ords[p])<<32 | uint64(b.Index()),
-		p:        p,
+		orderKey: uint64(partOrd)<<32 | uint64(b.Index()),
+		partIdx:  int32(partOrd),
 		blockIdx: b.Index(),
 		allRows:  idx == nil,
 		rows:     count,

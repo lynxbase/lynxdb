@@ -10,20 +10,26 @@ import (
 
 // countedParts are the parts (and optionally individual blocks) that an
 // aggregate settled directly from footer metadata without opening blocks.
+// Keyed by stable part CacheID so pooled parts evicted and remapped between
+// phases are still recognized.
 type countedParts struct {
-	parts         map[*part.Part]struct{}
-	blockBitmaps  map[*part.Part][]uint64
+	parts         map[uint64]struct{}
+	blockBitmaps  map[uint64][]uint64
 	blocks        int64
 	skippedByTime int64
 	allDone       bool
 }
 
 func (c *countedParts) skip(p *part.Part, blk int) bool {
-	if _, ok := c.parts[p]; ok {
+	return c.skipID(p.CacheID(), blk)
+}
+
+func (c *countedParts) skipID(id uint64, blk int) bool {
+	if _, ok := c.parts[id]; ok {
 		return true
 	}
 	if c.blockBitmaps != nil {
-		if bm := c.blockBitmaps[p]; bm != nil {
+		if bm := c.blockBitmaps[id]; bm != nil {
 			word := blk >> 6
 
 			return word < len(bm) && bm[word]&(uint64(1)<<(uint(blk)&63)) != 0
@@ -33,28 +39,28 @@ func (c *countedParts) skip(p *part.Part, blk int) bool {
 	return false
 }
 
-func (c *countedParts) skipPart(p *part.Part) bool {
-	_, ok := c.parts[p]
+func (c *countedParts) skipPartID(id uint64) bool {
+	_, ok := c.parts[id]
 
 	return ok
 }
 
-func (c *countedParts) hasBlocks(p *part.Part) bool {
-	if _, ok := c.parts[p]; ok {
+func (c *countedParts) hasBlocksID(id uint64) bool {
+	if _, ok := c.parts[id]; ok {
 		return true
 	}
 
-	return c.blockBitmaps != nil && c.blockBitmaps[p] != nil
+	return c.blockBitmaps != nil && c.blockBitmaps[id] != nil
 }
 
-func (c *countedParts) markBlock(p *part.Part, blk, numBlocks int) {
+func (c *countedParts) markBlock(id uint64, blk, numBlocks int) {
 	if c.blockBitmaps == nil {
-		c.blockBitmaps = make(map[*part.Part][]uint64, 4)
+		c.blockBitmaps = make(map[uint64][]uint64, 4)
 	}
-	bm := c.blockBitmaps[p]
+	bm := c.blockBitmaps[id]
 	if bm == nil {
 		bm = make([]uint64, (numBlocks+63)/64)
-		c.blockBitmaps[p] = bm
+		c.blockBitmaps[id] = bm
 	}
 	bm[blk>>6] |= uint64(1) << (uint(blk) & 63)
 }
@@ -85,20 +91,30 @@ func (x *execution) countParts(snap *colstore.Snapshot) *countedParts {
 		if x.check() != nil {
 			return nil
 		}
-		if h.Rows == 0 || h.MinTime < q.minT || h.MaxTime > q.maxT {
+		hMinT, hMaxT := h.MetaTimeBounds()
+		if h.MetaRows() == 0 || hMinT < q.minT || hMaxT > q.maxT {
 			continue
 		}
-		if h.HasRest() {
+		if h.MetaHasRest() {
+			continue
+		}
+		p, lease, err := snap.PinPart(x.ctx, h)
+		if err != nil {
+			continue
+		}
+		if p.HasRest() {
+			lease.Release()
 			continue
 		}
 		var counts *part.Counts
-		if id, ok := h.PathID(q.paths[keyCol.path]); ok {
-			if counts, ok = h.Counts(id); !ok {
+		if id, ok := p.PathID(q.paths[keyCol.path]); ok {
+			if counts, ok = p.Counts(id); !ok {
+				lease.Release()
 				continue
 			}
 		}
 		if c == nil {
-			c = &countedParts{parts: map[*part.Part]struct{}{}}
+			c = &countedParts{parts: map[uint64]struct{}{}}
 			w := x.workers[0]
 			if w == nil {
 				w = newWorker(x)
@@ -106,16 +122,17 @@ func (x *execution) countParts(snap *colstore.Snapshot) *countedParts {
 			}
 			a = &w.agg
 		}
-		c.parts[h.Part] = struct{}{}
-		c.blocks += int64(h.NumBlocks())
-		a.w.blocks += int64(h.NumBlocks())
-		a.w.matched += int64(h.Rows)
+		c.parts[p.CacheID()] = struct{}{}
+		c.blocks += int64(p.NumBlocks())
+		a.w.blocks += int64(p.NumBlocks())
+		a.w.matched += int64(p.Rows)
 		// The rows that a counted path does not hold have the null key.
-		missing := h.Rows
+		missing := p.Rows
 		if counts != nil {
 			missing -= counts.Held
 			for i, v := range counts.Values {
 				if i&1023 == 0 && x.check() != nil {
+					lease.Release()
 					return nil
 				}
 				if lt != nil {
@@ -138,6 +155,7 @@ func (x *execution) countParts(snap *colstore.Snapshot) *countedParts {
 			a.s.key = append(a.s.key[:0], tagNull)
 			a.addRows(a.s.key, missing)
 		}
+		lease.Release()
 	}
 
 	return c
@@ -214,62 +232,81 @@ func (x *execution) countPartWords(snap *colstore.Snapshot) (*countedParts, erro
 		if err := x.check(); err != nil {
 			return nil, err
 		}
-		if h.Rows == 0 {
+		if h.MetaRows() == 0 {
 			continue
 		}
-		if lo > hi || h.MaxTime < lo || h.MinTime > hi {
-			skippedByTime += int64(h.NumBlocks())
+		hMinT, hMaxT := h.MetaTimeBounds()
+		if lo > hi || hMaxT < lo || hMinT > hi {
+			skippedByTime += int64(max(h.MetaNumBlocks(), 1))
 
 			continue
 		}
-		if h.MinTime < lo || h.MaxTime > hi {
+		if hMinT < lo || hMaxT > hi {
 			allDone = false
 
 			continue
 		}
-		if h.HasRest() {
+		if h.MetaHasRest() {
+			allDone = false
+
+			continue
+		}
+		p, lease, err := snap.PinPart(x.ctx, h)
+		if err != nil {
+			allDone = false
+
+			continue
+		}
+		if p.HasRest() {
+			lease.Release()
 			allDone = false
 
 			continue
 		}
 
 		var rows uint64
-		pathID, hasPath := h.PathID(pathName)
+		pathID, hasPath := p.PathID(pathName)
 		if !hasPath {
 			// Only bypass tiny parts when they carry SEC_PART_WORD_COUNTS so
 			// small single-part tests observe block-level skip stats as before.
-			if !h.HasPartWordCounts() {
+			if !p.HasPartWordCounts() {
+				lease.Release()
 				allDone = false
 
 				continue
 			}
 			if negated && !within {
-				rows = h.Rows
+				rows = p.Rows
 			}
 		} else {
-			if h.NoWords(pathID) || !h.HasPartWordCounts() {
+			if p.NoWords(pathID) || !p.HasPartWordCounts() {
+				lease.Release()
 				allDone = false
 
 				continue
 			}
 			if leaf.lowerFallback != nil && leaf.lowerAnyKind {
-				kinds, known := h.CachedKinds(pathID)
+				kinds, known := p.CachedKinds(pathID)
 				if !known || kinds&kindBit(vec.KindVariant) != 0 {
+					lease.Release()
 					allDone = false
 
 					continue
 				}
 			}
-			pwc, err := h.PartWordCounts(pathID)
+			pwc, err := p.PartWordCounts(pathID)
 			if err != nil {
+				lease.Release()
 				return nil, err
 			}
 			if pwc == nil {
+				lease.Release()
 				allDone = false
 
 				continue
 			}
 			if leaf.lowerFallback != nil && !leaf.lowerASCIISafe && !pwc.AllASCII() {
+				lease.Release()
 				allDone = false
 
 				continue
@@ -285,16 +322,18 @@ func (x *execution) countPartWords(snap *colstore.Snapshot) (*countedParts, erro
 				matched, settled = pwc.SettlePattern(&leaf.pat, leaf.wordPatIK)
 			}
 			if !settled {
+				lease.Release()
 				allDone = false
 
 				continue
 			}
 			if negated {
-				base := h.Rows
+				base := p.Rows
 				if within {
 					base = pwc.ColRows()
 				}
 				if matched > base {
+					lease.Release()
 					return nil, part.ErrCorrupt
 				}
 				rows = base - matched
@@ -304,7 +343,7 @@ func (x *execution) countPartWords(snap *colstore.Snapshot) (*countedParts, erro
 		}
 
 		if c == nil {
-			c = &countedParts{parts: make(map[*part.Part]struct{}, len(snap.Parts()))}
+			c = &countedParts{parts: make(map[uint64]struct{}, len(snap.Parts()))}
 			w := x.workers[0]
 			if w == nil {
 				w = newWorker(x)
@@ -312,14 +351,16 @@ func (x *execution) countPartWords(snap *colstore.Snapshot) (*countedParts, erro
 			}
 			a = &w.agg
 		}
-		c.parts[h.Part] = struct{}{}
-		c.blocks += int64(h.NumBlocks())
-		a.w.byDirectory += int64(h.NumBlocks())
+		nBlocks := int64(p.NumBlocks())
+		c.parts[p.CacheID()] = struct{}{}
+		c.blocks += nBlocks
+		a.w.byDirectory += nBlocks
 		if rows > 0 {
 			a.words[a.plan.rows] += int64(rows)
-			a.w.blocks += int64(h.NumBlocks())
+			a.w.blocks += nBlocks
 			a.w.matched += int64(rows)
 		}
+		lease.Release()
 	}
 
 	if c != nil {
@@ -369,7 +410,7 @@ func (x *execution) sumPartInts(snap *colstore.Snapshot) (*countedParts, error) 
 	var a *aggWorker
 	ensureWorker := func() {
 		if c == nil {
-			c = &countedParts{parts: make(map[*part.Part]struct{}, len(snap.Parts()))}
+			c = &countedParts{parts: make(map[uint64]struct{}, len(snap.Parts()))}
 			w := x.workers[0]
 			if w == nil {
 				w = newWorker(x)
@@ -391,16 +432,16 @@ func (x *execution) sumPartInts(snap *colstore.Snapshot) (*countedParts, error) 
 		}
 		hMinT, hMaxT := h.MetaTimeBounds()
 		if lo > hi || hMaxT < lo || hMinT > hi {
-			if p, lease, ok := h.TryPin(); ok {
-				skippedByTime += int64(p.NumBlocks())
-				lease.Release()
-			} else {
-				skippedByTime++
-			}
+			skippedByTime += int64(max(h.MetaNumBlocks(), 1))
 
 			continue
 		}
-		p, lease, err := h.Pin(x.ctx)
+		if h.MetaHasRest() {
+			allDone = false
+
+			continue
+		}
+		p, lease, err := snap.PinPart(x.ctx, h)
 		if err != nil {
 			allDone = false
 
@@ -475,7 +516,7 @@ func (x *execution) sumPartInts(snap *colstore.Snapshot) (*countedParts, error) 
 					}
 				}
 			}
-			c.parts[p] = struct{}{}
+			c.parts[p.CacheID()] = struct{}{}
 			nBlocks := int64(numBlocks)
 			c.blocks += nBlocks
 			a.w.byDirectory += nBlocks
@@ -516,7 +557,7 @@ func (x *execution) sumPartInts(snap *colstore.Snapshot) (*countedParts, error) 
 					}
 				}
 			}
-			c.markBlock(p, blk, numBlocks)
+			c.markBlock(p.CacheID(), blk, numBlocks)
 			c.blocks++
 			a.w.byDirectory++
 			a.w.blocks++

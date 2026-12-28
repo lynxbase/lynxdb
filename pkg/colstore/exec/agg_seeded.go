@@ -68,8 +68,8 @@ func (q *query) planSeededLimit() *seededLimitPlan {
 }
 
 type seededBlockRef struct {
-	p   *part.Part
-	blk int
+	partID uint64
+	blk    int
 }
 
 // seededIntSet is a compact read-only set of <= seededLimitMax int64 values
@@ -228,7 +228,7 @@ func (s *seededLimitState) held() int {
 }
 
 func (s *seededLimitState) markVisited(p *part.Part, blk int) {
-	ref := seededBlockRef{p: p, blk: blk}
+	ref := seededBlockRef{partID: p.CacheID(), blk: blk}
 	if s.visitedMap != nil {
 		s.visitedMap[ref] = struct{}{}
 
@@ -245,7 +245,7 @@ func (s *seededLimitState) markVisited(p *part.Part, blk int) {
 }
 
 func (s *seededLimitState) wasVisited(p *part.Part, blk int) bool {
-	ref := seededBlockRef{p: p, blk: blk}
+	ref := seededBlockRef{partID: p.CacheID(), blk: blk}
 	if s.visitedMap != nil {
 		_, ok := s.visitedMap[ref]
 

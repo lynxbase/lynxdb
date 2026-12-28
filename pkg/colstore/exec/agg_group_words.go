@@ -16,10 +16,11 @@ import (
 )
 
 // groupWordParts tracks parts and individual blocks already settled by
-// countGroupWords before snap.Scan opens blocks.
+// countGroupWords before snap.Scan opens blocks. Keyed by stable part CacheID
+// so evicted and remapped pooled parts are still recognized.
 type groupWordParts struct {
-	whole        map[*part.Part]struct{}
-	blockBitmaps map[*part.Part][]uint64
+	whole        map[uint64]struct{}
+	blockBitmaps map[uint64][]uint64
 	allDone      bool
 
 	blocks         int64
@@ -37,13 +38,14 @@ func (g *groupWordParts) skip(p *part.Part, blk int) bool {
 	if g == nil {
 		return false
 	}
+	id := p.CacheID()
 	if g.whole != nil {
-		if _, ok := g.whole[p]; ok {
+		if _, ok := g.whole[id]; ok {
 			return true
 		}
 	}
 	if g.blockBitmaps != nil {
-		if bm := g.blockBitmaps[p]; bm != nil {
+		if bm := g.blockBitmaps[id]; bm != nil {
 			word := blk >> 6
 
 			return word < len(bm) && bm[word]&(uint64(1)<<(uint(blk)&63)) != 0
@@ -197,32 +199,55 @@ func (x *execution) countGroupWords(ctx context.Context, snap *colstore.Snapshot
 		if err := x.check(); err != nil {
 			return nil, err
 		}
-		numBlocks := h.NumBlocks()
-		if h.Rows == 0 || numBlocks == 0 {
+		numBlocks := h.MetaNumBlocks()
+		if h.MetaRows() == 0 || numBlocks == 0 {
 			continue
 		}
-		if counted != nil && counted.skip(h.Part, 0) {
+		if counted != nil && counted.skipID(h.MetaCacheID(), 0) {
 			continue
 		}
-		if plan.lo > plan.hi || h.MaxTime < plan.lo || h.MinTime > plan.hi {
+		hMinT, hMaxT := h.MetaTimeBounds()
+		if plan.lo > plan.hi || hMaxT < plan.lo || hMinT > plan.hi {
 			outOfRangeTimeSkips += int64(numBlocks)
 
 			continue
 		}
-		if h.Transient || h.HasRest() || !h.HasGroupWordIndex() {
+		if h.Transient || h.MetaHasRest() {
 			allDone = false
 
 			continue
 		}
-		pathID, hasPath := h.PathID(plan.pathName)
-		if !hasPath || h.NoWords(pathID) {
+		pathID, hasPath := h.MetaPathID(plan.pathName)
+		if !hasPath {
 			allDone = false
 
 			continue
 		}
 		if plan.hasAnyKind {
-			kinds, known := h.CachedKinds(pathID)
+			kinds, known := h.MetaCachedKinds(pathID)
 			if !known || kinds&kindBit(vec.KindVariant) != 0 {
+				allDone = false
+
+				continue
+			}
+		}
+
+		p, lease, err := snap.PinPart(ctx, h)
+		if err != nil {
+			allDone = false
+
+			continue
+		}
+		if p.HasRest() || !p.HasGroupWordIndex() || p.NoWords(pathID) {
+			lease.Release()
+			allDone = false
+
+			continue
+		}
+		if plan.hasAnyKind {
+			kinds, known := p.CachedKinds(pathID)
+			if !known || kinds&kindBit(vec.KindVariant) != 0 {
+				lease.Release()
 				allDone = false
 
 				continue
@@ -231,17 +256,17 @@ func (x *execution) countGroupWords(ctx context.Context, snap *colstore.Snapshot
 
 		var empty *part.Misses
 		if cond != "" {
-			empty = h.Misses(cond)
+			empty = p.Misses(cond)
 		}
 
-		nGroups := h.NumGroups()
+		nGroups := p.NumGroups()
 		groupCount := 0
 		coveredBlocks := 0
 		for gi := range nGroups {
-			if !h.GroupWordColExists(gi, pathID) {
+			if !p.GroupWordColExists(gi, pathID) {
 				continue
 			}
-			sBlk, eBlk := h.GroupBlockRange(gi)
+			sBlk, eBlk := p.GroupBlockRange(gi)
 			if sBlk >= eBlk {
 				continue
 			}
@@ -257,6 +282,7 @@ func (x *execution) countGroupWords(ctx context.Context, snap *colstore.Snapshot
 			groupCount++
 			coveredBlocks += eBlk - sBlk
 		}
+		lease.Release()
 		if groupCount == 0 {
 			allDone = false
 
@@ -330,7 +356,10 @@ func (x *execution) countGroupWords(ctx context.Context, snap *colstore.Snapshot
 		wx := &gw.wx
 		ev := &gw.ev
 		ev.init(plan, q.probes+1)
+		var lastH *colstore.Handle
 		var lastPart *part.Part
+		var lastLease colstore.PartLease
+		defer func() { lastLease.Release() }()
 		lastGroup := -1
 		var t workerTotals
 
@@ -343,12 +372,21 @@ func (x *execution) countGroupWords(ctx context.Context, snap *colstore.Snapshot
 				break
 			}
 			job := &jobs[idx]
-			p := job.h.Part
-			if p != lastPart {
-				fc.Reset(p, ctx)
+			if job.h != lastH {
+				lastLease.Release()
+				p, lease, perr := snap.PinPart(ctx, job.h)
+				if perr != nil {
+					recordErr(perr)
+
+					break
+				}
+				lastH = job.h
 				lastPart = p
+				lastLease = lease
+				fc.Reset(p, ctx)
 				lastGroup = -1
 			}
+			p := lastPart
 			if job.groupIdx != lastGroup {
 				ok, err := cursor.Init(ctx, p, job.groupIdx, job.pathID)
 				if err != nil {
@@ -507,17 +545,18 @@ func (x *execution) countGroupWords(ctx context.Context, snap *colstore.Snapshot
 		if !partHasJob[pi] {
 			continue
 		}
+		pid := h.MetaCacheID()
 		if partAllCovered[pi] && partUnsettled[pi].Load() == 0 {
 			if gw.whole == nil {
-				gw.whole = make(map[*part.Part]struct{}, len(parts))
+				gw.whole = make(map[uint64]struct{}, len(parts))
 			}
-			gw.whole[h.Part] = struct{}{}
+			gw.whole[pid] = struct{}{}
 		} else {
 			allDone = false
 			if gw.blockBitmaps == nil {
-				gw.blockBitmaps = make(map[*part.Part][]uint64, len(parts))
+				gw.blockBitmaps = make(map[uint64][]uint64, len(parts))
 			}
-			gw.blockBitmaps[h.Part] = partSettledBM[pi]
+			gw.blockBitmaps[pid] = partSettledBM[pi]
 		}
 	}
 	gw.allDone = allDone

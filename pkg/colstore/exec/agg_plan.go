@@ -626,11 +626,11 @@ func (q *query) numericColumnKinds(path string, fallback uint8) uint8 {
 	}
 	var kinds uint8
 	for _, h := range q.snap.Parts() {
-		id, ok := h.PathID(path)
+		id, ok := h.MetaPathID(path)
 		if !ok {
 			continue
 		}
-		stored, ok := h.CachedKinds(id)
+		stored, ok := h.MetaCachedKinds(id)
 		if !ok {
 			return fallback
 		}

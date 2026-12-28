@@ -1040,6 +1040,7 @@ func EstimateFilterRows(ctx context.Context, snap *colstore.Snapshot, plan Node,
 	if err != nil {
 		return 0, 0, err
 	}
+	defer q.close()
 	type partBlocks struct {
 		h      *colstore.Handle
 		blocks int
@@ -1056,12 +1057,15 @@ func EstimateFilterRows(ctx context.Context, snap *colstore.Snapshot, plan Node,
 		if q.filter == nil {
 			continue
 		}
-		if !h.IsOpen() {
-			if _, err := h.EnsureOpen(ctx); err != nil {
-				return 0, 0, err
+		nb := h.MetaNumBlocks()
+		if nb == 0 && !h.IsOpen() {
+			p, lease, perr := snap.PinPart(ctx, h)
+			if perr != nil {
+				return 0, 0, perr
 			}
+			nb = p.NumBlocks()
+			lease.Release()
 		}
-		nb := h.NumBlocks()
 		if nb > 0 {
 			plist = append(plist, partBlocks{h: h, blocks: nb})
 			totalBlocks += nb
@@ -1144,12 +1148,13 @@ func EstimateFilterRows(ctx context.Context, snap *colstore.Snapshot, plan Node,
 				break
 			}
 			s := samples[i]
-			p, err := s.h.EnsureOpen(ctx)
+			p, lease, err := snap.PinPart(ctx, s.h)
 			if err != nil {
 				firstErr.CompareAndSwap(nil, &err)
 				break
 			}
-			if err := s.h.OpenBlock(s.bi, b); err != nil {
+			if err := p.OpenBlock(s.bi, b); err != nil {
+				lease.Release()
 				firstErr.CompareAndSwap(nil, &err)
 				break
 			}
@@ -1157,6 +1162,8 @@ func EstimateFilterRows(ctx context.Context, snap *colstore.Snapshot, plan Node,
 			localSample += uint64(w.rows)
 			v, _, err := w.evalBlock()
 			if err != nil {
+				b.ReleaseBlock()
+				lease.Release()
 				firstErr.CompareAndSwap(nil, &err)
 				break
 			}
@@ -1166,6 +1173,8 @@ func EstimateFilterRows(ctx context.Context, snap *colstore.Snapshot, plan Node,
 			case some:
 				localMatch += uint64(w.count(&w.sels[0]))
 			}
+			b.ReleaseBlock()
+			lease.Release()
 		}
 		matchedRows.Add(localMatch)
 		sampledRows.Add(localSample)

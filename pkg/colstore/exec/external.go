@@ -390,7 +390,7 @@ func EachExternal(ctx context.Context, src ExternalSource, plan Node, opts Optio
 	emitter := newEachEmitter(budget, x.op, scanCancel, opts.OnIdleFlush, opts.IdleFlushDelay, fn)
 	var handed atomic.Int64
 
-	x.streamProject = func(w *worker, count int, idx []uint32) error {
+	x.streamProject = func(_ int, w *worker, count int, idx []uint32) error {
 		if q.limit > 0 {
 			rows := claimLimitRows(&handed, count, q.limit)
 			if rows <= 0 {
@@ -475,7 +475,7 @@ func EachExternalParallel(ctx context.Context, src ExternalSource, plan Node, op
 	defer x.release()
 
 	var handed atomic.Int64
-	x.streamProject = func(w *worker, count int, idx []uint32) error {
+	x.streamProject = func(workerID int, w *worker, count int, idx []uint32) error {
 		if q.limit > 0 {
 			rows := claimLimitRows(&handed, count, q.limit)
 			if rows <= 0 {
@@ -506,7 +506,7 @@ func EachExternalParallel(ctx context.Context, src ExternalSource, plan Node, op
 				return err
 			}
 		}
-		callErr := fn(x.workerIndex(w), res)
+		callErr := fn(workerID, res)
 		if charged > 0 {
 			budget.Release(charged)
 		}
@@ -769,7 +769,7 @@ func (x *execution) externalBlock(workerID int, batch *ExternalBatch, seq int64)
 	w.blocks++
 	w.matched += int64(count)
 	if x.streamProject != nil {
-		return x.streamProject(w, count, idx)
+		return x.streamProject(workerID, w, count, idx)
 	}
 	limited := q.agg == nil && q.limit > 0 && len(q.order) == 0
 	if limited && x.taken.Load() >= int64(q.limit) {

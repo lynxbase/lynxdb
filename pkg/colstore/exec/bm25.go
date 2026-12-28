@@ -354,8 +354,8 @@ func (q *query) bindScore(e *Expr) (*Expr, error) {
 		// original predicate still enforces the boolean structure across paths.
 		fields := map[string]bool{}
 		for _, h := range q.snap.Parts() {
-			for id, name := range h.Paths() {
-				if kinds, ok := h.CachedKinds(uint32(id)); ok && kinds&(kindBit(vec.KindString)|kindBit(vec.KindVariant)) == 0 {
+			for id, name := range h.MetaPaths() {
+				if kinds, ok := h.MetaCachedKinds(uint32(id)); ok && kinds&(kindBit(vec.KindString)|kindBit(vec.KindVariant)) == 0 {
 					continue
 				}
 				if name != "" && !q.excluded.Hides(name) && !q.excluded.Partial(name) {

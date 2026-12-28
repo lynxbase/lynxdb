@@ -85,9 +85,14 @@ func (f *fieldNames) id(path string) int32 {
 // fields adds to the resolver's cells the values that the rows of picks,
 // all of which are in block, hold in every field that is not hidden, one
 // span per field.
-func (r *resolver) fields(x *execution, parts []*colstore.Handle, names *fieldNames, block int32, picks []placed) error {
+func (r *resolver) fields(x *execution, snap *colstore.Snapshot, parts []*colstore.Handle, names *fieldNames, block int32, picks []placed) error {
 	loc := picks[0].loc >> 16
-	p := parts[loc>>28].Part
+	h := parts[loc>>28]
+	p, lease, err := snap.PinPart(x.ctx, h)
+	if err != nil {
+		return err
+	}
+	defer lease.Release()
 	r.b.SetContext(x.ctx)
 	if err := p.OpenBlock(int(loc&(1<<28-1)), &r.b); err != nil {
 		return err
@@ -257,9 +262,14 @@ func (r *resolver) fields(x *execution, parts []*colstore.Handle, names *fieldNa
 // the rows of picks, all of which are in one block, takes: those of every
 // column that the block stores as codes, before any of them is read, so
 // that they come together and not column after column.
-func (r *resolver) ahead(parts []*colstore.Handle, names *fieldNames, picks []placed) {
+func (r *resolver) ahead(x *execution, snap *colstore.Snapshot, parts []*colstore.Handle, names *fieldNames, picks []placed) {
 	loc := picks[0].loc >> 16
-	p := parts[loc>>28].Part
+	h := parts[loc>>28]
+	p, lease, err := snap.PinPart(x.ctx, h)
+	if err != nil {
+		return
+	}
+	defer lease.Release()
 	if !p.Shares() || p.OpenBlock(int(loc&(1<<28-1)), &r.b) != nil {
 		return
 	}
@@ -292,6 +302,10 @@ func (x *execution) rest(snap *colstore.Snapshot, q *query, at *colVec, n, worke
 	picks := make([]placed, 0, n)
 	var recent map[*part.Part]int
 	var parents []*part.Part
+	// Keep RecentBlock shortcut only when parts remain pinned for the snapshot
+	// (unbounded/pinned views); under a bounded pool, read directly via
+	// per-block PinPart so rest resolution never holds unbounded parent leases.
+	allowRecent := q.byTime < 0 && !snap.NeedsPin()
 	for r := 0; r < n; r++ {
 		if r&4095 == 0 {
 			if err := x.check(); err != nil {
@@ -301,20 +315,21 @@ func (x *execution) rest(snap *colstore.Snapshot, q *query, at *colVec, n, worke
 		if v := at.value(r); v.Kind == vec.KindInt {
 			loc := v.Int
 			// The upper 19 bits of a nonnegative location address its part.
-			if q.byTime < 0 && len(parts)+len(parents) < 1<<19 {
-				parent := parts[loc>>44].Part
-				if row, ok := parent.RecentPosition(uint64(loc) & (1<<44 - 1)); ok {
-					if recent == nil {
-						recent = make(map[*part.Part]int)
+			if allowRecent && len(parts)+len(parents) < 1<<19 {
+				if parent, _, ok := snap.TryPinPart(parts[loc>>44]); ok {
+					if row, ok := parent.RecentPosition(uint64(loc) & (1<<44 - 1)); ok {
+						if recent == nil {
+							recent = make(map[*part.Part]int)
+						}
+						i, found := recent[parent]
+						if !found {
+							i = len(parts) + len(parents)
+							recent[parent] = i
+							parents = append(parents, parent)
+							parent.AheadRecent()
+						}
+						loc = int64(i)<<44 | int64(row)
 					}
-					i, found := recent[parent]
-					if !found {
-						i = len(parts) + len(parents)
-						recent[parent] = i
-						parents = append(parents, parent)
-						parent.AheadRecent()
-					}
-					loc = int64(i)<<44 | int64(row)
 				}
 			}
 			picks = append(picks, placed{loc, int32(r)})
@@ -362,21 +377,27 @@ func (x *execution) rest(snap *colstore.Snapshot, q *query, at *colVec, n, worke
 		}
 	}()
 	// What the rows take of part dictionaries is asked for in every block
-	// before a block is read.
-	shares := false
-	for i := 0; i < blocks && !shares; i++ {
-		shares = parts[picks[starts[i]].loc>>44].Shares()
-	}
-	if shares {
-		if err := forEachChecked(x.ctx, x.budget, blocks, len(rs), func(slot, i int) error {
-			rs[slot].ahead(parts, names, picks[starts[i]:starts[i+1]])
-			return nil
-		}); err != nil {
-			return nil, nil, err
+	// before a block is read. Under a bounded pool, skip the cross-block
+	// pre-pass so blocks are opened once per part lease inside fields().
+	if !snap.NeedsPin() {
+		shares := false
+		for i := 0; i < blocks && !shares; i++ {
+			if p, lease, ok := snap.TryPinPart(parts[picks[starts[i]].loc>>44]); ok {
+				shares = p.Shares()
+				lease.Release()
+			}
+		}
+		if shares {
+			if err := forEachChecked(x.ctx, x.budget, blocks, len(rs), func(slot, i int) error {
+				rs[slot].ahead(x, snap, parts, names, picks[starts[i]:starts[i+1]])
+				return nil
+			}); err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 	err := forEachChecked(x.ctx, x.budget, blocks, len(rs), func(slot, i int) error {
-		return rs[slot].fields(x, parts, names, int32(i), picks[starts[i]:starts[i+1]])
+		return rs[slot].fields(x, snap, parts, names, int32(i), picks[starts[i]:starts[i+1]])
 	})
 	if err != nil {
 		return nil, nil, err

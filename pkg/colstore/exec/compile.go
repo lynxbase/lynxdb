@@ -288,7 +288,7 @@ func compilePlanWithExt(ctx context.Context, snap *colstore.Snapshot, plan Node,
 	// Neither a word list nor a raw variant can answer for that object.
 	if len(scan.Hidden) > 0 && snap != nil {
 		for _, h := range snap.Parts() {
-			for _, path := range h.Paths() {
+			for _, path := range h.MetaPaths() {
 				if path == shred.RestPath || scan.Hidden.Partial(path) {
 					return nil, unsupported("hide inside a stored object")
 				}
@@ -742,7 +742,7 @@ func (q *query) lateRows(snap *colstore.Snapshot, prj *Project) {
 		held := q.restPath >= 0
 		for i := 0; !held && snap != nil && i < len(snap.Parts()); i++ {
 			for _, path := range prj.Under {
-				held = held || snap.Parts()[i].HasObject(path)
+				held = held || snap.Parts()[i].MetaHasObject(path)
 			}
 		}
 		if !held {
@@ -812,7 +812,7 @@ func (q *query) hasObject(name string) bool {
 		return false
 	}
 	for _, h := range q.snap.Parts() {
-		if h.HasObject(name) {
+		if h.MetaHasObject(name) {
 			return true
 		}
 	}
@@ -826,7 +826,7 @@ func (q *query) hasRest() bool {
 		return false
 	}
 	for _, h := range q.snap.Parts() {
-		if h.HasRest() {
+		if h.MetaHasRest() {
 			return true
 		}
 	}
@@ -840,7 +840,7 @@ func (q *query) hasColumn(name string) bool {
 		return slices.Contains(q.extPaths, name)
 	}
 	for _, h := range q.snap.Parts() {
-		if _, ok := h.PathID(name); ok {
+		if _, ok := h.MetaPathID(name); ok {
 			return true
 		}
 	}
@@ -1134,8 +1134,8 @@ func (q *query) objectMembers(name string) []int {
 	var ids []int
 	seen := map[int]bool{}
 	for _, h := range q.snap.Parts() {
-		paths := h.Paths()
-		for _, id := range h.ObjectPaths(name) {
+		paths := h.MetaPaths()
+		for _, id := range h.MetaObjectPaths(name) {
 			p := q.pathAt(paths[id])
 			if !seen[p] {
 				seen[p] = true
@@ -3050,10 +3050,10 @@ func pushdown(snap *colstore.Snapshot, filter *Expr) colstore.ScanOptions {
 	bestN := 0
 	bestInPath := ""
 	for _, h := range snap.Parts() {
-		if !h.Ordered() {
+		if !h.MetaOrdered() {
 			continue
 		}
-		key := h.SortKey()
+		key := h.MetaSortKey()
 		n := 0
 		for n < len(key) {
 			if _, ok := equal[key[n]]; !ok {
@@ -3195,16 +3195,21 @@ func countedSortValues(snap *colstore.Snapshot, path string, fns []func([]byte) 
 	var vals [][]byte
 	seen := map[string]struct{}{}
 	for _, h := range snap.Parts() {
-		if !h.Ordered() || !slices.Contains(h.SortKey(), path) {
+		if !h.MetaOrdered() || !slices.Contains(h.MetaSortKey(), path) {
 			continue
 		}
 		ordered = true
-		id, hasPath := h.PathID(path)
+		id, hasPath := h.MetaPathID(path)
 		if !hasPath {
 			continue
 		}
-		counts, counted := h.Counts(id)
+		p, lease, err := snap.PinPart(context.Background(), h)
+		if err != nil {
+			return nil, false
+		}
+		counts, counted := p.Counts(id)
 		if !counted {
+			lease.Release()
 			return nil, false
 		}
 		for _, v := range counts.Values {
@@ -3221,12 +3226,17 @@ func countedSortValues(snap *colstore.Snapshot, path string, fns []func([]byte) 
 			if !matched {
 				continue
 			}
-			seen[string(v)] = struct{}{}
-			vals = append(vals, v)
+			// Copy value bytes before releasing the part lease so counted
+			// sort values never alias an evictable mmap.
+			vc := bytes.Clone(v)
+			seen[string(vc)] = struct{}{}
+			vals = append(vals, vc)
 			if len(vals) > maxTestLeaves {
+				lease.Release()
 				return nil, false
 			}
 		}
+		lease.Release()
 	}
 	if !ordered {
 		return nil, false

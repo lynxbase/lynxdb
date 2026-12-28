@@ -20,11 +20,12 @@ const (
 )
 
 type resultHit struct {
-	p      *part.Part
-	start  int
-	end    int
-	data   []byte
-	blocks int64
+	partID    uint64
+	numBlocks int
+	start     int
+	end       int
+	data      []byte
+	blocks    int64
 }
 
 type resultUnit struct {
@@ -87,28 +88,29 @@ func planResultReuse(snap *colstore.Snapshot, sig resultReuseSig, counted *count
 	var chunkData [][]byte
 
 	for _, h := range parts {
-		numBlocks := h.NumBlocks()
-		if h.Rows == 0 || numBlocks == 0 {
+		numBlocks := h.MetaNumBlocks()
+		if h.MetaRows() == 0 || numBlocks == 0 {
 			continue
 		}
-		if h.MaxTime < sig.minT || h.MinTime > sig.maxT {
+		hMinT, hMaxT := h.MetaTimeBounds()
+		if hMaxT < sig.minT || hMinT > sig.maxT {
 			rp.outOfRangeTimeSkips += int64(numBlocks)
 			continue
 		}
-		if counted != nil && counted.hasBlocks(h.Part) {
-			if !counted.skipPart(h.Part) {
+		partID := h.MetaCacheID()
+		if counted != nil && counted.hasBlocksID(partID) {
+			if !counted.skipPartID(partID) {
 				rp.hasUncacheable = true
 			}
 			continue
 		}
-		partID := h.CacheID()
 		if h.Transient || partID == 0 {
 			rp.hasUncacheable = true
 			continue
 		}
 
 		// Whole immutable part lies strictly inside [minT, maxT].
-		if h.MinTime >= sig.minT && h.MaxTime <= sig.maxT {
+		if hMinT >= sig.minT && hMaxT <= sig.maxT {
 			key := resultCacheKey{
 				sigLo:  sig.sigLo,
 				sigHi:  sig.sigHi,
@@ -117,7 +119,7 @@ func planResultReuse(snap *colstore.Snapshot, sig resultReuseSig, counted *count
 				end:    uint32(numBlocks),
 			}
 			if data, ok := cache.get(key); ok {
-				rp.hits = append(rp.hits, resultHit{p: h.Part, start: 0, end: numBlocks, data: data, blocks: int64(numBlocks)})
+				rp.hits = append(rp.hits, resultHit{partID: partID, numBlocks: numBlocks, start: 0, end: numBlocks, data: data, blocks: int64(numBlocks)})
 				rp.reusedBlocks += int64(numBlocks)
 				rp.totalHitBytes += int64(len(data))
 			} else {
@@ -129,6 +131,11 @@ func planResultReuse(snap *colstore.Snapshot, sig resultReuseSig, counted *count
 		// Part straddles minT or maxT: reuse aligned interior chunks whose
 		// blocks all lie strictly inside [minT, maxT], and scan edge blocks
 		// fresh.
+		p, lease, err := snap.PinPart(context.Background(), h)
+		if err != nil {
+			rp.hasUncacheable = true
+			continue
+		}
 		chunkSize := reuseChunkSize(numBlocks)
 		chunkKeys = chunkKeys[:0]
 		chunkSpans = chunkSpans[:0]
@@ -137,7 +144,7 @@ func planResultReuse(snap *colstore.Snapshot, sig resultReuseSig, counted *count
 			allUncut := true
 			anyInRange := false
 			for b := start; b < end; b++ {
-				_, lo, hi := h.BlockStats(b)
+				_, lo, hi := p.BlockStats(b)
 				if hi < sig.minT || lo > sig.maxT {
 					allUncut = false
 					continue
@@ -164,6 +171,7 @@ func planResultReuse(snap *colstore.Snapshot, sig resultReuseSig, counted *count
 			})
 			chunkSpans = append(chunkSpans, [2]int{start, end})
 		}
+		lease.Release()
 
 		if len(chunkKeys) == 0 {
 			continue
@@ -178,7 +186,7 @@ func planResultReuse(snap *colstore.Snapshot, sig resultReuseSig, counted *count
 		for i, sp := range chunkSpans {
 			n := int64(sp[1] - sp[0])
 			if chunkData[i] != nil {
-				rp.hits = append(rp.hits, resultHit{p: h.Part, start: sp[0], end: sp[1], data: chunkData[i], blocks: n})
+				rp.hits = append(rp.hits, resultHit{partID: partID, numBlocks: numBlocks, start: sp[0], end: sp[1], data: chunkData[i], blocks: n})
 				rp.reusedBlocks += n
 				rp.totalHitBytes += int64(len(chunkData[i]))
 			} else {
@@ -195,26 +203,27 @@ func (rp *reusePlan) buildSkip(counted *countedParts, sliced *timeSlicedParts) f
 	if counted == nil && sliced == nil && len(rp.hits) == 0 && len(rp.missed) == 0 {
 		return nil
 	}
-	var skippedParts map[*part.Part]struct{}
-	var skippedRanges map[*part.Part][][2]int
-	addSpan := func(p *part.Part, start, end int) {
-		if start == 0 && end == p.NumBlocks() {
+	var skippedParts map[uint64]struct{}
+	var skippedRanges map[uint64][][2]int
+	addSpan := func(partID uint64, numBlocks, start, end int) {
+		if start == 0 && end == numBlocks {
 			if skippedParts == nil {
-				skippedParts = make(map[*part.Part]struct{}, len(rp.hits)+len(rp.missed))
+				skippedParts = make(map[uint64]struct{}, len(rp.hits)+len(rp.missed))
 			}
-			skippedParts[p] = struct{}{}
+			skippedParts[partID] = struct{}{}
 			return
 		}
 		if skippedRanges == nil {
-			skippedRanges = make(map[*part.Part][][2]int, 4)
+			skippedRanges = make(map[uint64][][2]int, 4)
 		}
-		skippedRanges[p] = append(skippedRanges[p], [2]int{start, end})
+		skippedRanges[partID] = append(skippedRanges[partID], [2]int{start, end})
 	}
 	for i := range rp.hits {
-		addSpan(rp.hits[i].p, rp.hits[i].start, rp.hits[i].end)
+		addSpan(rp.hits[i].partID, rp.hits[i].numBlocks, rp.hits[i].start, rp.hits[i].end)
 	}
 	for i := range rp.missed {
-		addSpan(rp.missed[i].h.Part, rp.missed[i].start, rp.missed[i].end)
+		h := rp.missed[i].h
+		addSpan(h.MetaCacheID(), h.MetaNumBlocks(), rp.missed[i].start, rp.missed[i].end)
 	}
 	return func(p *part.Part, block int) bool {
 		if counted != nil && counted.skip(p, block) {
@@ -223,10 +232,11 @@ func (rp *reusePlan) buildSkip(counted *countedParts, sliced *timeSlicedParts) f
 		if sliced != nil && sliced.skip(p, block) {
 			return true
 		}
-		if _, ok := skippedParts[p]; ok {
+		id := p.CacheID()
+		if _, ok := skippedParts[id]; ok {
 			return true
 		}
-		for _, r := range skippedRanges[p] {
+		for _, r := range skippedRanges[id] {
 			if block >= r[0] && block < r[1] {
 				return true
 			}
@@ -510,6 +520,18 @@ func (x *execution) runConcurrentMissesAndUncacheable(ctx context.Context, snap 
 			unitScan := baseScan
 			unitScan.Workers = workers
 			unitScan.Skip = nil
+			unitScan.OnBatchDone = func() error {
+				if ux.coded == nil {
+					return nil
+				}
+				active := ux.workers[:0:0]
+				for _, w := range ux.workers {
+					if w != nil {
+						active = append(active, w)
+					}
+				}
+				return ux.finishCoded(active)
+			}
 			st, err := snap.ScanPartBlocks(ctx, u.h, u.start, u.end, unitScan, ux.block)
 			if err != nil && err != errEnough {
 				outcomes[idx].err = err
@@ -718,7 +740,14 @@ func (x *execution) runMissedUnitsParallel(ctx context.Context, snap *colstore.S
 		}
 
 		u := missed[idx]
-		st, err := snap.ScanPartBlocks(ctx, u.h, u.start, u.end, unitScan, sr.ux.block)
+		uScan := unitScan
+		uScan.OnBatchDone = func() error {
+			if sr.ux.coded == nil {
+				return nil
+			}
+			return sr.ux.finishCoded(sr.ux.workers[:1])
+		}
+		st, err := snap.ScanPartBlocks(ctx, u.h, u.start, u.end, uScan, sr.ux.block)
 		if err != nil && err != errEnough {
 			return err
 		}

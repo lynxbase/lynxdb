@@ -238,8 +238,9 @@ type execution struct {
 	streaming bool
 	// rows is the number of rows the workers aggregated.
 	rows int64
-	// ords numbers the parts of the snapshot for a plan that locates rows.
-	ords map[*part.Part]int
+	// ords numbers the parts of the snapshot by stable CacheID for a plan that
+	// locates rows, remaining valid even when a pooled part is evicted and remapped.
+	ords map[uint64]int
 	// first holds the times of the first rows by time that the plan keeps,
 	// of those the goroutines have found.
 	first  *firstTimes
@@ -256,7 +257,7 @@ type execution struct {
 	// streamProject, when set by Each or EachExternal, acquires a bounded
 	// double-buffer slot before projecting so at most two projected batches
 	// exist in memory and rows are handed off without per-row appendFrom copies.
-	streamProject func(w *worker, count int, idx []uint32) error
+	streamProject func(workerID int, w *worker, count int, idx []uint32) error
 	// condition names the filter for what parts remember of it, or is
 	// empty.
 	condition string
@@ -299,6 +300,12 @@ func scanTimeBounds(plan Node) (minT, maxT int64) {
 	return minT, maxT
 }
 
+func (q *query) close() {
+	if q != nil && q.ordered != nil && q.ordered.key != nil {
+		q.ordered.key.Release()
+	}
+}
+
 // Supports reports whether plan is one that the executor runs over snap: nil,
 // or an error that wraps ErrUnsupported.
 func Supports(snap *colstore.Snapshot, plan Node) error {
@@ -313,7 +320,10 @@ func Supports(snap *colstore.Snapshot, plan Node) error {
 			snap = prepared
 		}
 	}
-	_, err := compile(snap, plan)
+	q, err := compile(snap, plan)
+	if q != nil {
+		q.close()
+	}
 
 	return err
 }
@@ -490,6 +500,7 @@ func Each(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options,
 	if err != nil {
 		return err
 	}
+	defer q.close()
 	if q.agg != nil || len(q.order) != 0 || q.dedup != nil || q.stream != nil {
 		return unsupported("rows are handed over as they are scanned: without an aggregate, streamstats, dedup or a sort")
 	}
@@ -518,9 +529,9 @@ func Each(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options,
 		x.restState = &restExecState{}
 	}
 	if q.places {
-		x.ords = map[*part.Part]int{}
+		x.ords = make(map[uint64]int, len(snap.Parts()))
 		for i, h := range snap.Parts() {
-			x.ords[h.Part] = i
+			x.ords[h.MetaCacheID()] = i
 		}
 	}
 	defer x.release()
@@ -560,7 +571,7 @@ func Each(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options,
 		}()
 	}
 
-	x.streamProject = func(w *worker, count int, idx []uint32) error {
+	x.streamProject = func(_ int, w *worker, count int, idx []uint32) error {
 		if q.limit > 0 {
 			rows := claimLimitRows(&handed, count, q.limit)
 			if rows <= 0 {
@@ -636,6 +647,16 @@ func Each(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options,
 	// A plan that takes its first rows as they come ends the scan early.
 	scan.Ramp = q.limit > 0 && len(q.order) == 0
 	scan.Kept = x.kept
+	if snap.NeedsPin() {
+		if capM := snap.MaxMappedParts(); capM > 1 {
+			// Cap a single streaming scan's window so slow readers leave
+			// mapping headroom for concurrent queries while staying within
+			// maxStreamProjectSlots.
+			scan.MaxPinnedParts = max(1, min(maxStreamProjectSlots, capM/2))
+		} else if capM == 1 {
+			scan.MaxPinnedParts = 1
+		}
+	}
 
 	scanStats, scanErr := snap.Scan(scanCtx, scan, x.block)
 	idleErr := emitter.close()
@@ -662,15 +683,6 @@ func Each(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options,
 	return budget.Err()
 }
 
-func (x *execution) workerIndex(w *worker) int {
-	for i, cand := range x.workers {
-		if cand == w {
-			return i
-		}
-	}
-	return 0
-}
-
 // EachParallel runs a non-aggregating, non-sorting plan and invokes fn
 // concurrently from each scan worker goroutine with its stable workerID
 // (0..workers-1). Unlike Each, fn is not serialized by a mutex; callers must
@@ -692,6 +704,7 @@ func EachParallel(ctx context.Context, snap *colstore.Snapshot, plan Node, opts 
 	if err != nil {
 		return err
 	}
+	defer q.close()
 	if q.agg != nil || len(q.order) != 0 || q.dedup != nil || q.stream != nil {
 		return unsupported("rows are handed over as they are scanned: without an aggregate, streamstats, dedup or a sort")
 	}
@@ -717,15 +730,15 @@ func EachParallel(ctx context.Context, snap *colstore.Snapshot, plan Node, opts 
 		x.restState = &restExecState{}
 	}
 	if q.places {
-		x.ords = map[*part.Part]int{}
+		x.ords = make(map[uint64]int, len(snap.Parts()))
 		for i, h := range snap.Parts() {
-			x.ords[h.Part] = i
+			x.ords[h.MetaCacheID()] = i
 		}
 	}
 	defer x.release()
 
 	var handed atomic.Int64
-	x.streamProject = func(w *worker, count int, idx []uint32) error {
+	x.streamProject = func(workerID int, w *worker, count int, idx []uint32) error {
 		if q.limit > 0 {
 			rows := claimLimitRows(&handed, count, q.limit)
 			if rows <= 0 {
@@ -754,7 +767,7 @@ func EachParallel(ctx context.Context, snap *colstore.Snapshot, plan Node, opts 
 				return err
 			}
 		}
-		callErr := fn(x.workerIndex(w), res)
+		callErr := fn(workerID, res)
 		if charged > 0 {
 			budget.Release(charged)
 		}
@@ -829,6 +842,7 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 	if err != nil {
 		return nil, err
 	}
+	defer q.close()
 	if !allowRowTop {
 		q.rowTop = nil
 	}
@@ -855,11 +869,11 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 			snap, recentSkipped = view, skipped
 		}
 	}
-	var ords map[*part.Part]int
+	var ords map[uint64]int
 	if q.located != nil || q.places {
-		ords = map[*part.Part]int{}
+		ords = make(map[uint64]int, len(snap.Parts()))
 		for i, h := range snap.Parts() {
-			ords[h.Part] = i
+			ords[h.MetaCacheID()] = i
 		}
 	}
 	budget := opts.Budget
@@ -892,6 +906,7 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 	if q.ordered != nil {
 		x := &execution{limits: limits, ctx: ctx, budget: budget, spill: store, queryID: queryID, op: op, q: q, workers: make([]*worker, n), streaming: true, ords: ords, scanText: opts.ScanText}
 		res, err := x.runOrdered(ctx, snap)
+		q.ordered.key.Release()
 		err = budget.Check(err)
 		if !errors.Is(err, errUnordered) {
 			return res, err
@@ -936,6 +951,22 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 	}
 	scan.Ramp = q.agg == nil && q.limit > 0 && (len(q.order) == 0 || x.rowTop != nil)
 	scan.Kept = x.kept
+	if snap.NeedsPin() && q.agg != nil {
+		// Resolve any part-dictionary coded aggregations at the end of each
+		// bounded scan window while that window's parts are still pinned.
+		scan.OnBatchDone = func() error {
+			if x.coded == nil {
+				return nil
+			}
+			active := x.workers[:0:0]
+			for _, w := range x.workers {
+				if w != nil {
+					active = append(active, w)
+				}
+			}
+			return x.finishCoded(active)
+		}
+	}
 	if q.dedup != nil {
 		if opts.PageRows > 0 && opts.PageRows == q.limit-1 {
 			x.pageRows = opts.PageRows
@@ -1051,7 +1082,7 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 							(grouped != nil && grouped.skip(p, blk))
 					}
 				case (q.firstRowSkip != nil || (q.dedup != nil && q.dedup.skipBySortKey)) &&
-					slices.ContainsFunc(snap.Parts(), func(h *colstore.Handle) bool { return h.Ordered() }):
+					slices.ContainsFunc(snap.Parts(), func(h *colstore.Handle) bool { return h.MetaOrdered() }):
 					scan.Skip = x.skipKeyBoundary
 				}
 				var scanStats colstore.ScanStats
@@ -1468,7 +1499,7 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 		return w.project(count, idx)
 	}
 	if x.streamProject != nil {
-		return x.streamProject(w, count, idx)
+		return x.streamProject(n, w, count, idx)
 	}
 	limited := q.agg == nil && q.limit > 0 && len(q.order) == 0
 	if limited && x.taken.Load() >= int64(q.limit) {

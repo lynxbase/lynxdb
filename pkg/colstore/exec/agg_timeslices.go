@@ -34,7 +34,7 @@ type partTimeWindow struct {
 }
 
 type tsWinKey struct {
-	p      *part.Part
+	partID uint64
 	lo, hi int64
 }
 
@@ -46,7 +46,7 @@ func (x *execution) getPartTimeWindow(p *part.Part, lo, hi int64) (*partTimeWind
 	if !ok || (nSlices > maxAggTimeSlices && sliceBytes > maxAggTimeSliceBytes) {
 		return nil, false
 	}
-	key := tsWinKey{p: p, lo: lo, hi: hi}
+	key := tsWinKey{partID: p.CacheID(), lo: lo, hi: hi}
 	x.tsWinMu.Lock()
 	if x.tsWins == nil {
 		x.tsWins = make(map[tsWinKey]*partTimeWindow, 8)
@@ -80,14 +80,15 @@ func putWinBuf(wb *part.WindowBlocksBuf) {
 }
 
 // timeSlicedParts tracks parts and individual blocks already settled from
-// part-level SEC_TIME_SLICES before snap.Scan runs. Single-part queries store
-// the part inline to avoid map allocations.
+// part-level SEC_TIME_SLICES before snap.Scan runs. Keyed by stable part
+// CacheID so evicted and remapped pooled parts are still recognized.
+// Single-part queries store the part ID inline to avoid map allocations.
 type timeSlicedParts struct {
-	singlePart    *part.Part
+	singlePartID  uint64
 	singleWhole   bool
 	singleBM      []uint64
-	whole         map[*part.Part]struct{}
-	blockBitmaps  map[*part.Part][]uint64
+	whole         map[uint64]struct{}
+	blockBitmaps  map[uint64][]uint64
 	skippedByTime int64
 	allDone       bool
 }
@@ -96,7 +97,8 @@ func (ts *timeSlicedParts) skip(p *part.Part, block int) bool {
 	if ts == nil {
 		return false
 	}
-	if p == ts.singlePart {
+	id := p.CacheID()
+	if id != 0 && id == ts.singlePartID {
 		if ts.singleWhole {
 			return true
 		}
@@ -104,12 +106,12 @@ func (ts *timeSlicedParts) skip(p *part.Part, block int) bool {
 		return word < len(ts.singleBM) && ts.singleBM[word]&(uint64(1)<<(uint(block)&63)) != 0
 	}
 	if ts.whole != nil {
-		if _, ok := ts.whole[p]; ok {
+		if _, ok := ts.whole[id]; ok {
 			return true
 		}
 	}
 	if ts.blockBitmaps != nil {
-		if bm := ts.blockBitmaps[p]; bm != nil {
+		if bm := ts.blockBitmaps[id]; bm != nil {
 			word := block >> 6
 			return word < len(bm) && bm[word]&(uint64(1)<<(uint(block)&63)) != 0
 		}
@@ -152,14 +154,14 @@ func (x *execution) countByTimeSlices(ctx context.Context, snap *colstore.Snapsh
 	}
 
 	// Build a set of parts/blocks already handled by countedParts or ResultCache.
-	var cachedParts map[*part.Part]struct{}
+	var cachedParts map[uint64]struct{}
 	if rp != nil && (len(rp.hits) > 0 || len(rp.missed) > 0) {
-		cachedParts = make(map[*part.Part]struct{}, len(rp.hits)+len(rp.missed))
+		cachedParts = make(map[uint64]struct{}, len(rp.hits)+len(rp.missed))
 		for i := range rp.hits {
-			cachedParts[rp.hits[i].p] = struct{}{}
+			cachedParts[rp.hits[i].partID] = struct{}{}
 		}
 		for i := range rp.missed {
-			cachedParts[rp.missed[i].h.Part] = struct{}{}
+			cachedParts[rp.missed[i].h.MetaCacheID()] = struct{}{}
 		}
 	}
 
@@ -186,33 +188,18 @@ func (x *execution) countByTimeSlices(ctx context.Context, snap *colstore.Snapsh
 		}
 		hMinT, hMaxT := h.MetaTimeBounds()
 		if hMaxT < lo || hMinT > hi {
-			if p, lease, ok := h.TryPin(); ok {
-				skippedOutOfRange += int64(p.NumBlocks())
-				lease.Release()
-			} else {
-				skippedOutOfRange++
-			}
+			skippedOutOfRange += int64(max(h.MetaNumBlocks(), 1))
 			continue
 		}
-		if !h.IsOpen() {
-			if _, err := h.EnsureOpen(ctx); err != nil {
-				// Leave unopened/unavailable remote parts to snap.Scan error policy.
-				allPartsCovered = false
-				continue
-			}
-		}
-		if counted != nil && counted.skip(h.Part, 0) {
+		pid := h.MetaCacheID()
+		if counted != nil && counted.skipID(pid, 0) {
 			continue
 		}
 		if cachedParts != nil {
-			if _, ok := cachedParts[h.Part]; ok {
+			if _, ok := cachedParts[pid]; ok {
 				allPartsCovered = false
 				continue
 			}
-		}
-		if !h.Part.HasTimeSlices() {
-			allPartsCovered = false
-			continue
 		}
 		if !hasColKeys {
 			if len(parts) == 1 {
@@ -224,11 +211,11 @@ func (x *execution) countByTimeSlices(ctx context.Context, snap *colstore.Snapsh
 			}
 			continue
 		}
-		if !h.Ordered() || h.HasRest() {
+		if !h.MetaOrdered() || h.MetaHasRest() {
 			allPartsCovered = false
 			continue
 		}
-		sortKey := h.SortKey()
+		sortKey := h.MetaSortKey()
 		var colPos []int
 		if len(parts) == 1 && len(q.timeKeys) <= len(singleColPos) {
 			colPos = singleColPos[:len(q.timeKeys)]
@@ -268,11 +255,6 @@ func (x *execution) countByTimeSlices(ctx context.Context, snap *colstore.Snapsh
 			allPartsCovered = false
 			continue
 		}
-		nSlices, sliceBytes, tsOK := h.Part.TimeSliceWindowInfo(lo, hi)
-		if !tsOK || (nSlices > maxAggTimeSlices && sliceBytes > maxAggTimeSliceBytes) {
-			allPartsCovered = false
-			continue
-		}
 		if len(parts) == 1 {
 			singleJob = partJob{h: h, colPos: colPos, maxDepth: maxDepth}
 			jobCount = 1
@@ -283,6 +265,34 @@ func (x *execution) countByTimeSlices(ctx context.Context, snap *colstore.Snapsh
 	}
 	if jobCount == 0 {
 		return nil, nil
+	}
+
+	settleOne := func(w *worker, job *partJob, winBuf *part.WindowBlocksBuf, keyScratch, strScratch *[]byte) (partTimeSliceResult, error) {
+		p, lease, err := snap.PinPart(ctx, job.h)
+		if err != nil {
+			// Leave unopened/unavailable remote parts to snap.Scan error policy.
+			return partTimeSliceResult{}, nil
+		}
+		defer lease.Release()
+		if !p.HasTimeSlices() {
+			return partTimeSliceResult{}, nil
+		}
+		if hasColKeys {
+			if !p.Ordered() || p.HasRest() {
+				return partTimeSliceResult{}, nil
+			}
+			nSlices, sliceBytes, tsOK := p.TimeSliceWindowInfo(lo, hi)
+			if !tsOK || (nSlices > maxAggTimeSlices && sliceBytes > maxAggTimeSliceBytes) {
+				return partTimeSliceResult{}, nil
+			}
+		}
+		if !hasColKeys {
+			return x.settlePartNoColKeys(ctx, w, p, lo, hi, winBuf)
+		}
+		if q.timeGranule == 0 {
+			return x.settlePartSortKeyNoTimeKey(ctx, w, p, lo, hi, job.colPos, job.maxDepth, winBuf, keyScratch, strScratch)
+		}
+		return x.settlePartSortKeyWithTimeKey(ctx, w, p, lo, hi, job.colPos, job.maxDepth, keyScratch, strScratch)
 	}
 
 	if len(parts) == 1 {
@@ -298,15 +308,7 @@ func (x *execution) countByTimeSlices(ctx context.Context, snap *colstore.Snapsh
 		}
 		keyScratch := w.agg.s.key[:0]
 		strScratch := w.agg.s.value[:0]
-		var res partTimeSliceResult
-		var err error
-		if !hasColKeys {
-			res, err = x.settlePartNoColKeys(ctx, w, singleJob.h.Part, lo, hi, winBuf)
-		} else if q.timeGranule == 0 {
-			res, err = x.settlePartSortKeyNoTimeKey(ctx, w, singleJob.h.Part, lo, hi, singleJob.colPos, singleJob.maxDepth, winBuf, &keyScratch, &strScratch)
-		} else {
-			res, err = x.settlePartSortKeyWithTimeKey(ctx, w, singleJob.h.Part, lo, hi, singleJob.colPos, singleJob.maxDepth, &keyScratch, &strScratch)
-		}
+		res, err := settleOne(w, &singleJob, winBuf, &keyScratch, &strScratch)
 		w.agg.s.key = keyScratch
 		w.agg.s.value = strScratch
 		if err != nil {
@@ -315,11 +317,11 @@ func (x *execution) countByTimeSlices(ctx context.Context, snap *colstore.Snapsh
 		if err := x.check(); err != nil {
 			return nil, err
 		}
-		if res.p == nil || (!res.whole && res.settledBM == nil) {
+		if res.partID == 0 || (!res.whole && res.settledBM == nil) {
 			return nil, nil
 		}
 		return &timeSlicedParts{
-			singlePart:    res.p,
+			singlePartID:  res.partID,
 			singleWhole:   res.whole,
 			singleBM:      res.settledBM,
 			skippedByTime: skippedOutOfRange + res.skipped,
@@ -351,15 +353,7 @@ func (x *execution) countByTimeSlices(ctx context.Context, snap *colstore.Snapsh
 				break
 			}
 			job := &jobs[ji]
-			var res partTimeSliceResult
-			var err error
-			if !hasColKeys {
-				res, err = x.settlePartNoColKeys(ctx, w, job.h.Part, lo, hi, winBuf)
-			} else if q.timeGranule == 0 {
-				res, err = x.settlePartSortKeyNoTimeKey(ctx, w, job.h.Part, lo, hi, job.colPos, job.maxDepth, winBuf, &keyScratch, &strScratch)
-			} else {
-				res, err = x.settlePartSortKeyWithTimeKey(ctx, w, job.h.Part, lo, hi, job.colPos, job.maxDepth, &keyScratch, &strScratch)
-			}
+			res, err := settleOne(w, job, winBuf, &keyScratch, &strScratch)
 			if err != nil {
 				e := err
 				firstErr.CompareAndSwap(nil, &e)
@@ -392,7 +386,7 @@ func (x *execution) countByTimeSlices(ctx context.Context, snap *colstore.Snapsh
 	settledParts := 0
 	for i := range results {
 		r := &results[i]
-		if r.p == nil {
+		if r.partID == 0 {
 			allPartsCovered = false
 			continue
 		}
@@ -413,8 +407,8 @@ func (x *execution) countByTimeSlices(ctx context.Context, snap *colstore.Snapsh
 	if settledParts == 1 {
 		for i := range results {
 			r := &results[i]
-			if r.p != nil && (r.whole || r.settledBM != nil) {
-				ts.singlePart = r.p
+			if r.partID != 0 && (r.whole || r.settledBM != nil) {
+				ts.singlePartID = r.partID
 				ts.singleWhole = r.whole
 				ts.singleBM = r.settledBM
 				break
@@ -423,19 +417,19 @@ func (x *execution) countByTimeSlices(ctx context.Context, snap *colstore.Snapsh
 	} else {
 		for i := range results {
 			r := &results[i]
-			if r.p == nil {
+			if r.partID == 0 {
 				continue
 			}
 			if r.whole {
 				if ts.whole == nil {
-					ts.whole = make(map[*part.Part]struct{}, settledParts)
+					ts.whole = make(map[uint64]struct{}, settledParts)
 				}
-				ts.whole[r.p] = struct{}{}
+				ts.whole[r.partID] = struct{}{}
 			} else if r.settledBM != nil {
 				if ts.blockBitmaps == nil {
-					ts.blockBitmaps = make(map[*part.Part][]uint64, settledParts)
+					ts.blockBitmaps = make(map[uint64][]uint64, settledParts)
 				}
-				ts.blockBitmaps[r.p] = r.settledBM
+				ts.blockBitmaps[r.partID] = r.settledBM
 			}
 		}
 	}
@@ -445,7 +439,7 @@ func (x *execution) countByTimeSlices(ctx context.Context, snap *colstore.Snapsh
 }
 
 type partTimeSliceResult struct {
-	p         *part.Part
+	partID    uint64
 	whole     bool
 	settledBM []uint64
 	skipped   int64
@@ -492,7 +486,7 @@ func (x *execution) settlePartNoColKeys(
 		// All overlapping minutes are completely inside [lo, hi]: answer
 		// straight from the footer directory with zero body reads.
 		if fullCount == 0 {
-			res.p = p
+			res.partID = p.CacheID()
 			res.whole = true
 			res.skipped = int64(numBlocks)
 
@@ -535,7 +529,7 @@ func (x *execution) settlePartNoColKeys(
 		w.byTime += int64(numBlocks)
 		w.blocks += int64(numBlocks)
 		w.matched += int64(fullRowsTotal)
-		res.p = p
+		res.partID = p.CacheID()
 		res.whole = true
 
 		return res, nil
@@ -597,7 +591,7 @@ func (x *execution) settlePartNoColKeys(
 			total += uint64(eb.rows)
 		}
 		if total == 0 {
-			res.p = p
+			res.partID = p.CacheID()
 			res.whole = true
 			res.skipped = int64(numBlocks)
 
@@ -656,7 +650,7 @@ func (x *execution) settlePartNoColKeys(
 		w.byTime += int64(numBlocks)
 		w.blocks += int64(numBlocks)
 		w.matched += int64(total)
-		res.p = p
+		res.partID = p.CacheID()
 		res.whole = true
 
 		return res, nil
@@ -699,7 +693,7 @@ func (x *execution) settlePartNoColKeys(
 					w.blocks += settledMatched
 					w.matched += int64(settledRows)
 				}
-				res.p = p
+				res.partID = p.CacheID()
 				res.settledBM = settled
 				res.skipped = settledEmpty
 				res.unsettled = true
@@ -806,7 +800,7 @@ func (x *execution) settlePartSortKeyNoTimeKey(
 		return res, err
 	}
 
-	res.p = p
+	res.partID = p.CacheID()
 	res.skipped = settledEmpty
 	if unsettledCount == 0 {
 		res.whole = true
@@ -938,7 +932,7 @@ func (x *execution) settlePartSortKeyWithTimeKey(
 	w.blocks += settledMatched
 	w.matched += int64(totalMatched)
 
-	res.p = p
+	res.partID = p.CacheID()
 	res.skipped = settledEmpty
 	if unsettledCount == 0 {
 		res.whole = true
