@@ -3,7 +3,6 @@ package rest
 import (
 	"fmt"
 	"runtime"
-	"slices"
 	"testing"
 
 	"github.com/lynxbase/lynxdb/pkg/config"
@@ -76,15 +75,36 @@ func TestResourcePacingMetricsStatusAndReload(t *testing.T) {
 		t.Fatalf("status storage.spill_limit_bytes = %v, want 256 MiB", got)
 	}
 
-	// Hot-reload query.max_workers live.
+	// Hot-reload query.max_workers and storage merge policy live.
 	updated := *srv.runtimeCfg
 	updated.Query.MaxWorkers = 1
+	updated.Storage.MergeWorkers = 5
+	updated.Storage.MergeMemory = 16 * config.MB
+	updated.Storage.MergeFanIn = 8
+	updated.Storage.MergeMaxConcurrent = 3
+	updated.Storage.MergeBacklog = 48
+	updated.Storage.MergeBoostWorkers = 6
+	updated.Storage.LoneRewriteWorkers = 4
+	updated.Storage.MergeDeferWordIndexTier = 2
 	restartRequired, err := srv.ReloadConfig(&updated)
 	if err != nil {
 		t.Fatalf("ReloadConfig: %v", err)
 	}
-	if slices.Contains(restartRequired, "query.max_workers") {
-		t.Fatalf("query.max_workers should hot-reload, got restartRequired=%v", restartRequired)
+	if len(restartRequired) != 0 {
+		t.Fatalf("expected all updated settings to hot-reload, got restartRequired=%v", restartRequired)
+	}
+	if got := srv.db.MergeWorkersLimit(); got != 5 {
+		t.Fatalf("after reload MergeWorkersLimit = %d, want 5", got)
+	}
+	if got := root.Merge.Limit(); got != 16<<20 {
+		t.Fatalf("after reload root.Merge.Limit = %d, want 16 MiB", got)
+	}
+	if got := srv.db.MergeBudget().Limit(); got != 16<<20 {
+		t.Fatalf("after reload MergeBudget.Limit = %d, want 16 MiB", got)
+	}
+	if got := srv.db.MergeBudget().Policy(); got.FanIn != 8 || got.MaxConcurrent != 3 || got.Backlog != 48 ||
+		got.BoostWorkers != 6 || got.LoneRewriteWorkers != 4 || got.DeferWordIndexTier != 2 {
+		t.Fatalf("after reload MergePolicy = %+v", got)
 	}
 	families = gatherMetrics(t, srv.promMetrics)
 	if got := families["lynxdb_query_workers_cap"].GetMetric()[0].GetGauge().GetValue(); got != 1 {

@@ -85,6 +85,18 @@ type StorageConfig struct {
 	MergeMemory ByteSize `yaml:"merge_memory" json:"merge_memory"`
 	// MergeWorkers sets the server-wide concurrent merge worker cap across all indexes. Zero enables automatic adaptive pacing.
 	MergeWorkers int `yaml:"merge_workers" json:"merge_workers"`
+	// MergeFanIn sets how many runs per tier combine in one tiered merge (0 = 16, otherwise 2..64).
+	MergeFanIn int `yaml:"merge_fan_in" json:"merge_fan_in"`
+	// MergeMaxConcurrent caps concurrent background and explicit merge jobs per index and per partition (0 = auto per-partition cap, uncapped across partitions).
+	MergeMaxConcurrent int `yaml:"merge_max_concurrent" json:"merge_max_concurrent"`
+	// MergeBacklog sets the schedulable run watermark where merge workers reach full boost (0 = 64; boost ramps from half).
+	MergeBacklog int `yaml:"merge_backlog" json:"merge_backlog"`
+	// MergeBoostWorkers sets the busy-backlog merge worker ceiling in auto mode (0 = half of CPUs).
+	MergeBoostWorkers int `yaml:"merge_boost_workers" json:"merge_boost_workers"`
+	// LoneRewriteWorkers caps concurrent single-run flush and deferred-index rewrites across indexes (0 = up to 2).
+	LoneRewriteWorkers int `yaml:"lone_rewrite_workers" json:"lone_rewrite_workers"`
+	// MergeDeferWordIndexTier defers word index, n-gram filter, and dictionary construction on local intermediate tiers below this output tier (0 = always build).
+	MergeDeferWordIndexTier int `yaml:"merge_defer_word_index_tier" json:"merge_defer_word_index_tier"`
 	// SpillDir holds out-of-core spill scratch files. Empty defaults to <data_dir>/spill.
 	SpillDir string `yaml:"spill_dir" json:"spill_dir"`
 	// MaxSpillBytes caps disk bytes used by out-of-core spill files. Zero auto-sizes to min(64gb, 50% of free space on spill_dir).

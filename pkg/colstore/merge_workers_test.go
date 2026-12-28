@@ -295,3 +295,60 @@ func TestMultiStoreContentionMergeWorkersCap(t *testing.T) {
 		}
 	}
 }
+
+func TestMergeWorkerPoolLiveConfigureAndPressureRamp(t *testing.T) {
+	p := newMergeWorkerPool(1, 32)
+	if !p.TryAcquire() {
+		t.Fatal("initial permit")
+	}
+	p.Configure(3, 0)
+	for range 2 {
+		if !p.TryAcquire() {
+			t.Fatal("expected live growth to 3 permits")
+		}
+	}
+	if p.TryAcquire() {
+		t.Fatal("admitted permit above configured cap 3")
+	}
+	p.Configure(1, 0)
+	p.Release()
+	if p.TryAcquire() {
+		t.Fatal("admitted permit while still above reduced cap 1")
+	}
+	p.Release()
+	p.Release()
+
+	// Negative fixed values normalize to auto mode (0).
+	p.Configure(-5, 20)
+	if p.Fixed() != 0 {
+		t.Fatalf("Fixed() = %d after negative configure, want 0", p.Fixed())
+	}
+
+	var pressure atomic.Uint64
+	p.SetPressureProbes(func() bool { return true }, func() float64 {
+		return float64(pressure.Load()) / 100.0
+	})
+	// 32 CPUs -> base = 8, boost = 20.
+	cases := []struct {
+		pct  uint64
+		want int
+	}{
+		{0, 8},
+		{1, 9},
+		{50, 14},
+		{100, 20},
+	}
+	for _, tc := range cases {
+		pressure.Store(tc.pct)
+		if got := p.Limit(); got != tc.want {
+			t.Fatalf("pressure %d%%: Limit() = %d, want %d", tc.pct, got, tc.want)
+		}
+	}
+
+	// Explicit boost up to full CPUs is honored when configured.
+	p.Configure(0, 32)
+	pressure.Store(100)
+	if got := p.Limit(); got != 32 {
+		t.Fatalf("full-CPU boost Limit() = %d, want 32", got)
+	}
+}

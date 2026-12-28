@@ -108,8 +108,8 @@ func TestMergeBackpressureBoostUnderActiveQueries(t *testing.T) {
 	if !db.cfg.Store.Admission.Active() {
 		t.Fatal("expected active admission pressure")
 	}
-	if !db.hasMergeBacklog() {
-		t.Fatal("expected hasMergeBacklog() == true while admission pressure is active")
+	if db.mergePressure() != 1 {
+		t.Fatalf("expected mergePressure() == 1 while admission pressure is active, got %v", db.mergePressure())
 	}
 	// Under active queries, admission pressure must boost merge workers above
 	// base (on hosts with >= 4 CPUs where boost > base).

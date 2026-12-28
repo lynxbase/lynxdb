@@ -1447,6 +1447,7 @@ func (m *merger) getBatch() *shred.Batch {
 	if m.w.opts.MergeBytes > 0 && int64(b.Retained()) > m.w.opts.MergeBytes/3 {
 		b = shred.NewBatch(shred.Options{})
 	}
+	b.BeginMerge()
 
 	return b
 }

@@ -332,7 +332,7 @@ func (s *Store) classifyColdPartition(partition int64, parts []*Handle) coldPart
 	var bestLoc manifest.Location
 	for i := range runs {
 		r := &runs[i]
-		if r.tier <= 0 || len(r.parts) == 0 {
+		if r.tier <= 0 || len(r.parts) == 0 || deferredRun(*r) {
 			continue
 		}
 		loc := r.parts[0].Entry.Location
@@ -564,7 +564,7 @@ func canPromoteInPlace(job *coldCompactJob) bool {
 	if !job.promoteOnly || len(job.coldInputs) != 0 || len(job.deltaRuns) != 1 {
 		return false
 	}
-	if job.deltaRuns[0].tier <= 0 {
+	if job.deltaRuns[0].tier <= 0 || deferredRun(job.deltaRuns[0]) {
 		return false
 	}
 	for _, h := range job.deltaInputs {
@@ -709,7 +709,7 @@ func (s *Store) mergeColdOverlap(job coldCompactJob) (err error) {
 
 	flushed := make(map[*part.Part]bool, len(inputs))
 	for i, h := range inputs {
-		flushed[srcs[i]] = h.Tier == 0
+		flushed[srcs[i]] = h.Tier == 0 || h.MetaDeferredIndexes() || srcs[i].DeferredIndexes()
 	}
 	rm.opts.Stored = func(p *part.Part) bool { return !flushed[p] }
 
@@ -800,7 +800,7 @@ func (s *Store) coldClosedPlan(free []*Handle, skip map[int64]bool, now int64) (
 	coldJobs []coldCompactJob,
 ) {
 	width := int64(s.opts.Partition)
-	if width <= 0 || s.opts.MergeFanIn < 2 || !s.mayHaveColdParts() {
+	if width <= 0 || s.mergePolicy().FanIn < 2 || !s.mayHaveColdParts() {
 		return nil, nil
 	}
 	grace := min(width, int64(time.Hour))
@@ -837,10 +837,17 @@ func (s *Store) coldClosedPlan(free []*Handle, skip map[int64]bool, now int64) (
 			}
 			continue
 		}
-		// Step 3: Below cold trigger — still rewrite a lone Tier-0 delta to build
-		// its word lists while leaving all cold parts untouched.
+		// Step 3: Below cold trigger — still rewrite lone Tier-0 or deferred
+		// Tier-N deltas to build their word lists while leaving cold parts untouched.
 		if len(st.tier0Deltas) == 1 {
 			normalSets = append(normalSets, st.tier0Deltas)
+		} else {
+			for _, r := range st.tierNDeltas {
+				if deferredRun(r) {
+					normalSets = append(normalSets, []sortedRun{r})
+					break
+				}
+			}
 		}
 	}
 	return normalSets, coldJobs
@@ -850,7 +857,7 @@ func (s *Store) coldClosedPlan(free []*Handle, skip map[int64]bool, now int64) (
 // must hold s.mu.
 func (s *Store) coldWholeDue(parts []*Handle, now int64) (due map[int64]int, coldParts map[int64]bool) {
 	width := int64(s.opts.Partition)
-	if width <= 0 || s.opts.MergeFanIn < 2 || !s.mayHaveColdParts() {
+	if width <= 0 || s.mergePolicy().FanIn < 2 || !s.mayHaveColdParts() {
 		return nil, nil
 	}
 	grace := min(width, int64(time.Hour))
@@ -872,16 +879,33 @@ func (s *Store) coldWholeDue(parts []*Handle, now int64) (due map[int64]int, col
 		if len(st.allDeltas) == 0 {
 			continue
 		}
-		if due == nil {
-			due = make(map[int64]int)
+		deferredCount := 0
+		for _, r := range st.tierNDeltas {
+			if deferredRun(r) {
+				deferredCount++
+			}
 		}
 		switch {
 		case len(st.tier0Deltas) > 1:
+			if due == nil {
+				due = make(map[int64]int)
+			}
 			due[p] = len(st.tier0Deltas)
 		case s.shouldRecompactCold(&st, now, false):
+			if due == nil {
+				due = make(map[int64]int)
+			}
 			due[p] = 1 + len(st.allDeltas)
 		case len(st.tier0Deltas) == 1:
+			if due == nil {
+				due = make(map[int64]int)
+			}
 			due[p] = 1
+		case deferredCount > 0:
+			if due == nil {
+				due = make(map[int64]int)
+			}
+			due[p] = deferredCount
 		}
 	}
 	return due, coldParts

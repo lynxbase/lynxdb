@@ -2,6 +2,7 @@ package colstore
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,7 +10,6 @@ import (
 	"log/slog"
 	"runtime"
 	"slices"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -114,9 +114,10 @@ type StoreOptions struct {
 	// setting is supplied, each unit also contributes 8 MiB to the budget.
 	MergeBlocks int
 	// MergeBacklog makes merges give way to the rows that wait in Append's
-	// buffers and to their flushes, which the callers of Append and Sync
-	// wait for, while fewer runs than this are due to be merged; zero
-	// means 64, and a negative value lets both share the disk.
+	// buffers and to flushes while fewer schedulable runs than half this
+	// watermark are due. Worker permits ramp up from half this watermark to
+	// the full boost ceiling here. Zero means 64, and a negative value lets
+	// merges and flushes share the disk.
 	MergeBacklog int
 	// Partition is the span of time whose rows are kept and merged apart
 	// from all others, so that a time range reads only the spans it meets
@@ -197,9 +198,10 @@ const (
 	// unknownMemoryPerCore stands in for the memory of a machine that does
 	// not tell it.
 	unknownMemoryPerCore = 2 << 30
-	// defaultMergeBacklog lets a burst of rows be written before the runs
-	// it leaves are merged, and bounds the runs that queries then meet.
-	defaultMergeBacklog = 64
+	// DefaultMergeBacklog lets a burst of rows be written before merges stop
+	// yielding to flushes and bounds the runs that queries then meet.
+	DefaultMergeBacklog = 64
+	defaultMergeBacklog = DefaultMergeBacklog
 )
 
 // Store keeps a table in a directory, takes documents into buffers that
@@ -329,9 +331,13 @@ type Store struct {
 	// over is set when the merger has stopped for good.
 	over bool
 	// busy holds the runs that the merges under way read, with the
-	// partition of each, and running is the number of those merges.
-	busy    map[uint64]int64
-	running int
+	// partition of each; runningByPart tracks active merge jobs per partition,
+	// running is the total active jobs, and activeJobs mirrors running for
+	// lock-free range sizing in mergeRuns.
+	busy          map[uint64]int64
+	runningByPart map[int64]int
+	running       int
+	activeJobs    atomic.Int32
 	// arrived holds, by partition, when rows were last flushed to it.
 	arrived map[int64]int64
 	// openedAt and startupQuiet defer automatic background merges (both tiered
@@ -475,6 +481,7 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 	s.rewriteWaiter.wake = s.kick
 	s.idle = sync.NewCond(&s.mu)
 	s.busy = map[uint64]int64{}
+	s.runningByPart = map[int64]int{}
 	s.arrived = map[int64]int64{}
 	s.startupQuiet = map[int64]bool{}
 	s.countRuns()
@@ -682,10 +689,45 @@ func (s *Store) WriteFailed() bool {
 	return s.flushErr != nil || (failure != nil && errors.Is(*failure, ErrFailed))
 }
 
-// MergesBehind reports whether the runs due for merging have reached
-// the threshold at which merges stop yielding to ingest.
+func (s *Store) mergePolicy() MergePolicy {
+	var c MergePolicy
+	if b := s.opts.MergeBudget; b != nil {
+		c = b.Policy()
+	}
+	if c.FanIn == 0 {
+		c.FanIn = s.opts.MergeFanIn
+	}
+	if c.Backlog == 0 {
+		c.Backlog = s.opts.MergeBacklog
+	}
+	return c
+}
+
+// RefreshMerges re-evaluates merge debt and clears ErrMergeMemory blocks after
+// a live compaction policy or memory limit update.
+func (s *Store) RefreshMerges() {
+	s.mu.Lock()
+	for p, f := range s.blocked {
+		if errors.Is(f.err, ErrMergeMemory) {
+			delete(s.blocked, p)
+		}
+	}
+	s.mu.Unlock()
+	s.countRuns()
+	s.kick()
+}
+
+// ScheduledRuns returns the number of committed runs currently eligible for
+// immediate tiered merging (excluding runs waiting for quiet whole passes).
+func (s *Store) ScheduledRuns() int {
+	return int(s.scheduled.Load())
+}
+
+// MergesBehind reports whether schedulable tiered runs have reached the
+// backlog threshold at which flushes coalesce writes and merges take full boost.
 func (s *Store) MergesBehind() bool {
-	return s.opts.MergeBacklog > 0 && int(s.scheduled.Load()) >= s.opts.MergeBacklog
+	backlog := s.mergePolicy().Backlog
+	return backlog > 0 && s.ScheduledRuns() >= backlog
 }
 
 // RunsDue counts committed runs due for merge, including active inputs
@@ -697,13 +739,32 @@ func (s *Store) RunsDue() int {
 // CommittedParts excludes buffered rows and outputs awaiting publication.
 func (s *Store) CommittedParts() int { return int(s.committedParts.Load()) }
 
-// HasMergeBacklog reports whether pending merge runs have reached half of
-// MergeBacklog, signaling adaptive merge worker boost under contention.
-func (s *Store) HasMergeBacklog() bool {
-	if s.opts.MergeBacklog <= 0 {
-		return false
+// MergePressure returns a [0, 1] backlog pressure fraction ramping smoothly
+// from half of MergeBacklog up to MergeBacklog based on schedulable tiered runs.
+func (s *Store) MergePressure() float64 {
+	return MergePressureFor(s.ScheduledRuns(), s.mergePolicy().Backlog)
+}
+
+// MergePressureFor maps schedulable run debt against backlog into [0, 1],
+// starting at half of backlog and saturating at backlog.
+func MergePressureFor(scheduled, backlog int) float64 {
+	if backlog <= 0 {
+		return 0
 	}
-	return int(s.scheduled.Load()) >= max(1, s.opts.MergeBacklog/2)
+	start := max(1, backlog/2)
+	if scheduled < start {
+		return 0
+	}
+	if scheduled >= backlog {
+		return 1
+	}
+	return float64(scheduled-start+1) / float64(backlog-start+1)
+}
+
+// HasMergeBacklog reports whether schedulable tiered merge runs have reached
+// half of MergeBacklog, signaling adaptive merge worker boost under contention.
+func (s *Store) HasMergeBacklog() bool {
+	return s.MergePressure() > 0
 }
 
 // IsCompacting reports whether an explicit Compact() request is active.
@@ -2287,7 +2348,7 @@ func (s *Store) MergeState() (running, due int) {
 	return s.running, due
 }
 
-// runCounts distinguishes all merge debt from tiered jobs eligible under
+// runCounts distinguishes all merge debt from tiered runs eligible under
 // leaveToWhole. Hold s.mu for the cold partition quiet timestamps.
 func (s *Store) runCounts(free []*Handle) (due, scheduled int) {
 	now := timeNow().UnixNano()
@@ -2308,52 +2369,72 @@ func (s *Store) runCounts(free []*Handle) (due, scheduled int) {
 			nonColdBase = append(nonColdBase, h)
 		}
 	}
-	whole, settled := s.wholeDue(free)
-	// Only the count is needed here. Avoid materializing and sorting
-	// merge plans, including their per-run part lists, for every stats read.
+	wholeCount, wholeSet, settled := s.wholeDue(free)
+	// Only counts are needed here. Avoid materializing per-run part lists on
+	// every stats read.
 	type group struct {
 		partition int64
 		tier      int
 	}
-	groups := map[group]int{}
+	type counts struct{ total, whole int }
+	groups := map[group]counts{}
 	seen := map[uint64]bool{}
 	for _, h := range nonColdBase {
 		if seen[h.Run] {
 			continue
 		}
 		seen[h.Run] = true
-		groups[group{h.Partition, h.Tier}]++
+		g := group{h.Partition, h.Tier}
+		c := groups[g]
+		c.total++
+		if !coldParts[h.Partition] && wholeSet[partRun{h.Partition, h.Run}] {
+			c.whole++
+		}
+		groups[g] = c
 	}
-	if fan := s.opts.MergeFanIn; fan >= 2 {
-		var kept map[int64]bool
-		for g, n := range groups {
-			if n < fan {
+	if fan := s.mergePolicy().FanIn; fan >= 2 {
+		most := s.closedTieredThreshold()
+		var closedGroups []group
+		for g, c := range groups {
+			p := g.partition
+			if _, cold := coldDue[p]; !cold {
+				// Settled partitions can still have complete higher tiers
+				// alongside flushed or deferred runs. Charge each run once.
+				due += max(c.whole, c.total/fan*fan)
+			}
+			if c.total < fan {
 				continue
 			}
-			p := g.partition
-			count := n / fan * fan
-			_, cold := coldDue[p]
-			w, closed := whole[p]
-			if !cold && (!closed || coldParts[p]) {
-				due += count
+			_, closed := wholeCount[p]
+			if !closed || settled[p] || coldBase[p] != 0 {
+				scheduled += c.total / fan * fan
+			} else {
+				closedGroups = append(closedGroups, g)
 			}
-			switch {
-			case !closed || settled[p] || coldBase[p] != 0:
-				scheduled += count
-			case w >= s.closedTieredThreshold() && !kept[p]:
-				if kept == nil {
-					kept = make(map[int64]bool)
+		}
+		if len(closedGroups) > 0 {
+			slices.SortFunc(closedGroups, func(a, b group) int {
+				if a.partition != b.partition {
+					return cmp.Compare(a.partition, b.partition)
 				}
-				kept[p] = true
-				scheduled += fan
+				return cmp.Compare(a.tier, b.tier)
+			})
+			rem := make(map[int64]int, len(wholeCount))
+			for _, g := range closedGroups {
+				p := g.partition
+				r, ok := rem[p]
+				if !ok {
+					r = wholeCount[p]
+				}
+				sets := groups[g].total / fan
+				for sets > 0 && r >= most {
+					scheduled += fan
+					r -= fan - 1
+					sets--
+				}
+				rem[p] = r
 			}
 		}
-	}
-	for p, runs := range whole {
-		if coldParts[p] {
-			continue
-		}
-		due += runs
 	}
 	for _, runs := range coldDue {
 		due += runs
@@ -2451,31 +2532,44 @@ func pickMerges(parts []*Handle, fanIn int, compact bool) [][]sortedRun {
 }
 
 func pickMergesWith(parts []*Handle, fanIn int, compact bool, rewriteLone func(sortedRun) bool) [][]sortedRun {
-	index := map[uint64]int{}
-	var runs []sortedRun
-	for _, h := range parts {
-		i, ok := index[h.Run]
-		if !ok {
-			i = len(runs)
-			index[h.Run] = i
-			runs = append(runs, sortedRun{id: h.Run, tier: h.Tier, partition: h.Partition})
-		}
-		runs[i].parts = append(runs[i].parts, h)
-	}
-	sort.Slice(runs, func(i, j int) bool {
-		a, b := &runs[i], &runs[j]
-		if a.partition != b.partition {
-			return a.partition < b.partition
-		}
-		// Compaction takes a partition whatever the tiers of its runs.
-		if a.tier != b.tier && !compact {
-			return a.tier < b.tier
-		}
+	sets, _ := pickMergesAndRuns(parts, fanIn, compact, rewriteLone)
+	return sets
+}
 
-		return a.id < b.id
+func pickMergesAndRuns(parts []*Handle, fanIn int, compact bool, rewriteLone func(sortedRun) bool) ([][]sortedRun, []sortedRun) {
+	if !compact && (fanIn < 2 || len(parts) < fanIn) {
+		return nil, nil
+	}
+	if len(parts) == 0 {
+		return nil, nil
+	}
+	// Preserve each run's part order in a single contiguous backing slice,
+	// avoiding per-run map and slice allocations across thousands of parts.
+	ordered := slices.Clone(parts)
+	slices.SortStableFunc(ordered, func(a, b *Handle) int {
+		if a.Partition != b.Partition {
+			return cmp.Compare(a.Partition, b.Partition)
+		}
+		if !compact && a.Tier != b.Tier {
+			return cmp.Compare(a.Tier, b.Tier)
+		}
+		return cmp.Compare(a.Run, b.Run)
 	})
-	if !compact && fanIn < 2 {
-		return nil
+	n := 0
+	for i, h := range ordered {
+		if i == 0 || ordered[i-1].Run != h.Run || ordered[i-1].Partition != h.Partition {
+			n++
+		}
+	}
+	runs := make([]sortedRun, 0, n)
+	for len(ordered) > 0 {
+		h := ordered[0]
+		end := 1
+		for end < len(ordered) && ordered[end].Run == h.Run && ordered[end].Partition == h.Partition {
+			end++
+		}
+		runs = append(runs, sortedRun{id: h.Run, tier: h.Tier, partition: h.Partition, parts: ordered[:end:end]})
+		ordered = ordered[end:]
 	}
 	var sets [][]sortedRun
 	for first := 0; first < len(runs); {
@@ -2486,7 +2580,7 @@ func pickMergesWith(parts []*Handle, fanIn int, compact bool, rewriteLone func(s
 		if compact {
 			// A flushed run alone in its partition is written again too: a
 			// merge builds the lists of its words. A single higher-tier run is
-			// rewritten when rewriteLone asks for it (e.g. after word_index changed).
+			// rewritten when rewriteLone asks for it (e.g. deferred indexes or word_index changed).
 			if end-first > 1 || runs[first].tier == 0 || (rewriteLone != nil && rewriteLone(runs[first])) {
 				sets = append(sets, runs[first:end])
 			}
@@ -2498,10 +2592,22 @@ func pickMergesWith(parts []*Handle, fanIn int, compact bool, rewriteLone func(s
 		first = end
 	}
 
-	return sets
+	return sets, runs
+}
+
+func deferredRun(run sortedRun) bool {
+	for _, h := range run.parts {
+		if h.MetaDeferredIndexes() {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Store) runWordIndexMismatch(run sortedRun) bool {
+	if deferredRun(run) {
+		return true
+	}
 	if s.opts.Part.NoTokenFilter {
 		return false
 	}
@@ -2531,10 +2637,18 @@ const maxMergeWidth = 32
 // rows are still arriving before incremental tiered merges run.
 const maxClosedTieredRuns = 16
 
+// defaultPerPartitionConcurrent bounds concurrent disjoint merges within any
+// single partition when storage.merge_max_concurrent is 0 (auto), preventing
+// one hot partition from over-fragmenting ranges while distinct partitions
+// continue merging in parallel up to MergeWorkerPool and MergeBudget.
+func defaultPerPartitionConcurrent() int {
+	return max(2, min(4, runtime.GOMAXPROCS(0)/4))
+}
+
 // widest sets the target width before the range planner accounts for the
 // actual blocks the merge reads.
 func (s *Store) widest() int {
-	return max(s.opts.MergeFanIn, 4, min(maxMergeWidth, s.opts.MergeBlocks/runtime.GOMAXPROCS(0)))
+	return max(s.mergePolicy().FanIn, 4, min(maxMergeWidth, s.opts.MergeBlocks/runtime.GOMAXPROCS(0)))
 }
 
 // maxLoadFanIn caps how many staged Tier-0 runs a single-hop load merge takes
@@ -2546,7 +2660,7 @@ const maxLoadFanIn = 64
 // it never merges a single run into itself and never exceeds maxLoadFanIn or
 // MergeBlocks.
 func (s *Store) loadFanIn() int {
-	return max(2, min(maxLoadFanIn, max(s.opts.MergeFanIn, s.widest()), s.opts.MergeBlocks))
+	return max(2, min(maxLoadFanIn, max(s.mergePolicy().FanIn, s.widest()), s.opts.MergeBlocks))
 }
 
 // narrowed cuts every set of more than twice most runs into sets of at most
@@ -2598,28 +2712,30 @@ func (s *Store) noteArrival(files []*PartFile) {
 }
 
 // wholeDue returns the closed partitions among parts that are due to be
-// merged whole, each with the number of runs that its merge takes, and of
-// them those that a merged run settles, whose merge takes their flushed
-// runs alone.
-func (s *Store) wholeDue(parts []*Handle) (runs map[int64]int, settled map[int64]bool) {
+// merged whole, each with the number of runs its whole merge takes, the set
+// of those runs, and which closed partitions are settled by a dominant run.
+func (s *Store) wholeDue(parts []*Handle) (runs map[int64]int, wholeSet map[partRun]bool, settled map[int64]bool) {
 	width := int64(s.opts.Partition)
-	if width <= 0 || s.opts.MergeFanIn < 2 {
-		return nil, nil
+	if width <= 0 || s.mergePolicy().FanIn < 2 {
+		return nil, nil, nil
 	}
 	now, grace := timeNow().UnixNano(), min(width, int64(time.Hour))
-	closed := parts[:0:0]
+	var closed []*Handle
 	for _, h := range parts {
 		if s.endsBy(h.Partition, now-grace) {
 			closed = append(closed, h)
 		}
 	}
-	taken, settled := wholeRuns(closed)
-	runs = map[int64]int{}
-	for k := range taken {
+	if len(closed) == 0 {
+		return nil, nil, nil
+	}
+	wholeSet, settled = wholeRuns(closed)
+	runs = make(map[int64]int, len(settled)+1)
+	for k := range wholeSet {
 		runs[k.partition]++
 	}
 
-	return runs, settled
+	return runs, wholeSet, settled
 }
 
 // partRun names the parts of one run in one partition: the runs that
@@ -2631,9 +2747,9 @@ type partRun struct {
 
 // wholeRuns returns the runs that the whole merges of the partitions of
 // parts take: every run of a partition, unless a merged run holds seven
-// eighths of its rows, which settles the partition, and then its flushed
-// runs alone. A flushed run is taken even alone, as a merge builds the
-// lists of its words.
+// eighths of its rows, which settles the partition, and then only its flushed
+// runs and runs with deferred indexes. A flushed or deferred run is taken even
+// alone, as a final merge builds its word lists and dictionaries.
 func wholeRuns(parts []*Handle) (map[partRun]bool, map[int64]bool) {
 	rows, held := map[int64]uint64{}, map[partRun]uint64{}
 	for _, h := range parts {
@@ -2649,7 +2765,7 @@ func wholeRuns(parts []*Handle) (map[partRun]bool, map[int64]bool) {
 	}
 	taken := map[partRun]bool{}
 	for _, h := range parts {
-		if h.Tier == 0 || !settled[h.Partition] {
+		if h.Tier == 0 || !settled[h.Partition] || h.MetaDeferredIndexes() {
 			taken[partRun{h.Partition, h.Run}] = true
 		}
 	}
@@ -2658,37 +2774,213 @@ func wholeRuns(parts []*Handle) (map[partRun]bool, map[int64]bool) {
 }
 
 func (s *Store) closedTieredThreshold() int {
+	if b := s.opts.MergeBudget; b != nil {
+		if fan := b.Policy().FanIn; fan >= 2 {
+			return fan
+		}
+	}
 	return max(s.opts.MergeFanIn, min(maxClosedTieredRuns, s.opts.MergeBlocks/runtime.GOMAXPROCS(0)))
 }
 
-// leaveToWhole drops the merges by tier in the partitions that are due to
-// be merged whole, which would write their rows twice. A partition that
-// holds more runs than its whole merge can take on every core under the
-// fan-in target (and at least fanIn) keeps one at a time: past that the
-// whole merge runs on fewer cores the more runs it reads, and runs stay
-// few while rows keep arriving. merging names the partitions that a merge
-// under way reads.
-func (s *Store) leaveToWhole(sets [][]sortedRun, parts []*Handle, merging map[int64]bool, coldBase map[int64]uint64) [][]sortedRun {
-	due, settled := s.wholeDue(parts)
-	if len(due) == 0 {
+// leaveToWhole drops tiered merges in closed partitions that still have fewer
+// projected runs than closedTieredThreshold so small late-arriving partitions
+// wait for quiet and write their rows once. Once a closed or historical
+// partition reaches or exceeds the threshold, multiple disjoint tiered sets
+// are kept in parallel until projected runs drop below the threshold.
+// freeRuns is the deduplicated run list produced by pickMergesAndRuns.
+func (s *Store) leaveToWhole(sets [][]sortedRun, allParts []*Handle, freeRuns []sortedRun, runningByPart map[int64]int, coldBase map[int64]uint64) [][]sortedRun {
+	width := int64(s.opts.Partition)
+	if len(sets) == 0 || width <= 0 || s.mergePolicy().FanIn < 2 {
 		return sets
 	}
-	most := s.closedTieredThreshold()
-	out, kept := sets[:0], map[int64]bool{}
+	cutoff := timeNow().UnixNano() - min(width, int64(time.Hour))
+
+	// Fast path: check only the partitions present in candidate sets.
+	var singlePart int64
+	singleClosed := false
+	var closedParts map[int64]bool
 	for _, set := range sets {
 		p := set[0].partition
-		switch n, whole := due[p]; {
-		// The merge of a settled partition takes its flushed runs alone,
-		// whose merges by tier it does not repeat. Cold partitions also
-		// consolidate delta runs before touching cold base parts.
-		case !whole || settled[p] || coldBase[p] != 0:
+		if coldBase[p] != 0 || !s.endsBy(p, cutoff) {
+			continue
+		}
+		if closedParts == nil {
+			if !singleClosed {
+				singlePart, singleClosed = p, true
+				continue
+			}
+			if p == singlePart {
+				continue
+			}
+			closedParts = map[int64]bool{singlePart: true, p: true}
+		} else {
+			closedParts[p] = true
+		}
+	}
+	if !singleClosed {
+		return sets
+	}
+
+	// Only Tier > 0 runs can settle a partition (>= 7/8 of its rows), so
+	// Tier-0 runs never allocate map entries during large backlogs.
+	most := s.closedTieredThreshold()
+	if closedParts == nil {
+		// Common single-closed-partition fast path (zero map allocations).
+		var totalRows uint64
+		var tierHeld map[uint64]uint64
+		for _, h := range allParts {
+			if h.Partition != singlePart {
+				continue
+			}
+			r := h.MetaRows()
+			totalRows += r
+			if h.Tier > 0 {
+				if tierHeld == nil {
+					tierHeld = make(map[uint64]uint64, 4)
+				}
+				tierHeld[h.Run] += r
+			}
+		}
+		settled := false
+		for _, held := range tierHeld {
+			if held*8 >= totalRows*7 {
+				settled = true
+				break
+			}
+		}
+		if settled {
+			return sets
+		}
+		freeDue := 0
+		for i := range freeRuns {
+			if freeRuns[i].partition == singlePart {
+				freeDue++
+			}
+		}
+		out := sets[:0]
+		for _, set := range sets {
+			if set[0].partition != singlePart {
+				out = append(out, set)
+				continue
+			}
+			if freeDue+runningByPart[singlePart] >= most {
+				out = append(out, set)
+				freeDue -= len(set) - 1
+			}
+		}
+		return out
+	}
+
+	rows := make(map[int64]uint64, len(closedParts))
+	var tierHeld map[partRun]uint64
+	for _, h := range allParts {
+		if !closedParts[h.Partition] {
+			continue
+		}
+		r := h.MetaRows()
+		rows[h.Partition] += r
+		if h.Tier > 0 {
+			if tierHeld == nil {
+				tierHeld = make(map[partRun]uint64, len(closedParts)*2)
+			}
+			tierHeld[partRun{h.Partition, h.Run}] += r
+		}
+	}
+	settled := make(map[int64]bool, len(closedParts))
+	for k, held := range tierHeld {
+		if held*8 >= rows[k.partition]*7 {
+			settled[k.partition] = true
+		}
+	}
+	freeDue := make(map[int64]int, len(closedParts))
+	for i := range freeRuns {
+		p := freeRuns[i].partition
+		if closedParts[p] && !settled[p] {
+			freeDue[p]++
+		}
+	}
+	out := sets[:0]
+	for _, set := range sets {
+		p := set[0].partition
+		if !closedParts[p] || settled[p] {
 			out = append(out, set)
-		case n >= most && !kept[p] && !merging[p]:
-			kept[p] = true
+			continue
+		}
+		if freeDue[p]+runningByPart[p] >= most {
 			out = append(out, set)
+			freeDue[p] -= len(set) - 1
 		}
 	}
 
+	return out
+}
+
+// orderTieredSets prioritizes shallow tiers under backlog and interleaves
+// partitions round-robin within each tier so one hot partition cannot starve
+// siblings.
+func (s *Store) orderTieredSets(sets [][]sortedRun) [][]sortedRun {
+	if len(sets) <= 1 {
+		return sets
+	}
+	if s.HasMergeBacklog() {
+		slices.SortStableFunc(sets, func(a, b []sortedRun) int {
+			return cmp.Compare(a[0].tier, b[0].tier)
+		})
+	}
+	// Fast path: all sets belong to a single partition (common backfill case).
+	firstPart := sets[0][0].partition
+	multiPart := false
+	for _, set := range sets[1:] {
+		if set[0].partition != firstPart {
+			multiPart = true
+			break
+		}
+	}
+	if !multiPart {
+		return sets
+	}
+	// Interleave partitions round-robin within each contiguous tier band so
+	// tier priority stays intact while spreading concurrency across partitions.
+	out := make([][]sortedRun, 0, len(sets))
+	for i := 0; i < len(sets); {
+		j := i + 1
+		if s.HasMergeBacklog() {
+			tier := sets[i][0].tier
+			for j < len(sets) && sets[j][0].tier == tier {
+				j++
+			}
+		} else {
+			j = len(sets)
+		}
+		band := sets[i:j]
+		type queue struct {
+			part int64
+			sets [][]sortedRun
+		}
+		byPart := make(map[int64]int, 8)
+		var queues []queue
+		for _, set := range band {
+			p := set[0].partition
+			idx, ok := byPart[p]
+			if !ok {
+				idx = len(queues)
+				byPart[p] = idx
+				queues = append(queues, queue{part: p})
+			}
+			queues[idx].sets = append(queues[idx].sets, set)
+		}
+		for remain := len(band); remain > 0; {
+			for k := range queues {
+				if len(queues[k].sets) == 0 {
+					continue
+				}
+				out = append(out, queues[k].sets[0])
+				queues[k].sets = queues[k].sets[1:]
+				remain--
+			}
+		}
+		i = j
+	}
 	return out
 }
 
@@ -2718,7 +3010,7 @@ const spareIdle = 10 * time.Second
 // merges.
 func (s *Store) closedSet(free []*Handle, taken [][]sortedRun) [][]sortedRun {
 	width := int64(s.opts.Partition)
-	if width <= 0 || s.opts.MergeFanIn < 2 {
+	if width <= 0 || s.mergePolicy().FanIn < 2 {
 		return nil
 	}
 	now, grace := timeNow().UnixNano(), min(width, int64(time.Hour))
@@ -2741,7 +3033,7 @@ func (s *Store) closedSet(free []*Handle, taken [][]sortedRun) [][]sortedRun {
 		}
 	}
 
-	return narrowed(pickMerges(open, s.opts.MergeFanIn, true), s.widest())
+	return narrowed(pickMergesWith(open, s.mergePolicy().FanIn, true, deferredRun), s.widest())
 }
 
 // ResumeMerges lets the merger retry after the volume has space again or
@@ -2758,21 +3050,31 @@ func (s *Store) ResumeMerges() {
 	}
 }
 
-// isLoneFlushedRewrite reports whether runs is a single flushed (tier-0) run
-// being rewritten to build its word lists rather than a merge of several runs.
-func isLoneFlushedRewrite(runs []sortedRun) bool {
-	return len(runs) == 1 && runs[0].tier == 0
+// isLoneRewrite reports whether runs is a single flushed (tier-0) or
+// deferred-index run being rewritten alone to build its full indexes.
+func isLoneRewrite(runs []sortedRun) bool {
+	return len(runs) == 1 && (runs[0].tier == 0 || deferredRun(runs[0]))
 }
 
 // startMerges starts the merges that are due among the runs that no merge
 // under way reads, each on its own, and reports whether any started and
-// whether any lone flushed-run rewrites were deferred for a rewrite slot. A
-// merge that ends asks the merger to look again.
+// whether any lone rewrites were deferred for a rewrite slot. A merge that
+// ends asks the merger to look again.
 func (s *Store) startMerges(compact bool) (started, deferred bool) {
 	s.mu.Lock()
 	// Retrying a failed merge immediately would keep filling the disk
 	// with temporary output, competing with retention and flush retries.
 	if s.opts.OnDiskFull != nil && IsDiskFull(s.err) {
+		s.mu.Unlock()
+		return false, false
+	}
+	policy := s.mergePolicy()
+	indexLimit := policy.MaxConcurrent
+	partLimit := policy.MaxConcurrent
+	if partLimit == 0 && !compact {
+		partLimit = defaultPerPartitionConcurrent()
+	}
+	if indexLimit > 0 && s.running >= indexLimit {
 		s.mu.Unlock()
 		return false, false
 	}
@@ -2815,22 +3117,45 @@ func (s *Store) startMerges(compact bool) (started, deferred bool) {
 		lone         bool
 	}
 	var jobs []mergeJob
-	enqueue := func(runs []sortedRun, intermediate bool) {
-		if isLoneFlushedRewrite(runs) {
+	enqueuedByPart := map[int64]int{}
+	indexFull := func(reserve int) bool {
+		return indexLimit > 0 && s.running+len(jobs)+reserve >= indexLimit
+	}
+	partFull := func(p int64) bool {
+		return partLimit > 0 && s.runningByPart[p]+enqueuedByPart[p] >= partLimit
+	}
+	enqueue := func(runs []sortedRun, intermediate bool, reserve int) bool {
+		p := runs[0].partition
+		if indexFull(reserve) || partFull(p) {
+			return false
+		}
+		if isLoneRewrite(runs) {
 			if deferred || !s.opts.MergeBudget.tryAcquireRewrite(&s.rewriteWaiter) {
 				deferred = true
-				return
+				return false
 			}
 			jobs = append(jobs, mergeJob{runs: runs, intermediate: intermediate, lone: true})
-			return
+			enqueuedByPart[p]++
+			return true
 		}
 		jobs = append(jobs, mergeJob{runs: runs, intermediate: intermediate})
+		enqueuedByPart[p]++
+		return true
+	}
+	enqueueCold := func(cj coldCompactJob) bool {
+		if indexFull(0) || partFull(cj.partition) {
+			return false
+		}
+		jobCopy := cj
+		jobs = append(jobs, mergeJob{cold: &jobCopy})
+		enqueuedByPart[cj.partition]++
+		return true
 	}
 	if compact {
 		if !s.mayHaveColdParts() {
-			sets := pickMergesWith(free, s.opts.MergeFanIn, true, s.runWordIndexMismatch)
+			sets := pickMergesWith(free, policy.FanIn, true, s.runWordIndexMismatch)
 			for _, runs := range narrowed(sets, s.widest()) {
-				enqueue(runs, false)
+				enqueue(runs, false, 0)
 			}
 		} else {
 			byPart := map[int64][]*Handle{}
@@ -2847,18 +3172,17 @@ func (s *Store) startMerges(compact bool) (started, deferred bool) {
 				st := s.classifyColdPartition(p, ph)
 				if st.hasColdBase && len(st.allDeltas) > 0 {
 					if cj, ok := s.planColdCompact(&st); ok {
-						jobCopy := cj
-						jobs = append(jobs, mergeJob{cold: &jobCopy})
+						enqueueCold(cj)
 						continue
 					}
 				}
-				for _, runs := range narrowed(pickMergesWith(ph, s.opts.MergeFanIn, true, s.runWordIndexMismatch), s.widest()) {
-					enqueue(runs, false)
+				for _, runs := range narrowed(pickMergesWith(ph, policy.FanIn, true, s.runWordIndexMismatch), s.widest()) {
+					enqueue(runs, false, 0)
 				}
 			}
 		}
 	} else {
-		// A partition some of whose runs a merge reads waits for it.
+		// A partition some of whose runs a merge reads waits for whole passes.
 		whole := free[:0:0]
 		partial := map[int64]bool{}
 		for _, h := range snap.Parts() {
@@ -2894,48 +3218,53 @@ func (s *Store) startMerges(compact bool) (started, deferred bool) {
 				}
 			}
 		}
-		sets := pickMerges(nonColdBase, s.opts.MergeFanIn, false)
-		sets = s.leaveToWhole(sets, snap.Parts(), partial, coldBase)
-		for _, runs := range sets {
-			enqueue(runs, true)
+		sets, freeRuns := pickMergesAndRuns(nonColdBase, policy.FanIn, false, nil)
+		sets = s.leaveToWhole(sets, snap.Parts(), freeRuns, s.runningByPart, coldBase)
+		sets = s.orderTieredSets(sets)
+
+		// Compute ready closed/cold passes up front so a bounded per-index
+		// MaxConcurrent (>= 2) reserves one slot and never starves quiet
+		// closed partitions behind a continuous tiered stream.
+		var coldWhole []*Handle
+		for _, h := range free {
+			if partial[h.Partition] {
+				continue
+			}
+			if _, isCold := coldBase[h.Partition]; isCold {
+				coldWhole = append(coldWhole, h)
+			} else {
+				whole = append(whole, h)
+			}
 		}
-		if len(coldBase) == 0 {
-			for _, h := range free {
-				if !partial[h.Partition] {
-					whole = append(whole, h)
-				}
-			}
-			for _, runs := range s.closedSet(whole, sets) {
-				enqueue(runs, false)
-			}
-		} else {
-			var coldWhole []*Handle
-			for _, h := range free {
-				if partial[h.Partition] {
-					continue
-				}
-				if _, isCold := coldBase[h.Partition]; isCold {
-					coldWhole = append(coldWhole, h)
-				} else {
-					whole = append(whole, h)
-				}
-			}
-			for _, runs := range s.closedSet(whole, sets) {
-				enqueue(runs, false)
-			}
+		closedSets := s.closedSet(whole, sets)
+		var coldNormal [][]sortedRun
+		var coldJobs []coldCompactJob
+		if len(coldWhole) > 0 {
 			skip := map[int64]bool{}
 			for _, set := range sets {
 				skip[set[0].partition] = true
 			}
-			coldNormal, coldJobs := s.coldClosedPlan(coldWhole, skip, now)
-			for _, runs := range coldNormal {
-				enqueue(runs, false)
-			}
-			for i := range coldJobs {
-				jobCopy := coldJobs[i]
-				jobs = append(jobs, mergeJob{cold: &jobCopy})
-			}
+			coldNormal, coldJobs = s.coldClosedPlan(coldWhole, skip, now)
 		}
+		reserveForClosed := 0
+		if indexLimit >= 2 && (len(closedSets) > 0 || len(coldNormal) > 0 || len(coldJobs) > 0) {
+			reserveForClosed = 1
+		}
+		for _, runs := range sets {
+			enqueue(runs, true, reserveForClosed)
+		}
+		for _, runs := range closedSets {
+			enqueue(runs, false, 0)
+		}
+		for _, runs := range coldNormal {
+			enqueue(runs, false, 0)
+		}
+		for i := range coldJobs {
+			enqueueCold(coldJobs[i])
+		}
+	}
+	if s.runningByPart == nil && len(jobs) > 0 {
+		s.runningByPart = map[int64]int{}
 	}
 	for _, job := range jobs {
 		if job.cold != nil {
@@ -2943,13 +3272,17 @@ func (s *Store) startMerges(compact bool) (started, deferred bool) {
 			for _, r := range job.cold.deltaRuns {
 				s.busy[r.id] = r.partition
 			}
+			s.runningByPart[job.cold.partition]++
 			continue
 		}
 		for _, r := range job.runs {
 			s.busy[r.id] = r.partition
 		}
+		s.runningByPart[job.runs[0].partition]++
 	}
+	budgetGen := s.opts.MergeBudget.Generation()
 	s.running += len(jobs)
+	s.activeJobs.Store(int32(s.running))
 	s.mu.Unlock()
 	for _, job := range jobs {
 		if job.cold != nil {
@@ -2966,21 +3299,8 @@ func (s *Store) startMerges(compact bool) (started, deferred bool) {
 				for _, r := range cj.deltaRuns {
 					delete(s.busy, r.id)
 				}
-				s.running--
-				memory, tooLarge := errors.AsType[*MergeMemoryError](err)
-				_, panicked := errors.AsType[*panicerr.Error](err)
-				if tooLarge || panicked {
-					if s.blocked == nil {
-						s.blocked = make(map[int64]blockedMerge)
-					}
-					run := cj.baseRun
-					if tooLarge {
-						run = memory.run
-					}
-					s.blocked[cj.partition] = blockedMerge{run, err}
-				} else if err != nil && !errors.Is(err, errStopped) && s.err == nil {
-					s.err = err
-				}
+				s.finishJobLocked(cj.partition)
+				s.recordMergeError(cj.partition, cj.baseRun, budgetGen, err)
 				s.idle.Broadcast()
 				s.mu.Unlock()
 				if err != nil && s.opts.OnDiskFull != nil && IsDiskFull(err) {
@@ -3012,21 +3332,8 @@ func (s *Store) startMerges(compact bool) (started, deferred bool) {
 			for _, r := range runs {
 				delete(s.busy, r.id)
 			}
-			s.running--
-			memory, tooLarge := errors.AsType[*MergeMemoryError](err)
-			_, panicked := errors.AsType[*panicerr.Error](err)
-			if tooLarge || panicked {
-				if s.blocked == nil {
-					s.blocked = make(map[int64]blockedMerge)
-				}
-				run := runs[0].id
-				if tooLarge {
-					run = memory.run
-				}
-				s.blocked[runs[0].partition] = blockedMerge{run, err}
-			} else if err != nil && !errors.Is(err, errStopped) && s.err == nil {
-				s.err = err
-			}
+			s.finishJobLocked(runs[0].partition)
+			s.recordMergeError(runs[0].partition, runs[0].id, budgetGen, err)
 			// A drop may wait for this merge.
 			s.idle.Broadcast()
 			s.mu.Unlock()
@@ -3037,6 +3344,45 @@ func (s *Store) startMerges(compact bool) (started, deferred bool) {
 	}
 
 	return len(jobs) > 0, deferred
+}
+
+func (s *Store) finishJobLocked(partition int64) {
+	s.running--
+	s.activeJobs.Store(int32(s.running))
+	if n := s.runningByPart[partition] - 1; n <= 0 {
+		delete(s.runningByPart, partition)
+	} else {
+		s.runningByPart[partition] = n
+	}
+}
+
+// recordMergeError runs under s.mu. If a live memory or policy resize raced
+// past this job, leave the partition unblocked so the completion kick retries
+// under the updated ceiling.
+func (s *Store) recordMergeError(partition int64, run uint64, budgetGen uint64, err error) {
+	if err == nil || errors.Is(err, errStopped) {
+		return
+	}
+	memory, tooLarge := errors.AsType[*MergeMemoryError](err)
+	_, panicked := errors.AsType[*panicerr.Error](err)
+	if !tooLarge && !panicked {
+		if s.err == nil {
+			s.err = err
+		}
+		return
+	}
+	if tooLarge {
+		if budgetGen != s.opts.MergeBudget.Generation() {
+			return
+		}
+		if memory.run != 0 {
+			run = memory.run
+		}
+	}
+	if s.blocked == nil {
+		s.blocked = make(map[int64]blockedMerge)
+	}
+	s.blocked[partition] = blockedMerge{run, err}
 }
 
 func mergeRangeCount(rows uint64, cores, runs, blockRows int) int {
@@ -3098,24 +3444,45 @@ func (s *Store) mergeRuns(runs []sortedRun, intermediate, lone bool) (err error)
 	} else if s.opts.MergeWorkers != nil {
 		coresLimit = max(1, cap(s.opts.MergeWorkers))
 	}
+	// Share the worker pool evenly across concurrent intermediate jobs without
+	// starving single-job or idle drains.
+	if intermediate {
+		if concurrent := int(s.activeJobs.Load()); concurrent > 1 {
+			coresLimit = max(1, coresLimit/concurrent)
+		}
+	}
 	n := mergeRangeCount(rows, coresLimit, len(runs), s.opts.BlockRows)
 	rm := &rangeMerges{s: s, srcs: srcs, runs: len(runs), opts: s.partOptions(), lone: lone, workerPool: s.workerPool, targetLoc: targetLoc}
 	rm.opts.Intermediate = intermediate
+	if intermediate && targetLoc == manifest.LocationLocal && tier+1 < s.mergePolicy().DeferWordIndexTier &&
+		(!rm.opts.NoWordIndex || !rm.opts.NoNgramFilter || rm.opts.Dictionary || rm.opts.ZstdDict) {
+		rm.opts.DeferredIndexes = true
+		rm.opts.NoWordIndex = true
+		rm.opts.NoNgramFilter = true
+		rm.opts.Dictionary = false
+		rm.opts.ZstdDict = false
+		if s.opts.FlushLevel != 0 {
+			rm.opts.Level = s.opts.FlushLevel
+		}
+	}
 	if rm.opts.FilterGroupBlocks == 0 {
 		rm.opts.FilterGroupBlocks = part.CompactFilterGroupBlocks
 	}
 	if rm.opts.FilterGroupBytes == 0 {
 		rm.opts.FilterGroupBytes = part.CompactFilterGroupBytes
 	}
-	// Flushed runs have no lists of words, and may be at another level:
-	// their blocks are encoded again, not taken over as they are stored.
-	flushed := map[*part.Part]bool{}
-	for _, r := range runs {
-		for _, h := range r.parts {
-			flushed[h.Part] = r.tier == 0
+	// Final or non-deferred writers must re-encode flushed blocks and any
+	// deferred-index parts so word lists, n-gram filters, dictionaries, and
+	// the configured compression level are built.
+	if !rm.opts.DeferredIndexes {
+		rewrite := make(map[*part.Part]bool, len(srcs))
+		for i, h := range inputs {
+			if h.Tier == 0 || h.MetaDeferredIndexes() || srcs[i].DeferredIndexes() {
+				rewrite[srcs[i]] = true
+			}
 		}
+		rm.opts.Stored = func(p *part.Part) bool { return !rewrite[p] }
 	}
-	rm.opts.Stored = func(p *part.Part) bool { return !flushed[p] }
 	if err := rm.plan(s.mergeCtx, n); err != nil {
 		if errors.Is(err, ErrMergeMemory) && len(runs) > 2 {
 			// Leave an unmatched run for the next turn. Each commit
@@ -3447,7 +3814,7 @@ func (rm *rangeMerges) merge(r *mergeRange) error {
 	rm.filesMu.Unlock()
 	opts := rm.opts
 	opts.MergeBytes = r.bytes
-	if !rm.lone {
+	if !rm.lone && !(rm.opts.Intermediate && rm.s.activeJobs.Load() > 1) {
 		opts.AcquireCore = rm.acquireCore
 	}
 	opts.RecentRows = len(opts.SortKey) > 0
@@ -3608,11 +3975,15 @@ const pressingBytes = 16 << 20
 var errStopped = errors.New("colstore: merge stopped by Close")
 
 // giveWay runs before every write of a merge: it holds the merge back while
-// rows wait in the buffers for a flush or a flush is writing them, and fewer
-// runs are due to be merged than the backlog that merges may not let grow,
-// and it stops the merge once the store closes.
+// rows wait in the buffers for a flush or a flush is writing them, until
+// schedulable tiered runs reach half the backlog watermark (where worker
+// permits begin ramping up), and stops the merge once the store closes.
 func (s *Store) giveWay() error {
-	for (s.flushWrites.Load() > 0 || s.buffered.Load() >= pressingBytes) && int(s.scheduled.Load()) < s.opts.MergeBacklog && !s.opts.Admission.Active() && !s.closed.Load() && s.opts.MergeBudget.draining.Load() == 0 {
+	for (s.flushWrites.Load() > 0 || s.buffered.Load() >= pressingBytes) && !s.closed.Load() {
+		backlog := s.mergePolicy().Backlog
+		if backlog <= 0 || s.ScheduledRuns() >= max(1, backlog/2) || s.opts.Admission.Active() || s.opts.MergeBudget.draining.Load() != 0 {
+			break
+		}
 		time.Sleep(2 * time.Millisecond)
 	}
 	if s.closed.Load() {

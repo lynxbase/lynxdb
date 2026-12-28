@@ -201,6 +201,12 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 		runtimeCfg.Storage.MinFreeSpace = cfg.Storage.MinFreeSpace
 		runtimeCfg.Storage.MergeMemory = cfg.Storage.MergeMemory
 		runtimeCfg.Storage.MergeWorkers = cfg.Storage.MergeWorkers
+		runtimeCfg.Storage.MergeFanIn = cfg.Storage.MergeFanIn
+		runtimeCfg.Storage.MergeMaxConcurrent = cfg.Storage.MergeMaxConcurrent
+		runtimeCfg.Storage.MergeBacklog = cfg.Storage.MergeBacklog
+		runtimeCfg.Storage.MergeBoostWorkers = cfg.Storage.MergeBoostWorkers
+		runtimeCfg.Storage.LoneRewriteWorkers = cfg.Storage.LoneRewriteWorkers
+		runtimeCfg.Storage.MergeDeferWordIndexTier = cfg.Storage.MergeDeferWordIndexTier
 		runtimeCfg.Storage.SpillDir = cfg.Storage.SpillDir
 		runtimeCfg.Storage.MaxSpillBytes = cfg.Storage.MaxSpillBytes
 		if cfg.Storage.Partition > 0 {
@@ -372,8 +378,9 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 			HotMaxBytes:             cfg.Storage.HotMaxBytes.Int64(),
 			MoveFactor:              cfg.Storage.MoveFactor,
 			TierBandwidthLimit:      cfg.Storage.TierBandwidthLimit.Int64(),
-			MergeMemory:             cfg.Storage.MergeMemory.Int64(),
-			MergeWorkers:            cfg.Storage.MergeWorkers,
+			MergeMemory:             runtimeCfg.Storage.MergeMemory.Int64(),
+			MergeWorkers:            runtimeCfg.Storage.MergeWorkers,
+			MergePolicy:             mergePolicy(runtimeCfg.Storage),
 			MaxQueryWorkers:         runtimeCfg.Query.MaxWorkers,
 			Partition:               cfg.Storage.Partition.Duration(),
 			ColdRecompactRatio:      cfg.Storage.ColdRecompactRatio,
@@ -1860,6 +1867,17 @@ func requirePathValue(r *http.Request, w http.ResponseWriter, key string) (strin
 	}
 
 	return val, true
+}
+
+func mergePolicy(s config.StorageConfig) colstore.MergePolicy {
+	return colstore.MergePolicy{
+		FanIn:              s.MergeFanIn,
+		MaxConcurrent:      s.MergeMaxConcurrent,
+		Backlog:            s.MergeBacklog,
+		BoostWorkers:       s.MergeBoostWorkers,
+		LoneRewriteWorkers: s.LoneRewriteWorkers,
+		DeferWordIndexTier: s.MergeDeferWordIndexTier,
+	}
 }
 
 func backpressureConfig(i config.IngestConfig) colstore.BackpressureConfig {

@@ -173,16 +173,17 @@ func (c *Column) appendRange(dst []byte, lo, hi int) []byte {
 // Block builders already hold flat columns. Only a direct write of a
 // multi-page ingest batch needs copies, shared by planning and encoding.
 func (b *Batch) FlatColumns() []*Column {
+	src := b.activeCols()
 	if b.opts.TargetBytes <= 0 {
-		return b.cols
+		return src
 	}
 	var cols []*Column
-	for i, c := range b.cols {
+	for i, c := range src {
 		if c.base == 0 {
 			continue
 		}
 		if cols == nil {
-			cols = slices.Clone(b.cols)
+			cols = slices.Clone(src)
 		}
 		flat := *c
 		flat.Data = c.appendRange(nil, 0, c.base+len(c.Data))
@@ -190,7 +191,7 @@ func (b *Batch) FlatColumns() []*Column {
 		cols[i] = &flat
 	}
 	if cols == nil {
-		return b.cols
+		return src
 	}
 	return cols
 }

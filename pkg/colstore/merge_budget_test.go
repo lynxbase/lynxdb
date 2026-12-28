@@ -565,3 +565,68 @@ func TestDefaultFlushSlotsScaling(t *testing.T) {
 		}
 	}
 }
+
+func TestMergeBudgetLiveResize(t *testing.T) {
+	root := mem.NewRootPool(100 << 20)
+	b := NewMergeBudgetWithPool(root.Merge)
+	if !b.TryAcquire(30 << 20) {
+		t.Fatal("expected initial elastic reservation to succeed")
+	}
+	// Raising above the elastic usage repays the query loan immediately and
+	// allows growth past the startup ceiling.
+	root.ConfigureMergeLimit(60 << 20)
+	b.NotifyLimitChanged()
+	b.Release(30 << 20)
+	if !root.Query.TryReserve(root.Query.Limit()) {
+		t.Fatal("query pool lost capacity to a stranded merge loan")
+	}
+	root.Query.Release(root.Query.Limit())
+	if !b.TryAcquire(55 << 20) {
+		t.Fatal("budget did not grow beyond startup limit")
+	}
+	// Shrinking blocks new admissions until active reservations drain.
+	root.ConfigureMergeLimit(10 << 20)
+	b.NotifyLimitChanged()
+	if b.TryAcquire(1) {
+		t.Fatal("admitted reservation above reduced limit")
+	}
+	b.Release(55 << 20)
+	// Returning to auto restores elastic borrowing immediately.
+	root.ConfigureMergeLimit(0)
+	b.NotifyLimitChanged()
+	if !b.TryAcquire(40 << 20) {
+		t.Fatal("elastic borrowing not restored after returning to auto")
+	}
+	b.Release(40 << 20)
+
+	// Blocked acquire wakes immediately when the limit grows and notifies.
+	root.ConfigureMergeLimit(20 << 20)
+	if !b.TryAcquire(15 << 20) {
+		t.Fatal("reserve 15 MiB")
+	}
+	acquired := make(chan error, 1)
+	go func() {
+		acquired <- b.acquire(t.Context(), 10<<20)
+	}()
+	select {
+	case err := <-acquired:
+		t.Fatalf("acquire should block while 15/20 MiB used: %v", err)
+	case <-time.After(10 * time.Millisecond):
+	}
+	genBefore := b.Generation()
+	root.ConfigureMergeLimit(40 << 20)
+	b.NotifyLimitChanged()
+	if b.Generation() <= genBefore {
+		t.Fatal("expected Generation to advance on NotifyLimitChanged")
+	}
+	select {
+	case err := <-acquired:
+		if err != nil {
+			t.Fatalf("acquire failed after limit growth: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("acquire did not wake after NotifyLimitChanged")
+	}
+	b.Release(15 << 20)
+	b.Release(10 << 20)
+}

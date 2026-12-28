@@ -54,6 +54,13 @@ var (
 	flagIngestBufferWaitTimeout        string
 	flagIngestMaxIndexes               int
 	flagStorageMergeWorkers            int
+	flagStorageMergeMemory             string
+	flagStorageMergeFanIn              int
+	flagStorageMergeMaxConcurrent      int
+	flagStorageMergeBacklog            int
+	flagStorageMergeBoostWorkers       int
+	flagStorageLoneRewriteWorkers      int
+	flagStorageMergeDeferWordIndexTier int
 	flagStorageSpillDir                string
 	flagStorageMaxSpillBytes           string
 	flagStorageColdLocalDir            string
@@ -117,6 +124,13 @@ func newServerCmd(app *App) *cobra.Command {
 	serverCmd.Flags().String("ingest-backpressure-wait-timeout", "5s", "Maximum wait for compaction before 429 (0 = immediate)")
 	serverCmd.Flags().IntVar(&flagIngestMaxIndexes, "ingest-max-indexes", 0, "Optional safety cap on total indexes (0 = unlimited)")
 	serverCmd.Flags().IntVar(&flagStorageMergeWorkers, "storage-merge-workers", 0, "Server-wide concurrent merge worker cap (0 = auto)")
+	serverCmd.Flags().StringVar(&flagStorageMergeMemory, "storage-merge-memory", "", "Shared merge memory budget across all indexes (0 = auto)")
+	serverCmd.Flags().IntVar(&flagStorageMergeFanIn, "storage-merge-fan-in", 0, "Runs per tiered merge (0 = 16, otherwise 2..64)")
+	serverCmd.Flags().IntVar(&flagStorageMergeMaxConcurrent, "storage-merge-max-concurrent", 0, "Max concurrent merge jobs per index and per partition (0 = auto)")
+	serverCmd.Flags().IntVar(&flagStorageMergeBacklog, "storage-merge-backlog", 0, "Schedulable runs before full merge boost (0 = 64, ramps from half)")
+	serverCmd.Flags().IntVar(&flagStorageMergeBoostWorkers, "storage-merge-boost-workers", 0, "Busy worker ceiling under backlog in auto mode (0 = half of CPUs)")
+	serverCmd.Flags().IntVar(&flagStorageLoneRewriteWorkers, "storage-lone-rewrite-workers", 0, "Concurrent single-run rewrites across indexes (0 = up to 2)")
+	serverCmd.Flags().IntVar(&flagStorageMergeDeferWordIndexTier, "storage-merge-defer-word-index-tier", 0, "Build word lists, n-grams, and dicts at this output tier or on final rewrite (0 = always)")
 	serverCmd.Flags().StringVar(&flagStorageSpillDir, "storage-spill-dir", "", "Scratch directory for out-of-core spill files (empty = <data_dir>/spill)")
 	serverCmd.Flags().StringVar(&flagStorageMaxSpillBytes, "storage-max-spill-bytes", "", "Max disk bytes for out-of-core spill files (0 = auto)")
 	serverCmd.Flags().StringVar(&flagStorageColdLocalDir, "storage-cold-local-dir", "", "Second local volume directory for older partitions (empty = disabled)")

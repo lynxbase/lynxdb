@@ -204,3 +204,72 @@ func TestS3TierManager_PausesOnS3Outage(t *testing.T) {
 		t.Fatalf("partition after failed offload = %+v, want hot", parts)
 	}
 }
+
+func TestHybridRestartReservesOffloadedS3PartIDs(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	dir := t.TempDir()
+	mem := objstore.NewMemStore()
+	openHybrid := func() *colstore.Store {
+		t.Helper()
+		s3m := manifest.NewS3Store(manifest.S3Options{Store: mem, Prefix: "indexes/t1"})
+		s, err := colstore.OpenStore(dir, colstore.StoreOptions{
+			Mode:          colstore.StorageModeHybrid,
+			StoreID:       "logs",
+			TimeField:     "_time",
+			Partition:     24 * time.Hour,
+			FlushInterval: -1,
+			MergeFanIn:    -1,
+			ObjStore:      mem,
+			ObjPrefix:     "indexes/t1",
+			S3Manifest:    s3m,
+			OpenRemoteSource: func(entry manifest.PartEntry) part.PartSource {
+				return cache.NewTieredReader(mem, nil, nil, objstore.ObjectMeta{
+					Key:  entry.Key,
+					Size: int64(entry.Size),
+					ETag: entry.ETag,
+				})
+			},
+		})
+		if err != nil {
+			t.Fatalf("OpenStore: %v", err)
+		}
+		return s
+	}
+
+	base := time.Now().UTC().Truncate(24 * time.Hour)
+	day1 := base.Add(-48 * time.Hour)
+	day2 := base.Add(-24 * time.Hour)
+
+	s := openHybrid()
+	// Flush day2 before day1 so the offloaded S3 part owns the highest PartID.
+	ingestPartition(t, s, day2, 40)
+	ingestPartition(t, s, day1, 50)
+	if _, err := s.MovePartition(ctx, day1, manifest.LocationS3); err != nil {
+		t.Fatalf("MovePartition: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened := openHybrid()
+	ingestPartition(t, reopened, day2.Add(time.Hour), 10)
+	snap := reopened.Table().Snapshot()
+	seenIDs := make(map[uint64]string, len(snap.Parts()))
+	var totalRows uint64
+	for _, h := range snap.Parts() {
+		if prev, dup := seenIDs[h.Entry.PartID]; dup {
+			t.Fatalf("duplicate PartID %d reused across %s and %s", h.Entry.PartID, prev, h.Entry.Key)
+		}
+		seenIDs[h.Entry.PartID] = h.Entry.Key
+		totalRows += h.MetaRows()
+	}
+	snap.Release()
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if totalRows != 100 {
+		t.Fatalf("totalRows = %d, want 100", totalRows)
+	}
+}

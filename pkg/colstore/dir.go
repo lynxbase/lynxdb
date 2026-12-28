@@ -467,6 +467,7 @@ func OpenDirWithOptions(path string, opts DirOptions) (*Dir, error) {
 			if pe.Run >= d.nextRun.Load() {
 				d.nextRun.Store(pe.Run + 1)
 			}
+			d.skipEntryID(pe)
 			if pe.Location == manifest.LocationLocalCold {
 				d.missingCold = append(d.missingCold, *pe)
 				continue
@@ -475,9 +476,11 @@ func OpenDirWithOptions(path string, opts DirOptions) (*Dir, error) {
 		}
 	} else {
 		for i := range snap.Parts {
-			if run := snap.Parts[i].Run; run >= d.nextRun.Load() {
-				d.nextRun.Store(run + 1)
+			pe := &snap.Parts[i]
+			if pe.Run >= d.nextRun.Load() {
+				d.nextRun.Store(pe.Run + 1)
 			}
+			d.skipEntryID(pe)
 		}
 	}
 	handles, refs, missingEntries, badIdx, err := d.openManyEntries(openParts, opts.ColdOnMissing == ColdOnMissingSetAside)
@@ -607,9 +610,7 @@ func (d *Dir) openS3Primary(stagingMaxBytes int64) (*Dir, error) {
 		if pe.Run >= d.nextRun.Load() {
 			d.nextRun.Store(pe.Run + 1)
 		}
-		if pe.PartID >= d.nextID.Load() {
-			d.nextID.Store(pe.PartID + 1)
-		}
+		d.skipEntryID(&pe)
 		h, ref := d.newRemoteHandle(pe)
 		d.live[h] = ref
 		handles = append(handles, h)
@@ -1067,6 +1068,15 @@ func (d *Dir) mark(slot int, m manifest.EndMark) {
 	_, _ = d.end.WriteAt(m.Bytes(), int64(slot)*16)
 }
 
+// skipEntryID reserves a manifest part's ID even when its file is absent from
+// local directory scans (unmounted cold volumes under set_aside or S3 parts).
+func (d *Dir) skipEntryID(pe *manifest.PartEntry) {
+	if pe.PartID >= d.nextID.Load() {
+		d.nextID.Store(pe.PartID + 1)
+	}
+	d.skipID(pe.Key)
+}
+
 func (d *Dir) skipID(name string) {
 	if id, ok := partID(name); ok && id >= d.nextID.Load() {
 		d.nextID.Store(id + 1)
@@ -1126,8 +1136,9 @@ func buildPartEntry(name string, loc manifest.Location, meta PartMeta, p *part.P
 			DirsOff:   p.DirsOff(),
 			DirsLen:   p.DirsLen(),
 		},
-		KeyBounds:   kb,
-		BlobSidecar: blobSidecar,
+		KeyBounds:       kb,
+		BlobSidecar:     blobSidecar,
+		DeferredIndexes: p.DeferredIndexes(),
 	}
 }
 
@@ -2055,6 +2066,27 @@ func (d *Dir) commitWithWAL(add []*PartFile, remove []*Handle, walFn walWatermar
 	return d.commitWithWALAndLedger(add, remove, walFn, nil, publish)
 }
 
+// duplicateMergeInputs keeps duplicate retirement checks linear for large
+// merges under the manifest lock while avoiding map allocations on small sets.
+func duplicateMergeInputs(parts []*Handle) bool {
+	if len(parts) <= 32 {
+		for i, h := range parts {
+			if slices.Contains(parts[:i], h) {
+				return true
+			}
+		}
+		return false
+	}
+	seen := make(map[*Handle]bool, len(parts))
+	for _, h := range parts {
+		if seen[h] {
+			return true
+		}
+		seen[h] = true
+	}
+	return false
+}
+
 func (d *Dir) commitWithWALAndLedger(add []*PartFile, remove []*Handle, walFn walWatermarkFunc, ledger []manifest.LoadLedgerEntry, publish func(add, remove []*Handle) error) (handles []*Handle, err error) {
 	if d.mode == StorageModeS3Primary || slices.ContainsFunc(add, func(pf *PartFile) bool { return pf.loc == manifest.LocationS3 }) {
 		return d.commitS3WithWALAndLedger(add, remove, walFn, ledger, publish)
@@ -2125,9 +2157,12 @@ func (d *Dir) commitWithWALAndLedger(add []*PartFile, remove []*Handle, walFn wa
 		addEntries[i] = h.Entry
 	}
 	gone := make([]manifest.RetiredEntry, 0, len(remove))
-	for i, h := range remove {
+	if duplicateMergeInputs(remove) {
+		return handles, ErrUnknownPart
+	}
+	for _, h := range remove {
 		ref := d.live[h]
-		if ref == nil || slices.Contains(remove[:i], h) {
+		if ref == nil {
 			return handles, ErrUnknownPart
 		}
 		gone = append(gone, manifest.RetiredEntry{

@@ -179,6 +179,19 @@ func (h *Handle) MetaSize() uint64 {
 	return h.Entry.Size
 }
 
+// MetaDeferredIndexes reports whether this part was written with deferred
+// indexes without triggering lazy remote I/O.
+func (h *Handle) MetaDeferredIndexes() bool {
+	if h.Entry.DeferredIndexes {
+		return true
+	}
+	if p := h.opened.Load(); p != nil {
+		return p.DeferredIndexes()
+	}
+
+	return false
+}
+
 func (h *Handle) setMappedRanges(data, blocks []byte) {
 	if len(data) > 0 {
 		h.dataBase = uintptr(unsafe.Pointer(unsafe.SliceData(data)))

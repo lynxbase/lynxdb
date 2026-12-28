@@ -65,6 +65,8 @@ func TestLXMFCodecRoundTripRawAndZstd(t *testing.T) {
 				}
 			}
 			parts[2].Impacts = &ImpactRef{ETag: "impact-tag", Size: 32768, Tail: 4096}
+			parts[5].DeferredIndexes = true
+			parts[127].DeferredIndexes = true
 			want := DeltaRecord{
 				Seq:             512,
 				ParentSeq:       511,

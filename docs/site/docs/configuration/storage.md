@@ -13,8 +13,14 @@ The `storage` section sets defaults for new indexes and the flush interval for a
 | `retention` | `LYNXDB_RETENTION` | `7d` | Default age limit. `0` disables age retention for indexes that inherit it. |
 | `storage.min_free_space` | `LYNXDB_STORAGE_MIN_FREE_SPACE` | `0` | Pause ingest below this much free space on the index volume, for example `2gb`. Zero disables the threshold. A full disk still pauses ingest. |
 | `storage.max_bytes` | `LYNXDB_STORAGE_MAX_BYTES` | `0` | Remove the oldest partitions above this combined size of all indexes. Zero disables the limit. |
-| `storage.merge_memory` | `LYNXDB_STORAGE_MERGE_MEMORY` | `0` | [Memory for merges](#merge-memory) across all indexes, for example `16gb`. Zero auto-sizes to 20% of effective host or cgroup memory (`RootPool.Merge`). |
-| `storage.merge_workers` | `LYNXDB_STORAGE_MERGE_WORKERS` | `0` | Server-wide cap on concurrent background merge workers across all indexes. Zero enables automatic adaptive pacing (`max(2, GOMAXPROCS/4)` under contention, boosting to `GOMAXPROCS/2` under merge backlog, and using all `GOMAXPROCS` when idle). |
+| `storage.merge_memory` | `LYNXDB_STORAGE_MERGE_MEMORY` | `0` | [Memory for merges](#merge-memory) across all indexes, for example `16gb`. Zero auto-sizes to 20% of effective host or cgroup memory (`RootPool.Merge`). Hot-reloadable. |
+| `storage.merge_workers` | `LYNXDB_STORAGE_MERGE_WORKERS` | `0` | Server-wide cap on concurrent background merge workers across all indexes. Zero enables automatic adaptive pacing (`max(2, GOMAXPROCS/4)` under contention, ramping to `storage.merge_boost_workers` under backlog, and using all `GOMAXPROCS` when idle). Hot-reloadable. |
+| `storage.merge_fan_in` | `LYNXDB_STORAGE_MERGE_FAN_IN` | `0` | Number of runs per tier combined in one tiered merge (`0` means `16`; otherwise `2` to `64`). Hot-reloadable. |
+| `storage.merge_max_concurrent` | `LYNXDB_STORAGE_MERGE_MAX_CONCURRENT` | `0` | Maximum concurrent merge jobs per index and per partition (`0` caps each partition at `max(2, min(4, GOMAXPROCS/4))` while letting distinct partitions and explicit `Compact()` run in parallel up to the worker pool and merge budget). Hot-reloadable. |
+| `storage.merge_backlog` | `LYNXDB_STORAGE_MERGE_BACKLOG` | `0` | Schedulable tiered run watermark at which merge workers reach full boost (`0` means `64`; worker boost and non-yielding merge writes start at half). Hot-reloadable. |
+| `storage.merge_boost_workers` | `LYNXDB_STORAGE_MERGE_BOOST_WORKERS` | `0` | Busy-backlog worker ceiling in auto mode (`0` means `GOMAXPROCS/2`, capped at `GOMAXPROCS`). Hot-reloadable. |
+| `storage.lone_rewrite_workers` | `LYNXDB_STORAGE_LONE_REWRITE_WORKERS` | `0` | Server-wide cap on concurrent single-run flush and deferred-index rewrites across indexes (`0` means up to `2`). Hot-reloadable. |
+| `storage.merge_defer_word_index_tier` | `LYNXDB_STORAGE_MERGE_DEFER_WORD_INDEX_TIER` | `0` | Defer word index, n-gram filter, and dictionary construction on local intermediate merge outputs below this tier (`0` builds indexes on every merge). Quiet closed-partition passes, higher tiers, explicit `Compact()`, and cold compaction rewrite deferred parts with full indexes. Hot-reloadable. |
 | `storage.spill_dir` | `LYNXDB_STORAGE_SPILL_DIR` | `""` | Scratch directory for out-of-core spill files. Empty defaults to `<data_dir>/spill`. |
 | `storage.max_spill_bytes` | `LYNXDB_STORAGE_MAX_SPILL_BYTES` | `0` | Hard disk byte cap for out-of-core spill files. Zero auto-sizes to `min(64gb, 50% of free space on spill_dir)`. |
 | `storage.partition` | `LYNXDB_STORAGE_PARTITION` | `24h` (shown as `1d`) | Default partition width for a new index. `0` means `24h`. |
@@ -25,7 +31,7 @@ The `storage` section sets defaults for new indexes and the flush interval for a
 | `storage.word_index` | `LYNXDB_STORAGE_WORD_INDEX` | `true` | Whether new indexes keep lists of the frequent words of their large text columns. See [Word index](#word-index). |
 | `storage.ngram_filter` | `LYNXDB_STORAGE_NGRAM_FILTER` | `true` | Whether new indexes keep per-block 4-gram filters for substring, wildcard and regex pruning. See [N-gram filter](#ngram-filter). |
 
-Changes to these server settings take effect on restart. Existing indexes reopen with their saved sort key, time fields, partition width, part dictionary, word index and n-gram filter settings.
+Changes to the merge concurrency, memory, fan-in, backlog, boost, lone-rewrite, and deferred-index settings take effect immediately via `PATCH /config` or `SIGHUP`. Changes to the other server storage settings take effect on restart. Existing indexes reopen with their saved sort key, time fields, partition width, part dictionary, word index and n-gram filter settings.
 
 ## Merge memory
 
@@ -35,7 +41,7 @@ The default is `20%` of effective process memory (`GOMEMLIMIT` when set, or `85%
 
 The budget covers reservations for decoded blocks and the dictionaries that merges gather. Leave room for memory-mapped files, query results, ingest buffers and the Go runtime. The process's resident memory can exceed the merge budget.
 
-When a range would exceed the budget, the store merges fewer runs at a time. If even the smallest merge cannot fit, increase `storage.merge_memory` and restart the server.
+When a range would exceed the budget, the store merges fewer runs at a time. If even the smallest merge cannot fit, increase `storage.merge_memory` via `PATCH /config` or `SIGHUP` (or restart the server) so blocked partitions retry immediately.
 
 ## Sort key
 

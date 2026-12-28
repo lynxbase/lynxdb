@@ -279,6 +279,24 @@ const (
 	// LYNXDB_STORAGE_MERGE_WORKERS sets the server-wide concurrent merge worker cap (0 = auto).
 	// YAML key: storage.merge_workers. Default: 0 (automatic).
 	LYNXDB_STORAGE_MERGE_WORKERS = "LYNXDB_STORAGE_MERGE_WORKERS"
+	// LYNXDB_STORAGE_MERGE_FAN_IN sets runs per tiered merge (0 = 16, otherwise 2..64).
+	// YAML key: storage.merge_fan_in. Default: 0 (16).
+	LYNXDB_STORAGE_MERGE_FAN_IN = "LYNXDB_STORAGE_MERGE_FAN_IN"
+	// LYNXDB_STORAGE_MERGE_MAX_CONCURRENT sets max concurrent merge jobs per index and per partition.
+	// YAML key: storage.merge_max_concurrent. Default: 0 (automatic).
+	LYNXDB_STORAGE_MERGE_MAX_CONCURRENT = "LYNXDB_STORAGE_MERGE_MAX_CONCURRENT"
+	// LYNXDB_STORAGE_MERGE_BACKLOG sets the schedulable run watermark for full merge boost.
+	// YAML key: storage.merge_backlog. Default: 0 (64).
+	LYNXDB_STORAGE_MERGE_BACKLOG = "LYNXDB_STORAGE_MERGE_BACKLOG"
+	// LYNXDB_STORAGE_MERGE_BOOST_WORKERS sets the busy worker ceiling under merge backlog in auto mode.
+	// YAML key: storage.merge_boost_workers. Default: 0 (half of CPUs).
+	LYNXDB_STORAGE_MERGE_BOOST_WORKERS = "LYNXDB_STORAGE_MERGE_BOOST_WORKERS"
+	// LYNXDB_STORAGE_LONE_REWRITE_WORKERS caps concurrent single-run rewrites across indexes.
+	// YAML key: storage.lone_rewrite_workers. Default: 0 (up to 2).
+	LYNXDB_STORAGE_LONE_REWRITE_WORKERS = "LYNXDB_STORAGE_LONE_REWRITE_WORKERS"
+	// LYNXDB_STORAGE_MERGE_DEFER_WORD_INDEX_TIER defers shallow tier indexes below this output tier.
+	// YAML key: storage.merge_defer_word_index_tier. Default: 0 (always build).
+	LYNXDB_STORAGE_MERGE_DEFER_WORD_INDEX_TIER = "LYNXDB_STORAGE_MERGE_DEFER_WORD_INDEX_TIER"
 	// LYNXDB_STORAGE_MODE selects the storage engine mode: local, hybrid, or s3_primary.
 	// YAML key: storage.mode. Default: local.
 	LYNXDB_STORAGE_MODE = "LYNXDB_STORAGE_MODE"

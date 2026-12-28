@@ -66,7 +66,7 @@ func TestClassifyReloadChanges(t *testing.T) {
 	assertContains(t, changes.RestartRequired, "tls.enabled")
 	assertContains(t, changes.RestartRequired, "auth.enabled")
 	assertContains(t, changes.RestartRequired, "storage.partition")
-	assertContains(t, changes.RestartRequired, "storage.merge_memory")
+	assertContains(t, changes.HotReloaded, "storage.merge_memory")
 	assertContains(t, changes.RestartRequired, "storage.time_fields")
 }
 

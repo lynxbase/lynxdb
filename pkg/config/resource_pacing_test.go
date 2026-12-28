@@ -60,10 +60,62 @@ func TestResourcePacingConfigLoadValidateReload(t *testing.T) {
 		t.Fatalf("ValidateWarnings(64 GiB) = %v, want none", warns)
 	}
 
-	// Reload classification: query.max_workers hot-reloads; storage.* require restart.
+	// Reload classification: query.max_workers and storage.merge_workers hot-reload; spill settings require restart.
 	changes := ClassifyReloadChanges(DefaultConfig(), cfg)
 	assertContains(t, changes.HotReloaded, "query.max_workers")
-	for _, key := range []string{"storage.merge_workers", "storage.spill_dir", "storage.max_spill_bytes"} {
+	assertContains(t, changes.HotReloaded, "storage.merge_workers")
+	for _, key := range []string{"storage.spill_dir", "storage.max_spill_bytes"} {
 		assertContains(t, changes.RestartRequired, key)
+	}
+}
+
+func TestMergePolicyEnvValidateAndReload(t *testing.T) {
+	t.Setenv(LYNXDB_STORAGE_MERGE_MEMORY, "8gb")
+	t.Setenv(LYNXDB_STORAGE_MERGE_WORKERS, "5")
+	t.Setenv(LYNXDB_STORAGE_MERGE_FAN_IN, "8")
+	t.Setenv(LYNXDB_STORAGE_MERGE_MAX_CONCURRENT, "4")
+	t.Setenv(LYNXDB_STORAGE_MERGE_BACKLOG, "32")
+	t.Setenv(LYNXDB_STORAGE_MERGE_BOOST_WORKERS, "6")
+	t.Setenv(LYNXDB_STORAGE_LONE_REWRITE_WORKERS, "3")
+	t.Setenv(LYNXDB_STORAGE_MERGE_DEFER_WORD_INDEX_TIER, "2")
+
+	cfg, _, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	applied, changes := Reload(DefaultConfig(), cfg)
+	s := applied.Storage
+	if s.MergeMemory != 8*GB || s.MergeWorkers != 5 || s.MergeFanIn != 8 || s.MergeMaxConcurrent != 4 ||
+		s.MergeBacklog != 32 || s.MergeBoostWorkers != 6 || s.LoneRewriteWorkers != 3 || s.MergeDeferWordIndexTier != 2 {
+		t.Fatalf("unexpected reloaded storage config: %+v (changes=%+v)", s, changes)
+	}
+	for _, key := range []string{
+		"storage.merge_memory", "storage.merge_workers", "storage.merge_fan_in",
+		"storage.merge_max_concurrent", "storage.merge_backlog", "storage.merge_boost_workers",
+		"storage.lone_rewrite_workers", "storage.merge_defer_word_index_tier",
+	} {
+		assertContains(t, changes.HotReloaded, key)
+	}
+
+	for _, tc := range []struct {
+		name string
+		edit func(*StorageConfig)
+		want string
+	}{
+		{"negative merge_workers", func(s *StorageConfig) { s.MergeWorkers = -1 }, "storage.merge_workers"},
+		{"fan_in=1", func(s *StorageConfig) { s.MergeFanIn = 1 }, "storage.merge_fan_in"},
+		{"fan_in>64", func(s *StorageConfig) { s.MergeFanIn = 65 }, "storage.merge_fan_in"},
+		{"negative max_concurrent", func(s *StorageConfig) { s.MergeMaxConcurrent = -1 }, "storage.merge_max_concurrent"},
+		{"negative backlog", func(s *StorageConfig) { s.MergeBacklog = -1 }, "storage.merge_backlog"},
+		{"negative boost_workers", func(s *StorageConfig) { s.MergeBoostWorkers = -1 }, "storage.merge_boost_workers"},
+		{"negative lone_rewrite", func(s *StorageConfig) { s.LoneRewriteWorkers = -1 }, "storage.lone_rewrite_workers"},
+		{"defer_tier>64", func(s *StorageConfig) { s.MergeDeferWordIndexTier = 65 }, "storage.merge_defer_word_index_tier"},
+	} {
+		bad := *applied
+		tc.edit(&bad.Storage)
+		err := bad.Validate()
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: Validate() = %v, want %q", tc.name, err, tc.want)
+		}
 	}
 }
