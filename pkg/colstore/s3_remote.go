@@ -265,14 +265,14 @@ func ManifestTailHint(e manifest.PartEntry) part.TailHint {
 }
 
 // NeedsPrepare reports whether s contains any unopened lazy or LocationS3
-// handle, or requires bounded-pool pinning before reading.
+// handle, or requires time-range pruning before reading.
 // In unbounded local mmap mode, every handle is eagerly open and non-S3 so
 // this inlines to a tight pointer/location loop with zero allocations.
 func (s *Snapshot) NeedsPrepare() bool {
 	if s == nil || s.prepared {
 		return false
 	}
-	if s.rcuStripe < 0 && s.v.pool != nil {
+	if s.rcuStripe < 0 && !s.pinned && s.v.pool != nil {
 		return len(s.v.parts) > 0
 	}
 	for _, h := range s.v.parts {
@@ -284,7 +284,11 @@ func (s *Snapshot) NeedsPrepare() bool {
 }
 
 // PrepareTimeRange prunes parts outside [minT, maxT] using manifest metadata
-// before opening and pinning any surviving lazy/pooled handles concurrently.
+// and concurrently opens any surviving non-pooled lazy/LocationS3 handles.
+//
+// Pooled local handles (h.pool != nil) are pruned by manifest time bounds
+// without being eagerly opened or pinned here; Snapshot.Scan and per-part
+// readers pin them on demand in bounded windows within storage.max_mapped_parts.
 //
 // In unbounded local mmap mode (all handles already open and non-S3),
 // PrepareTimeRange inlines its fast path and returns (s, false, nil) with zero
@@ -304,29 +308,38 @@ func (s *Snapshot) prepareTimeRangeSlow(ctx context.Context, minT, maxT int64) (
 		minT, maxT = math.MinInt64, math.MaxInt64
 	}
 	if minT > maxT {
-		return keepPrepared(nil, s.key, nil), true, nil
+		return keepPruned(nil, s.key, s.v.pool, s.rcuStripe >= 0), true, nil
 	}
 
-	// Prune by manifest time bounds BEFORE opening lazy S3 or evicted local parts.
+	// Prune by manifest time bounds BEFORE opening lazy S3 parts.
+	// Local pooled handles stay unpinned so broad queries never pin the whole
+	// table ahead of bounded scan windows.
 	surviving := make([]*Handle, 0, len(parts))
-	leases := make([]PartLease, 0, len(parts))
 	var needOpen []int
+	pruned := false
+	hasRemote := false
 	for _, h := range parts {
 		lo, hi := h.MetaTimeBounds()
 		if hi < minT || lo > maxT {
+			pruned = true
 			continue
 		}
 		idx := len(surviving)
 		surviving = append(surviving, h)
-		if _, lease, ok := h.TryPin(); ok {
-			leases = append(leases, lease)
-		} else {
-			leases = append(leases, PartLease{})
-			needOpen = append(needOpen, idx)
+		if h.pool == nil {
+			if h.Entry.Location == manifest.LocationS3 {
+				hasRemote = true
+			}
+			if !h.IsOpen() {
+				needOpen = append(needOpen, idx)
+			}
 		}
 	}
 	if len(surviving) == 0 {
-		return keepPrepared(nil, s.key, nil), true, nil
+		return keepPruned(nil, s.key, s.v.pool, s.rcuStripe >= 0), true, nil
+	}
+	if !pruned && !hasRemote && len(needOpen) == 0 {
+		return s, false, nil
 	}
 
 	tracker := SkippedS3TrackerFrom(ctx)
@@ -338,7 +351,7 @@ func (s *Snapshot) prepareTimeRangeSlow(ctx context.Context, minT, maxT int64) (
 		workers := min(len(needOpen), max(4, runtime.GOMAXPROCS(0)))
 		if workers == 1 {
 			idx := needOpen[0]
-			_, leases[idx], openErrs[0] = surviving[idx].Pin(ctx)
+			_, openErrs[0] = surviving[idx].EnsureOpen(ctx)
 		} else {
 			var next atomic.Int64
 			var wg sync.WaitGroup
@@ -352,7 +365,7 @@ func (s *Snapshot) prepareTimeRangeSlow(ctx context.Context, minT, maxT int64) (
 							continue
 						}
 						idx := needOpen[i]
-						_, leases[idx], openErrs[i] = surviving[idx].Pin(ctx)
+						_, openErrs[i] = surviving[idx].EnsureOpen(ctx)
 					}
 				}()
 			}
@@ -373,10 +386,8 @@ func (s *Snapshot) prepareTimeRangeSlow(ctx context.Context, minT, maxT int64) (
 					skipped[idx] = true
 					continue
 				}
-				releaseLeases(leases)
 				return nil, false, fmt.Errorf("%w: %w", ErrS3Unavailable, oerr)
 			}
-			releaseLeases(leases)
 			if isPartReadFault(oerr) {
 				return nil, false, h.MarkDamaged(oerr)
 			}
@@ -386,22 +397,14 @@ func (s *Snapshot) prepareTimeRangeSlow(ctx context.Context, minT, maxT int64) (
 
 	ioStats := objstore.IOStatsFrom(ctx)
 	kept := surviving[:0]
-	keptLeases := leases[:0]
 	for i, h := range surviving {
 		if skipped != nil && skipped[i] {
-			leases[i].Release()
 			continue
 		}
 		if h.Entry.Location == manifest.LocationS3 {
 			ioStats.RecordPartRead()
 		}
 		kept = append(kept, h)
-		if leases[i].h != nil {
-			keptLeases = append(keptLeases, leases[i])
-		}
 	}
-	if len(keptLeases) == 0 {
-		keptLeases = nil
-	}
-	return keepPrepared(kept, s.key, keptLeases), true, nil
+	return keepPruned(kept, s.key, s.v.pool, s.rcuStripe >= 0), true, nil
 }

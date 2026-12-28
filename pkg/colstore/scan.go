@@ -80,6 +80,12 @@ type ScanOptions struct {
 	// many blocks next as the rows so far say are needed. It is asked while
 	// no block is scanned.
 	Kept func() (have, want int)
+	// MaxPinnedParts optionally caps how many parts a single bounded-pool scan
+	// batch may pin simultaneously (0 = use the pool's effective cap).
+	MaxPinnedParts int
+	// OnBatchDone, when set, runs at the end of each scan batch while that
+	// batch's parts are still pinned, before their leases are released.
+	OnBatchDone func() error
 }
 
 // rampFrom is the most blocks that a scan takes all at once where it could
@@ -725,6 +731,7 @@ type scanLists struct {
 	queue   unitQueue
 	ids     []uint32
 	empties []*part.Misses
+	opened  []*part.Part
 	// runs holds the runs of blocks of one part that the key leaves.
 	runs [][2]int
 	// waiting numbers the units that a scan in rounds has checked and not
@@ -748,35 +755,27 @@ const (
 
 var scanListsPool = sync.Pool{New: func() any { return new(scanLists) }}
 
+func addScanStatsTotal(total *ScanStats, st ScanStats) {
+	total.Blocks += st.Blocks
+	total.SkippedByTime += st.SkippedByTime
+	total.Limited += st.Limited
+	total.SkippedByKey += st.SkippedByKey
+	total.SkippedByToken += st.SkippedByToken
+	total.SkippedAsEmpty += st.SkippedAsEmpty
+}
+
 // Scan calls fn from several goroutines, in no particular order, for every
 // block that may hold matching rows; a panic or memory fault in a worker
 // fails the scan instead of the process.
 func (s *Snapshot) Scan(ctx context.Context, opts ScanOptions, fn BlockFunc) (ScanStats, error) {
 	parts := s.v.parts
-	if opts.ByTime >= 0 || opts.Bound == nil || len(parts) < 2 {
-		if !s.prepared && s.rcuStripe < 0 && s.v.pool != nil && s.v.pool.hasCap() && opts.ByTime == 0 {
-			if maxM := int(s.v.pool.MaxMappedParts()); maxM > 0 && len(parts) > maxM {
-				var total ScanStats
-				for start := 0; start < len(parts); start += maxM {
-					if err := ctx.Err(); err != nil {
-						return total, err
-					}
-					end := min(start+maxM, len(parts))
-					st, err := s.scanParts(ctx, parts[start:end], nil, opts, fn, false)
-					total.Blocks += st.Blocks
-					total.SkippedByTime += st.SkippedByTime
-					total.Limited += st.Limited
-					total.SkippedByKey += st.SkippedByKey
-					total.SkippedByToken += st.SkippedByToken
-					total.SkippedAsEmpty += st.SkippedAsEmpty
-					if err != nil {
-						return total, err
-					}
-				}
-				return total, nil
-			}
+	if s.NeedsPin() && s.v.pool.hasCap() {
+		if capM := s.v.pool.effectiveCap(); capM > 0 && len(parts) > 0 {
+			return s.scanBounded(ctx, parts, opts, fn, capM)
 		}
-		return s.scanParts(ctx, parts, nil, opts, fn, false)
+	}
+	if opts.ByTime >= 0 || opts.Bound == nil || len(parts) < 2 {
+		return s.scanParts(ctx, parts, nil, nil, opts, fn, false, 0)
 	}
 	// Build block queues only for parts whose times can still reach the
 	// answer. Overlapping parts share a queue and a cutoff, including
@@ -801,11 +800,7 @@ func (s *Snapshot) Scan(ctx context.Context, opts ScanOptions, fn BlockFunc) (Sc
 		lo, hi := parts[0].MetaTimeBounds()
 		if hi < opts.Bound.Load() {
 			for _, h := range parts {
-				var n int64 = 1
-				if p, lease, ok := h.TryPin(); ok {
-					n = int64(p.NumBlocks())
-					lease.Release()
-				}
+				n := int64(max(h.MetaNumBlocks(), 1))
 				total.SkippedByTime += n
 				total.Limited += n
 			}
@@ -820,13 +815,8 @@ func (s *Snapshot) Scan(ctx context.Context, opts ScanOptions, fn BlockFunc) (Sc
 			lo = min(lo, eLo)
 			end++
 		}
-		st, err := s.scanParts(ctx, parts[:end], nil, opts, fn, partBatch > 1)
-		total.Blocks += st.Blocks
-		total.SkippedByTime += st.SkippedByTime
-		total.Limited += st.Limited
-		total.SkippedByKey += st.SkippedByKey
-		total.SkippedByToken += st.SkippedByToken
-		total.SkippedAsEmpty += st.SkippedAsEmpty
+		st, err := s.scanParts(ctx, parts[:end], nil, nil, opts, fn, partBatch > 1, 0)
+		addScanStatsTotal(&total, st)
 		if err != nil {
 			return total, err
 		}
@@ -843,13 +833,217 @@ func (s *Snapshot) Scan(ctx context.Context, opts ScanOptions, fn BlockFunc) (Sc
 	return total, nil
 }
 
+// scanBounded executes Scan in pool-admitted part windows so peak active
+// mappings stay within storage.max_mapped_parts across broad queries, slow
+// streams, and concurrent queries, while preserving time-range pruning and
+// time-bounded early termination.
+func (s *Snapshot) scanBounded(ctx context.Context, parts []*Handle, opts ScanOptions, fn BlockFunc, capM int) (ScanStats, error) {
+	var total ScanStats
+	minT, maxT := opts.MinTime, opts.MaxTime
+	if minT == 0 && maxT == 0 {
+		minT, maxT = math.MinInt64, math.MaxInt64
+	}
+	if minT > maxT {
+		for _, h := range parts {
+			total.SkippedByTime += int64(max(h.MetaNumBlocks(), 1))
+		}
+		return total, nil
+	}
+
+	// Prune parts outside [minT, maxT] via manifest metadata before reserving
+	// any mapping slots or touching disk.
+	var surviving []*Handle
+	if opts.MinTime != 0 || opts.MaxTime != 0 {
+		surviving = make([]*Handle, 0, len(parts))
+		for _, h := range parts {
+			lo, hi := h.MetaTimeBounds()
+			if hi < minT || lo > maxT {
+				total.SkippedByTime += int64(max(h.MetaNumBlocks(), 1))
+				continue
+			}
+			surviving = append(surviving, h)
+		}
+		if len(surviving) == 0 {
+			return total, nil
+		}
+		parts = surviving
+	}
+
+	workers := opts.Workers
+	if workers <= 0 {
+		workers = runtime.GOMAXPROCS(0)
+	}
+	if opts.MaxWorkers > 0 && workers > opts.MaxWorkers {
+		workers = opts.MaxWorkers
+	}
+	maxBatch := capM
+	if opts.MaxPinnedParts > 0 && opts.MaxPinnedParts < maxBatch {
+		maxBatch = opts.MaxPinnedParts
+	}
+	pool := s.v.pool
+
+	// Descending time-bounded scan: sort by MaxTime descending so the tightest
+	// bound is established on the earliest windows.
+	if opts.ByTime < 0 && opts.Bound != nil {
+		if surviving == nil {
+			parts = slices.Clone(parts)
+		}
+		if err := querysort.Stable(ctx, parts, func(a, b *Handle) int {
+			_, aMax := a.MetaTimeBounds()
+			_, bMax := b.MetaTimeBounds()
+			return cmp.Compare(bMax, aMax)
+		}); err != nil {
+			return total, err
+		}
+		partBatch := 1
+		for len(parts) > 0 {
+			if err := ctx.Err(); err != nil {
+				return total, err
+			}
+			lo, hi := parts[0].MetaTimeBounds()
+			if hi < opts.Bound.Load() {
+				for _, h := range parts {
+					n := int64(max(h.MetaNumBlocks(), 1))
+					total.SkippedByTime += n
+					total.Limited += n
+				}
+				break
+			}
+			end := 1
+			for end < len(parts) && end < maxBatch {
+				eLo, eHi := parts[end].MetaTimeBounds()
+				if end >= partBatch && eHi < lo {
+					break
+				}
+				lo = min(lo, eLo)
+				end++
+			}
+			granted, reserved, err := pool.acquireWindow(ctx, end)
+			if err != nil {
+				return total, err
+			}
+			st, err := s.scanParts(ctx, parts[:granted], nil, nil, opts, fn, partBatch > 1, reserved)
+			addScanStatsTotal(&total, st)
+			if err != nil {
+				return total, err
+			}
+			nextBatch := 1
+			if opts.Kept != nil && st.SkippedByToken > st.Blocks*int64(max(workers, 1)) && len(parts) > granted {
+				have, want := opts.Kept()
+				if have < want && slices.ContainsFunc(opts.ColumnTokens, func(set ColumnTokens) bool { return set.Value != nil || set.Match != nil }) {
+					nextBatch = min(2*partBatch, min(max(workers, 1), maxBatch))
+				}
+			}
+			partBatch = nextBatch
+			parts = parts[granted:]
+		}
+		return total, nil
+	}
+
+	// Ascending time-bounded scan: sort by MinTime ascending and chunk by
+	// pool-admitted windows so opts.Bound tightens downward early.
+	if opts.ByTime > 0 && opts.Bound != nil {
+		if surviving == nil {
+			parts = slices.Clone(parts)
+		}
+		if err := querysort.Stable(ctx, parts, func(a, b *Handle) int {
+			aMin, _ := a.MetaTimeBounds()
+			bMin, _ := b.MetaTimeBounds()
+			return cmp.Compare(aMin, bMin)
+		}); err != nil {
+			return total, err
+		}
+		for len(parts) > 0 {
+			if err := ctx.Err(); err != nil {
+				return total, err
+			}
+			lo, hi := parts[0].MetaTimeBounds()
+			if lo > opts.Bound.Load() {
+				for _, h := range parts {
+					n := int64(max(h.MetaNumBlocks(), 1))
+					total.SkippedByTime += n
+					total.Limited += n
+				}
+				break
+			}
+			end := 1
+			for end < len(parts) && end < maxBatch {
+				eLo, eHi := parts[end].MetaTimeBounds()
+				if eLo > hi {
+					break
+				}
+				hi = max(hi, eHi)
+				end++
+			}
+			granted, reserved, err := pool.acquireWindow(ctx, end)
+			if err != nil {
+				return total, err
+			}
+			st, err := s.scanParts(ctx, parts[:granted], nil, nil, opts, fn, false, reserved)
+			addScanStatsTotal(&total, st)
+			if err != nil {
+				return total, err
+			}
+			parts = parts[granted:]
+		}
+		return total, nil
+	}
+
+	// Unordered or NewestFirst scan: sort newest-first when requested, then
+	// stream through pool-admitted windows sized to saturate workers without
+	// pinning unnecessary extra parts.
+	if opts.NewestFirst && opts.Bound == nil && len(parts) > 1 {
+		if surviving == nil {
+			parts = slices.Clone(parts)
+		}
+		if err := querysort.Stable(ctx, parts, func(a, b *Handle) int {
+			_, aMax := a.MetaTimeBounds()
+			_, bMax := b.MetaTimeBounds()
+			return cmp.Compare(bMax, aMax)
+		}); err != nil {
+			return total, err
+		}
+	}
+
+	for len(parts) > 0 {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		want := 0
+		blocks := 0
+		limit := min(len(parts), maxBatch)
+		for want < limit {
+			nb := parts[want].MetaNumBlocks()
+			if nb <= 0 {
+				nb = 1
+			}
+			want++
+			blocks += nb
+			if blocks >= 2*workers && !opts.NewestFirst {
+				break
+			}
+		}
+		granted, reserved, err := pool.acquireWindow(ctx, want)
+		if err != nil {
+			return total, err
+		}
+		st, err := s.scanParts(ctx, parts[:granted], nil, nil, opts, fn, false, reserved)
+		addScanStatsTotal(&total, st)
+		if err != nil {
+			return total, err
+		}
+		parts = parts[granted:]
+	}
+	return total, nil
+}
+
 // ScanPartBlocks scans blocks [start, end) of a single part handle h belonging
 // to s, applying the same time, sort-key, token, and miss pruning as Scan.
 func (s *Snapshot) ScanPartBlocks(ctx context.Context, h *Handle, start, end int, opts ScanOptions, fn BlockFunc) (ScanStats, error) {
 	if h == nil || start < 0 || end <= start {
 		return ScanStats{}, nil
 	}
-	p, lease, err := h.Pin(ctx)
+	p, lease, err := s.PinPart(ctx, h)
 	if err != nil {
 		if h.Entry.Location == manifest.LocationS3 && objstore.IsUnavailable(err) {
 			if tracker := SkippedS3TrackerFrom(ctx); tracker != nil && tracker.Policy() == OnUnavailablePartial {
@@ -873,10 +1067,16 @@ func (s *Snapshot) ScanPartBlocks(ctx context.Context, h *Handle, start, end int
 	var one [1]*Handle
 	one[0] = h
 	br := [2]int{start, end}
-	return s.scanParts(ctx, one[:], &br, opts, fn, false)
+	return s.scanParts(ctx, one[:], p, &br, opts, fn, false, 0)
 }
 
-func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[2]int, opts ScanOptions, fn BlockFunc, probeTokens bool) (outStats ScanStats, err error) {
+func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, prePinned *part.Part, blockRange *[2]int, opts ScanOptions, fn BlockFunc, probeTokens bool, windowReserved int) (outStats ScanStats, err error) {
+	remReserved := windowReserved
+	defer func() {
+		if remReserved > 0 && s.v != nil && s.v.pool != nil {
+			s.v.pool.releaseReserved(remReserved)
+		}
+	}()
 	// Guard pre-scan part metadata/dictionary reads on the caller goroutine
 	// against SIGBUS if a mapped .part file was truncated on disk.
 	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
@@ -898,11 +1098,8 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 		for _, h := range parts {
 			if blockRange != nil {
 				stats.SkippedByTime += int64(blockRange[1] - blockRange[0])
-			} else if p, lease, ok := h.TryPin(); ok {
-				stats.SkippedByTime += int64(p.NumBlocks())
-				lease.Release()
 			} else {
-				stats.SkippedByTime++
+				stats.SkippedByTime += int64(max(h.MetaNumBlocks(), 1))
 			}
 		}
 
@@ -917,6 +1114,7 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 	lists := scanListsPool.Get().(*scanLists)
 	defer func() {
 		clear(lists.empties)
+		clear(lists.opened)
 		lists.run = scanRun{}
 		lists.sliding.clearRefs()
 		if cap(lists.winBuf.Bounds) > 65536 {
@@ -926,8 +1124,10 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 	}()
 	units, ids := lists.units[:0], lists.ids[:0]
 	empties := lists.empties[:0]
+	opened := lists.opened[:0]
 	for range parts {
 		empties = append(empties, nil)
+		opened = append(opened, nil)
 	}
 	var tracker *SkippedS3Tracker
 	partialS3 := false
@@ -942,7 +1142,7 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 		tracker = SkippedS3TrackerFrom(ctx)
 		partialS3 = tracker != nil && tracker.Policy() == OnUnavailablePartial
 	}
-	needPin := !s.prepared && s.rcuStripe < 0 && s.v.pool != nil
+	needPin := prePinned == nil && s.NeedsPin()
 	var scanLeases []PartLease
 	if needPin {
 		scanLeases = make([]PartLease, 0, len(parts))
@@ -957,70 +1157,83 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 		if hMaxT < minT || hMinT > maxT {
 			if blockRange != nil {
 				stats.SkippedByTime += int64(blockRange[1] - blockRange[0])
-			} else if p, lease, ok := h.TryPin(); ok {
-				stats.SkippedByTime += int64(p.NumBlocks())
-				lease.Release()
 			} else {
-				stats.SkippedByTime++
+				stats.SkippedByTime += int64(max(h.MetaNumBlocks(), 1))
 			}
 
 			continue
 		}
-		if needPin {
-			_, lease, err := h.Pin(ctx)
-			if err != nil {
-				if h.Entry.Location == manifest.LocationS3 && objstore.IsUnavailable(err) {
+		var p *part.Part
+		if prePinned != nil && n == 0 {
+			p = prePinned
+		} else if needPin {
+			var lease PartLease
+			var perr error
+			if h.pool != nil {
+				useRes := remReserved > 0
+				if useRes {
+					remReserved--
+				}
+				p, lease, perr = h.pinWithReservedSlot(ctx, useRes)
+			} else {
+				p, lease, perr = h.Pin(ctx)
+			}
+			if perr != nil {
+				if h.Entry.Location == manifest.LocationS3 && objstore.IsUnavailable(perr) {
 					if partialS3 {
 						tracker.Record(h.IndexName, h)
 						continue
 					}
-					return stats, fmt.Errorf("%w: %w", ErrS3Unavailable, err)
+					return stats, fmt.Errorf("%w: %w", ErrS3Unavailable, perr)
 				}
-				return stats, err
+				return stats, perr
 			}
 			if lease.h != nil {
 				scanLeases = append(scanLeases, lease)
 			}
-		} else if !h.IsOpen() {
-			if _, err := h.EnsureOpen(ctx); err != nil {
-				if h.Entry.Location == manifest.LocationS3 && objstore.IsUnavailable(err) {
+		} else {
+			var perr error
+			p, _, perr = s.PinPart(ctx, h)
+			if perr != nil {
+				if h.Entry.Location == manifest.LocationS3 && objstore.IsUnavailable(perr) {
 					if partialS3 {
 						tracker.Record(h.IndexName, h)
 						continue
 					}
-					return stats, fmt.Errorf("%w: %w", ErrS3Unavailable, err)
+					return stats, fmt.Errorf("%w: %w", ErrS3Unavailable, perr)
 				}
-				return stats, err
+				return stats, perr
 			}
 		}
-		loBlk, hiBlk := 0, h.NumBlocks()
+		opened[n] = p
+		loBlk, hiBlk := 0, p.NumBlocks()
 		if blockRange != nil {
 			loBlk, hiBlk = blockRange[0], blockRange[1]
 		}
 		totalBlk := hiBlk - loBlk
 		at := len(ids)
 		var named bool
-		ids, named = resolveTokens(ids, h.Part, sets)
-		if named && !decideCounted(ids[at:], h.Part, sets) {
+		ids, named = resolveTokens(ids, p, sets)
+		if named && !decideCounted(ids[at:], p, sets) {
 			stats.SkippedByToken += int64(totalBlk)
 
 			continue
 		}
 		if named {
-			ids, named = resolveTests(ids, h.Part, opts.Either)
+			ids, named = resolveTests(ids, p, opts.Either)
 		}
 		var empty *part.Misses
 		if opts.Condition != "" {
-			empty = h.Misses(opts.Condition)
+			empty = p.Misses(opts.Condition)
 			empties[n] = empty
 		}
 		runs := append(lists.runs[:0], [2]int{loBlk, hiBlk})
-		if h.Ordered() && key.covers(h.SortKey()) {
+		if p.Ordered() && key.covers(p.SortKey()) {
 			if len(key.In) == 0 && !key.InRange {
-				first, end := h.BlocksWithKeyPrefix(keyPrefix)
+				first, end := p.BlocksWithKeyPrefix(keyPrefix)
 				runs[0] = [2]int{first, end}
 			} else {
-				runs = keyBlocks(ctx, runs[:0], h.Part, keyRanges)
+				runs = keyBlocks(ctx, runs[:0], p, keyRanges)
 			}
 			if blockRange != nil {
 				kept := runs[:0]
@@ -1040,8 +1253,8 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 		}
 		lists.runs = runs
 		useWin, winLoaded, winEmpty := false, false, false
-		if (minT > hMinT || maxT < hMaxT) && h.Part.HasTimeSlices() {
-			if nSlices, sliceBytes, tsOK := h.Part.TimeSliceWindowInfo(minT, maxT); tsOK {
+		if (minT > hMinT || maxT < hMaxT) && p.HasTimeSlices() {
+			if nSlices, sliceBytes, tsOK := p.TimeSliceWindowInfo(minT, maxT); tsOK {
 				if nSlices == 0 {
 					winEmpty = true
 				} else if nSlices <= maxScanTimeSlices || sliceBytes <= maxScanTimeSliceBytes {
@@ -1056,7 +1269,7 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 					continue
 				}
 				for i := run[0]; i < run[1]; i++ {
-					if !opts.Skip(h.Part, i) {
+					if !opts.Skip(p, i) {
 						stats.SkippedByTime++
 					}
 				}
@@ -1070,7 +1283,7 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 				if i&255 == 0 && ctx.Err() != nil {
 					return stats, ctx.Err()
 				}
-				_, lo, hi := h.BlockStats(i)
+				_, lo, hi := p.BlockStats(i)
 				if hi < minT || lo > maxT {
 					stats.SkippedByTime++
 
@@ -1081,7 +1294,7 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 
 					continue
 				}
-				if opts.Skip != nil && opts.Skip(h.Part, i) {
+				if opts.Skip != nil && opts.Skip(p, i) {
 					continue
 				}
 				if !named {
@@ -1091,7 +1304,7 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 				}
 				if useWin {
 					if !winLoaded {
-						ok, werr := h.Part.WindowBlocks(ctx, minT, maxT, &lists.winBuf)
+						ok, werr := p.WindowBlocks(ctx, minT, maxT, &lists.winBuf)
 						if werr != nil {
 							if h.Entry.Location == manifest.LocationS3 && objstore.IsUnavailable(werr) {
 								if partialS3 {
@@ -1136,7 +1349,11 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 			}
 		}
 	}
-	lists.units, lists.ids, lists.empties = units, ids, empties
+	if remReserved > 0 && s.v != nil && s.v.pool != nil {
+		s.v.pool.releaseReserved(remReserved)
+		remReserved = 0
+	}
+	lists.units, lists.ids, lists.empties, lists.opened = units, ids, empties, opened
 
 	if err := ctx.Err(); err != nil {
 		return stats, err
@@ -1154,7 +1371,7 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 	defer cancel(nil)
 	r := &lists.run
 	*r = scanRun{
-		ctx: ctx, cancel: cancel, opts: &opts, fn: fn, parts: parts, units: units, ids: ids, empties: empties,
+		ctx: ctx, cancel: cancel, opts: &opts, fn: fn, parts: parts, opened: opened, units: units, ids: ids, empties: empties,
 		minT: minT, maxT: maxT, workers: workers, tracker: tracker, partialS3: partialS3,
 	}
 	if partialS3 {
@@ -1237,6 +1454,11 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 	if err := r.err(); err != nil {
 		return stats, err
 	}
+	if opts.OnBatchDone != nil {
+		if err := opts.OnBatchDone(); err != nil {
+			return stats, err
+		}
+	}
 
 	return stats, nil
 }
@@ -1258,6 +1480,7 @@ type scanRun struct {
 	opts       *ScanOptions
 	fn         BlockFunc
 	parts      []*Handle
+	opened     []*part.Part
 	units      []scanUnit
 	ids        []uint32
 	empties    []*part.Misses
@@ -1331,7 +1554,7 @@ func (r *scanRun) admit(fc *part.FilterCursor, counts *scanCounts, u *scanUnit) 
 	if r.partialS3 && r.skippedPart[u.part].Load() {
 		return false
 	}
-	p := r.parts[u.part].Part
+	p := r.opened[u.part]
 	// A block that the range cuts may hold no row inside it, which its
 	// rows by bucket of time tell; reading them takes microseconds a
 	// block, so the scan's goroutines do it.
@@ -1387,7 +1610,7 @@ func (r *scanRun) open(worker int, b *part.Block, counts *scanCounts, u *scanUni
 	if r.partialS3 && r.skippedPart[u.part].Load() {
 		return true
 	}
-	p := r.parts[u.part].Part
+	p := r.opened[u.part]
 	if err := p.OpenBlock(int(u.block), b); err != nil {
 		return r.handlePartErr(u.part, err)
 	}
@@ -2209,11 +2432,7 @@ func (s *Snapshot) SampleBlocks(ctx context.Context, opts ScanOptions, maxSample
 	allCounted := true
 	var countedSum uint64
 
-	var sampleLeases []PartLease
-	if !s.prepared && s.rcuStripe < 0 && s.v.pool != nil {
-		sampleLeases = make([]PartLease, 0, len(parts))
-		defer func() { releaseLeases(sampleLeases) }()
-	}
+	needPin := s.NeedsPin()
 	for n, h := range parts {
 		if err := ctx.Err(); err != nil {
 			return stats, err
@@ -2222,49 +2441,37 @@ func (s *Snapshot) SampleBlocks(ctx context.Context, opts ScanOptions, maxSample
 		if hMaxT < minT || hMinT > maxT {
 			continue
 		}
-		var p *part.Part
-		if sampleLeases != nil {
-			var lease PartLease
-			var ok bool
-			p, lease, ok = h.TryPin()
-			if !ok {
-				stats.UnopenRows += h.MetaRows()
-				allCounted = false
-
-				continue
-			}
-			if lease.h != nil {
-				sampleLeases = append(sampleLeases, lease)
-			}
-		} else if !h.IsOpen() {
+		p, lease, ok := s.TryPinPart(h)
+		if !ok {
 			stats.UnopenRows += h.MetaRows()
 			allCounted = false
 
 			continue
-		} else {
-			p = h.Part
 		}
 		at := len(ids)
 		var named bool
 		ids, named = resolveTokens(ids, p, sets)
 		if !named || !decideCounted(ids[at:], p, sets) {
+			lease.Release()
 			continue
 		}
 		ids, named = resolveTests(ids, p, opts.Either)
 		if !named {
+			lease.Release()
 			continue
 		}
 		partCap, hasCap := partCountedRowsCap(p, sets)
 		if hasCap && partCap == 0 {
+			lease.Release()
 			continue
 		}
-		runs := append(lists.runs[:0], [2]int{0, h.NumBlocks()})
-		if h.Ordered() && key.covers(h.SortKey()) {
+		runs := append(lists.runs[:0], [2]int{0, p.NumBlocks()})
+		if p.Ordered() && key.covers(p.SortKey()) {
 			if len(key.In) == 0 && !key.InRange {
-				first, end := h.BlocksWithKeyPrefix(keyPrefix)
+				first, end := p.BlocksWithKeyPrefix(keyPrefix)
 				runs[0] = [2]int{first, end}
 			} else {
-				runs = keyBlocks(ctx, runs[:0], h.Part, keyRanges)
+				runs = keyBlocks(ctx, runs[:0], p, keyRanges)
 			}
 		}
 		lists.runs = runs
@@ -2272,13 +2479,14 @@ func (s *Snapshot) SampleBlocks(ctx context.Context, opts ScanOptions, maxSample
 		for _, run := range runs {
 			for i := run[0]; i < run[1]; i++ {
 				if i&255 == 0 && ctx.Err() != nil {
+					lease.Release()
 					return stats, ctx.Err()
 				}
-				rows, lo, hi := h.BlockStats(i)
+				rows, lo, hi := p.BlockStats(i)
 				if hi < minT || lo > maxT {
 					continue
 				}
-				if opts.Skip != nil && opts.Skip(h.Part, i) {
+				if opts.Skip != nil && opts.Skip(p, i) {
 					continue
 				}
 				units = append(units, scanUnit{part: int32(n), block: int32(i), ids: int32(at), first: lo, last: hi})
@@ -2287,6 +2495,7 @@ func (s *Snapshot) SampleBlocks(ctx context.Context, opts ScanOptions, maxSample
 				partRows += uint64(rows)
 			}
 		}
+		lease.Release()
 		if partRows == 0 {
 			continue
 		}
@@ -2305,6 +2514,11 @@ func (s *Snapshot) SampleBlocks(ctx context.Context, opts ScanOptions, maxSample
 	}
 
 	var sampleErr error
+	opened := lists.opened[:0]
+	for range parts {
+		opened = append(opened, nil)
+	}
+	lists.opened = opened
 	r := scanRun{
 		ctx: ctx,
 		cancel: func(err error) {
@@ -2312,7 +2526,7 @@ func (s *Snapshot) SampleBlocks(ctx context.Context, opts ScanOptions, maxSample
 				sampleErr = err
 			}
 		},
-		opts: &opts, parts: parts, units: units, ids: ids, empties: empties,
+		opts: &opts, parts: parts, opened: opened, units: units, ids: ids, empties: empties,
 		minT: minT, maxT: maxT, workers: 1,
 	}
 	sw := blockPool.Get()
@@ -2326,9 +2540,27 @@ func (s *Snapshot) SampleBlocks(ctx context.Context, opts ScanOptions, maxSample
 			return stats, err
 		}
 		u := &units[(j*len(units))/k]
-		p := parts[u.part].Part
+		h := parts[u.part]
+		var p *part.Part
+		var lease PartLease
+		if needPin {
+			var perr error
+			p, lease, perr = s.PinPart(ctx, h)
+			if perr != nil {
+				return stats, perr
+			}
+		} else {
+			var perr error
+			p, _, perr = s.PinPart(ctx, h)
+			if perr != nil {
+				return stats, perr
+			}
+		}
+		opened[u.part] = p
 		rows, _, _ := p.BlockStats(int(u.block))
 		if !r.admit(fc, counts, u) {
+			opened[u.part] = nil
+			lease.Release()
 			if sampleErr != nil {
 				return stats, sampleErr
 			}
@@ -2342,10 +2574,14 @@ func (s *Snapshot) SampleBlocks(ctx context.Context, opts ScanOptions, maxSample
 			continue
 		}
 		if err := p.OpenBlock(int(u.block), b); err != nil {
+			opened[u.part] = nil
+			lease.Release()
 			return stats, err
 		}
 		err := fn(p, b, rows)
 		b.ReleaseBlock()
+		opened[u.part] = nil
+		lease.Release()
 		if err != nil {
 			return stats, err
 		}

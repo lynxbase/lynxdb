@@ -46,11 +46,22 @@ type KeyPlan struct {
 	columns int
 	parts   []*part.Part
 	handles []*Handle
+	leases  []PartLease
 	streams [][]*part.Part
 	spans   []BlockSpan
 	// Blocks and Rows count the blocks that can hold matching rows.
 	Blocks int
 	Rows   int
+}
+
+// Release unpins any pooled part leases held by p. Safe to call multiple times
+// or on a nil KeyPlan.
+func (p *KeyPlan) Release() {
+	if p == nil || p.leases == nil {
+		return
+	}
+	releaseLeases(p.leases)
+	p.leases = nil
 }
 
 // PlanKeyRanges lays out the rows matching key for aggregation in key order,
@@ -63,49 +74,88 @@ func (s *Snapshot) PlanKeyRanges(key KeyFilter, group []string) (*KeyPlan, bool)
 
 // PlanKeyRangesContext binds planning and range construction to ctx.
 // Cancellation makes planning report false or range construction return nil.
+// When the snapshot uses a bounded PartPool, matched parts are pinned on the
+// returned KeyPlan (released via KeyPlan.Release) and planning falls back to
+// false if the matched part count exceeds the pool's effective mapped cap so
+// callers use bounded windowed scans instead.
 func (s *Snapshot) PlanKeyRangesContext(ctx context.Context, key KeyFilter, group []string) (*KeyPlan, bool) {
 	if len(key.Paths) != len(key.Values) {
 		return nil, false
 	}
 	paths := append(append([]string(nil), key.Paths...), group...)
 	plan := &KeyPlan{ctx: ctx, prefix: key.prefix(), columns: len(paths), handles: s.v.parts}
+	needPin := s.NeedsPin()
+	capM := 0
+	if needPin {
+		capM = s.MaxMappedParts()
+	}
 	type plannedPart struct {
 		part *part.Part
 		run  uint64
 	}
 	var planned []plannedPart
+	var leases []PartLease
+	releaseOnFail := func() {
+		releaseLeases(leases)
+	}
 	for _, h := range s.v.parts {
 		if ctx.Err() != nil {
+			releaseOnFail()
 			return nil, false
 		}
-		if !h.IsOpen() {
-			if _, err := h.EnsureOpen(ctx); err != nil {
-				return nil, false
-			}
-		}
-		sk := h.SortKey()
-		if !h.Ordered() || len(sk) < len(paths) {
+		sk := h.MetaSortKey()
+		if !h.MetaOrdered() || len(sk) < len(paths) {
+			releaseOnFail()
 			return nil, false
 		}
 		for i, path := range paths {
 			if sk[i] != path {
+				releaseOnFail()
 				return nil, false
 			}
 		}
-		first, end := h.BlocksWithKeyPrefix(plan.prefix)
+		if fk, lk := h.MetaKeyBounds(); len(plan.prefix) > 0 && len(fk) > 0 && len(lk) > 0 {
+			if bytes.Compare([]byte(lk), plan.prefix) < 0 {
+				continue
+			}
+		}
+		var (
+			p     *part.Part
+			lease PartLease
+			err   error
+		)
+		if needPin {
+			if capM > 0 && len(leases) >= capM {
+				releaseOnFail()
+				return nil, false
+			}
+			p, lease, err = h.PinSoft(ctx)
+		} else {
+			p, lease, err = s.PinPart(ctx, h)
+		}
+		if err != nil {
+			releaseOnFail()
+			return nil, false
+		}
+		first, end := p.BlocksWithKeyPrefix(plan.prefix)
 		if first == end {
+			lease.Release()
 			continue
+		}
+		if lease.h != nil {
+			leases = append(leases, lease)
 		}
 		plan.Blocks += end - first
 		for i := first; i < end; i++ {
 			if i&255 == 0 && ctx.Err() != nil {
+				releaseOnFail()
 				return nil, false
 			}
-			rows, _, _ := h.BlockStats(i)
+			rows, _, _ := p.BlockStats(i)
 			plan.Rows += rows
 		}
-		planned = append(planned, plannedPart{part: h.Part, run: h.Run})
-		plan.spans = append(plan.spans, BlockSpan{Part: h.Part, First: first, End: end})
+		planned = append(planned, plannedPart{part: p, run: h.Run})
+		plan.spans = append(plan.spans, BlockSpan{Part: p, First: first, End: end})
 	}
 	if querysort.Stable(ctx, planned, func(a, b plannedPart) int {
 		firstA, lastA := a.part.KeyRange()
@@ -118,6 +168,7 @@ func (s *Snapshot) PlanKeyRangesContext(ctx context.Context, key KeyFilter, grou
 		}
 		return cmp.Or(cmp.Compare(a.part.MinTime, b.part.MinTime), cmp.Compare(a.part.MaxTime, b.part.MaxTime))
 	}) != nil {
+		releaseOnFail()
 		return nil, false
 	}
 	// A part joins the first stream whose tail ends strictly below its first
@@ -131,6 +182,7 @@ func (s *Snapshot) PlanKeyRangesContext(ctx context.Context, key KeyFilter, grou
 		placed := false
 		for i, st := range plan.streams {
 			if i&255 == 0 && ctx.Err() != nil {
+				releaseOnFail()
 				return nil, false
 			}
 			tail := st[len(st)-1]
@@ -148,6 +200,7 @@ func (s *Snapshot) PlanKeyRangesContext(ctx context.Context, key KeyFilter, grou
 			streamRuns = append(streamRuns, item.run)
 		}
 	}
+	plan.leases = leases
 
 	return plan, true
 }
@@ -521,8 +574,9 @@ func (s *RangeScan) acquireFor(id blockID, b *part.Block, wait bool) (*SharedBlo
 }
 
 func (s *RangeScan) handleForPart(p *part.Part) *Handle {
+	cid := p.CacheID()
 	for _, h := range s.handles {
-		if h != nil && h.Part == p {
+		if h != nil && (h.MetaCacheID() == cid || h.opened.Load() == p) {
 			return h
 		}
 	}

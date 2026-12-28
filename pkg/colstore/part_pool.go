@@ -15,11 +15,14 @@ import (
 
 // PartPoolStats reports live counters of a server-wide PartPool.
 type PartPoolStats struct {
-	MaxOpenFDs     int64
-	MaxMappedParts int64
-	OpenFDs        int64
-	MappedParts    int64
-	Evictions      uint64
+	MaxOpenFDs          int64
+	MaxMappedParts      int64
+	OpenFDs             int64
+	MappedParts         int64
+	PinnedParts         int64
+	PeakMappedParts     int64
+	Evictions           uint64
+	SoftLimitOvershoots uint64
 }
 
 type rcuStripe struct {
@@ -29,27 +32,53 @@ type rcuStripe struct {
 
 // PartPool bounds active local part mappings (storage.max_mapped_parts) and
 // open local part file descriptors (storage.max_open_fds) across all indexes
-// in a server using a refcounted CLOCK (second-chance) LRU.
+// in a server using a refcounted CLOCK (second-chance) LRU and bounded pin
+// admission.
 //
-// Hot-path Handle.Pin hits on resident handles perform a single handle-local
-// atomic CAS without acquiring pool.mu and with zero heap allocations. When
-// both limits are 0 (unbounded), snapshots enter a cache-line-striped RCU fast
-// path so unbounded queries incur zero per-part pinning while still supporting
-// safe live hot-reload transitions to bounded caps.
+// Single-part readers and windowed scans admit against max_mapped_parts and
+// pre-evict unpinned mappings before opening cold parts so broad queries
+// (including slow streaming consumers) stay within max_mapped_parts. Multi-part
+// operations that genuinely require simultaneous mappings (such as k-way merges
+// and dependent .lxblob sidecars) evict unpinned entries first and may
+// temporarily overshoot under the observable soft-limit contract
+// (SoftLimitOvershoots), evicting back down as soon as leases release.
+//
+// Hot-path Handle.Pin hits on resident handles execute without acquiring
+// pool.mu and with zero heap allocations. When both limits are 0 (unbounded),
+// snapshots enter a cache-line-striped RCU fast path so unbounded queries
+// incur zero per-part pinning while supporting safe live hot-reload
+// transitions to bounded caps.
 type PartPool struct {
 	maxOpenFDs atomic.Int64
 	maxMapped  atomic.Int64
 	bounded    atomic.Bool
 
-	mapped    atomic.Int64
-	openFDs   atomic.Int64
-	evictions atomic.Uint64
+	// slots packs (reserved uint32 << 32) | (pinned uint32) into one atomic
+	// word on its own cache line so single-part and windowed admission checks
+	// pinned+reserved < max_mapped_parts lock-free.
+	_     [56]byte
+	slots atomic.Uint64
+	_     [56]byte
+
+	mapped         atomic.Int64
+	peakMapped     atomic.Int64
+	opening        atomic.Int64
+	openFDs        atomic.Int64
+	evictions      atomic.Uint64
+	softOvershoots atomic.Uint64
 
 	rcu [64]rcuStripe
 
+	// slotMu/slotCh coordinate waiters blocked on max_mapped_parts admission.
+	// Lock order: never acquired while holding Handle.lazyMu or PartPool.mu.
+	slotMu      sync.Mutex
+	slotCh      chan struct{}
+	slotWaiters atomic.Int32
+
 	// fdMu/fdCh coordinate concurrent os.Open syscalls when max_open_fds > 0.
-	fdMu sync.Mutex
-	fdCh chan struct{}
+	fdMu      sync.Mutex
+	fdCh      chan struct{}
+	fdWaiters atomic.Int32
 
 	// evictMu serializes bounded -> unbounded hot-reload transitions against
 	// any in-flight evictMapped calls so readers entering the unbounded RCU
@@ -62,13 +91,20 @@ type PartPool struct {
 	head     *Handle
 	lruLen   int
 	evicting int64
+
+	// schemaMu guards the interned immutable partSchema cache shared by pooled
+	// handles so query compilation does not remap evicted parts.
+	schemaMu      sync.RWMutex
+	schemaBuckets map[uint64][]*partSchema
+	schemaCount   int
 }
 
 // NewPartPool creates a server-wide PartPool with the given caps.
 // A limit of 0 disables that cap (unlimited).
 func NewPartPool(maxOpenFDs, maxMappedParts int) *PartPool {
 	p := &PartPool{
-		fdCh: make(chan struct{}),
+		slotCh: make(chan struct{}),
+		fdCh:   make(chan struct{}),
 	}
 	p.SetLimits(maxOpenFDs, maxMappedParts)
 	return p
@@ -99,8 +135,9 @@ func (p *PartPool) SetLimits(maxOpenFDs, maxMappedParts int) {
 		p.evictMu.Unlock()
 	}
 
-	// Wake any openers waiting on an increased or cleared max_open_fds cap.
+	// Wake any openers or admission waiters after raising or clearing caps.
 	p.broadcastFD()
+	p.broadcastSlot()
 
 	if p.overCap() {
 		p.evictIfOverCap()
@@ -139,18 +176,54 @@ func (p *PartPool) OpenFDs() int64 {
 	return p.openFDs.Load()
 }
 
+// PinnedParts returns the number of currently pinned local parts.
+func (p *PartPool) PinnedParts() int64 {
+	if p == nil {
+		return 0
+	}
+	return int64(uint32(p.slots.Load()))
+}
+
 // Stats returns a point-in-time snapshot of pool limits and live counters.
 func (p *PartPool) Stats() PartPoolStats {
 	if p == nil {
 		return PartPoolStats{}
 	}
 	return PartPoolStats{
-		MaxOpenFDs:     p.maxOpenFDs.Load(),
-		MaxMappedParts: p.maxMapped.Load(),
-		OpenFDs:        p.openFDs.Load(),
-		MappedParts:    p.mapped.Load(),
-		Evictions:      p.evictions.Load(),
+		MaxOpenFDs:          p.maxOpenFDs.Load(),
+		MaxMappedParts:      p.maxMapped.Load(),
+		OpenFDs:             p.openFDs.Load(),
+		MappedParts:         p.mapped.Load(),
+		PinnedParts:         int64(uint32(p.slots.Load())),
+		PeakMappedParts:     p.peakMapped.Load(),
+		Evictions:           p.evictions.Load(),
+		SoftLimitOvershoots: p.softOvershoots.Load(),
 	}
+}
+
+func (p *PartPool) recordPeakMapped(cur int64) {
+	for {
+		peak := p.peakMapped.Load()
+		if cur <= peak {
+			return
+		}
+		if p.peakMapped.CompareAndSwap(peak, cur) {
+			return
+		}
+	}
+}
+
+func (p *PartPool) effectiveCap() int {
+	if p == nil {
+		return 0
+	}
+	capM := p.maxMapped.Load()
+	if keepFileOpenAfterMmap {
+		if maxFD := p.maxOpenFDs.Load(); maxFD > 0 && (capM <= 0 || maxFD < capM) {
+			capM = maxFD
+		}
+	}
+	return int(capM)
 }
 
 func (p *PartPool) hasCap() bool {
@@ -170,6 +243,289 @@ func (p *PartPool) overCap() bool {
 		}
 	}
 	return false
+}
+
+func (p *PartPool) overCapForOpen() bool {
+	if p == nil {
+		return false
+	}
+	if maxM := p.maxMapped.Load(); maxM > 0 && p.mapped.Load()+p.opening.Load() > maxM {
+		return true
+	}
+	if keepFileOpenAfterMmap {
+		if maxFD := p.maxOpenFDs.Load(); maxFD > 0 && p.openFDs.Load()+p.opening.Load() > maxFD {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *PartPool) overCapForOpenLocked() bool {
+	if maxM := p.maxMapped.Load(); maxM > 0 && p.mapped.Load()+p.opening.Load()-p.evicting > maxM {
+		return true
+	}
+	if keepFileOpenAfterMmap {
+		if maxFD := p.maxOpenFDs.Load(); maxFD > 0 && p.openFDs.Load()+p.opening.Load()-p.evicting > maxFD {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *PartPool) broadcastSlot() {
+	p.slotMu.Lock()
+	close(p.slotCh)
+	p.slotCh = make(chan struct{})
+	p.slotMu.Unlock()
+}
+
+func (p *PartPool) incPinned() {
+	p.slots.Add(1)
+}
+
+func (p *PartPool) decPinned() {
+	p.slots.Add(^uint64(0))
+	if p.slotWaiters.Load() > 0 {
+		p.broadcastSlot()
+	}
+}
+
+func (p *PartPool) tryPinOneSlot() bool {
+	capM := p.maxMapped.Load()
+	if keepFileOpenAfterMmap {
+		if maxFD := p.maxOpenFDs.Load(); maxFD > 0 && (capM <= 0 || maxFD < capM) {
+			capM = maxFD
+		}
+	}
+	for {
+		v := p.slots.Load()
+		if capM > 0 && int64(uint32(v))+int64(v>>32) >= capM {
+			return false
+		}
+		if p.slots.CompareAndSwap(v, v+1) {
+			return true
+		}
+	}
+}
+
+func (p *PartPool) tryReserve(n int64) bool {
+	capM := int64(p.effectiveCap())
+	if capM <= 0 {
+		return false
+	}
+	for {
+		v := p.slots.Load()
+		used := int64(uint32(v)) + int64(v>>32)
+		if used+n > capM {
+			return false
+		}
+		if p.slots.CompareAndSwap(v, v+(uint64(n)<<32)) {
+			return true
+		}
+	}
+}
+
+func (p *PartPool) tryReserveWindow(want int) int {
+	capM := int64(p.effectiveCap())
+	if capM <= 0 || want <= 0 {
+		return 0
+	}
+	for {
+		v := p.slots.Load()
+		used := int64(uint32(v)) + int64(v>>32)
+		avail := capM - used
+		if avail <= 0 {
+			return 0
+		}
+		g := min(int64(want), avail)
+		if p.slots.CompareAndSwap(v, v+(uint64(g)<<32)) {
+			return int(g)
+		}
+	}
+}
+
+func (p *PartPool) reserveSoft(n int) {
+	if n <= 0 {
+		return
+	}
+	v := p.slots.Add(uint64(n) << 32)
+	if capM := int64(p.effectiveCap()); capM > 0 {
+		used := int64(uint32(v)) + int64(v>>32)
+		if used > capM {
+			p.softOvershoots.Add(1)
+		}
+	}
+}
+
+func (p *PartPool) releaseReserved(n int) {
+	if n <= 0 {
+		return
+	}
+	p.slots.Add(uint64(-int64(n)) << 32)
+	if p.slotWaiters.Load() > 0 {
+		p.broadcastSlot()
+	}
+}
+
+func (p *PartPool) transferReservedToPinned() {
+	// Atomically subtract 1 from reserved (high 32 bits) and add 1 to pinned
+	// (low 32 bits), keeping pinned+reserved invariant.
+	const delta = uint64(0xffffffff00000001)
+	p.slots.Add(delta)
+}
+
+// acquireWindow atomically reserves between 1 and want mapping slots when the
+// pool is bounded, waiting on ctx if all slots are currently held by active
+// readers or merges. In unbounded mode it returns (want, 0, nil) without
+// modifying pool.slots.
+func (p *PartPool) acquireWindow(ctx context.Context, want int) (granted, reserved int, err error) {
+	if want <= 0 {
+		return 0, 0, nil
+	}
+	if p == nil {
+		return want, 0, nil
+	}
+	for {
+		if p.effectiveCap() <= 0 {
+			return want, 0, nil
+		}
+		if g := p.tryReserveWindow(want); g > 0 {
+			return g, g, nil
+		}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return 0, 0, err
+			}
+		}
+		p.slotWaiters.Add(1)
+		p.slotMu.Lock()
+		if p.effectiveCap() <= 0 {
+			p.slotMu.Unlock()
+			p.slotWaiters.Add(-1)
+			return want, 0, nil
+		}
+		if g := p.tryReserveWindow(want); g > 0 {
+			p.slotMu.Unlock()
+			p.slotWaiters.Add(-1)
+			return g, g, nil
+		}
+		ch := p.slotCh
+		p.slotMu.Unlock()
+		if ctx == nil {
+			<-ch
+			p.slotWaiters.Add(-1)
+			continue
+		}
+		select {
+		case <-ch:
+			p.slotWaiters.Add(-1)
+		case <-ctx.Done():
+			p.slotWaiters.Add(-1)
+			return 0, 0, ctx.Err()
+		}
+	}
+}
+
+// acquireSingleSlot reserves 1 slot for a single-part Pin when bounded.
+// It returns reserved=false if the pool is unbounded or if h became pinned by
+// another reader while waiting (so the caller can join without a new slot).
+func (p *PartPool) acquireSingleSlot(ctx context.Context, h *Handle) (reserved bool, err error) {
+	if p == nil {
+		return false, nil
+	}
+	for {
+		if h != nil && h.pinState.Load() >= 2 {
+			return false, nil
+		}
+		if p.effectiveCap() <= 0 {
+			return false, nil
+		}
+		if p.tryReserve(1) {
+			return true, nil
+		}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+		}
+		p.slotWaiters.Add(1)
+		p.slotMu.Lock()
+		if h != nil && h.pinState.Load() >= 2 {
+			p.slotMu.Unlock()
+			p.slotWaiters.Add(-1)
+			return false, nil
+		}
+		if p.effectiveCap() <= 0 {
+			p.slotMu.Unlock()
+			p.slotWaiters.Add(-1)
+			return false, nil
+		}
+		if p.tryReserve(1) {
+			p.slotMu.Unlock()
+			p.slotWaiters.Add(-1)
+			return true, nil
+		}
+		ch := p.slotCh
+		p.slotMu.Unlock()
+		if ctx == nil {
+			<-ch
+			p.slotWaiters.Add(-1)
+			continue
+		}
+		select {
+		case <-ch:
+			p.slotWaiters.Add(-1)
+		case <-ctx.Done():
+			p.slotWaiters.Add(-1)
+			return false, ctx.Err()
+		}
+	}
+}
+
+// makeRoomForMapping pre-evicts unpinned LRU mappings before opening a new
+// mapping so mapped+opening stays within max_mapped_parts even transiently.
+// Must never be called while holding Handle.lazyMu.
+func (p *PartPool) makeRoomForMapping() {
+	if p == nil || !p.overCapForOpen() {
+		return
+	}
+	p.evictMu.RLock()
+	defer p.evictMu.RUnlock()
+	if !p.overCapForOpen() || p.hasActiveUnbounded() {
+		return
+	}
+	misses := 0
+	for p.overCapForOpen() {
+		if p.hasActiveUnbounded() {
+			return
+		}
+		p.mu.Lock()
+		if !p.overCapForOpenLocked() {
+			p.mu.Unlock()
+			return
+		}
+		cand := p.pickEvictCandidateLocked()
+		limit := max(p.lruLen, 1)
+		if cand != nil {
+			p.evicting++
+		}
+		p.mu.Unlock()
+		if cand == nil {
+			return
+		}
+		evicted := cand.evictMapped()
+		p.mu.Lock()
+		p.evicting--
+		p.mu.Unlock()
+		if evicted {
+			misses = 0
+		} else {
+			misses++
+			if misses >= limit {
+				return
+			}
+		}
+	}
 }
 
 func (p *PartPool) enterUnbounded(key uintptr) (int, bool) {
@@ -249,22 +605,27 @@ func (p *PartPool) acquireFD(ctx context.Context) error {
 				return err
 			}
 		}
+		p.fdWaiters.Add(1)
 		p.fdMu.Lock()
 		limit = p.maxOpenFDs.Load()
 		cur = p.openFDs.Load()
 		if limit <= 0 || cur < limit {
 			p.fdMu.Unlock()
+			p.fdWaiters.Add(-1)
 			continue
 		}
 		ch := p.fdCh
 		p.fdMu.Unlock()
 		if ctx == nil {
 			<-ch
+			p.fdWaiters.Add(-1)
 			continue
 		}
 		select {
 		case <-ch:
+			p.fdWaiters.Add(-1)
 		case <-ctx.Done():
+			p.fdWaiters.Add(-1)
 			return ctx.Err()
 		}
 	}
@@ -274,8 +635,8 @@ func (p *PartPool) releaseFD() {
 	if p == nil {
 		return
 	}
-	cur := p.openFDs.Add(-1)
-	if limit := p.maxOpenFDs.Load(); limit > 0 && cur < limit {
+	p.openFDs.Add(-1)
+	if p.fdWaiters.Load() > 0 {
 		p.broadcastFD()
 	}
 }
@@ -430,7 +791,8 @@ func (p *PartPool) evictIfOverCap() {
 }
 
 func (p *PartPool) registerResident(h *Handle) {
-	p.mapped.Add(1)
+	cur := p.mapped.Add(1)
+	p.recordPeakMapped(cur)
 	p.mu.Lock()
 	p.insertLocked(h)
 	p.mu.Unlock()

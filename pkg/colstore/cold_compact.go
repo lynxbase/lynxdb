@@ -594,7 +594,7 @@ func openHandlesForMerge(ctx context.Context, inputs []*Handle) ([]*part.Part, [
 	}
 	if len(needOpen) == 1 {
 		idx := needOpen[0]
-		p, lease, err := inputs[idx].Pin(ctx)
+		p, lease, err := inputs[idx].PinSoft(ctx)
 		if err != nil {
 			releaseLeases(leases)
 			return nil, nil, err
@@ -617,7 +617,7 @@ func openHandlesForMerge(ctx context.Context, inputs []*Handle) ([]*part.Part, [
 					continue
 				}
 				idx := needOpen[k]
-				srcs[idx], leases[idx], errs[k] = inputs[idx].Pin(ctx)
+				srcs[idx], leases[idx], errs[k] = inputs[idx].PinSoft(ctx)
 			}
 		}()
 	}

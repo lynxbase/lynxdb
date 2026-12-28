@@ -1449,6 +1449,10 @@ func (p *Part) directoryCtx(ctx context.Context, i int, e []byte) ([]byte, error
 	return dst, nil
 }
 
+// FooterKinds returns the immutable per-path kind bitmask slice from
+// SEC_COLUMN_KINDS, or nil when the part footer does not carry it.
+func (p *Part) FooterKinds() []uint8 { return p.footerKinds }
+
 // CachedKinds reports the physical kinds of pathID (one bit per vec.Kind).
 // When the part footer carries SEC_COLUMN_KINDS, this is a lock-free slice
 // lookup available immediately on cold parts without touching block

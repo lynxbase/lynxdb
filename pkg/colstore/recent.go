@@ -14,12 +14,19 @@ func (s *Snapshot) Recent(ctx context.Context, limit int) (view *Snapshot, skipp
 	if limit <= 0 || !s.key.empty() {
 		return nil, 0, nil
 	}
-	// If any handle is an unopened lazy/evicted part, defer to the descending
+	// If any handle is an unopened lazy/evicted part, or if a bounded pool
+	// cannot hold all parts simultaneously, defer to the descending
 	// time-bounded Scan path so older cold parts are never opened unnecessarily.
 	// Pin every resident handle for the duration of this check so pool eviction
 	// cannot unmap a part mid-inspection.
+	needPin := s.NeedsPin()
+	if needPin {
+		if capM := s.MaxMappedParts(); capM > 0 && len(parts) > capM {
+			return nil, 0, nil
+		}
+	}
 	var leases []PartLease
-	if !s.prepared && s.rcuStripe < 0 && s.v.pool != nil {
+	if needPin {
 		leases = make([]PartLease, len(parts))
 		for i, h := range parts {
 			_, lease, ok := h.TryPin()
@@ -83,7 +90,7 @@ func (s *Snapshot) Recent(ctx context.Context, limit int) (view *Snapshot, skipp
 	v := &version{parts: make([]*Handle, 0, len(parts)), pool: s.v.pool}
 	v.refs.Store(1)
 	var resultLeases []PartLease
-	if !s.prepared && s.rcuStripe < 0 && s.v.pool != nil {
+	if needPin {
 		resultLeases = make([]PartLease, 0, len(parts))
 	}
 	result := newSnapshot(v, KeyFilter{}, resultLeases == nil)
@@ -141,6 +148,7 @@ func (s *Snapshot) Recent(ctx context.Context, limit int) (view *Snapshot, skipp
 	if len(resultLeases) > 0 {
 		result.leases = resultLeases
 		result.prepared = true
+		result.pinned = true
 	}
 	return result, skipped, nil
 }
