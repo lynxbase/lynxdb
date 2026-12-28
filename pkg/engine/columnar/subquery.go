@@ -159,7 +159,10 @@ func resolveWith(r *run, w *ir.With) (ir.Node, []string, error) {
 			r.ran = map[string]*pushed{}
 		}
 		schema := ctePlan.Schema()
-		r.ran[name] = &pushed{rows: rows, schema: schema}
+		if rows == nil {
+			rows = []map[string]event.Value{}
+		}
+		r.ran[name] = &pushed{rows: rows, hasRows: true, schema: schema}
 		cteScans[cte.Name] = &ir.Scan{Sources: []ir.Source{{Name: name}}, Out: schema}
 	}
 	body := substituteCTERefs(w.Body, cteScans)
