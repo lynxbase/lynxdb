@@ -85,3 +85,35 @@ func TestMergeBackpressureWorkerHandoff(t *testing.T) {
 		}
 	}
 }
+
+func TestMergeBackpressureBoostUnderActiveQueries(t *testing.T) {
+	db, err := Open(Config{
+		Store:        colstore.StoreOptions{Partition: 24 * time.Hour, TimeField: "_time", FlushInterval: -1},
+		Backpressure: colstore.BackpressureConfig{MaxRunsToMerge: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	db.SetQueryBusyProbe(func() bool { return true })
+	baseLimit := db.MergeWorkersLimit()
+
+	if _, err := db.AppendRows("logs", []byte("{\"_time\":1700000000}\n"), colstore.Intake{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if !db.cfg.Store.Admission.Active() {
+		t.Fatal("expected active admission pressure")
+	}
+	if !db.hasMergeBacklog() {
+		t.Fatal("expected hasMergeBacklog() == true while admission pressure is active")
+	}
+	// Under active queries, admission pressure must boost merge workers above
+	// base (on hosts with >= 4 CPUs where boost > base).
+	if boost := db.MergeWorkersLimit(); db.mergeWorkers.MaxCap() >= 4 && boost <= baseLimit {
+		t.Fatalf("MergeWorkersLimit under query+backpressure = %d, want > base %d", boost, baseLimit)
+	}
+}

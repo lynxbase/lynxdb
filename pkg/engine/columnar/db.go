@@ -1111,6 +1111,9 @@ func (db *DB) SetBackpressure(c colstore.BackpressureConfig) { db.cfg.Store.Admi
 func (db *DB) AdmitIngest(ctx context.Context) error { return db.cfg.Store.Admission.Admit(ctx) }
 
 func (db *DB) hasMergeBacklog() bool {
+	if db.cfg.Store.Admission.Active() {
+		return true
+	}
 	for _, s := range db.all() {
 		if s.HasMergeBacklog() {
 			return true
