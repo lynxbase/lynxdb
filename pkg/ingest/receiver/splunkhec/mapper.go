@@ -64,7 +64,7 @@ func parseHECTimeNanos(b []byte) (int64, error) {
 	if !validJSONNumber(b) {
 		return 0, fmt.Errorf("splunkhec: time %q is not a valid number", string(b))
 	}
-	if bytes.IndexAny(b, "eE") >= 0 {
+	if bytes.ContainsAny(b, "eE") {
 		f, err := strconv.ParseFloat(string(b), 64)
 		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 			return 0, fmt.Errorf("splunkhec: time %q out of range", string(b))

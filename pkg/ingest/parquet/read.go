@@ -1402,36 +1402,6 @@ func appendKey(dst []byte, v *values, vi int) []byte {
 	return strconv.AppendInt(dst, v.ints[vi], 10)
 }
 
-// putNode puts the next value of a node inside a map at row, as the fields
-// under w.path.
-func (w *worker) putNode(n *node, row int) error {
-	switch n.shape {
-	case leafShape:
-		return w.putLeaf(n, w.batch.FieldOf(w.path), w.path, row)
-	case listShape:
-		return w.putList(n, w.batch.FieldOf(w.path), w.path, row)
-	case mapShape:
-		return w.putMap(n, row)
-	}
-	_, def, ok, err := w.cursors[n.first.column].peek()
-	if err != nil || !ok {
-		return err
-	}
-	if def < n.defined {
-		return w.skipNode(n)
-	}
-	prefix := len(w.path)
-	for _, c := range n.children {
-		w.path = append(append(w.path[:prefix], '.'), c.name...)
-		if err := w.putNode(c, row); err != nil {
-			return err
-		}
-	}
-	w.path = w.path[:prefix]
-
-	return nil
-}
-
 // skipNode takes the one entry of each leaf of a node that is null or
 // empty where the cursors stand.
 func (w *worker) skipNode(n *node) error {

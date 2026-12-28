@@ -22,7 +22,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
 )
 
-var errESBulkMissingNewline = errors.New(`The bulk request must be terminated by a newline [\n]`)
+var errESBulkMissingNewline = errors.New(`the bulk request must be terminated by a newline [\n]`)
 
 const (
 	esExpiredErrorType = "document_expired_exception"

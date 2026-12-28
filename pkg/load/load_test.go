@@ -806,9 +806,9 @@ func TestLoadCSVRejectsDuplicateHeadersAndRaggedRows(t *testing.T) {
 	defer mgr.Close()
 
 	for name, content := range map[string]string{
-		"dupe.csv":   "id,k,k\n1,red,blue\n",
-		"wide.csv":   "id,s\na,1,extra\n",
-		"short.csv":  "id,s\nb\n",
+		"dupe.csv":  "id,k,k\n1,red,blue\n",
+		"wide.csv":  "id,s\na,1,extra\n",
+		"short.csv": "id,s\nb\n",
 	} {
 		p := filepath.Join(srcDir, name)
 		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
