@@ -239,11 +239,15 @@ func (c *DirectS3Catalog) LoadTable(ctx context.Context, ident TableIdent, opts 
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, fmt.Errorf("catalog: parse iceberg metadata %q: %w", metaURI, err)
 	}
+	snap, err := buildTableSnapshot(&doc, metaURI, snapshotID)
+	if err != nil {
+		return nil, err
+	}
 	if c.Cache != nil {
 		c.Cache.putTableMetadata(metaURI, &doc, int64(len(raw)))
 	}
 
-	return buildTableSnapshot(&doc, metaURI, snapshotID)
+	return snap, nil
 }
 
 func (c *DirectS3Catalog) resolveMetadataKey(ctx context.Context, tableURI string) (bucket, metaKey string, err error) {
@@ -315,17 +319,14 @@ func (c *DirectS3Catalog) resolveMetadataKey(ctx context.Context, tableURI strin
 
 func storeKeyFromURI(rawURI, defaultBucket, storeKeyPrefix string) (bucket, key string, err error) {
 	trimmed := strings.TrimSpace(rawURI)
-	lower := strings.ToLower(trimmed)
-	if strings.HasPrefix(lower, "iceberg://file://") {
+	if len(trimmed) >= len("iceberg://file://") && strings.EqualFold(trimmed[:len("iceberg://file://")], "iceberg://file://") {
 		trimmed = trimmed[len("iceberg://"):]
-		lower = strings.ToLower(trimmed)
-	} else if strings.HasPrefix(lower, "iceberg:///") {
+	} else if len(trimmed) >= len("iceberg:///") && strings.EqualFold(trimmed[:len("iceberg:///")], "iceberg:///") {
 		return "", trimmed[len("iceberg://"):], nil
-	} else if strings.HasPrefix(lower, "iceberg://") {
+	} else if len(trimmed) >= len("iceberg://") && strings.EqualFold(trimmed[:len("iceberg://")], "iceberg://") {
 		trimmed = "s3://" + trimmed[len("iceberg://"):]
-		lower = strings.ToLower(trimmed)
 	}
-	if strings.HasPrefix(lower, "file://") {
+	if len(trimmed) >= len("file://") && strings.EqualFold(trimmed[:len("file://")], "file://") {
 		u, uerr := url.Parse(trimmed)
 		if uerr != nil {
 			return "", "", fmt.Errorf("catalog: invalid file URI %q: %w", rawURI, uerr)

@@ -455,6 +455,7 @@ func TestPuffinMultiDVPackedRangedGETAndCache(t *testing.T) {
 		FilePath:           "s3://lake/dvs/corrupt.puffin",
 		ContentOffset:      offs[0][0],
 		ContentSizeInBytes: offs[0][1],
+		Cardinality:        3,
 		ReferencedDataFile: "s3://lake/d1.parquet",
 	}, nil)
 	if !errors.Is(err, ErrInvalidDeletionVector) {
@@ -1107,4 +1108,567 @@ func TestEqualityDeletePartitionScopingAndSpecEvolution(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestDeletionVectorMetadataMismatch(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := objstore.NewMemStore()
+	defer store.Close()
+
+	a, b := roaring64.New(), roaring64.New()
+	a.AddMany([]uint64{0, 1, 599, 600, 1199})
+	b.AddMany([]uint64{0, 2, 600, 701, 1199})
+	raw, off, err := EncodePuffinDeletionVectors([]PuffinDeletionVectorEntry{
+		{ReferencedDataFile: "s3://lake/a.parquet", SnapshotID: -1, SequenceNumber: -1, Bitmap: a},
+		{ReferencedDataFile: "s3://lake/b.parquet", SnapshotID: -1, SequenceNumber: -1, Bitmap: b},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	putMemBytes(t, store, "packed.puffin", raw)
+
+	// Warm a MetadataCache with valid blob B first to ensure cache hits never
+	// bypass footer/cardinality/bounds validation for mismatched requests.
+	mc := NewMetadataCache(DefaultIcebergMetaCacheBytes, nil, nil)
+	validB, err := LoadDeletionVector(ctx, store, "lake", "", mc, &DeletionVectorRef{
+		FilePath:               "s3://lake/packed.puffin",
+		FileSizeBytes:          int64(len(raw)),
+		ContentOffset:          off[1][0],
+		ContentSizeInBytes:     off[1][1],
+		Cardinality:            5,
+		ReferencedDataFile:     "s3://lake/b.parquet",
+		DataFileRecordCount:    1200,
+		HasDataFileRecordCount: true,
+	}, nil)
+	if err != nil || !validB.Equals(b) {
+		t.Fatalf("valid load failed: err=%v bm=%v", err, validB)
+	}
+
+	for _, cacheMode := range []struct {
+		name string
+		mc   *MetadataCache
+	}{
+		{"uncached", nil},
+		{"warm-cache", mc},
+	} {
+		for _, tc := range []struct {
+			name        string
+			offset      int64
+			size        int64
+			cardinality int64
+			ref         string
+			dataRecs    int64
+			hasDataRecs bool
+		}{
+			{"cardinality", off[0][0], off[0][1], 6, "s3://lake/a.parquet", 1200, true},
+			{"length", off[0][0], off[0][1] + 1, 5, "s3://lake/a.parquet", 1200, true},
+			{"wrong-target", off[1][0], off[1][1], 5, "s3://lake/a.parquet", 1200, true},
+			{"row-out-of-bounds", off[0][0], off[0][1], 5, "s3://lake/a.parquet", 1199, true},
+			{"zero-row-datafile", off[0][0], off[0][1], 5, "s3://lake/a.parquet", 0, true},
+			{"missing-fallback-blob", 0, 0, 5, "s3://lake/missing.parquet", 1200, true},
+			{"offset-without-size", off[0][0], 0, 5, "s3://lake/a.parquet", 1200, true},
+			{"missing-ref", off[0][0], off[0][1], 5, "", 1200, true},
+		} {
+			t.Run(cacheMode.name+"/"+tc.name, func(t *testing.T) {
+				got, err := LoadDeletionVector(ctx, store, "lake", "", cacheMode.mc, &DeletionVectorRef{
+					FilePath:               "s3://lake/packed.puffin",
+					ContentOffset:          tc.offset,
+					ContentSizeInBytes:     tc.size,
+					Cardinality:            tc.cardinality,
+					ReferencedDataFile:     tc.ref,
+					DataFileRecordCount:    tc.dataRecs,
+					HasDataFileRecordCount: tc.hasDataRecs,
+				}, nil)
+				if !errors.Is(err, ErrInvalidDeletionVector) {
+					t.Fatalf("expected ErrInvalidDeletionVector, got err=%v bm=%v", err, got)
+				}
+			})
+		}
+	}
+
+	// ParseDeletionVectorV1 must reject trailing bytes outside the DV frame
+	// and trailing bytes inside the Roaring64 payload even with valid CRC32.
+	encA, err := EncodeDeletionVectorV1(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withTrailingOutside := append(bytes.Clone(encA), 0x00)
+	if _, err := ParseDeletionVectorV1(withTrailingOutside); !errors.Is(err, ErrInvalidDeletionVector) {
+		t.Fatalf("expected ErrInvalidDeletionVector on trailing outer byte, got %v", err)
+	}
+
+	var rb bytes.Buffer
+	if _, err := a.WriteTo(&rb); err != nil {
+		t.Fatal(err)
+	}
+	rb.WriteByte(0x00) // trailing garbage inside roaring64 section
+	innerPayload := append(bytes.Clone(dvMagicBytes[:]), rb.Bytes()...)
+	var withTrailingInside []byte
+	withTrailingInside = binary.BigEndian.AppendUint32(withTrailingInside, uint32(len(innerPayload)))
+	withTrailingInside = append(withTrailingInside, innerPayload...)
+	withTrailingInside = binary.BigEndian.AppendUint32(withTrailingInside, ieeeCRC32(innerPayload))
+	if _, err := ParseDeletionVectorV1(withTrailingInside); !errors.Is(err, ErrInvalidDeletionVector) {
+		t.Fatalf("expected ErrInvalidDeletionVector on trailing inner roaring64 byte, got %v", err)
+	}
+}
+
+func ieeeCRC32(b []byte) uint32 {
+	var crc uint32 = 0xFFFFFFFF
+	for _, c := range b {
+		crc ^= uint32(c)
+		for range 8 {
+			if crc&1 != 0 {
+				crc = (crc >> 1) ^ 0xEDB88320
+			} else {
+				crc >>= 1
+			}
+		}
+	}
+
+	return ^crc
+}
+
+func TestIcebergV3DVValidationSemanticsAndFormatVersions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. Reject unsupported higher/invalid format versions BEFORE planning.
+	for _, badVer := range []int{0, -1, 4, 99} {
+		metaRaw, _ := json.Marshal(map[string]any{
+			"format-version":      badVer,
+			"table-uuid":          "bad-ver",
+			"location":            "s3://lake/tbl",
+			"current-schema-id":   0,
+			"current-snapshot-id": 1,
+			"schemas": []map[string]any{{
+				"schema-id": 0, "type": "struct",
+				"fields": []map[string]any{{"id": 1, "name": "id", "required": true, "type": "long"}},
+			}},
+			"snapshots": []map[string]any{{
+				"snapshot-id": 1, "sequence-number": 1, "schema-id": 0,
+				"manifest-list": "s3://lake/tbl/metadata/missing.avro",
+			}},
+		})
+		if _, err := ParseTableMetadata(metaRaw, "s3://lake/tbl/metadata/v1.metadata.json", 0); !errors.Is(err, ErrUnsupportedFormatVersion) {
+			t.Fatalf("format-version=%d: expected ErrUnsupportedFormatVersion, got %v", badVer, err)
+		}
+		store := objstore.NewMemStore()
+		putMemBytes(t, store, "tbl/metadata/v1.metadata.json", metaRaw)
+		putMemBytes(t, store, "tbl/metadata/version-hint.text", []byte("1\n"))
+		if _, err := (&DirectS3Catalog{Store: store, Bucket: "lake"}).LoadTable(ctx, TableIdent{Location: "s3://lake/tbl"}, LoadOptions{}); !errors.Is(err, ErrUnsupportedFormatVersion) {
+			t.Fatalf("DirectS3Catalog format-version=%d: expected ErrUnsupportedFormatVersion, got %v", badVer, err)
+		}
+		if _, err := (&AutoCatalog{Store: store, Bucket: "lake"}).ListFiles(ctx, "s3://lake/tbl", 0); !errors.Is(err, ErrUnsupportedFormatVersion) {
+			t.Fatalf("AutoCatalog format-version=%d: expected ErrUnsupportedFormatVersion, got %v", badVer, err)
+		}
+	}
+
+	// 2. Iceberg v3 scan semantics:
+	//    - File A has an applicable DV -> legacy v2 pos-delete Parquet for A is NOT read.
+	//    - File B has NO DV -> legacy v2 pos-delete Parquet for B IS read and applied.
+	//    - Equality deletes apply independently to both A and B.
+	t.Run("v3_dv_supersedes_v2_pos_deletes_per_file", func(t *testing.T) {
+		t.Parallel()
+		store := objstore.NewMemStore()
+		bucket := "v3-lake"
+
+		type row struct {
+			ID int64 `parquet:"id"`
+		}
+		pqSchema := parquet.NewSchema("root", parquet.Group{
+			"id": parquet.FieldID(parquet.Int(64), 1),
+		})
+		aBytes := writeTestParquetBytes(t, []row{{ID: 0}, {ID: 1}, {ID: 2}, {ID: 3}}, pqSchema)
+		bBytes := writeTestParquetBytes(t, []row{{ID: 10}, {ID: 11}, {ID: 12}, {ID: 13}}, pqSchema)
+		putMemBytes(t, store, "tbl/data/a.parquet", aBytes)
+		putMemBytes(t, store, "tbl/data/b.parquet", bBytes)
+
+		dvA := roaring64.New()
+		dvA.AddMany([]uint64{0, 2})
+		puffinBytes, offs, err := EncodePuffinDeletionVectors([]PuffinDeletionVectorEntry{
+			{ReferencedDataFile: "s3://v3-lake/tbl/data/a.parquet", SnapshotID: 10, SequenceNumber: 3, Bitmap: dvA},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		putMemBytes(t, store, "tbl/data/dv.puffin", puffinBytes)
+
+		type posDel struct {
+			FilePath string `parquet:"file_path"`
+			Pos      int64  `parquet:"pos"`
+		}
+		posSchema := parquet.NewSchema("pos", parquet.Group{
+			"file_path": parquet.FieldID(parquet.String(), 2147483546),
+			"pos":       parquet.FieldID(parquet.Int(64), 2147483545),
+		})
+		posBBytes := writeTestParquetBytes(t, []posDel{
+			{FilePath: "s3://v3-lake/tbl/data/b.parquet", Pos: 1},
+		}, posSchema)
+		putMemBytes(t, store, "tbl/data/pos-b.parquet", posBBytes)
+		// Deliberately do NOT put pos-a-stale.parquet into MemStore: if the reader
+		// tries to read legacy v2 positional deletes for file A (which has a DV), it fails!
+
+		eqBytes := writeTestParquetBytes(t, []row{{ID: 3}, {ID: 13}}, pqSchema)
+		putMemBytes(t, store, "tbl/data/eq.parquet", eqBytes)
+
+		mSchema := `{
+			"type":"record","name":"manifest_entry","fields":[
+				{"name":"status","type":"int"},
+				{"name":"sequence_number","type":["null","long"]},
+				{"name":"data_file","type":{"type":"record","name":"r2","fields":[
+					{"name":"content","type":"int"},
+					{"name":"file_path","type":"string"},
+					{"name":"file_format","type":"string"},
+					{"name":"record_count","type":"long"},
+					{"name":"file_size_in_bytes","type":"long"},
+					{"name":"equality_ids","type":["null",{"type":"array","items":"int"}]},
+					{"name":"referenced_data_file","type":["null","string"]},
+					{"name":"content_offset","type":["null","long"]},
+					{"name":"content_size_in_bytes","type":["null","long"]}
+				]}}
+			]
+		}`
+		mData, err := encodeAvroOCF(mSchema, "null", []map[string]any{
+			{
+				"status": int32(1), "sequence_number": int64(1),
+				"data_file": map[string]any{
+					"content": int32(0), "file_path": "s3://v3-lake/tbl/data/a.parquet",
+					"file_format": "PARQUET", "record_count": int64(4), "file_size_in_bytes": int64(len(aBytes)),
+					"equality_ids": nil, "referenced_data_file": nil, "content_offset": nil, "content_size_in_bytes": nil,
+				},
+			},
+			{
+				"status": int32(1), "sequence_number": int64(1),
+				"data_file": map[string]any{
+					"content": int32(0), "file_path": "s3://v3-lake/tbl/data/b.parquet",
+					"file_format": "PARQUET", "record_count": int64(4), "file_size_in_bytes": int64(len(bBytes)),
+					"equality_ids": nil, "referenced_data_file": nil, "content_offset": nil, "content_size_in_bytes": nil,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mDel, err := encodeAvroOCF(mSchema, "null", []map[string]any{
+			{
+				"status": int32(1), "sequence_number": int64(2),
+				"data_file": map[string]any{
+					"content": int32(1), "file_path": "s3://v3-lake/tbl/data/pos-a-stale.parquet",
+					"file_format": "PARQUET", "record_count": int64(1), "file_size_in_bytes": int64(100),
+					"equality_ids": nil, "referenced_data_file": "s3://v3-lake/tbl/data/a.parquet",
+					"content_offset": nil, "content_size_in_bytes": nil,
+				},
+			},
+			{
+				"status": int32(1), "sequence_number": int64(2),
+				"data_file": map[string]any{
+					"content": int32(1), "file_path": "s3://v3-lake/tbl/data/pos-b.parquet",
+					"file_format": "PARQUET", "record_count": int64(1), "file_size_in_bytes": int64(len(posBBytes)),
+					"equality_ids": nil, "referenced_data_file": "s3://v3-lake/tbl/data/b.parquet",
+					"content_offset": nil, "content_size_in_bytes": nil,
+				},
+			},
+			{
+				"status": int32(1), "sequence_number": int64(3),
+				"data_file": map[string]any{
+					"content": int32(1), "file_path": "s3://v3-lake/tbl/data/dv.puffin",
+					"file_format": "PUFFIN", "record_count": int64(2), "file_size_in_bytes": int64(len(puffinBytes)),
+					"equality_ids": nil, "referenced_data_file": "s3://v3-lake/tbl/data/a.parquet",
+					"content_offset": offs[0][0], "content_size_in_bytes": offs[0][1],
+				},
+			},
+			{
+				"status": int32(1), "sequence_number": int64(4),
+				"data_file": map[string]any{
+					"content": int32(2), "file_path": "s3://v3-lake/tbl/data/eq.parquet",
+					"file_format": "PARQUET", "record_count": int64(2), "file_size_in_bytes": int64(len(eqBytes)),
+					"equality_ids": []int32{1}, "referenced_data_file": nil,
+					"content_offset": nil, "content_size_in_bytes": nil,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		putMemBytes(t, store, "tbl/metadata/m-data.avro", mData)
+		putMemBytes(t, store, "tbl/metadata/m-del.avro", mDel)
+
+		mlSchema := `{"type":"record","name":"manifest_file","fields":[
+			{"name":"manifest_path","type":"string"},
+			{"name":"manifest_length","type":"long"},
+			{"name":"partition_spec_id","type":"int"},
+			{"name":"content","type":"int"},
+			{"name":"sequence_number","type":"long"}
+		]}`
+		ml, err := encodeAvroOCF(mlSchema, "null", []map[string]any{
+			{"manifest_path": "s3://v3-lake/tbl/metadata/m-data.avro", "manifest_length": int64(len(mData)), "partition_spec_id": int32(0), "content": int32(0), "sequence_number": int64(1)},
+			{"manifest_path": "s3://v3-lake/tbl/metadata/m-del.avro", "manifest_length": int64(len(mDel)), "partition_spec_id": int32(0), "content": int32(1), "sequence_number": int64(4)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		putMemBytes(t, store, "tbl/metadata/snap-10.avro", ml)
+
+		metaRaw, _ := json.Marshal(map[string]any{
+			"format-version": 3, "table-uuid": "v3-sem", "location": "s3://v3-lake/tbl",
+			"current-schema-id": 0, "current-snapshot-id": 10, "default-spec-id": 0,
+			"schemas":         []map[string]any{{"schema-id": 0, "type": "struct", "fields": []map[string]any{{"id": 1, "name": "id", "required": true, "type": "long"}}}},
+			"partition-specs": []map[string]any{{"spec-id": 0, "fields": []map[string]any{}}},
+			"snapshots":       []map[string]any{{"snapshot-id": 10, "sequence-number": 4, "schema-id": 0, "manifest-list": "s3://v3-lake/tbl/metadata/snap-10.avro"}},
+		})
+		putMemBytes(t, store, "tbl/metadata/v1.metadata.json", metaRaw)
+		putMemBytes(t, store, "tbl/metadata/version-hint.text", []byte("1\n"))
+
+		files, err := (&AutoCatalog{Store: store, Bucket: bucket}).ListFiles(ctx, "s3://v3-lake/tbl", 0)
+		if err != nil {
+			t.Fatalf("AutoCatalog.ListFiles failed (likely tried to read superseded v2 pos-a-stale.parquet): %v", err)
+		}
+		if len(files) != 2 {
+			t.Fatalf("got %d files, want 2", len(files))
+		}
+		if !files[0].PositionalDeletes.Equals(dvA) || !files[0].HasEqualityDeletes {
+			t.Fatalf("file A unexpected deletes: pos=%v eq=%v", files[0].PositionalDeletes, files[0].HasEqualityDeletes)
+		}
+		if files[1].PositionalDeletes == nil || files[1].PositionalDeletes.GetCardinality() != 1 || !files[1].PositionalDeletes.Contains(1) || !files[1].HasEqualityDeletes {
+			t.Fatalf("file B unexpected deletes: pos=%v eq=%v", files[1].PositionalDeletes, files[1].HasEqualityDeletes)
+		}
+	})
+
+	// 3. Reject duplicate applicable DVs and incomplete DV manifest entries.
+	t.Run("reject_duplicate_and_incomplete_dv_entries", func(t *testing.T) {
+		t.Parallel()
+		bm := roaring64.New()
+		bm.Add(0)
+		puffinBytes, offs, err := EncodePuffinDeletionVectors([]PuffinDeletionVectorEntry{
+			{ReferencedDataFile: "s3://dup-lake/tbl/data/a.parquet", SnapshotID: 1, SequenceNumber: 2, Bitmap: bm},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		mSchema := `{
+			"type":"record","name":"manifest_entry","fields":[
+				{"name":"status","type":"int"},
+				{"name":"sequence_number","type":["null","long"]},
+				{"name":"data_file","type":{"type":"record","name":"r2","fields":[
+					{"name":"content","type":"int"},
+					{"name":"file_path","type":"string"},
+					{"name":"file_format","type":"string"},
+					{"name":"record_count","type":["null","long"]},
+					{"name":"file_size_in_bytes","type":"long"},
+					{"name":"referenced_data_file","type":["null","string"]},
+					{"name":"content_offset","type":["null","long"]},
+					{"name":"content_size_in_bytes","type":["null","long"]}
+				]}}
+			]
+		}`
+		mlSchema := `{"type":"record","name":"manifest_file","fields":[
+			{"name":"manifest_path","type":"string"},
+			{"name":"manifest_length","type":"long"},
+			{"name":"partition_spec_id","type":"int"},
+			{"name":"content","type":"int"},
+			{"name":"sequence_number","type":"long"}
+		]}`
+
+		cases := []struct {
+			name       string
+			delEntries []map[string]any
+		}{
+			{
+				name: "duplicate_applicable_dv",
+				delEntries: []map[string]any{
+					{
+						"status": int32(1), "sequence_number": int64(2),
+						"data_file": map[string]any{
+							"content": int32(1), "file_path": "s3://dup-lake/tbl/data/dv.puffin",
+							"file_format": "PUFFIN", "record_count": int64(1), "file_size_in_bytes": int64(len(puffinBytes)),
+							"referenced_data_file": "s3://dup-lake/tbl/data/a.parquet",
+							"content_offset":       offs[0][0], "content_size_in_bytes": offs[0][1],
+						},
+					},
+					{
+						"status": int32(1), "sequence_number": int64(3),
+						"data_file": map[string]any{
+							"content": int32(1), "file_path": "s3://dup-lake/tbl/data/dv.puffin",
+							"file_format": "PUFFIN", "record_count": int64(1), "file_size_in_bytes": int64(len(puffinBytes)),
+							"referenced_data_file": "s3://dup-lake/tbl/data/a.parquet",
+							"content_offset":       offs[0][0], "content_size_in_bytes": offs[0][1],
+						},
+					},
+				},
+			},
+			{
+				name: "missing_referenced_data_file",
+				delEntries: []map[string]any{{
+					"status": int32(1), "sequence_number": int64(2),
+					"data_file": map[string]any{
+						"content": int32(1), "file_path": "s3://dup-lake/tbl/data/dv.puffin",
+						"file_format": "PUFFIN", "record_count": int64(1), "file_size_in_bytes": int64(len(puffinBytes)),
+						"referenced_data_file": nil,
+						"content_offset":       offs[0][0], "content_size_in_bytes": offs[0][1],
+					},
+				}},
+			},
+			{
+				name: "missing_content_offset",
+				delEntries: []map[string]any{{
+					"status": int32(1), "sequence_number": int64(2),
+					"data_file": map[string]any{
+						"content": int32(1), "file_path": "s3://dup-lake/tbl/data/dv.puffin",
+						"file_format": "PUFFIN", "record_count": int64(1), "file_size_in_bytes": int64(len(puffinBytes)),
+						"referenced_data_file": "s3://dup-lake/tbl/data/a.parquet",
+						"content_offset":       nil, "content_size_in_bytes": offs[0][1],
+					},
+				}},
+			},
+			{
+				name: "missing_record_count",
+				delEntries: []map[string]any{{
+					"status": int32(1), "sequence_number": int64(2),
+					"data_file": map[string]any{
+						"content": int32(1), "file_path": "s3://dup-lake/tbl/data/dv.puffin",
+						"file_format": "PUFFIN", "record_count": nil, "file_size_in_bytes": int64(len(puffinBytes)),
+						"referenced_data_file": "s3://dup-lake/tbl/data/a.parquet",
+						"content_offset":       offs[0][0], "content_size_in_bytes": offs[0][1],
+					},
+				}},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				store := objstore.NewMemStore()
+				putMemBytes(t, store, "tbl/data/dv.puffin", puffinBytes)
+				mData, err := encodeAvroOCF(mSchema, "null", []map[string]any{{
+					"status": int32(1), "sequence_number": int64(1),
+					"data_file": map[string]any{
+						"content": int32(0), "file_path": "s3://dup-lake/tbl/data/a.parquet",
+						"file_format": "PARQUET", "record_count": int64(5), "file_size_in_bytes": int64(128),
+						"referenced_data_file": nil, "content_offset": nil, "content_size_in_bytes": nil,
+					},
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				mDel, err := encodeAvroOCF(mSchema, "null", tc.delEntries)
+				if err != nil {
+					t.Fatal(err)
+				}
+				putMemBytes(t, store, "tbl/metadata/m-data.avro", mData)
+				putMemBytes(t, store, "tbl/metadata/m-del.avro", mDel)
+				ml, err := encodeAvroOCF(mlSchema, "null", []map[string]any{
+					{"manifest_path": "s3://dup-lake/tbl/metadata/m-data.avro", "manifest_length": int64(len(mData)), "partition_spec_id": int32(0), "content": int32(0), "sequence_number": int64(1)},
+					{"manifest_path": "s3://dup-lake/tbl/metadata/m-del.avro", "manifest_length": int64(len(mDel)), "partition_spec_id": int32(0), "content": int32(1), "sequence_number": int64(3)},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				putMemBytes(t, store, "tbl/metadata/snap-1.avro", ml)
+				metaRaw, _ := json.Marshal(map[string]any{
+					"format-version": 3, "table-uuid": "dup-dv", "location": "s3://dup-lake/tbl",
+					"current-schema-id": 0, "current-snapshot-id": 1, "default-spec-id": 0,
+					"schemas":   []map[string]any{{"schema-id": 0, "type": "struct", "fields": []map[string]any{{"id": 1, "name": "id", "required": true, "type": "long"}}}},
+					"snapshots": []map[string]any{{"snapshot-id": 1, "sequence-number": 3, "schema-id": 0, "manifest-list": "s3://dup-lake/tbl/metadata/snap-1.avro"}},
+				})
+				putMemBytes(t, store, "tbl/metadata/v1.metadata.json", metaRaw)
+				putMemBytes(t, store, "tbl/metadata/version-hint.text", []byte("1\n"))
+
+				snap, err := (&DirectS3Catalog{Store: store, Bucket: "dup-lake"}).LoadTable(ctx, TableIdent{Location: "s3://dup-lake/tbl"}, LoadOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := PlanScan(ctx, snap, store, "dup-lake", "", nil, LoadOptions{}); !errors.Is(err, ErrInvalidDeletionVector) {
+					t.Fatalf("PlanScan: expected ErrInvalidDeletionVector, got %v", err)
+				}
+				if _, err := (&AutoCatalog{Store: store, Bucket: "dup-lake"}).ListFiles(ctx, "s3://dup-lake/tbl", 0); !errors.Is(err, ErrInvalidDeletionVector) {
+					t.Fatalf("AutoCatalog: expected ErrInvalidDeletionVector, got %v", err)
+				}
+			})
+		}
+	})
+}
+
+func TestPuffinLargeMultiBlobFooterAmortizationAndCache(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	rawStore := objstore.NewMemStore()
+	store := &countingStore{Store: rawStore}
+
+	// Create 3 large DVs so total Puffin file exceeds puffinSpeculativeTailBytes (64 KiB)
+	// and blob 0 lies outside the 64 KiB tail window.
+	makeBM := func(start uint64) *roaring64.Bitmap {
+		bm := roaring64.New()
+		for i := range uint64(30000) {
+			bm.Add(start + i*19)
+		}
+
+		return bm
+	}
+	bm0, bm1, bm2 := makeBM(0), makeBM(1), makeBM(2)
+	puffinBytes, offs, err := EncodePuffinDeletionVectors([]PuffinDeletionVectorEntry{
+		{ReferencedDataFile: "s3://lake/f0.parquet", SnapshotID: 1, SequenceNumber: 2, Bitmap: bm0},
+		{ReferencedDataFile: "s3://lake/f1.parquet", SnapshotID: 1, SequenceNumber: 2, Bitmap: bm1},
+		{ReferencedDataFile: "s3://lake/f2.parquet", SnapshotID: 1, SequenceNumber: 2, Bitmap: bm2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int64(len(puffinBytes)) <= puffinSpeculativeTailBytes {
+		t.Fatalf("expected puffin file > %d bytes, got %d", puffinSpeculativeTailBytes, len(puffinBytes))
+	}
+	putMemBytes(t, rawStore, "dvs/large.puffin", puffinBytes)
+
+	mc := NewMetadataCache(DefaultIcebergMetaCacheBytes, nil, nil)
+	tasks := []FileScanTask{
+		{
+			DataFilePath: "s3://lake/f0.parquet", RecordCount: 1_000_000, SequenceNumber: 1,
+			DeletionVector: &DeletionVectorRef{
+				FilePath: "s3://lake/dvs/large.puffin", FileSizeBytes: int64(len(puffinBytes)),
+				ContentOffset: offs[0][0], ContentSizeInBytes: offs[0][1],
+				Cardinality: 30000, ReferencedDataFile: "s3://lake/f0.parquet",
+			},
+		},
+		{
+			DataFilePath: "s3://lake/f1.parquet", RecordCount: 1_000_000, SequenceNumber: 1,
+			DeletionVector: &DeletionVectorRef{
+				FilePath: "s3://lake/dvs/large.puffin", FileSizeBytes: int64(len(puffinBytes)),
+				ContentOffset: offs[1][0], ContentSizeInBytes: offs[1][1],
+				Cardinality: 30000, ReferencedDataFile: "s3://lake/f1.parquet",
+			},
+		},
+		{
+			DataFilePath: "s3://lake/f2.parquet", RecordCount: 1_000_000, SequenceNumber: 1,
+			DeletionVector: &DeletionVectorRef{
+				FilePath: "s3://lake/dvs/large.puffin", FileSizeBytes: int64(len(puffinBytes)),
+				ContentOffset: offs[2][0], ContentSizeInBytes: offs[2][1],
+				Cardinality: 30000, ReferencedDataFile: "s3://lake/f2.parquet",
+			},
+		},
+	}
+
+	got, err := LoadPositionDeletes(ctx, store, "lake", "", mc, tasks, nil)
+	if err != nil {
+		t.Fatalf("LoadPositionDeletes cold: %v", err)
+	}
+	if !got["s3://lake/f0.parquet"].Equals(bm0) || !got["s3://lake/f1.parquet"].Equals(bm1) || !got["s3://lake/f2.parquet"].Equals(bm2) {
+		t.Fatal("decoded bitmaps mismatch")
+	}
+	// With FileSizeBytes known: 0 HEADs, 0 full GETs, and at most 1 tail GET + 1 GET per blob outside tail (<= 4).
+	if store.heads.Load() != 0 || store.gets.Load() != 0 || store.getRanges.Load() > 4 {
+		t.Fatalf("unexpected cold I/O: heads=%d gets=%d ranges=%d", store.heads.Load(), store.gets.Load(), store.getRanges.Load())
+	}
+
+	// Warm query: 0 S3 calls of any kind!
+	rangesBefore := store.getRanges.Load()
+	gotWarm, err := LoadPositionDeletes(ctx, store, "lake", "", mc, tasks, nil)
+	if err != nil {
+		t.Fatalf("LoadPositionDeletes warm: %v", err)
+	}
+	if store.getRanges.Load() != rangesBefore || store.heads.Load() != 0 || store.gets.Load() != 0 {
+		t.Fatalf("expected 0 warm S3 calls, got delta ranges=%d", store.getRanges.Load()-rangesBefore)
+	}
+	if !gotWarm["s3://lake/f0.parquet"].Equals(bm0) {
+		t.Fatal("warm bitmap mismatch")
+	}
 }

@@ -154,9 +154,10 @@ func TestIcebergCatalogSchemaEvolutionAndDeletes(t *testing.T) {
 	}, posSchema)
 	putMemBytes(t, store, "tbl/data/pos-del-1.parquet", posDelBytes)
 
-	// Iceberg v3 Puffin deletion-vector-v1 targeting f1.parquet row 2 at sequence 3.
+	// Iceberg v3 Puffin deletion-vector-v1 targeting f1.parquet rows {1, 2} at sequence 3
+	// (conforming v3 writer: incorporates legacy v2 positional delete row 1 plus row 2).
 	dvBM := roaring64.New()
-	dvBM.Add(2)
+	dvBM.AddMany([]uint64{1, 2})
 	puffinBytes, dvOffs, err := EncodePuffinDeletionVectors([]PuffinDeletionVectorEntry{
 		{
 			ReferencedDataFile: "s3://lake/tbl/data/f1.parquet",
@@ -189,6 +190,7 @@ func TestIcebergCatalogSchemaEvolutionAndDeletes(t *testing.T) {
 				{"name":"content","type":"int"},
 				{"name":"file_path","type":"string"},
 				{"name":"file_format","type":"string"},
+				{"name":"record_count","type":"long"},
 				{"name":"file_size_in_bytes","type":"long"},
 				{"name":"equality_ids","type":["null",{"type":"array","items":"int"}]},
 				{"name":"referenced_data_file","type":["null","string"]},
@@ -203,7 +205,7 @@ func TestIcebergCatalogSchemaEvolutionAndDeletes(t *testing.T) {
 			"sequence_number": int64(1),
 			"data_file": map[string]any{
 				"content": int32(0), "file_path": "s3://lake/tbl/data/f1.parquet",
-				"file_format": "PARQUET", "file_size_in_bytes": int64(len(d1Bytes)),
+				"file_format": "PARQUET", "record_count": int64(3), "file_size_in_bytes": int64(len(d1Bytes)),
 				"equality_ids": nil, "referenced_data_file": nil,
 				"content_offset": nil, "content_size_in_bytes": nil,
 			},
@@ -213,7 +215,7 @@ func TestIcebergCatalogSchemaEvolutionAndDeletes(t *testing.T) {
 			"sequence_number": int64(3),
 			"data_file": map[string]any{
 				"content": int32(0), "file_path": "s3://lake/tbl/data/f2.parquet",
-				"file_format": "PARQUET", "file_size_in_bytes": int64(len(d2Bytes)),
+				"file_format": "PARQUET", "record_count": int64(2), "file_size_in_bytes": int64(len(d2Bytes)),
 				"equality_ids": nil, "referenced_data_file": nil,
 				"content_offset": nil, "content_size_in_bytes": nil,
 			},
@@ -230,7 +232,7 @@ func TestIcebergCatalogSchemaEvolutionAndDeletes(t *testing.T) {
 			"sequence_number": int64(2),
 			"data_file": map[string]any{
 				"content": int32(1), "file_path": "s3://lake/tbl/data/pos-del-1.parquet",
-				"file_format": "PARQUET", "file_size_in_bytes": int64(len(posDelBytes)),
+				"file_format": "PARQUET", "record_count": int64(1), "file_size_in_bytes": int64(len(posDelBytes)),
 				"equality_ids": nil, "referenced_data_file": nil,
 				"content_offset": nil, "content_size_in_bytes": nil,
 			},
@@ -240,7 +242,7 @@ func TestIcebergCatalogSchemaEvolutionAndDeletes(t *testing.T) {
 			"sequence_number": int64(3),
 			"data_file": map[string]any{
 				"content": int32(1), "file_path": "s3://lake/tbl/data/dv-1.puffin",
-				"file_format": "PUFFIN", "file_size_in_bytes": int64(len(puffinBytes)),
+				"file_format": "PUFFIN", "record_count": int64(2), "file_size_in_bytes": int64(len(puffinBytes)),
 				"equality_ids": nil, "referenced_data_file": "s3://lake/tbl/data/f1.parquet",
 				"content_offset": dvOffs[0][0], "content_size_in_bytes": dvOffs[0][1],
 			},
@@ -250,7 +252,7 @@ func TestIcebergCatalogSchemaEvolutionAndDeletes(t *testing.T) {
 			"sequence_number": int64(2),
 			"data_file": map[string]any{
 				"content": int32(2), "file_path": "s3://lake/tbl/data/eq-del-1.parquet",
-				"file_format": "PARQUET", "file_size_in_bytes": int64(len(eqDelBytes)),
+				"file_format": "PARQUET", "record_count": int64(1), "file_size_in_bytes": int64(len(eqDelBytes)),
 				"equality_ids": []int32{1}, "referenced_data_file": nil,
 				"content_offset": nil, "content_size_in_bytes": nil,
 			},

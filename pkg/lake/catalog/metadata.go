@@ -30,12 +30,24 @@ const (
 	// manifest, and deletion-vector LRU cache (32 MiB default).
 	DefaultIcebergMetaCacheBytes int64 = 32 << 20
 
+	minSupportedIcebergFormatVersion = 1
+	maxSupportedIcebergFormatVersion = 3
+
 	// Framed envelope header for caching arbitrary-length immutable Iceberg
 	// metadata artifacts in L1Cache / NVMeCache 64 KiB ClassMetadata slots.
 	icbgCacheMagic  = 0x47424349 // "ICBG" LE
 	icbgHeaderBytes = 16
 	maxCachedMeta   = 32 << 20
 )
+
+func validateIcebergFormatVersion(ver int) error {
+	if ver < minSupportedIcebergFormatVersion || ver > maxSupportedIcebergFormatVersion {
+		return fmt.Errorf("%w: %d (supported: %d..%d)",
+			ErrUnsupportedFormatVersion, ver, minSupportedIcebergFormatVersion, maxSupportedIcebergFormatVersion)
+	}
+
+	return nil
+}
 
 // icebergTableMetadataFull extends the Iceberg v2/v3 metadata JSON schema with
 // full partition specs, field initial-default/write-default values, and legacy
@@ -119,6 +131,9 @@ func ParseTableMetadata(raw []byte, metaLocation string, snapshotID int64) (*Tab
 }
 
 func buildTableSnapshot(doc *icebergTableMetadataFull, metaLocation string, snapshotID int64) (*TableSnapshot, error) {
+	if err := validateIcebergFormatVersion(doc.FormatVersion); err != nil {
+		return nil, err
+	}
 	allSchemas := make(map[int32]*TableSchema, max(len(doc.Schemas), 1))
 	for i := range doc.Schemas {
 		ts, err := parseTableSchema(&doc.Schemas[i])
@@ -519,6 +534,7 @@ const (
 	entryTableMeta cacheEntryKind = iota + 1
 	entryManifestList
 	entryManifest
+	entryPuffinFooter
 	entryPuffinDV
 	entryPosDeleteMap
 )
@@ -654,6 +670,19 @@ func (c *MetadataCache) putManifest(uri string, dm *decodedManifest, rawBytes in
 	c.put(metaCacheKey{kind: entryManifest, uri: uri}, dm, max(rawBytes*2, 4096))
 }
 
+func (c *MetadataCache) getPuffinFooter(uri string) (*parsedPuffinFooter, bool) {
+	v, ok := c.get(metaCacheKey{kind: entryPuffinFooter, uri: uri})
+	if !ok {
+		return nil, false
+	}
+
+	return v.(*parsedPuffinFooter), true
+}
+
+func (c *MetadataCache) putPuffinFooter(uri string, footer *parsedPuffinFooter, estBytes int64) {
+	c.put(metaCacheKey{kind: entryPuffinFooter, uri: uri}, footer, max(estBytes, 1024))
+}
+
 func (c *MetadataCache) getPuffinDV(uri string, off, length int64) (*roaring64.Bitmap, bool) {
 	v, ok := c.get(metaCacheKey{kind: entryPuffinDV, uri: uri, offset: off, length: length})
 	if !ok {
@@ -785,6 +814,9 @@ func (c *MetadataCache) getImmutableRange(
 	}, buf, objstore.GetOptions{Class: objstore.ClassMetadata})
 	if err != nil {
 		return nil, false, err
+	}
+	if int64(n) != length {
+		return nil, false, fmt.Errorf("catalog: short range read %q [%d, +%d): got %d bytes: %w", canonicalURI, off, length, n, objstore.ErrShortRead)
 	}
 	raw := buf[:n]
 	if (l1 != nil || l2 != nil) && len(raw) > 0 && len(raw) <= maxCachedMeta {

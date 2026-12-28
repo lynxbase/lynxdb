@@ -178,12 +178,16 @@ func ParsePuffinFooter(fileBytes []byte) (PuffinFileMetadata, error) {
 	if !bytes.Equal(fileBytes[:puffinMagicSize], puffinMagicBytes[:]) {
 		return PuffinFileMetadata{}, ErrSidecarInvalid
 	}
-	meta, _, err := parsePuffinFooterFromTail(fileBytes, 0, int64(len(fileBytes)))
+	meta, _, err := ParsePuffinFooterFromTail(fileBytes, 0, int64(len(fileBytes)))
 
 	return meta, err
 }
 
-func parsePuffinFooterFromTail(tail []byte, tailOff, totalSize int64) (meta PuffinFileMetadata, footerStart int64, err error) {
+// ParsePuffinFooterFromTail validates and decodes a Puffin v1 footer from a
+// trailing slice covering [tailOff, totalSize). If the footer begins before
+// tailOff, it returns footerStart with ErrPuffinTailShort so the caller can
+// fetch [footerStart, totalSize) in one follow-up read.
+func ParsePuffinFooterFromTail(tail []byte, tailOff, totalSize int64) (meta PuffinFileMetadata, footerStart int64, err error) {
 	if totalSize < puffinMinFileSize || int64(len(tail)) < puffinFooterTailSize || tailOff+int64(len(tail)) != totalSize {
 		return PuffinFileMetadata{}, 0, ErrSidecarInvalid
 	}
@@ -202,7 +206,7 @@ func parsePuffinFooterFromTail(tail []byte, tailOff, totalSize int64) (meta Puff
 	}
 	if footerStart < tailOff {
 		// Caller must fetch [footerStart, totalSize).
-		return PuffinFileMetadata{}, footerStart, errPuffinTailShort
+		return PuffinFileMetadata{}, footerStart, ErrPuffinTailShort
 	}
 
 	relStart := footerStart - tailOff
@@ -226,7 +230,9 @@ func parsePuffinFooterFromTail(tail []byte, tailOff, totalSize int64) (meta Puff
 	return meta, footerStart, nil
 }
 
-var errPuffinTailShort = fmt.Errorf("lxidx: puffin tail too short")
+// ErrPuffinTailShort reports that the supplied tail buffer does not cover the
+// start of the Puffin footer.
+var ErrPuffinTailShort = errors.New("lxidx: puffin tail too short")
 
 func findLxIdxBlob(meta *PuffinFileMetadata, footerStart int64) (*PuffinBlobMetadata, error) {
 	for i := range meta.Blobs {
@@ -267,7 +273,7 @@ func OpenPuffin(ctx context.Context, src part.PartSource, expected SourceBinding
 		if len(raw) < puffinMinFileSize || !bytes.Equal(raw[:puffinMagicSize], puffinMagicBytes[:]) {
 			return nil, ErrSidecarInvalid
 		}
-		meta, footerStart, err := parsePuffinFooterFromTail(raw, 0, int64(len(raw)))
+		meta, footerStart, err := ParsePuffinFooterFromTail(raw, 0, int64(len(raw)))
 		if err != nil {
 			return nil, ErrSidecarInvalid
 		}
@@ -296,8 +302,8 @@ func OpenPuffin(ctx context.Context, src part.PartSource, expected SourceBinding
 		return nil, ErrSidecarInvalid
 	}
 
-	meta, footerStart, err := parsePuffinFooterFromTail(view.Data, tailOff, totalSize)
-	if errors.Is(err, errPuffinTailShort) {
+	meta, footerStart, err := ParsePuffinFooterFromTail(view.Data, tailOff, totalSize)
+	if errors.Is(err, ErrPuffinTailShort) {
 		view.Release()
 		footerLen := totalSize - footerStart
 		view, err = src.PinRange(ctx, footerStart, footerLen)
@@ -305,7 +311,7 @@ func OpenPuffin(ctx context.Context, src part.PartSource, expected SourceBinding
 			return nil, err
 		}
 		tailOff = footerStart
-		meta, footerStart, err = parsePuffinFooterFromTail(view.Data, tailOff, totalSize)
+		meta, footerStart, err = ParsePuffinFooterFromTail(view.Data, tailOff, totalSize)
 	}
 	if err != nil {
 		view.Release()

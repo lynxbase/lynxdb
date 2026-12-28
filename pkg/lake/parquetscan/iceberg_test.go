@@ -286,9 +286,10 @@ func TestIcebergV2AndV3DeletesZeroStage2PayloadForDeletedRows(t *testing.T) {
 	dataBytes := buf.Bytes()
 	putBytes(t, store, "tbl/data/d1.parquet", dataBytes)
 
-	// Puffin v3 deletion-vector-v1 deleting positions {0, 1, 2, 5}.
+	// Puffin v3 deletion-vector-v1 deleting positions {0, 1, 2, 3, 5}
+	// (conforming v3 writer: incorporates legacy v2 positional delete {3}).
 	dvBM := roaring64.New()
-	dvBM.AddMany([]uint64{0, 1, 2, 5})
+	dvBM.AddMany([]uint64{0, 1, 2, 3, 5})
 	puffinBytes, dvOffs, err := catalog.EncodePuffinDeletionVectors([]catalog.PuffinDeletionVectorEntry{
 		{ReferencedDataFile: "s3://lake/tbl/data/d1.parquet", SnapshotID: 10, SequenceNumber: 3, Bitmap: dvBM},
 	})
@@ -360,7 +361,7 @@ func TestIcebergV2AndV3DeletesZeroStage2PayloadForDeletedRows(t *testing.T) {
 			FilePath:           "s3://lake/tbl/data/dv.puffin",
 			ContentOffset:      dvOffs[0][0],
 			ContentSizeInBytes: dvOffs[0][1],
-			Cardinality:        4,
+			Cardinality:        5,
 			SequenceNumber:     3,
 			ReferencedDataFile: "s3://lake/tbl/data/d1.parquet",
 		},

@@ -133,7 +133,10 @@ func LoadPositionDeletes(
 		}
 	}
 
-	// 1. Load Iceberg v3 Puffin deletion vectors (1 ranged GET per blob, cached).
+	// 1. Load and validate Iceberg v3 Puffin deletion vectors. Share a per-call
+	// footer map so multi-blob Puffin objects read their footer once even when
+	// metaCache is nil (and reuse the small tail buffer across sibling blobs).
+	localFooters := make(map[string]localPuffinFooterEntry)
 	for i := range tasks {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -141,20 +144,29 @@ func LoadPositionDeletes(
 		if tasks[i].DeletionVector == nil {
 			continue
 		}
-		bm, err := LoadDeletionVector(ctx, store, bucket, keyPrefix, metaCache, tasks[i].DeletionVector, budget)
+		dv := *tasks[i].DeletionVector
+		if !dv.HasDataFileRecordCount && dv.DataFileRecordCount == 0 && tasks[i].RecordCount > 0 {
+			dv.DataFileRecordCount = tasks[i].RecordCount
+			dv.HasDataFileRecordCount = true
+		}
+		bm, err := loadDeletionVectorWithFooters(ctx, store, bucket, keyPrefix, metaCache, localFooters, &dv, budget)
 		if err != nil {
 			return nil, err
 		}
 		addBM(tasks[i].DataFilePath, bm)
 	}
 
-	// 2. Deduplicate Iceberg v2 positional delete Parquet files across tasks.
+	// 2. Deduplicate legacy Iceberg v2 positional delete Parquet files across
+	// tasks that do NOT have an applicable v3 DeletionVector.
 	posCache := make(map[string]map[string]*roaring64.Bitmap)
 	for i := range tasks {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		t := &tasks[i]
+		if t.DeletionVector != nil {
+			continue
+		}
 		for _, del := range t.PosDeleteFiles {
 			if del.SequenceNumber < t.SequenceNumber {
 				continue
