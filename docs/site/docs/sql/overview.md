@@ -52,8 +52,6 @@ optimization and execution:
   introspection, and lake indexer DDL.
 - **[OpenSearch PPL](../ppl/overview.md)** — pipe-oriented log exploration on
   the exact same indexes, external lakes, and `system.*` tables.
-- **LogsQL (coming soon)** — not yet supported; planned as a third frontend
-  targeting the same relational IR and execution engine.
 
 ## Where to go next
 

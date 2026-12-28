@@ -6,9 +6,9 @@ description: OpenSearch Piped Processing Language (PPL) in LynxDB, compiled alon
 
 # PPL overview
 
-OpenSearch Piped Processing Language (PPL) is one of LynxDB's supported query
-languages alongside [SQL](../sql/overview.md), with LogsQL planned on the same
-shared relational IR (`pkg/ir`). A PPL query is a pipeline: a source command
+OpenSearch Piped Processing Language (PPL) is one of LynxDB's two supported
+query languages. It compiles into the same relational IR (`pkg/ir`) as
+[SQL](../sql/overview.md). A PPL query is a pipeline: a source command
 reads events, and each command after a `|` transforms the rows the previous
 command produced.
 
