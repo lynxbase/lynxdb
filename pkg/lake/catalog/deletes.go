@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"slices"
-	"strings"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/lynxbase/parquet-go/encoding/thrift"
@@ -135,7 +133,10 @@ func LoadPositionDeletes(
 		}
 	}
 
-	// 1. Load Iceberg v3 Puffin deletion vectors (1 ranged GET per blob, cached).
+	// 1. Load and validate Iceberg v3 Puffin deletion vectors. Share a per-call
+	// footer map so multi-blob Puffin objects read their footer once even when
+	// metaCache is nil (and reuse the small tail buffer across sibling blobs).
+	localFooters := make(map[string]localPuffinFooterEntry)
 	for i := range tasks {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -143,20 +144,29 @@ func LoadPositionDeletes(
 		if tasks[i].DeletionVector == nil {
 			continue
 		}
-		bm, err := LoadDeletionVector(ctx, store, bucket, keyPrefix, metaCache, tasks[i].DeletionVector, budget)
+		dv := *tasks[i].DeletionVector
+		if !dv.HasDataFileRecordCount && dv.DataFileRecordCount == 0 && tasks[i].RecordCount > 0 {
+			dv.DataFileRecordCount = tasks[i].RecordCount
+			dv.HasDataFileRecordCount = true
+		}
+		bm, err := loadDeletionVectorWithFooters(ctx, store, bucket, keyPrefix, metaCache, localFooters, &dv, budget)
 		if err != nil {
 			return nil, err
 		}
 		addBM(tasks[i].DataFilePath, bm)
 	}
 
-	// 2. Deduplicate Iceberg v2 positional delete Parquet files across tasks.
+	// 2. Deduplicate legacy Iceberg v2 positional delete Parquet files across
+	// tasks that do NOT have an applicable v3 DeletionVector.
 	posCache := make(map[string]map[string]*roaring64.Bitmap)
 	for i := range tasks {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		t := &tasks[i]
+		if t.DeletionVector != nil {
+			continue
+		}
 		for _, del := range t.PosDeleteFiles {
 			if del.SequenceNumber < t.SequenceNumber {
 				continue
@@ -457,190 +467,78 @@ func resolveEqualityLeaves(schema *parquetpage.Schema, eqIDs []int32, filePath s
 	return leaves, resolvedIDs, nil
 }
 
-// --- Legacy IcebergCatalog.ListFiles delete attachment (used by pkg/lake/exec) ---
-
-func (c *IcebergCatalog) attachDeletes(
+// loadEqualityDeleteSets decodes unique Iceberg v2 equality delete Parquet
+// files referenced by tasks into EqualityDeleteSet tuples for LakeFile callers
+// (pkg/lake/exec), enforcing strict deleteSeq > dataSeq ordering and reading
+// each unique delete file at most once.
+func loadEqualityDeleteSets(
 	ctx context.Context,
+	store objstore.Store,
 	bucket string,
-	files []LakeFile,
-	deleteFiles []rawDeleteFile,
-	statsFiles []icebergStatsFile,
-	snapshotID int64,
-) error {
-	if len(files) == 0 {
-		return nil
+	keyPrefix string,
+	metaCache *MetadataCache,
+	tasks []FileScanTask,
+) (map[string][]EqualityDeleteSet, error) {
+	if len(tasks) == 0 {
+		return nil, nil
 	}
-	fileIdxByURI := make(map[string]int, len(files))
-	for i := range files {
-		fileIdxByURI[files[i].URI] = i
-	}
-
-	for _, df := range deleteFiles {
+	unique := make(map[string]*EqualityDeleteSet)
+	var byFile map[string][]EqualityDeleteSet
+	for i := range tasks {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
-		switch df.content {
-		case icebergFileContentPosDeletes:
-			if df.fileFormat == "PUFFIN" || df.contentSizeInBytes > 0 || strings.HasSuffix(strings.ToLower(df.filePath), ".puffin") {
-				if err := c.applyPuffinDVEntry(ctx, bucket, df, files, fileIdxByURI); err != nil {
-					return err
+		t := &tasks[i]
+		for _, del := range t.EqDeleteFiles {
+			if del.SequenceNumber <= t.SequenceNumber {
+				continue
+			}
+			set, ok := unique[del.FilePath]
+			if !ok {
+				var err error
+				set, err = loadEqualityDeleteSetFile(ctx, store, bucket, keyPrefix, metaCache, del)
+				if err != nil {
+					return nil, err
 				}
-			} else {
-				if err := c.applyPositionalDeleteParquet(ctx, bucket, df, files, fileIdxByURI); err != nil {
-					return err
+				unique[del.FilePath] = set
+			}
+			if set != nil && len(set.Rows) > 0 {
+				if byFile == nil {
+					byFile = make(map[string][]EqualityDeleteSet)
 				}
-			}
-		case icebergFileContentEqDeletes:
-			if err := c.applyEqualityDeleteParquet(ctx, bucket, df, files); err != nil {
-				return err
+				byFile[t.DataFilePath] = append(byFile[t.DataFilePath], *set)
 			}
 		}
 	}
 
-	for _, sf := range statsFiles {
-		if sf.SnapshotID != snapshotID || sf.StatisticsPath == "" {
-			continue
-		}
-		hasDV := false
-		for _, bm := range sf.BlobMetadata {
-			if bm.Type == PuffinDeletionVectorBlobType {
-				hasDV = true
-
-				break
-			}
-		}
-		if !hasDV {
-			continue
-		}
-		_, key, err := objectKeyFromURI(sf.StatisticsPath, bucket, c.KeyPrefix)
-		if err != nil {
-			return err
-		}
-		raw, _, err := objstore.GetObject(ctx, c.Store, key, objstore.GetOptions{})
-		if err != nil {
-			return fmt.Errorf("catalog: read puffin stats %q: %w", sf.StatisticsPath, err)
-		}
-		dvs, err := ReadPuffinDeletionVectors(raw, bucket)
-		if err != nil {
-			return err
-		}
-		for uri, bm := range dvs {
-			if idx, ok := fileIdxByURI[uri]; ok {
-				mergeDeleteBitmap(&files[idx].PositionalDeletes, bm)
-			}
-		}
-	}
-
-	return nil
+	return byFile, nil
 }
 
-func (c *IcebergCatalog) applyPuffinDVEntry(
+func loadEqualityDeleteSetFile(
 	ctx context.Context,
+	store objstore.Store,
 	bucket string,
-	df rawDeleteFile,
-	files []LakeFile,
-	fileIdxByURI map[string]int,
-) error {
-	_, key, err := objectKeyFromURI(df.filePath, bucket, c.KeyPrefix)
+	keyPrefix string,
+	metaCache *MetadataCache,
+	del DeleteFileRef,
+) (*EqualityDeleteSet, error) {
+	canonURI := canonicalIcebergURI(del.FilePath, bucket)
+	_, key, err := storeKeyFromURI(del.FilePath, bucket, keyPrefix)
 	if err != nil {
-		return err
+		return nil, err
 	}
-
-	if df.contentSizeInBytes > 0 && df.referencedDataFile != "" {
-		idx, ok := fileIdxByURI[df.referencedDataFile]
-		if !ok || df.sequenceNumber < files[idx].SequenceNumber {
-			return nil
-		}
-		buf := make([]byte, df.contentSizeInBytes)
-		n, err := c.Store.GetRange(ctx, key, objstore.ByteRange{
-			Offset: df.contentOffset,
-			Length: df.contentSizeInBytes,
-		}, buf, objstore.GetOptions{})
-		if err != nil {
-			return fmt.Errorf("catalog: read puffin dv %q: %w", df.filePath, err)
-		}
-		bm, err := ParseDeletionVectorV1(buf[:n])
-		if err != nil {
-			return fmt.Errorf("catalog: parse puffin dv %q: %w", df.filePath, err)
-		}
-		mergeDeleteBitmap(&files[idx].PositionalDeletes, bm)
-
-		return nil
-	}
-
-	raw, _, err := objstore.GetObject(ctx, c.Store, key, objstore.GetOptions{})
+	raw, _, err := metaCache.getImmutableObject(ctx, store, canonURI, key, nil, 0)
 	if err != nil {
-		return fmt.Errorf("catalog: read puffin file %q: %w", df.filePath, err)
-	}
-	dvs, err := ReadPuffinDeletionVectors(raw, bucket)
-	if err != nil {
-		return fmt.Errorf("catalog: parse puffin file %q: %w", df.filePath, err)
-	}
-	for uri, bm := range dvs {
-		idx, ok := fileIdxByURI[uri]
-		if !ok || df.sequenceNumber < files[idx].SequenceNumber {
-			continue
-		}
-		mergeDeleteBitmap(&files[idx].PositionalDeletes, bm)
-	}
-
-	return nil
-}
-
-func (c *IcebergCatalog) applyPositionalDeleteParquet(
-	ctx context.Context,
-	bucket string,
-	df rawDeleteFile,
-	files []LakeFile,
-	fileIdxByURI map[string]int,
-) error {
-	byFile, err := loadPosDeleteParquetMap(ctx, c.Store, bucket, c.KeyPrefix, nil, df.filePath, nil)
-	if err != nil {
-		return err
-	}
-	for targetURI, bm := range byFile {
-		idx, ok := fileIdxByURI[targetURI]
-		if !ok || df.sequenceNumber < files[idx].SequenceNumber {
-			continue
-		}
-		mergeDeleteBitmap(&files[idx].PositionalDeletes, bm)
-	}
-
-	return nil
-}
-
-func (c *IcebergCatalog) applyEqualityDeleteParquet(
-	ctx context.Context,
-	bucket string,
-	df rawDeleteFile,
-	files []LakeFile,
-) error {
-	var affected []int
-	for i := range files {
-		if df.sequenceNumber > files[i].SequenceNumber {
-			affected = append(affected, i)
-		}
-	}
-	if len(affected) == 0 {
-		return nil
-	}
-
-	_, key, err := objectKeyFromURI(df.filePath, bucket, c.KeyPrefix)
-	if err != nil {
-		return err
-	}
-	raw, _, err := objstore.GetObject(ctx, c.Store, key, objstore.GetOptions{})
-	if err != nil {
-		return fmt.Errorf("catalog: read equality delete file %q: %w", df.filePath, err)
+		return nil, fmt.Errorf("catalog: read equality delete file %q: %w", del.FilePath, err)
 	}
 	fileMeta, schema, err := parseParquetBytes(raw)
 	if err != nil {
-		return fmt.Errorf("catalog: parse equality delete parquet %q: %w", df.filePath, err)
+		return nil, fmt.Errorf("catalog: parse equality delete parquet %q: %w", del.FilePath, err)
 	}
 
-	leaves, resolvedIDs, err := resolveEqualityLeaves(schema, df.equalityIDs, df.filePath)
+	leaves, resolvedIDs, err := resolveEqualityLeaves(schema, del.EqualityIDs, del.FilePath)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	src := &memPartSource{data: raw}
@@ -662,14 +560,14 @@ func (c *IcebergCatalog) applyEqualityDeleteParquet(
 		}
 		spans, err := synthesizeDeleteSpans(raw, rg, uint32(rgIdx), leaves)
 		if err != nil {
-			return fmt.Errorf("catalog: equality delete %q rg %d: %w", df.filePath, rgIdx, err)
+			return nil, fmt.Errorf("catalog: equality delete %q rg %d: %w", del.FilePath, rgIdx, err)
 		}
 		rows := make([]uint32, rg.NumRows)
 		for i := range rows {
 			rows[i] = uint32(i)
 		}
 		if _, err := reader.DecodeColumnsWithScratch(ctx, sc, spans, rows, outCols); err != nil {
-			return fmt.Errorf("catalog: decode equality delete %q rg %d: %w", df.filePath, rgIdx, err)
+			return nil, fmt.Errorf("catalog: decode equality delete %q rg %d: %w", del.FilePath, rgIdx, err)
 		}
 		for r := range int(rg.NumRows) {
 			tuple := make([]EqualityValue, len(outCols))
@@ -679,25 +577,15 @@ func (c *IcebergCatalog) applyEqualityDeleteParquet(
 			eqRows = append(eqRows, tuple)
 		}
 	}
+	if len(eqRows) == 0 {
+		return nil, nil
+	}
 
-	eqSet := EqualityDeleteSet{
-		SequenceNumber: df.sequenceNumber,
+	return &EqualityDeleteSet{
+		SequenceNumber: del.SequenceNumber,
 		FieldIDs:       resolvedIDs,
 		Rows:           eqRows,
-	}
-
-	for _, idx := range affected {
-		f := &files[idx]
-		f.HasEqualityDeletes = true
-		f.EqualityDeleteSets = append(f.EqualityDeleteSets, eqSet)
-		for _, fid := range resolvedIDs {
-			if !slices.Contains(f.EqualityDeleteCols, fid) {
-				f.EqualityDeleteCols = append(f.EqualityDeleteCols, fid)
-			}
-		}
-	}
-
-	return nil
+	}, nil
 }
 
 func equalityValueFromCol(col *vec.Column, row int) EqualityValue {

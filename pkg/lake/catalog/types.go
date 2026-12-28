@@ -17,6 +17,10 @@ var (
 
 	// ErrTableNotFound reports an Iceberg table or metadata file that does not exist.
 	ErrTableNotFound = errors.New("catalog: iceberg table not found")
+
+	// ErrUnsupportedFormatVersion reports an Iceberg table format-version outside
+	// the supported v1..v3 range.
+	ErrUnsupportedFormatVersion = errors.New("catalog: unsupported iceberg format version")
 )
 
 // TableIdent identifies a table in a TableCatalog. For REST catalogs, Namespace
@@ -143,6 +147,19 @@ type PartitionSpec struct {
 	Fields []PartitionField
 }
 
+// IsUnpartitioned reports whether the spec has no active (non-void) partition
+// fields. Per the Iceberg spec, equality deletes written with an unpartitioned
+// spec act as global deletes across all data files.
+func (s PartitionSpec) IsUnpartitioned() bool {
+	for _, f := range s.Fields {
+		if f.Kind != TransformVoid {
+			return false
+		}
+	}
+
+	return true
+}
+
 // StatsFile mirrors an Iceberg table metadata statistics entry pointing to a
 // Puffin file associated with a snapshot.
 type StatsFile struct {
@@ -200,12 +217,16 @@ type DeleteFileRef struct {
 // DeletionVectorRef locates a single Apache Iceberg v3 deletion-vector-v1 blob
 // inside a Puffin file.
 type DeletionVectorRef struct {
-	FilePath           string
-	ContentOffset      int64
-	ContentSizeInBytes int64
-	Cardinality        int64
-	SequenceNumber     int64
-	ReferencedDataFile string
+	FilePath               string
+	FileSizeBytes          int64 // optional Puffin file size from manifest (0 if unknown)
+	ContentOffset          int64
+	ContentSizeInBytes     int64
+	Cardinality            int64
+	HasCardinality         bool // set when Cardinality came from metadata on the fallback path
+	SequenceNumber         int64
+	ReferencedDataFile     string
+	DataFileRecordCount    int64 // optional target data file record_count from manifest
+	HasDataFileRecordCount bool  // true when DataFileRecordCount is explicitly known (including 0)
 }
 
 // FileScanTask describes one surviving Parquet data file after two-tier

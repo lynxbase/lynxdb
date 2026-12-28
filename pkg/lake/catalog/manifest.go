@@ -1,9 +1,12 @@
 package catalog
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
+	"math"
 	"runtime"
 	"slices"
 	"strconv"
@@ -17,7 +20,7 @@ import (
 type manifestListRecord struct {
 	ManifestPath    string
 	ManifestLength  int64
-	PartitionSpecID int32
+	PartitionSpecID int32 // -1 when omitted in manifest list
 	Content         int32
 	SequenceNumber  int64
 	MinSeqNumber    int64
@@ -25,14 +28,17 @@ type manifestListRecord struct {
 	Partitions      []fieldSummary
 }
 
+const (
+	manifestFlagHasRecordCount uint8 = 1 << iota
+	manifestFlagHasContentOffset
+	manifestFlagHasContentSize
+)
+
 type manifestDataEntry struct {
-	content            int32
 	filePath           string
 	fileFormat         string
-	fileSizeInBytes    int64
-	recordCount        int64
-	sequenceNumber     int64
-	partitionSpecID    int32
+	referencedDataFile string
+	equalityIDs        []int32
 	partitionByID      map[int]any
 	partitionByName    map[string]any
 	valueCounts        map[int32]int64
@@ -40,15 +46,24 @@ type manifestDataEntry struct {
 	nanValueCounts     map[int32]int64
 	lowerBounds        map[int32][]byte
 	upperBounds        map[int32][]byte
-	equalityIDs        []int32
-	referencedDataFile string
+	fileSizeInBytes    int64
+	recordCount        int64
+	sequenceNumber     int64
 	contentOffset      int64
 	contentSizeInBytes int64
+	content            int32
+	partitionSpecID    int32
+	flags              uint8
 }
 
+func (e *manifestDataEntry) hasRecordCount() bool   { return e.flags&manifestFlagHasRecordCount != 0 }
+func (e *manifestDataEntry) hasContentOffset() bool { return e.flags&manifestFlagHasContentOffset != 0 }
+func (e *manifestDataEntry) hasContentSize() bool   { return e.flags&manifestFlagHasContentSize != 0 }
+
 type decodedManifest struct {
-	partitionSpecID int32
 	entries         []manifestDataEntry
+	headerSpec      *PartitionSpec
+	partitionSpecID int32
 }
 
 // PlanScan traverses snap's manifest list and Avro manifests with two-tier
@@ -72,7 +87,15 @@ func PlanScan(
 	if err := ctx.Err(); err != nil {
 		return nil, stats, err
 	}
-	if snap == nil || snap.ManifestListPath == "" {
+	if snap == nil {
+		return nil, stats, nil
+	}
+	if snap.FormatVersion != 0 {
+		if err := validateIcebergFormatVersion(snap.FormatVersion); err != nil {
+			return nil, stats, err
+		}
+	}
+	if snap.ManifestListPath == "" {
 		return nil, stats, nil
 	}
 	if store == nil {
@@ -163,6 +186,8 @@ func PlanScan(
 	}
 
 	// Collect surviving data files and all active delete file entries.
+	// Merge any partition specs discovered only in Avro manifest headers.
+	specs := snap.PartitionSpecs
 	var survivingData []manifestDataEntry
 	var allDeletes []manifestDataEntry
 	for i, dm := range decoded {
@@ -170,7 +195,19 @@ func PlanScan(
 			continue
 		}
 		ml := toDecode[i]
-		spec := snap.PartitionSpecs[ml.PartitionSpecID]
+		specID := dm.partitionSpecID
+		spec, hasSpec := specs[specID]
+		if !hasSpec && dm.headerSpec != nil {
+			if specs == nil || len(specs) == len(snap.PartitionSpecs) {
+				cloned := make(map[int32]PartitionSpec, len(snap.PartitionSpecs)+1)
+				for k, v := range snap.PartitionSpecs {
+					cloned[k] = v
+				}
+				specs = cloned
+			}
+			specs[specID] = *dm.headerSpec
+			spec = *dm.headerSpec
+		}
 		for j := range dm.entries {
 			ent := &dm.entries[j]
 			if ml.Content == icebergManifestContentData && ent.content == icebergFileContentData {
@@ -215,114 +252,69 @@ func PlanScan(
 		taskByPath[df.filePath] = i
 	}
 
-	// 4. Match delete entries to surviving FileScanTasks respecting Iceberg
-	// sequence-number ordering, referenced_data_file, file_path bounds, and
-	// partition tuple scoping.
+	// 4a. Attach Iceberg v3 Puffin deletion vectors first so legacy v2
+	// positional deletes are skipped for any file already covered by a DV.
+	var v2PosDeletes []manifestDataEntry
+	var eqDeletes []manifestDataEntry
 	for _, del := range allDeletes {
 		switch del.content {
 		case icebergFileContentPosDeletes:
-			if del.fileFormat == "PUFFIN" || del.contentSizeInBytes > 0 || strings.HasSuffix(strings.ToLower(del.filePath), ".puffin") {
-				if del.referencedDataFile != "" {
-					idx, ok := taskByPath[del.referencedDataFile]
-					if !ok || del.sequenceNumber < tasks[idx].SequenceNumber {
-						continue
-					}
-					tasks[idx].DeletionVector = &DeletionVectorRef{
-						FilePath:           del.filePath,
-						ContentOffset:      del.contentOffset,
-						ContentSizeInBytes: del.contentSizeInBytes,
-						Cardinality:        del.recordCount,
-						SequenceNumber:     del.sequenceNumber,
-						ReferencedDataFile: del.referencedDataFile,
-					}
-					stats.DeleteFilesMatched++
-				} else {
-					// Puffin file without referenced_data_file in manifest entry: attach to eligible tasks.
-					matched := false
-					for i := range tasks {
-						if del.sequenceNumber < tasks[i].SequenceNumber {
-							continue
-						}
-						if !deletePartitionsCompatible(del, survivingData[i]) {
-							continue
-						}
-						tasks[i].DeletionVector = &DeletionVectorRef{
-							FilePath:           del.filePath,
-							ContentOffset:      del.contentOffset,
-							ContentSizeInBytes: del.contentSizeInBytes,
-							Cardinality:        del.recordCount,
-							SequenceNumber:     del.sequenceNumber,
-							ReferencedDataFile: tasks[i].DataFilePath,
-						}
-						matched = true
-					}
-					if matched {
-						stats.DeleteFilesMatched++
-					}
+			if isPuffinDVEntry(del) {
+				if del.fileFormat != "" && del.fileFormat != "PUFFIN" {
+					return nil, stats, fmt.Errorf("%w: deletion vector %q has non-PUFFIN format %q",
+						ErrInvalidDeletionVector, del.filePath, del.fileFormat)
 				}
-
-				continue
-			}
-
-			// Iceberg v2 Positional Delete Parquet file.
-			ref := makeDeleteFileRef(del)
-			if del.referencedDataFile != "" {
+				if del.referencedDataFile == "" {
+					return nil, stats, fmt.Errorf("%w: deletion vector %q missing referenced_data_file",
+						ErrInvalidDeletionVector, del.filePath)
+				}
 				idx, ok := taskByPath[del.referencedDataFile]
 				if !ok || del.sequenceNumber < tasks[idx].SequenceNumber {
 					continue
 				}
-				tasks[idx].PosDeleteFiles = append(tasks[idx].PosDeleteFiles, ref)
+				if !del.hasContentOffset() || del.contentOffset < puffinMagicBytesLen {
+					return nil, stats, fmt.Errorf("%w: deletion vector %q invalid content_offset %d",
+						ErrInvalidDeletionVector, del.filePath, del.contentOffset)
+				}
+				if !del.hasContentSize() || del.contentSizeInBytes < minDVFrameBytes {
+					return nil, stats, fmt.Errorf("%w: deletion vector %q invalid content_size_in_bytes %d",
+						ErrInvalidDeletionVector, del.filePath, del.contentSizeInBytes)
+				}
+				if !del.hasRecordCount() || del.recordCount < 0 {
+					return nil, stats, fmt.Errorf("%w: deletion vector %q invalid record_count %d",
+						ErrInvalidDeletionVector, del.filePath, del.recordCount)
+				}
+				if del.fileSizeInBytes > 0 && (del.contentOffset > del.fileSizeInBytes || del.contentSizeInBytes > del.fileSizeInBytes-del.contentOffset) {
+					return nil, stats, fmt.Errorf("%w: deletion vector %q range [%d,+%d) exceeds file size %d",
+						ErrInvalidDeletionVector, del.filePath, del.contentOffset, del.contentSizeInBytes, del.fileSizeInBytes)
+				}
+				if tasks[idx].DeletionVector != nil {
+					return nil, stats, fmt.Errorf("%w: duplicate applicable deletion vector for %q",
+						ErrInvalidDeletionVector, del.referencedDataFile)
+				}
+				tasks[idx].DeletionVector = &DeletionVectorRef{
+					FilePath:               del.filePath,
+					FileSizeBytes:          del.fileSizeInBytes,
+					ContentOffset:          del.contentOffset,
+					ContentSizeInBytes:     del.contentSizeInBytes,
+					Cardinality:            del.recordCount,
+					HasCardinality:         true,
+					SequenceNumber:         del.sequenceNumber,
+					ReferencedDataFile:     del.referencedDataFile,
+					DataFileRecordCount:    tasks[idx].RecordCount,
+					HasDataFileRecordCount: survivingData[idx].hasRecordCount(),
+				}
 				stats.DeleteFilesMatched++
-
-				continue
-			}
-
-			// Check optional file_path lower/upper bounds (field ID 2147483546).
-			pathLB := string(del.lowerBounds[2147483546])
-			pathUB := string(del.upperBounds[2147483546])
-			hasPathBounds := len(del.lowerBounds[2147483546]) > 0 && len(del.upperBounds[2147483546]) > 0
-			matched := false
-			for i := range tasks {
-				if del.sequenceNumber < tasks[i].SequenceNumber {
-					continue
-				}
-				if !deletePartitionsCompatible(del, survivingData[i]) {
-					continue
-				}
-				if hasPathBounds && (tasks[i].DataFilePath < pathLB || tasks[i].DataFilePath > pathUB) {
-					continue
-				}
-				tasks[i].PosDeleteFiles = append(tasks[i].PosDeleteFiles, ref)
-				matched = true
-			}
-			if matched {
-				stats.DeleteFilesMatched++
+			} else {
+				v2PosDeletes = append(v2PosDeletes, del)
 			}
 
 		case icebergFileContentEqDeletes:
-			// Iceberg spec: equality delete applies ONLY when deleteSeq > dataSeq.
-			if del.sequenceNumber <= minDataSeq {
-				continue
-			}
-			ref := makeDeleteFileRef(del)
-			matched := false
-			for i := range tasks {
-				if del.sequenceNumber <= tasks[i].SequenceNumber {
-					continue
-				}
-				if !deletePartitionsCompatible(del, survivingData[i]) {
-					continue
-				}
-				tasks[i].EqDeleteFiles = append(tasks[i].EqDeleteFiles, ref)
-				matched = true
-			}
-			if matched {
-				stats.DeleteFilesMatched++
-			}
+			eqDeletes = append(eqDeletes, del)
 		}
 	}
 
-	// 5. Also check snapshot-level Puffin statistics files for deletion-vector-v1 blobs.
+	// 4b. Check snapshot-level Puffin statistics files for deletion-vector-v1 blobs.
 	for _, sf := range snap.Statistics {
 		if sf.SnapshotID != snap.SnapshotID || sf.StatisticsPath == "" {
 			continue
@@ -333,21 +325,107 @@ func PlanScan(
 			}
 			refPath := bm.Properties["referenced-data-file"]
 			if refPath == "" {
-				continue
+				return nil, stats, fmt.Errorf("%w: statistics puffin %q deletion-vector-v1 blob missing referenced-data-file",
+					ErrInvalidDeletionVector, sf.StatisticsPath)
 			}
 			canon := canonicalIcebergURI(refPath, bucket)
-			if idx, ok := taskByPath[canon]; ok && tasks[idx].DeletionVector == nil {
-				tasks[idx].DeletionVector = &DeletionVectorRef{
-					FilePath:           canonicalIcebergURI(sf.StatisticsPath, bucket),
-					SequenceNumber:     bm.SequenceNumber,
-					ReferencedDataFile: canon,
-				}
-				stats.DeleteFilesMatched++
+			idx, ok := taskByPath[canon]
+			if !ok || bm.SequenceNumber < tasks[idx].SequenceNumber {
+				continue
 			}
+			if tasks[idx].DeletionVector != nil {
+				return nil, stats, fmt.Errorf("%w: duplicate applicable deletion vector for %q",
+					ErrInvalidDeletionVector, canon)
+			}
+			card, hasCard, err := parseFooterCardinality(bm.Properties)
+			if err != nil {
+				return nil, stats, err
+			}
+			tasks[idx].DeletionVector = &DeletionVectorRef{
+				FilePath:               canonicalIcebergURI(sf.StatisticsPath, bucket),
+				FileSizeBytes:          sf.FileSizeInBytes,
+				Cardinality:            card,
+				HasCardinality:         hasCard,
+				SequenceNumber:         bm.SequenceNumber,
+				ReferencedDataFile:     canon,
+				DataFileRecordCount:    tasks[idx].RecordCount,
+				HasDataFileRecordCount: survivingData[idx].hasRecordCount(),
+			}
+			stats.DeleteFilesMatched++
+		}
+	}
+
+	// 4c. Attach legacy Iceberg v2 positional delete Parquet files ONLY to
+	// surviving files without an applicable v3 DeletionVector. Per v3 spec, an
+	// applicable DV already incorporates all prior positional deletes for its
+	// target data file.
+	for _, del := range v2PosDeletes {
+		ref := makeDeleteFileRef(del)
+		if del.referencedDataFile != "" {
+			idx, ok := taskByPath[del.referencedDataFile]
+			if !ok || del.sequenceNumber < tasks[idx].SequenceNumber || tasks[idx].DeletionVector != nil {
+				continue
+			}
+			tasks[idx].PosDeleteFiles = append(tasks[idx].PosDeleteFiles, ref)
+			stats.DeleteFilesMatched++
+
+			continue
+		}
+
+		// Check optional file_path lower/upper bounds (field ID 2147483546).
+		pathLB := string(del.lowerBounds[2147483546])
+		pathUB := string(del.upperBounds[2147483546])
+		hasPathBounds := len(del.lowerBounds[2147483546]) > 0 && len(del.upperBounds[2147483546]) > 0
+		matched := false
+		for i := range tasks {
+			if tasks[i].DeletionVector != nil || del.sequenceNumber < tasks[i].SequenceNumber {
+				continue
+			}
+			if !deletePartitionsCompatible(del, survivingData[i], false, specs) {
+				continue
+			}
+			if hasPathBounds && (tasks[i].DataFilePath < pathLB || tasks[i].DataFilePath > pathUB) {
+				continue
+			}
+			tasks[i].PosDeleteFiles = append(tasks[i].PosDeleteFiles, ref)
+			matched = true
+		}
+		if matched {
+			stats.DeleteFilesMatched++
+		}
+	}
+
+	// 4d. Attach Iceberg v2 equality delete Parquet files independently of DVs,
+	// enforcing strict deleteSeq > dataSeq and partition spec/tuple scoping.
+	for _, del := range eqDeletes {
+		if del.sequenceNumber <= minDataSeq {
+			continue
+		}
+		ref := makeDeleteFileRef(del)
+		matched := false
+		for i := range tasks {
+			if del.sequenceNumber <= tasks[i].SequenceNumber {
+				continue
+			}
+			if !deletePartitionsCompatible(del, survivingData[i], true, specs) {
+				continue
+			}
+			tasks[i].EqDeleteFiles = append(tasks[i].EqDeleteFiles, ref)
+			matched = true
+		}
+		if matched {
+			stats.DeleteFilesMatched++
 		}
 	}
 
 	return tasks, stats, nil
+}
+
+func isPuffinDVEntry(del manifestDataEntry) bool {
+	return del.fileFormat == "PUFFIN" ||
+		del.hasContentOffset() ||
+		del.hasContentSize() ||
+		strings.HasSuffix(strings.ToLower(del.filePath), ".puffin")
 }
 
 func makeDeleteFileRef(del manifestDataEntry) DeleteFileRef {
@@ -367,24 +445,144 @@ func makeDeleteFileRef(del manifestDataEntry) DeleteFileRef {
 	}
 }
 
-func deletePartitionsCompatible(del, data manifestDataEntry) bool {
-	if len(del.partitionByID) == 0 || len(data.partitionByID) == 0 {
-		return true
-	}
-	if del.partitionSpecID != data.partitionSpecID {
-		return true
-	}
-	for k, dv := range del.partitionByID {
-		av, ok := data.partitionByID[k]
-		if !ok {
-			continue
+// deletePartitionsCompatible implements Apache Iceberg v2/v3 scan-planning
+// partition scoping between a delete file and a data file:
+//   - An equality delete stored under an unpartitioned spec (no active non-void
+//     partition fields) is global and applies to all data files regardless of
+//     their partition spec or values.
+//   - Otherwise, a delete file applies only when the data file has the exact
+//     same partition spec ID and equal values for every active partition field.
+func deletePartitionsCompatible(del, data manifestDataEntry, isEquality bool, specs map[int32]PartitionSpec) bool {
+	delSpec, hasDelSpec := specs[del.partitionSpecID]
+	if isEquality {
+		if hasDelSpec {
+			if delSpec.IsUnpartitioned() {
+				return true
+			}
+		} else if len(del.partitionByID) == 0 && len(del.partitionByName) == 0 {
+			return true
 		}
-		if fmt.Sprint(dv) != fmt.Sprint(av) {
+	}
+
+	if del.partitionSpecID != data.partitionSpecID {
+		return false
+	}
+
+	if hasDelSpec {
+		for _, pf := range delSpec.Fields {
+			if pf.Kind == TransformVoid {
+				continue
+			}
+			dv := lookupPartitionFieldValue(del, pf)
+			av := lookupPartitionFieldValue(data, pf)
+			if !partitionValueEqual(dv, av) {
+				return false
+			}
+		}
+
+		return true
+	}
+
+	if len(del.partitionByName) != len(data.partitionByName) {
+		return false
+	}
+	for k, dv := range del.partitionByName {
+		av, ok := data.partitionByName[k]
+		if !ok || !partitionValueEqual(dv, av) {
 			return false
 		}
 	}
 
 	return true
+}
+
+func lookupPartitionFieldValue(ent manifestDataEntry, pf PartitionField) any {
+	if ent.partitionByID != nil {
+		if v, ok := ent.partitionByID[int(pf.FieldID)]; ok {
+			return v
+		}
+	}
+	if ent.partitionByName != nil {
+		if v, ok := ent.partitionByName[pf.Name]; ok {
+			return v
+		}
+	}
+
+	return nil
+}
+
+func partitionValueEqual(a, b any) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	switch av := a.(type) {
+	case string:
+		bv, ok := b.(string)
+
+		return ok && av == bv
+	case []byte:
+		bv, ok := b.([]byte)
+
+		return ok && bytes.Equal(av, bv)
+	case bool:
+		bv, ok := b.(bool)
+
+		return ok && av == bv
+	case int:
+		bi, ok := asInt64Value(b)
+
+		return ok && int64(av) == bi
+	case int32:
+		bi, ok := asInt64Value(b)
+
+		return ok && int64(av) == bi
+	case int64:
+		bi, ok := asInt64Value(b)
+
+		return ok && av == bi
+	case float32:
+		bf, ok := asFloat64Value(b)
+
+		return ok && floatValuesEqual(float64(av), bf)
+	case float64:
+		bf, ok := asFloat64Value(b)
+
+		return ok && floatValuesEqual(av, bf)
+	default:
+		return fmt.Sprint(a) == fmt.Sprint(b)
+	}
+}
+
+func asInt64Value(v any) (int64, bool) {
+	switch x := v.(type) {
+	case int:
+		return int64(x), true
+	case int32:
+		return int64(x), true
+	case int64:
+		return x, true
+	default:
+		return 0, false
+	}
+}
+
+func asFloat64Value(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float32:
+		return float64(x), true
+	case float64:
+		return x, true
+	default:
+		return 0, false
+	}
+}
+
+func floatValuesEqual(a, b float64) bool {
+	if math.IsNaN(a) && math.IsNaN(b) {
+		return true
+	}
+
+	return a == b
 }
 
 func loadManifestList(
@@ -421,10 +619,14 @@ func loadManifestList(
 		if mp == "" {
 			continue
 		}
+		specID := int32(-1)
+		if specVal, hasSpecID := r["partition_spec_id"]; hasSpecID && specVal != nil {
+			specID = int32(toInt64(specVal))
+		}
 		mlr := manifestListRecord{
 			ManifestPath:    canonicalIcebergURI(mp, bucket),
 			ManifestLength:  toInt64(r["manifest_length"]),
-			PartitionSpecID: int32(toInt64(r["partition_spec_id"])),
+			PartitionSpecID: specID,
 			Content:         int32(toInt64(r["content"])),
 			SequenceNumber:  toInt64(r["sequence_number"]),
 			MinSeqNumber:    toInt64(r["min_sequence_number"]),
@@ -484,19 +686,57 @@ func loadManifestFile(
 		return nil, false, fmt.Errorf("catalog: read manifest %q: %w", ml.ManifestPath, err)
 	}
 	defer opts.Budget.Release(int64(len(raw)))
-	_, entries, err := decodeAvroOCF(raw)
+	meta, entries, err := decodeAvroOCF(raw)
 	if err != nil {
 		return nil, false, fmt.Errorf("catalog: decode manifest %q: %w", ml.ManifestPath, err)
 	}
 
-	spec := snap.PartitionSpecs[ml.PartitionSpecID]
+	specID := ml.PartitionSpecID
+	if specID < 0 {
+		if rawID, ok := meta["partition-spec-id"]; ok {
+			if parsed, perr := strconv.ParseInt(strings.TrimSpace(string(rawID)), 10, 32); perr == nil {
+				specID = int32(parsed)
+			}
+		} else {
+			specID = snap.DefaultSpecID
+		}
+	}
+
+	spec, hasSpec := snap.PartitionSpecs[specID]
+	var headerSpec *PartitionSpec
+	if !hasSpec {
+		if rawSpec, ok := meta["partition-spec"]; ok && len(bytes.TrimSpace(rawSpec)) > 0 {
+			var rawFields []icebergPartitionFieldRaw
+			if jerr := json.Unmarshal(rawSpec, &rawFields); jerr == nil {
+				hs := PartitionSpec{
+					SpecID: specID,
+					Fields: make([]PartitionField, len(rawFields)),
+				}
+				for i, f := range rawFields {
+					kind, arg := ParseTransform(f.Transform)
+					hs.Fields[i] = PartitionField{
+						SourceID:  f.SourceID,
+						FieldID:   f.FieldID,
+						Name:      f.Name,
+						Transform: f.Transform,
+						Kind:      kind,
+						Arg:       arg,
+					}
+				}
+				spec = hs
+				headerSpec = &hs
+			}
+		}
+	}
+
 	fieldIDByPartName := make(map[string]int, len(spec.Fields))
 	for _, pf := range spec.Fields {
 		fieldIDByPartName[pf.Name] = int(pf.FieldID)
 	}
 
 	dm := &decodedManifest{
-		partitionSpecID: ml.PartitionSpecID,
+		partitionSpecID: specID,
+		headerSpec:      headerSpec,
 		entries:         make([]manifestDataEntry, 0, len(entries)),
 	}
 	for _, ent := range entries {
@@ -543,14 +783,28 @@ func loadManifestFile(
 			}
 		}
 
+		recVal, hasRec := df["record_count"]
+		offVal, hasOff := df["content_offset"]
+		szVal, hasSz := df["content_size_in_bytes"]
+		var entryFlags uint8
+		if hasRec && recVal != nil {
+			entryFlags |= manifestFlagHasRecordCount
+		}
+		if hasOff && offVal != nil {
+			entryFlags |= manifestFlagHasContentOffset
+		}
+		if hasSz && szVal != nil {
+			entryFlags |= manifestFlagHasContentSize
+		}
+
 		dm.entries = append(dm.entries, manifestDataEntry{
 			content:            content,
 			filePath:           canonicalIcebergURI(filePath, bucket),
 			fileFormat:         strings.ToUpper(strings.TrimSpace(ff)),
 			fileSizeInBytes:    toInt64(df["file_size_in_bytes"]),
-			recordCount:        toInt64(df["record_count"]),
+			recordCount:        toInt64(recVal),
 			sequenceNumber:     seqNum,
-			partitionSpecID:    ml.PartitionSpecID,
+			partitionSpecID:    specID,
 			partitionByID:      partByID,
 			partitionByName:    partByName,
 			valueCounts:        decodeIcebergIntLongMap(df["value_counts"]),
@@ -560,8 +814,9 @@ func loadManifestFile(
 			upperBounds:        decodeIcebergIntBytesMap(df["upper_bounds"]),
 			equalityIDs:        eqIDs,
 			referencedDataFile: refFile,
-			contentOffset:      toInt64(df["content_offset"]),
-			contentSizeInBytes: toInt64(df["content_size_in_bytes"]),
+			contentOffset:      toInt64(offVal),
+			contentSizeInBytes: toInt64(szVal),
+			flags:              entryFlags,
 		})
 	}
 
@@ -661,10 +916,10 @@ func decodeIcebergIntBytesMap(raw any) map[int32][]byte {
 
 func canonicalIcebergURI(raw, defaultBucket string) string {
 	trimmed := strings.TrimSpace(raw)
-	if strings.HasPrefix(strings.ToLower(trimmed), "file://") {
+	if len(trimmed) >= 7 && strings.EqualFold(trimmed[:7], "file://") {
 		return trimmed
 	}
-	if defaultBucket == "" && strings.HasPrefix(trimmed, "/") {
+	if defaultBucket == "" && len(trimmed) > 0 && trimmed[0] == '/' {
 		return "file://" + trimmed
 	}
 

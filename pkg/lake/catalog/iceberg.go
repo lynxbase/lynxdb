@@ -1,17 +1,13 @@
 package catalog
 
 import (
-	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path"
 	"slices"
 	"strconv"
 	"strings"
-
-	"github.com/RoaringBitmap/roaring/v2/roaring64"
 
 	"github.com/lynxbase/lynxdb/pkg/lake/indexer"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
@@ -20,7 +16,8 @@ import (
 // IcebergCatalog resolves Apache Iceberg v2/v3 tables stored in objstore.Store:
 // table metadata JSON, schema FieldID evolution across renames, Avro manifest
 // lists and manifests, positional delete files, Puffin deletion-vector-v1
-// Roaring64 bitmaps, and equality delete files with Iceberg sequence-number rules.
+// Roaring64 bitmaps, and equality delete files with Iceberg sequence-number
+// and partition-scoping rules.
 type IcebergCatalog struct {
 	Store     objstore.Store
 	Bucket    string
@@ -28,66 +25,6 @@ type IcebergCatalog struct {
 }
 
 var _ Catalog = (*IcebergCatalog)(nil)
-
-// Iceberg table metadata JSON structures (v2 and v3 spec).
-type icebergTableMetadata struct {
-	FormatVersion     int                    `json:"format-version"`
-	TableUUID         string                 `json:"table-uuid"`
-	Location          string                 `json:"location"`
-	CurrentSchemaID   int32                  `json:"current-schema-id"`
-	Schemas           []icebergSchema        `json:"schemas"`
-	CurrentSnapshotID int64                  `json:"current-snapshot-id"`
-	Snapshots         []icebergSnapshot      `json:"snapshots"`
-	Statistics        []icebergStatsFile     `json:"statistics"`
-	PartitionStats    []icebergStatsFile     `json:"partition-statistics"`
-	DefaultSpecID     int32                  `json:"default-spec-id"`
-	PartitionSpecs    []icebergPartitionSpec `json:"partition-specs"`
-}
-
-type icebergSchema struct {
-	SchemaID int32          `json:"schema-id"`
-	Type     string         `json:"type"`
-	Fields   []icebergField `json:"fields"`
-}
-
-type icebergField struct {
-	ID       int32           `json:"id"`
-	Name     string          `json:"name"`
-	Required bool            `json:"required"`
-	Type     json.RawMessage `json:"type"`
-}
-
-type icebergStructType struct {
-	Type   string         `json:"type"`
-	Fields []icebergField `json:"fields"`
-}
-
-type icebergSnapshot struct {
-	SnapshotID     int64             `json:"snapshot-id"`
-	SequenceNumber int64             `json:"sequence-number"`
-	SchemaID       *int32            `json:"schema-id"`
-	ManifestList   string            `json:"manifest-list"`
-	Summary        map[string]string `json:"summary"`
-}
-
-type icebergStatsFile struct {
-	SnapshotID      int64             `json:"snapshot-id"`
-	StatisticsPath  string            `json:"statistics-path"`
-	FileSizeInBytes int64             `json:"file-size-in-bytes"`
-	BlobMetadata    []icebergBlobMeta `json:"blob-metadata"`
-}
-
-type icebergBlobMeta struct {
-	Type           string            `json:"type"`
-	SnapshotID     int64             `json:"snapshot-id"`
-	SequenceNumber int64             `json:"sequence-number"`
-	Fields         []int32           `json:"fields"`
-	Properties     map[string]string `json:"properties"`
-}
-
-type icebergPartitionSpec struct {
-	SpecID int32 `json:"spec-id"`
-}
 
 const (
 	icebergManifestContentData   = 0
@@ -99,30 +36,6 @@ const (
 	icebergFileContentPosDeletes = 1
 	icebergFileContentEqDeletes  = 2
 )
-
-type manifestListEntry struct {
-	ManifestPath   string
-	Content        int32
-	SequenceNumber int64
-}
-
-type rawDataFile struct {
-	filePath        string
-	fileSizeInBytes int64
-	sequenceNumber  int64
-	partition       map[string]any
-}
-
-type rawDeleteFile struct {
-	filePath           string
-	fileFormat         string
-	content            int32
-	sequenceNumber     int64
-	equalityIDs        []int32
-	referencedDataFile string
-	contentOffset      int64
-	contentSizeInBytes int64
-}
 
 func (c *IcebergCatalog) looksLikeIceberg(ctx context.Context, tableURI string) (bool, error) {
 	if strings.HasSuffix(strings.ToLower(strings.TrimSpace(tableURI)), ".metadata.json") {
@@ -177,118 +90,45 @@ func (c *IcebergCatalog) ListFiles(ctx context.Context, tableURI string, snapsho
 	if err != nil {
 		return nil, fmt.Errorf("catalog: read iceberg metadata %q: %w", metaKey, err)
 	}
-	var tbl icebergTableMetadata
-	if err := json.Unmarshal(metaBytes, &tbl); err != nil {
-		return nil, fmt.Errorf("catalog: parse iceberg metadata %q: %w", metaKey, err)
-	}
-
-	snap, err := selectIcebergSnapshot(&tbl, snapshotID)
+	metaURI := canonicalIcebergLocation(metaKey, bucket, c.KeyPrefix)
+	snap, err := ParseTableMetadata(metaBytes, metaURI, snapshotID)
 	if err != nil {
 		return nil, err
 	}
-	if snap == nil {
+	if snap == nil || snap.ManifestListPath == "" {
 		// Empty Iceberg table with no snapshots yet.
 		return nil, nil
 	}
 
-	schemaID := tbl.CurrentSchemaID
-	if snap.SchemaID != nil {
-		schemaID = *snap.SchemaID
+	metaCache := NewMetadataCache(DefaultIcebergMetaCacheBytes, nil, nil)
+	tasks, _, err := PlanScan(ctx, snap, c.Store, bucket, c.KeyPrefix, metaCache, LoadOptions{})
+	if err != nil {
+		return nil, err
 	}
-	fieldIDByName := buildFieldIDMap(&tbl, schemaID)
+	if len(tasks) == 0 {
+		return nil, nil
+	}
 
-	manifests, err := c.readManifestList(ctx, snap.ManifestList, bucket)
+	posDeletes, err := LoadPositionDeletes(ctx, c.Store, bucket, c.KeyPrefix, metaCache, tasks, nil)
+	if err != nil {
+		return nil, err
+	}
+	eqSetsByFile, err := loadEqualityDeleteSets(ctx, c.Store, bucket, c.KeyPrefix, metaCache, tasks)
 	if err != nil {
 		return nil, err
 	}
 
-	var dataFiles []rawDataFile
-	var deleteFiles []rawDeleteFile
-
-	for _, ml := range manifests {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		_, mKey, err := objectKeyFromURI(ml.ManifestPath, bucket, c.KeyPrefix)
-		if err != nil {
-			return nil, err
-		}
-		mBytes, _, err := objstore.GetObject(ctx, c.Store, mKey, objstore.GetOptions{})
-		if err != nil {
-			return nil, fmt.Errorf("catalog: read manifest %q: %w", ml.ManifestPath, err)
-		}
-		_, entries, err := decodeAvroOCF(mBytes)
-		if err != nil {
-			return nil, fmt.Errorf("catalog: decode manifest %q: %w", ml.ManifestPath, err)
-		}
-		for _, ent := range entries {
-			if toInt64(ent["status"]) == icebergEntryStatusDeleted {
-				continue
-			}
-			seqNum := ml.SequenceNumber
-			if sVal, ok := ent["sequence_number"]; ok && sVal != nil {
-				seqNum = toInt64(sVal)
-			}
-			df, ok := ent["data_file"].(map[string]any)
-			if !ok {
-				continue
-			}
-			filePath, _ := df["file_path"].(string)
-			if filePath == "" {
-				continue
-			}
-			content := int32(toInt64(df["content"]))
-			if ml.Content == icebergManifestContentData && content == icebergFileContentData {
-				var partVals map[string]any
-				if pm, ok := df["partition"].(map[string]any); ok && len(pm) > 0 {
-					partVals = make(map[string]any, len(pm))
-					for k, v := range pm {
-						partVals[k] = v
-					}
-				}
-				dataFiles = append(dataFiles, rawDataFile{
-					filePath:        canonicalIcebergPath(filePath, bucket),
-					fileSizeInBytes: toInt64(df["file_size_in_bytes"]),
-					sequenceNumber:  seqNum,
-					partition:       partVals,
-				})
-
-				continue
-			}
-
-			// Delete file (positional delete Parquet, Puffin DV, or equality delete Parquet).
-			ff, _ := df["file_format"].(string)
-			refFile, _ := df["referenced_data_file"].(string)
-			if refFile != "" {
-				refFile = canonicalIcebergPath(refFile, bucket)
-			}
-			var eqIDs []int32
-			if rawIDs, ok := df["equality_ids"].([]any); ok && len(rawIDs) > 0 {
-				eqIDs = make([]int32, len(rawIDs))
-				for i, id := range rawIDs {
-					eqIDs[i] = int32(toInt64(id))
-				}
-			}
-			deleteFiles = append(deleteFiles, rawDeleteFile{
-				filePath:           canonicalIcebergPath(filePath, bucket),
-				fileFormat:         strings.ToUpper(strings.TrimSpace(ff)),
-				content:            content,
-				sequenceNumber:     seqNum,
-				equalityIDs:        eqIDs,
-				referencedDataFile: refFile,
-				contentOffset:      toInt64(df["content_offset"]),
-				contentSizeInBytes: toInt64(df["content_size_in_bytes"]),
-			})
-		}
+	var fieldIDByName map[string]int32
+	if snap.Schema != nil {
+		fieldIDByName = snap.Schema.FieldIDByName()
 	}
 
-	// Build LakeFile entries and resolve exact object ETags/sizes via Head when needed.
-	files := make([]LakeFile, len(dataFiles))
-	for i, df := range dataFiles {
-		size := df.fileSizeInBytes
+	files := make([]LakeFile, len(tasks))
+	for i, t := range tasks {
+		size := t.FileSizeBytes
 		var etag string
-		_, objKey, err := objectKeyFromURI(df.filePath, bucket, c.KeyPrefix)
-		if err == nil && objKey != "" {
+		_, objKey, kerr := storeKeyFromURI(t.DataFilePath, bucket, c.KeyPrefix)
+		if kerr == nil && objKey != "" {
 			if meta, herr := c.Store.Head(ctx, objKey); herr == nil {
 				if size <= 0 {
 					size = meta.Size
@@ -296,24 +136,30 @@ func (c *IcebergCatalog) ListFiles(ctx context.Context, tableURI string, snapsho
 				etag = objstore.NormalizeETag(meta.ETag)
 			}
 		}
+
+		eqSets := eqSetsByFile[t.DataFilePath]
+		var eqCols []int32
+		for _, set := range eqSets {
+			for _, fid := range set.FieldIDs {
+				if !slices.Contains(eqCols, fid) {
+					eqCols = append(eqCols, fid)
+				}
+			}
+		}
+
 		files[i] = LakeFile{
-			URI:             df.filePath,
-			Size:            size,
-			ETag:            etag,
-			PartitionValues: df.partition,
-			FieldIDByName:   fieldIDByName,
-			SequenceNumber:  df.sequenceNumber,
+			URI:                t.DataFilePath,
+			Size:               size,
+			ETag:               etag,
+			PartitionValues:    t.PartitionByName,
+			FieldIDByName:      fieldIDByName,
+			PositionalDeletes:  posDeletes[t.DataFilePath],
+			HasEqualityDeletes: len(eqSets) > 0,
+			EqualityDeleteCols: eqCols,
+			EqualityDeleteSets: eqSets,
+			SequenceNumber:     t.SequenceNumber,
 		}
 	}
-
-	// Attach positional deletes, Puffin deletion-vector-v1 bitmaps, and equality deletes.
-	if err := c.attachDeletes(ctx, bucket, files, deleteFiles, tbl.Statistics, snap.SnapshotID); err != nil {
-		return nil, err
-	}
-
-	slices.SortFunc(files, func(a, b LakeFile) int {
-		return cmp.Compare(a.URI, b.URI)
-	})
 
 	return files, nil
 }
@@ -396,101 +242,6 @@ func parseMetadataVersion(base string) int64 {
 	return v
 }
 
-func selectIcebergSnapshot(tbl *icebergTableMetadata, snapshotID int64) (*icebergSnapshot, error) {
-	if len(tbl.Snapshots) == 0 {
-		if snapshotID > 0 {
-			return nil, fmt.Errorf("catalog: iceberg snapshot %d not found (table has no snapshots)", snapshotID)
-		}
-
-		return nil, nil
-	}
-	target := snapshotID
-	if target <= 0 {
-		target = tbl.CurrentSnapshotID
-	}
-	for i := range tbl.Snapshots {
-		if tbl.Snapshots[i].SnapshotID == target {
-			return &tbl.Snapshots[i], nil
-		}
-	}
-	if snapshotID <= 0 {
-		return &tbl.Snapshots[len(tbl.Snapshots)-1], nil
-	}
-
-	return nil, fmt.Errorf("catalog: iceberg snapshot %d not found", snapshotID)
-}
-
-func buildFieldIDMap(tbl *icebergTableMetadata, schemaID int32) map[string]int32 {
-	var chosen *icebergSchema
-	for i := range tbl.Schemas {
-		if tbl.Schemas[i].SchemaID == schemaID {
-			chosen = &tbl.Schemas[i]
-
-			break
-		}
-	}
-	if chosen == nil && len(tbl.Schemas) > 0 {
-		chosen = &tbl.Schemas[len(tbl.Schemas)-1]
-	}
-	if chosen == nil {
-		return nil
-	}
-	out := make(map[string]int32, len(chosen.Fields))
-	var walk func(prefix string, fields []icebergField)
-	walk = func(prefix string, fields []icebergField) {
-		for _, f := range fields {
-			name := f.Name
-			if prefix != "" {
-				name = prefix + "." + f.Name
-			}
-			if f.ID > 0 {
-				out[name] = f.ID
-			}
-			if len(f.Type) > 0 && f.Type[0] == '{' {
-				var st icebergStructType
-				if err := json.Unmarshal(f.Type, &st); err == nil && st.Type == "struct" {
-					walk(name, st.Fields)
-				}
-			}
-		}
-	}
-	walk("", chosen.Fields)
-
-	return out
-}
-
-func (c *IcebergCatalog) readManifestList(ctx context.Context, manifestListURI, bucket string) ([]manifestListEntry, error) {
-	if manifestListURI == "" {
-		return nil, nil
-	}
-	_, key, err := objectKeyFromURI(manifestListURI, bucket, c.KeyPrefix)
-	if err != nil {
-		return nil, err
-	}
-	data, _, err := objstore.GetObject(ctx, c.Store, key, objstore.GetOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("catalog: read manifest list %q: %w", manifestListURI, err)
-	}
-	_, recs, err := decodeAvroOCF(data)
-	if err != nil {
-		return nil, fmt.Errorf("catalog: decode manifest list %q: %w", manifestListURI, err)
-	}
-	out := make([]manifestListEntry, 0, len(recs))
-	for _, r := range recs {
-		mp, _ := r["manifest_path"].(string)
-		if mp == "" {
-			continue
-		}
-		out = append(out, manifestListEntry{
-			ManifestPath:   canonicalIcebergPath(mp, bucket),
-			Content:        int32(toInt64(r["content"])),
-			SequenceNumber: toInt64(r["sequence_number"]),
-		})
-	}
-
-	return out, nil
-}
-
 func canonicalIcebergPath(raw, defaultBucket string) string {
 	raw = strings.TrimSpace(raw)
 	if strings.Contains(raw, "://") {
@@ -501,15 +252,4 @@ func canonicalIcebergPath(raw, defaultBucket string) string {
 	}
 
 	return indexer.CanonicalURI(raw)
-}
-
-// mergeDeleteBitmap merges src into *dst, allocating *dst lazily.
-func mergeDeleteBitmap(dst **roaring64.Bitmap, src *roaring64.Bitmap) {
-	if src == nil || src.GetCardinality() == 0 {
-		return
-	}
-	if *dst == nil {
-		*dst = roaring64.New()
-	}
-	(*dst).Or(src)
 }

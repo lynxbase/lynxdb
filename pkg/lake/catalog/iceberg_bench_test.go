@@ -252,3 +252,77 @@ func BenchmarkEqualityDeleteMatchesRow(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkLoadDeletionVector_SmallPackedCold(b *testing.B) {
+	ctx := context.Background()
+	store := objstore.NewMemStore()
+	bm1, bm2 := roaring64.New(), roaring64.New()
+	bm1.AddMany([]uint64{0, 1, 599, 600, 1199})
+	bm2.AddMany([]uint64{0, 2, 600, 701, 1199})
+	raw, offs, err := EncodePuffinDeletionVectors([]PuffinDeletionVectorEntry{
+		{ReferencedDataFile: "s3://lake/a.parquet", SnapshotID: 1, SequenceNumber: 2, Bitmap: bm1},
+		{ReferencedDataFile: "s3://lake/b.parquet", SnapshotID: 1, SequenceNumber: 2, Bitmap: bm2},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	if _, err := store.Put(ctx, "dvs/packed.puffin", bytes.NewReader(raw), objstore.PutOptions{ContentLength: int64(len(raw))}); err != nil {
+		b.Fatal(err)
+	}
+	dv := &DeletionVectorRef{
+		FilePath:               "s3://lake/dvs/packed.puffin",
+		FileSizeBytes:          int64(len(raw)),
+		ContentOffset:          offs[0][0],
+		ContentSizeInBytes:     offs[0][1],
+		Cardinality:            5,
+		ReferencedDataFile:     "s3://lake/a.parquet",
+		DataFileRecordCount:    1200,
+		HasDataFileRecordCount: true,
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		got, err := LoadDeletionVector(ctx, store, "lake", "", nil, dv, nil)
+		if err != nil || got.GetCardinality() != 5 {
+			b.Fatalf("LoadDeletionVector: err=%v", err)
+		}
+	}
+}
+
+func BenchmarkLoadDeletionVector_WarmCache(b *testing.B) {
+	ctx := context.Background()
+	store := objstore.NewMemStore()
+	bm := roaring64.New()
+	for i := uint64(0); i < 100_000; i += 20 {
+		bm.Add(i)
+	}
+	raw, offs, err := EncodePuffinDeletionVectors([]PuffinDeletionVectorEntry{
+		{ReferencedDataFile: "s3://lake/a.parquet", SnapshotID: 1, SequenceNumber: 2, Bitmap: bm},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	if _, err := store.Put(ctx, "dvs/warm.puffin", bytes.NewReader(raw), objstore.PutOptions{ContentLength: int64(len(raw))}); err != nil {
+		b.Fatal(err)
+	}
+	mc := NewMetadataCache(DefaultIcebergMetaCacheBytes, nil, nil)
+	dv := &DeletionVectorRef{
+		FilePath:               "s3://lake/dvs/warm.puffin",
+		FileSizeBytes:          int64(len(raw)),
+		ContentOffset:          offs[0][0],
+		ContentSizeInBytes:     offs[0][1],
+		Cardinality:            5000,
+		ReferencedDataFile:     "s3://lake/a.parquet",
+		DataFileRecordCount:    100_000,
+		HasDataFileRecordCount: true,
+	}
+	if _, err := LoadDeletionVector(ctx, store, "lake", "", mc, dv, nil); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		got, err := LoadDeletionVector(ctx, store, "lake", "", mc, dv, nil)
+		if err != nil || got.GetCardinality() != 5000 {
+			b.Fatalf("LoadDeletionVector warm: err=%v", err)
+		}
+	}
+}
