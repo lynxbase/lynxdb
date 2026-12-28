@@ -111,17 +111,19 @@ const config: Config = {
 
   themeConfig: {
     image: 'img/lynxdb-share.jpg',
-    metadata: [{property: 'og:site_name', content: 'LynxDB'}],
+    metadata: [
+      {property: 'og:site_name', content: 'LynxDB'},
+      {name: 'theme-color', content: '#07080f'},
+    ],
     colorMode: {
-      defaultMode: 'light',
-      respectPrefersColorScheme: true,
+      defaultMode: 'dark',
+      disableSwitch: true,
     },
     navbar: {
       title: 'LynxDB',
       logo: {
         alt: '',
-        src: 'img/lynxdb-mark-faceted-on-light.svg',
-        srcDark: 'img/lynxdb-mark-faceted-on-dark.svg',
+        src: 'img/lynxdb-mark-faceted-on-dark.svg',
         width: 22,
         height: 30,
       },
@@ -156,7 +158,7 @@ const config: Config = {
       ],
     },
     footer: {
-      style: 'light',
+      style: 'dark',
       links: [
         {
           title: 'Docs',
