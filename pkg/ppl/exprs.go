@@ -318,6 +318,13 @@ func correlated(n ast.Node, format string, args ...any) *Error {
 }
 
 func (x *ectx) unary(n *ast.Unary) (ir.Expr, error) {
+	if n.Op == "-" {
+		if lit, ok := n.X.(*ast.Literal); ok && lit.Kind == ast.LitInt {
+			if n64, err := strconv.ParseInt("-"+lit.Text, 10, 64); err == nil {
+				return ir.IntLit(n64), nil
+			}
+		}
+	}
 	v, err := x.expr(n.X)
 	if err != nil {
 		return nil, err

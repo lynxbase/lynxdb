@@ -5,6 +5,7 @@ import (
 	"math"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -846,7 +847,33 @@ func isSimpleJSONKey(k string) bool {
 	return true
 }
 
+// isMinInt64Magnitude reports whether e (after unwrapping any UnaryPlus) is an
+// overflowing integer literal whose unsigned magnitude is exactly 2^63.
+func isMinInt64Magnitude(e ast.Expr) bool {
+	for {
+		u, ok := e.(*ast.UnaryExpr)
+		if !ok || u.Op != ast.UnaryPlus {
+			break
+		}
+		e = u.Expr
+	}
+	il, ok := e.(*ast.IntLit)
+	if !ok || !il.Overflow {
+		return false
+	}
+	s := il.Raw
+	base := 10
+	if len(s) >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
+		s, base = s[2:], 16
+	}
+	u, err := strconv.ParseUint(s, base, 64)
+	return err == nil && u == 1<<63
+}
+
 func (b *exprBinder) lowerUnary(n *ast.UnaryExpr) (ir.Expr, error) {
+	if n.Op == ast.UnaryMinus && isMinInt64Magnitude(n.Expr) {
+		return ir.IntLit(math.MinInt64), nil
+	}
 	x, err := b.expr(n.Expr)
 	if err != nil {
 		return nil, err
@@ -1405,6 +1432,9 @@ func (b *exprBinder) constIntExpr(e ast.Expr) (int64, error) {
 		}
 		return x.Value, nil
 	case *ast.UnaryExpr:
+		if x.Op == ast.UnaryMinus && isMinInt64Magnitude(x.Expr) {
+			return math.MinInt64, nil
+		}
 		v, err := b.constIntExpr(x.Expr)
 		if err != nil {
 			return 0, err
