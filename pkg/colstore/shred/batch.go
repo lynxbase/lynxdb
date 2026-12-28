@@ -2,7 +2,6 @@ package shred
 
 import (
 	"bytes"
-	"cmp"
 	"errors"
 	"math"
 	"slices"
@@ -77,12 +76,16 @@ type Batch struct {
 	Times []int64 // unix nanoseconds per row
 	Bytes int     // input bytes consumed
 
-	slabs      slabArena
-	opts       Options
-	cols       []*Column
-	colsSorted bool
-	paths      map[string]*Field
-	root       *node
+	slabs slabArena
+	opts  Options
+	cols  []*Column
+	paths map[string]*Field
+	root  *node
+
+	// Merge cursors bind columns once and keep their pointers across resets.
+	// The first bound columns are in this merge's discovery order.
+	merging bool
+	bound   int32
 
 	src []byte
 	pos int
@@ -159,29 +162,22 @@ func (b *Batch) init() {
 	clear(b.cols)
 	clear(b.timeCols)
 	b.cols = b.cols[:0]
+	b.bound = 0
 	b.paths = make(map[string]*Field, 64)
 	b.root = &node{}
 	b.timeCols, b.timePaths = b.timeCols[:0], -1
 }
 
+// BeginMerge prepares an empty batch for writes through Col and CopyRows.
+// Reuse pooled columns in the order the merge requests them, so an earlier
+// owner's schema cannot change path IDs or physical column order.
+func (b *Batch) BeginMerge() {
+	b.merging = true
+	b.bound = 0
+}
+
 // Columns returns every column, including ones without values in this batch.
 func (b *Batch) Columns() []*Column { return b.cols }
-
-// SortColumns orders the columns by path and kind without moving the values
-// or invalidating column pointers. Reset preserves the order across blocks.
-func (b *Batch) SortColumns() {
-	if b.colsSorted {
-		return
-	}
-	slices.SortFunc(b.cols, func(a, b *Column) int {
-		if d := cmp.Compare(a.Path, b.Path); d != 0 {
-			return d
-		}
-
-		return cmp.Compare(a.Kind, b.Kind)
-	})
-	b.colsSorted = true
-}
 
 // ColumnSize is the number of values and payload bytes a column held.
 type ColumnSize struct {
@@ -344,13 +340,18 @@ func (b *Batch) Reset() {
 			b.Times = nil
 		}
 	}
-	for _, c := range b.cols {
+	cols, paths := b.cols, len(b.paths)
+	if b.merging {
+		// Unbound columns must not trigger a schema reset mid-merge.
+		cols, paths = cols[:b.bound], int(b.bound)
+	}
+	for _, c := range cols {
 		if c.Count == 0 {
 			idle++
 		}
 		c.reset()
 	}
-	if len(b.paths) > b.opts.MaxColumns/2 && 4*idle > len(b.cols) {
+	if paths > b.opts.MaxColumns/2 && 4*idle > len(cols) {
 		b.init()
 	}
 	b.slabs.reset()
@@ -417,6 +418,7 @@ var batchPool = mem.Pool[Batch]{Reset: func(b *Batch) bool {
 		b.slabs.reset()
 		return false
 	}
+	b.merging = false
 	b.Reset()
 
 	return true
@@ -440,13 +442,12 @@ func Get(opts Options) *Batch {
 func Put(b *Batch) { batchPool.Put(b) }
 
 func (b *Batch) newColumn(f *Field, kind vec.Kind) *Column {
-	c := &Column{Path: f.path, Kind: kind, lastRow: -1}
+	c := &Column{Path: f.path, Kind: kind, lastRow: -1, index: int32(len(b.cols))}
 	if b.opts.TargetBytes > 0 && (kind == vec.KindString || kind == vec.KindVariant) {
 		c.arena = &b.slabs
 	}
 	f.byKind[kind] = c
 	b.cols = append(b.cols, c)
-	b.colsSorted = false
 	return c
 }
 

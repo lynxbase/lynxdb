@@ -22,6 +22,7 @@ var ends64Threshold = defaultEnds64Threshold
 type Column struct {
 	Path   string
 	Kind   vec.Kind
+	index  int32 // position in the owning batch
 	Count  int
 	Sparse bool
 	// Buffered appends advance this summary only over newly accepted values.

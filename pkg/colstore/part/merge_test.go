@@ -341,6 +341,8 @@ func TestMergeIgnoresPooledColumnOrder(t *testing.T) {
 			t.Fatal(err)
 		}
 		b.Reset()
+		b.BeginMerge()
+		src := shred.NewBatch(shred.Options{})
 		var buf bytes.Buffer
 		m := merger{w: NewWriter(&buf, Options{Ordered: true, SortKey: mergeKey})}
 		for i, rows := range [][2]string{
@@ -348,10 +350,12 @@ func TestMergeIgnoresPooledColumnOrder(t *testing.T) {
 			{`{"svc":"c","value":42,"extra":true}`, `{"svc":"d","value":43,"extra":false}`},
 		} {
 			for j, doc := range rows {
-				if err := b.AddJSON([]byte(doc), int64(i*2+j)); err != nil {
+				if err := src.AddJSON([]byte(doc), int64(i*2+j)); err != nil {
 					t.Fatal(err)
 				}
 			}
+			src.CopyRows(b, 0, src.Rows)
+			src.Reset()
 			if err := m.writeBatch(b, 0); err != nil {
 				t.Fatal(err)
 			}

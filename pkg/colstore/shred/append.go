@@ -14,6 +14,14 @@ func (b *Batch) Col(path string, kind vec.Kind) *Column {
 	if c == nil {
 		c = b.newColumn(f, kind)
 	}
+	if b.merging && c.index >= b.bound {
+		if i, j := c.index, b.bound; i != j {
+			other := b.cols[j]
+			b.cols[i], b.cols[j] = other, c
+			other.index, c.index = i, j
+		}
+		b.bound++
+	}
 
 	return c
 }
