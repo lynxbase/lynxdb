@@ -86,7 +86,8 @@ type icebergBlobMeta struct {
 }
 
 type icebergPartitionSpec struct {
-	SpecID int32 `json:"spec-id"`
+	SpecID int32                      `json:"spec-id"`
+	Fields []icebergPartitionFieldRaw `json:"fields"`
 }
 
 const (
@@ -101,12 +102,15 @@ const (
 )
 
 type manifestListEntry struct {
-	ManifestPath   string
-	Content        int32
-	SequenceNumber int64
+	PartitionSpecID int32
+	ManifestPath    string
+	Content         int32
+	SequenceNumber  int64
 }
 
 type rawDataFile struct {
+	partitionScope  map[string]any
+	partitionSpecID int32
 	filePath        string
 	fileSizeInBytes int64
 	sequenceNumber  int64
@@ -114,6 +118,8 @@ type rawDataFile struct {
 }
 
 type rawDeleteFile struct {
+	partitionSpecID    int32
+	partition          map[string]any
 	filePath           string
 	fileFormat         string
 	content            int32
@@ -202,6 +208,13 @@ func (c *IcebergCatalog) ListFiles(ctx context.Context, tableURI string, snapsho
 		return nil, err
 	}
 
+	specFields := make(map[int32]equalityPartitionSpec, len(tbl.PartitionSpecs))
+	for _, spec := range tbl.PartitionSpecs {
+		if spec.Fields != nil {
+			specFields[spec.SpecID] = equalitySpecFromFields(spec.Fields)
+		}
+	}
+
 	var dataFiles []rawDataFile
 	var deleteFiles []rawDeleteFile
 
@@ -217,10 +230,12 @@ func (c *IcebergCatalog) ListFiles(ctx context.Context, tableURI string, snapsho
 		if err != nil {
 			return nil, fmt.Errorf("catalog: read manifest %q: %w", ml.ManifestPath, err)
 		}
-		_, entries, err := decodeAvroOCF(mBytes)
+		var manifestSchema *avroSchema
+		_, entries, err := decodeAvroOCFWithSchema(mBytes, &manifestSchema)
 		if err != nil {
 			return nil, fmt.Errorf("catalog: decode manifest %q: %w", ml.ManifestPath, err)
 		}
+		avroFields := manifestPartitionFields(manifestSchema)
 		for _, ent := range entries {
 			if toInt64(ent["status"]) == icebergEntryStatusDeleted {
 				continue
@@ -247,6 +262,8 @@ func (c *IcebergCatalog) ListFiles(ctx context.Context, tableURI string, snapsho
 					}
 				}
 				dataFiles = append(dataFiles, rawDataFile{
+					partitionSpecID: ml.PartitionSpecID,
+					partitionScope:  specFields[ml.PartitionSpecID].resolveTuple(partVals, avroFields),
 					filePath:        canonicalIcebergPath(filePath, bucket),
 					fileSizeInBytes: toInt64(df["file_size_in_bytes"]),
 					sequenceNumber:  seqNum,
@@ -269,7 +286,10 @@ func (c *IcebergCatalog) ListFiles(ctx context.Context, tableURI string, snapsho
 					eqIDs[i] = int32(toInt64(id))
 				}
 			}
+			partVals, _ := df["partition"].(map[string]any)
 			deleteFiles = append(deleteFiles, rawDeleteFile{
+				partitionSpecID:    ml.PartitionSpecID,
+				partition:          specFields[ml.PartitionSpecID].resolveTuple(partVals, avroFields),
 				filePath:           canonicalIcebergPath(filePath, bucket),
 				fileFormat:         strings.ToUpper(strings.TrimSpace(ff)),
 				content:            content,
@@ -307,7 +327,7 @@ func (c *IcebergCatalog) ListFiles(ctx context.Context, tableURI string, snapsho
 	}
 
 	// Attach positional deletes, Puffin deletion-vector-v1 bitmaps, and equality deletes.
-	if err := c.attachDeletes(ctx, bucket, files, deleteFiles, tbl.Statistics, snap.SnapshotID); err != nil {
+	if err := c.attachDeletes(ctx, bucket, files, dataFiles, deleteFiles, specFields, tbl.Statistics, snap.SnapshotID); err != nil {
 		return nil, err
 	}
 
@@ -482,9 +502,10 @@ func (c *IcebergCatalog) readManifestList(ctx context.Context, manifestListURI, 
 			continue
 		}
 		out = append(out, manifestListEntry{
-			ManifestPath:   canonicalIcebergPath(mp, bucket),
-			Content:        int32(toInt64(r["content"])),
-			SequenceNumber: toInt64(r["sequence_number"]),
+			ManifestPath:    canonicalIcebergPath(mp, bucket),
+			PartitionSpecID: manifestPartitionSpecID(r),
+			Content:         int32(toInt64(r["content"])),
+			SequenceNumber:  toInt64(r["sequence_number"]),
 		})
 	}
 

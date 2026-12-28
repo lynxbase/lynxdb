@@ -463,7 +463,9 @@ func (c *IcebergCatalog) attachDeletes(
 	ctx context.Context,
 	bucket string,
 	files []LakeFile,
+	dataFiles []rawDataFile,
 	deleteFiles []rawDeleteFile,
+	specFields map[int32]equalityPartitionSpec,
 	statsFiles []icebergStatsFile,
 	snapshotID int64,
 ) error {
@@ -491,7 +493,7 @@ func (c *IcebergCatalog) attachDeletes(
 				}
 			}
 		case icebergFileContentEqDeletes:
-			if err := c.applyEqualityDeleteParquet(ctx, bucket, df, files); err != nil {
+			if err := c.applyEqualityDeleteParquet(ctx, bucket, df, files, dataFiles, specFields); err != nil {
 				return err
 			}
 		}
@@ -614,10 +616,20 @@ func (c *IcebergCatalog) applyEqualityDeleteParquet(
 	bucket string,
 	df rawDeleteFile,
 	files []LakeFile,
+	dataFiles []rawDataFile,
+	specFields map[int32]equalityPartitionSpec,
 ) error {
 	var affected []int
+	spec, known := specFields[df.partitionSpecID]
 	for i := range files {
-		if df.sequenceNumber > files[i].SequenceNumber {
+		if df.sequenceNumber <= files[i].SequenceNumber {
+			continue
+		}
+		matches, err := equalityDeletePartitionMatches(df.partitionSpecID, df.partition, dataFiles[i].partitionSpecID, dataFiles[i].partitionScope, spec.fields, known, spec.unpartitioned)
+		if err != nil {
+			return fmt.Errorf("catalog: equality delete %q: %w", df.filePath, err)
+		}
+		if matches {
 			affected = append(affected, i)
 		}
 	}
