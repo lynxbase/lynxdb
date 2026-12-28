@@ -130,8 +130,19 @@ type StorageConfig struct {
 	ColdRecompactAfter Duration `yaml:"cold_recompact_after" json:"cold_recompact_after"`
 	// Partition is the span of time whose events are kept apart; retention drops whole spans.
 	Partition Duration `yaml:"partition" json:"partition"`
-	// FlushInterval bounds how long ingested events wait in memory; zero means the store's default.
+	// FlushInterval bounds how long ingested events wait in memory before a timed flush; zero means 1s.
+	// Widening flush_interval or flush_bytes does not add query visibility lag, but widens the
+	// un-flushed crash window under ingest.durability=memory and retains more WAL segments on disk
+	// (increasing recovery replay time) under local_wal and s3_durable until each flush commits.
 	FlushInterval Duration `yaml:"flush_interval" json:"flush_interval"`
+	// FlushBytes sets the buffered input byte threshold triggering an asynchronous flush (clamped to effective buffer_bytes). Zero follows effective buffer_bytes (128mb shred target).
+	FlushBytes ByteSize `yaml:"flush_bytes" json:"flush_bytes"`
+	// BufferBytes caps buffered input bytes per index store before backpressure (clamped to RootPool.Ingest headroom). Zero derives 8 * flush_bytes (1gb default).
+	BufferBytes ByteSize `yaml:"buffer_bytes" json:"buffer_bytes"`
+	// FlushPartMinRows sets the minimum rows per Tier-0 part cut from a flushed partition run (0 = 4 * BlockRows = 65536).
+	FlushPartMinRows int `yaml:"flush_part_min_rows" json:"flush_part_min_rows"`
+	// FlushMaxParts caps the maximum Tier-0 parts cut from one flushed partition run (0 = 4 * GOMAXPROCS).
+	FlushMaxParts int `yaml:"flush_max_parts" json:"flush_max_parts"`
 	// TimeFields name the fields whose value becomes the event time, tried in order.
 	TimeFields []string `yaml:"time_fields" json:"time_fields"`
 	// SortKey names the fields that order the rows of each part written

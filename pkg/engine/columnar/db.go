@@ -157,6 +157,7 @@ type DB struct {
 	maxIndexes       atomic.Int64
 	maxQueryWorkers  atomic.Int64
 	maxTimeRangeSnap atomic.Pointer[MaxTimeRangeSnapshot]
+	flushPolicy      atomic.Pointer[colstore.FlushPolicy]
 	mergeWorkers     *colstore.MergeWorkerPool
 	ingestActivity   *colstore.IngestActivity
 	queryBusy        atomic.Pointer[func() bool]
@@ -246,6 +247,14 @@ func Open(cfg Config) (*DB, error) {
 	if cfg.MaxQueryWorkers > 0 {
 		db.maxQueryWorkers.Store(int64(cfg.MaxQueryWorkers))
 	}
+	initFlush := colstore.FlushPolicy{
+		FlushInterval:    cfg.Store.FlushInterval,
+		FlushBytes:       int64(cfg.Store.FlushBytes),
+		BufferBytes:      int64(cfg.Store.BufferBytes),
+		FlushPartMinRows: cfg.Store.FlushPartMinRows,
+		FlushMaxParts:    cfg.Store.FlushMaxParts,
+	}
+	db.flushPolicy.Store(&initFlush)
 	if mergeWorkers != nil {
 		mergeWorkers.SetPressureProbes(db.mergeBusy, db.mergePressure)
 	}
@@ -593,6 +602,21 @@ func (db *DB) open(index string) (*colstore.Store, Settings, error) {
 	return db.openAt(index, index)
 }
 
+func (db *DB) storeOptions(s Settings) colstore.StoreOptions {
+	opts := s.options(db.cfg.Store)
+	if fp := db.flushPolicy.Load(); fp != nil {
+		opts.FlushInterval = fp.FlushInterval
+		opts.FlushBytes = int(fp.FlushBytes)
+		opts.BufferBytes = int(fp.BufferBytes)
+		opts.FlushPartMinRows = fp.FlushPartMinRows
+		opts.FlushMaxParts = fp.FlushMaxParts
+	}
+	if opts.Logger == nil {
+		opts.Logger = db.logger()
+	}
+	return opts
+}
+
 func (db *DB) openAt(index, dirName string) (*colstore.Store, Settings, error) {
 	dir, err := safeSubdir(db.cfg.Dir, dirName)
 	if err != nil {
@@ -611,10 +635,7 @@ func (db *DB) openAt(index, dirName string) (*colstore.Store, Settings, error) {
 		settings.IndexID = manifest.NewULID()
 		mintedIndexID = true
 	}
-	opts := settings.options(db.cfg.Store)
-	if opts.Logger == nil {
-		opts.Logger = db.logger()
-	}
+	opts := db.storeOptions(settings)
 	opts.StoreID = index
 	if db.cfg.MinPendingWALSeq != nil {
 		idxName := index
@@ -817,6 +838,9 @@ func (db *DB) finishCreate(index string, s *colstore.Store, settings Settings, i
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if s != nil {
+		if fp := db.flushPolicy.Load(); fp != nil {
+			s.SetFlushPolicy(*fp)
+		}
 		db.stores[index], db.settings[index] = s, settings
 		if indexID != "" {
 			db.indexIDs[index] = indexID
@@ -1138,6 +1162,24 @@ func (db *DB) SetMergePolicy(policy colstore.MergePolicy, workers int) {
 	}
 }
 
+// SetFlushPolicy applies live flush interval, byte threshold, and Tier-0 part
+// cutting policy updates to all open and newly created stores.
+func (db *DB) SetFlushPolicy(policy colstore.FlushPolicy) {
+	p := policy
+	db.flushPolicy.Store(&p)
+	for _, store := range db.all() {
+		store.SetFlushPolicy(p)
+	}
+}
+
+// RefreshFlushThresholds re-evaluates buffer headroom and flush triggers on
+// all open stores after an IngestBudget limit change.
+func (db *DB) RefreshFlushThresholds() {
+	for _, store := range db.all() {
+		store.RefreshFlush()
+	}
+}
+
 // SetPartPoolLimits dynamically updates server-wide local part FD and active
 // mapping caps and evicts excess unpinned LRU entries immediately.
 func (db *DB) SetPartPoolLimits(maxOpenFDs, maxMappedParts int) {
@@ -1318,10 +1360,7 @@ func (db *DB) AppendRowsWithSeq(ctx context.Context, index string, lines []byte,
 	settings := db.autoCreateSettings(ctx, index)
 	var indexID string
 	defer func() { db.finishCreate(index, s, settings, indexID) }()
-	opts := settings.options(db.cfg.Store)
-	if opts.Logger == nil {
-		opts.Logger = db.logger()
-	}
+	opts := db.storeOptions(settings)
 	rest, skipped := opts.FirstRow(lines, at, in)
 	if len(rest) == 0 {
 		return skipped, nil
@@ -1373,10 +1412,7 @@ func (db *DB) AppendBatchWithSeq(ctx context.Context, index string, b *shred.Bat
 	settings := db.autoCreateSettings(ctx, index)
 	var indexID string
 	defer func() { db.finishCreate(index, s, settings, indexID) }()
-	opts := settings.options(db.cfg.Store)
-	if opts.Logger == nil {
-		opts.Logger = db.logger()
-	}
+	opts := db.storeOptions(settings)
 	rows := min(b.Rows, len(b.Times))
 	live, expired := opts.CountLiveRows(b.Times[:rows], since)
 	if live == 0 {
@@ -1550,10 +1586,7 @@ func (db *DB) LoadWithStatsAndLedger(ctx context.Context, index string, since in
 	settings := storeSettings(db.cfg.Store)
 	var indexID string
 	defer func() { db.finishCreate(index, s, settings, indexID) }()
-	opts := settings.options(db.cfg.Store)
-	if opts.Logger == nil {
-		opts.Logger = db.logger()
-	}
+	opts := db.storeOptions(settings)
 	hasLedger := entry != nil && entry.URI != ""
 	s, settings, indexID, err = db.create(index, settings, func(dir string) (bool, error) {
 		opts.Admission = nil // Only the published store contributes committed debt.

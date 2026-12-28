@@ -264,6 +264,18 @@ const (
 	// LYNXDB_STORAGE_FLUSH_INTERVAL is the longest wait before ingested events are written (0 = store default).
 	// YAML key: storage.flush_interval. Default: 0s.
 	LYNXDB_STORAGE_FLUSH_INTERVAL = "LYNXDB_STORAGE_FLUSH_INTERVAL"
+	// LYNXDB_STORAGE_FLUSH_BYTES sets the buffered input byte threshold triggering an async flush (0 = follow buffer_bytes).
+	// YAML key: storage.flush_bytes. Default: 0.
+	LYNXDB_STORAGE_FLUSH_BYTES = "LYNXDB_STORAGE_FLUSH_BYTES"
+	// LYNXDB_STORAGE_BUFFER_BYTES sets the per-index buffered input cap before backpressure (0 = 8 * flush_bytes, clamped to ingest pool).
+	// YAML key: storage.buffer_bytes. Default: 0.
+	LYNXDB_STORAGE_BUFFER_BYTES = "LYNXDB_STORAGE_BUFFER_BYTES"
+	// LYNXDB_STORAGE_FLUSH_PART_MIN_ROWS sets the minimum rows per Tier-0 part cut from a flushed run (0 = 65536).
+	// YAML key: storage.flush_part_min_rows. Default: 0.
+	LYNXDB_STORAGE_FLUSH_PART_MIN_ROWS = "LYNXDB_STORAGE_FLUSH_PART_MIN_ROWS"
+	// LYNXDB_STORAGE_FLUSH_MAX_PARTS caps the maximum Tier-0 parts cut from one flushed partition run (0 = 4 * GOMAXPROCS).
+	// YAML key: storage.flush_max_parts. Default: 0.
+	LYNXDB_STORAGE_FLUSH_MAX_PARTS = "LYNXDB_STORAGE_FLUSH_MAX_PARTS"
 	// LYNXDB_STORAGE_HOT_MAX_BYTES triggers hot-to-cold offload when hot bytes exceed hot_max_bytes*(1-move_factor).
 	// YAML key: storage.hot_max_bytes. Default: 0.
 	LYNXDB_STORAGE_HOT_MAX_BYTES = "LYNXDB_STORAGE_HOT_MAX_BYTES"

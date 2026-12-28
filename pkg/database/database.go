@@ -144,6 +144,19 @@ type Config struct {
 	// FlushInterval is the longest that appended events wait before they
 	// are written; zero means the store's own default.
 	FlushInterval time.Duration
+	// FlushBytes triggers an asynchronous flush once buffered input reaches
+	// this threshold (clamped to effective BufferBytes); zero follows effective
+	// BufferBytes while keeping defaultFlushBytes (128 MiB) as shred target.
+	FlushBytes int64
+	// BufferBytes caps buffered input bytes per index store before room
+	// backpressure (clamped to RootPool.Ingest headroom); zero derives 8 * FlushBytes.
+	BufferBytes int64
+	// FlushPartMinRows sets the minimum rows per Tier-0 part cut from a
+	// flushed partition run; zero uses 4 * BlockRows (65,536).
+	FlushPartMinRows int
+	// FlushMaxParts caps the maximum Tier-0 parts cut from one flushed
+	// partition run; zero uses 4 * GOMAXPROCS.
+	FlushMaxParts int
 	// TimeFields name the fields whose value becomes the time of an event;
 	// nil means DefaultTimeFields.
 	TimeFields []string
@@ -418,6 +431,10 @@ func Open(cfg Config) (*DB, error) {
 			ColdRecompactMaxDeltas: cfg.ColdRecompactMaxDeltas,
 			ColdRecompactAfter:     cfg.ColdRecompactAfter,
 			FlushInterval:          cfg.FlushInterval,
+			FlushBytes:             int(cfg.FlushBytes),
+			BufferBytes:            int(cfg.BufferBytes),
+			FlushPartMinRows:       cfg.FlushPartMinRows,
+			FlushMaxParts:          cfg.FlushMaxParts,
 			MaxColumns:             cfg.MaxColumns,
 			FoldIndexedAttributes:  cfg.FoldIndexedAttributes,
 			LedgerRetention:        cfg.LedgerRetention,
@@ -666,6 +683,18 @@ func (db *DB) SetMergePolicy(policy colstore.MergePolicy, workers int, memory in
 // buffer pool is full. Values <= 0 reject immediately.
 func (db *DB) SetIngestBufferWaitTimeout(d time.Duration) {
 	db.ingestBudget.SetWaitTimeout(d)
+}
+
+// SetFlushPolicy applies live flush interval, byte threshold, and Tier-0 part
+// cutting policy updates to all open and newly created index stores.
+func (db *DB) SetFlushPolicy(policy colstore.FlushPolicy) {
+	db.core.SetFlushPolicy(policy)
+}
+
+// RefreshFlushThresholds re-evaluates buffer headroom and flush triggers on
+// all open stores after an ingest pool limit update.
+func (db *DB) RefreshFlushThresholds() {
+	db.core.RefreshFlushThresholds()
 }
 
 // SetPartPoolLimits dynamically updates the server-wide open local part FD

@@ -41,7 +41,11 @@
 #   cold_recompact_max_deltas: 8    # Trigger cold range re-compaction above this many delta runs in a cold partition
 #   cold_recompact_after: 24h       # Coalesce late stragglers into cold partitions after this much quiet time
 #   partition: 24h                   # Span of time whose events are kept apart
-#   flush_interval: 0s               # Longest wait before ingested events are written (0 = store default)
+#   flush_interval: 0s               # Max wait before timed flush (0 = 1s); larger values widen crash window in memory mode and WAL retention/replay in local_wal/s3_durable
+#   flush_bytes: 0                   # Buffered input byte threshold triggering an async flush (0 = follow buffer_bytes, 128mb shred target; clamped to buffer_bytes)
+#   buffer_bytes: 0                  # Per-index buffered input cap before backpressure (0 = 8 * flush_bytes, 1gb default; clamped to ingest pool headroom)
+#   flush_part_min_rows: 0           # Minimum rows per Tier-0 part cut from a flushed run (0 = 4 * BlockRows = 65536)
+#   flush_max_parts: 0               # Maximum Tier-0 parts cut from one flushed partition run (0 = 4 * GOMAXPROCS)
 #   time_fields: [_time, timestamp, "@timestamp", time, ts]  # Fields that set the event time, in order
 #   sort_key: []                     # Fields that order the rows of parts written from then on (empty = time order)
 #   part_dictionary: false           # Keep one dictionary per part for string columns that repeat across blocks, in new indexes

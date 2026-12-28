@@ -316,6 +316,8 @@ func applyCLIOverrides(cmd *cobra.Command, cfg *config.Config) ([]config.CLIOver
 		{"merge_defer_word_index_tier", &cfg.Storage.MergeDeferWordIndexTier, flagStorageMergeDeferWordIndexTier},
 		{"max_open_fds", &cfg.Storage.MaxOpenFDs, flagStorageMaxOpenFDs},
 		{"max_mapped_parts", &cfg.Storage.MaxMappedParts, flagStorageMaxMappedParts},
+		{"flush_part_min_rows", &cfg.Storage.FlushPartMinRows, flagStorageFlushPartMinRows},
+		{"flush_max_parts", &cfg.Storage.FlushMaxParts, flagStorageFlushMaxParts},
 	} {
 		name := "storage-" + strings.ReplaceAll(item.key, "_", "-")
 		if cmd.Flags().Changed(name) {
@@ -323,6 +325,33 @@ func applyCLIOverrides(cmd *cobra.Command, cfg *config.Config) ([]config.CLIOver
 			cli = append(cli, config.CLIOverride{Key: "storage." + item.key, Value: strconv.Itoa(item.value), Flag: "--" + name})
 			flags = append(flags, "--"+name)
 		}
+	}
+	if cmd.Flags().Changed("storage-flush-interval") {
+		d, err := config.ParseDuration(flagStorageFlushInterval)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid --storage-flush-interval: %w", err)
+		}
+		cfg.Storage.FlushInterval = d
+		cli = append(cli, config.CLIOverride{Key: "storage.flush_interval", Value: d.String(), Flag: "--storage-flush-interval"})
+		flags = append(flags, "--storage-flush-interval")
+	}
+	if cmd.Flags().Changed("storage-flush-bytes") {
+		b, err := config.ParseByteSize(flagStorageFlushBytes)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid --storage-flush-bytes: %w", err)
+		}
+		cfg.Storage.FlushBytes = b
+		cli = append(cli, config.CLIOverride{Key: "storage.flush_bytes", Value: b.String(), Flag: "--storage-flush-bytes"})
+		flags = append(flags, "--storage-flush-bytes")
+	}
+	if cmd.Flags().Changed("storage-buffer-bytes") {
+		b, err := config.ParseByteSize(flagStorageBufferBytes)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid --storage-buffer-bytes: %w", err)
+		}
+		cfg.Storage.BufferBytes = b
+		cli = append(cli, config.CLIOverride{Key: "storage.buffer_bytes", Value: b.String(), Flag: "--storage-buffer-bytes"})
+		flags = append(flags, "--storage-buffer-bytes")
 	}
 	if cmd.Flags().Changed("storage-spill-dir") {
 		cfg.Storage.SpillDir = flagStorageSpillDir

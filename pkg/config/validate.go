@@ -164,6 +164,12 @@ func (c *Config) ValidateWarnings(effectiveMemory int64) []string {
 			c.Storage.MergeMemory.String(), ByteSize(effectiveMemory).String(),
 		))
 	}
+	if c.Storage.FlushBytes > 0 && c.Storage.BufferBytes > 0 && c.Storage.FlushBytes > c.Storage.BufferBytes {
+		warnings = append(warnings, fmt.Sprintf(
+			"storage.flush_bytes (%s) exceeds storage.buffer_bytes (%s); clamping flush threshold to storage.buffer_bytes",
+			c.Storage.FlushBytes.String(), c.Storage.BufferBytes.String(),
+		))
+	}
 	return warnings
 }
 
@@ -252,6 +258,18 @@ func (s *StorageConfig) validate(dataDir string, queryTimeout time.Duration) err
 	}
 	if s.FlushInterval < 0 {
 		return validationErr("storage", "flush_interval", s.FlushInterval.String(), "must not be negative")
+	}
+	if s.FlushBytes < 0 {
+		return validationErr("storage", "flush_bytes", s.FlushBytes.String(), "must not be negative")
+	}
+	if s.BufferBytes < 0 {
+		return validationErr("storage", "buffer_bytes", s.BufferBytes.String(), "must not be negative")
+	}
+	if s.FlushPartMinRows < 0 {
+		return validationErr("storage", "flush_part_min_rows", fmt.Sprintf("%d", s.FlushPartMinRows), "must not be negative")
+	}
+	if s.FlushMaxParts < 0 || s.FlushMaxParts > 65536 {
+		return validationErr("storage", "flush_max_parts", fmt.Sprintf("%d", s.FlushMaxParts), "must be between 0 and 65536")
 	}
 	if s.ZstdDictSize != 0 && (s.ZstdDictSize < 32<<10 || s.ZstdDictSize > 112<<10) {
 		return validationErr("storage", "zstd_dict_size", s.ZstdDictSize.String(), "must be 32 to 112 KiB (or 0 for default 64 KiB)")
