@@ -1901,7 +1901,7 @@ func refFinish(a exec.Agg, st *refAgg, float bool) exec.Value {
 
 		return floatValue(math.Sqrt(spread / float64(div)))
 	case exec.Sum:
-		if !float {
+		if !float || st.floats == 0 {
 			if v, ok := st.sumInt.Int64(); ok {
 				return intValue(v)
 			}
@@ -1910,23 +1910,19 @@ func refFinish(a exec.Agg, st *refAgg, float bool) exec.Value {
 		return floatValue(st.sumInt.Float64() + st.sumFloat)
 	case exec.Min:
 		switch {
-		case !float:
+		case !float || st.floats == 0:
 			return intValue(st.minInt)
 		case st.ints == 0:
 			return floatValue(st.minFloat)
-		case st.floats == 0:
-			return floatValue(float64(st.minInt))
 		}
 
 		return floatValue(min(float64(st.minInt), st.minFloat))
 	}
 	switch {
-	case !float:
+	case !float || st.floats == 0:
 		return intValue(st.maxInt)
 	case st.ints == 0:
 		return floatValue(st.maxFlt)
-	case st.floats == 0:
-		return floatValue(float64(st.maxInt))
 	}
 
 	return floatValue(max(float64(st.maxInt), st.maxFlt))

@@ -202,3 +202,34 @@ func TestUnaryNegPreservesNegativeZero(t *testing.T) {
 		t.Fatalf("RowExpr(Neg(0.0)) = %+v, want -0.0", rowVal)
 	}
 }
+
+func TestPerGroupIntPrecisionInMixedAggregate(t *testing.T) {
+	t.Parallel()
+	acc, err := NewAccumulator([]RowAgg{
+		{Func: Max},
+		{Func: Min},
+		{Func: Sum},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer acc.Release()
+
+	const bigInt int64 = 9007199254740993 // 2^53 + 1
+	// Group 0 has only int64; group 1 has a float64.
+	acc.Add(0, []Value{{Kind: vec.KindInt, Int: bigInt}, {Kind: vec.KindInt, Int: bigInt}, {Kind: vec.KindInt, Int: bigInt}}, 1)
+	acc.Add(1, []Value{{Kind: vec.KindFloat, Float: 0.5}, {Kind: vec.KindFloat, Float: 0.5}, {Kind: vec.KindFloat, Float: 0.5}}, 2)
+
+	got0 := acc.Result(0, nil)
+	for i, name := range []string{"max", "min", "sum"} {
+		if got0[i].Kind != vec.KindInt || got0[i].Int != bigInt {
+			t.Fatalf("group 0 %s = %+v, want KindInt(%d)", name, got0[i], bigInt)
+		}
+	}
+	got1 := acc.Result(1, nil)
+	for i, name := range []string{"max", "min", "sum"} {
+		if got1[i].Kind != vec.KindFloat || got1[i].Float != 0.5 {
+			t.Fatalf("group 1 %s = %+v, want KindFloat(0.5)", name, got1[i])
+		}
+	}
+}

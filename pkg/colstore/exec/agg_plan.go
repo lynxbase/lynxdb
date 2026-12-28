@@ -1049,6 +1049,63 @@ func (ap *aggPlan) column(o *aggOut, words []int64, h *stateHeap, n int, floats 
 
 		return
 	}
+	if o.fn != Avg {
+		hasIntOnly := false
+		for g := 0; g < n; g++ {
+			if word(g, o.countInt) > 0 && word(g, o.countFloat) == 0 {
+				hasIntOnly = true
+
+				break
+			}
+		}
+		if hasIntOnly {
+			dst.reset()
+			for g := 0; g < n; g++ {
+				ni, nf := word(g, o.countInt), word(g, o.countFloat)
+				if ni+nf == 0 {
+					dst.appendNull()
+
+					continue
+				}
+				if nf == 0 {
+					if o.fn == Sum {
+						s := sumInt(g)
+						if v, ok := s.Int64(); ok {
+							dst.appendInt(vec.KindInt, v)
+						} else {
+							dst.appendFloat(s.Float64())
+						}
+					} else {
+						dst.appendInt(vec.KindInt, word(g, o.ints))
+					}
+
+					continue
+				}
+				var i float64
+				if o.fn == Sum {
+					i = sumInt(g).Float64()
+				} else {
+					i = float64(word(g, o.ints))
+				}
+				f := 0.0
+				if o.floats >= 0 {
+					f = wordFloat(words[g*stride+o.floats])
+				}
+				switch {
+				case o.fn == Sum:
+					dst.appendFloat(i + f)
+				case ni == 0:
+					dst.appendFloat(f)
+				case o.fn == Min:
+					dst.appendFloat(min(i, f))
+				default:
+					dst.appendFloat(max(i, f))
+				}
+			}
+
+			return
+		}
+	}
 	out := dst.bulkFloats(n)
 	for g := range out {
 		ni, nf := word(g, o.countInt), word(g, o.countFloat)
@@ -1115,15 +1172,13 @@ func (ap *aggPlan) extremes(o *aggOut, words []int64, h *stateHeap, n int, float
 			dst.appendBytes(vec.KindString, s[1:])
 		case ni+nf == 0:
 			dst.appendNull()
-		case !float:
+		case !float || nf == 0:
 			dst.appendInt(vec.KindInt, word(g, o.ints))
 		default:
 			i, f := float64(word(g, o.ints)), wordFloat(word(g, o.floats))
 			switch {
 			case ni == 0:
 				dst.appendFloat(f)
-			case nf == 0:
-				dst.appendFloat(i)
 			case o.fn == Min:
 				dst.appendFloat(min(i, f))
 			default:

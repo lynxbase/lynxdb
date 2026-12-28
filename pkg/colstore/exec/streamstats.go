@@ -693,7 +693,7 @@ func streamEmitOut(sp *streamPlan, o *streamOut, w []int64, strExts [][]byte, se
 	if ni+nf == 0 {
 		return
 	}
-	isFloat := seenFloats[o.arg]
+	isFloat := seenFloats[o.arg] && nf > 0
 	switch o.fn {
 	case Sum:
 		s := vec.Int128{Lo: uint64(w[o.ints]), Hi: w[o.ints+1]}
@@ -2201,12 +2201,10 @@ func (r *streamWinRing) emit(sp *streamPlan, seenFloats []bool, outs []streamOut
 						continue
 					}
 					s := r.intSum[o.arg]
-					if !seenFloats[o.arg] {
-						if iv, ok := s.Int64(); ok {
-							out.putInt(rowIdx, iv, blockRows)
+					if iv, ok := s.Int64(); ok {
+						out.putInt(rowIdx, iv, blockRows)
 
-							continue
-						}
+						continue
 					}
 					out.putFloat(rowIdx, s.Float64(), blockRows)
 				case Avg:
