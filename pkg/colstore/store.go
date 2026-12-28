@@ -288,10 +288,10 @@ type Store struct {
 	unwrittenMinWALSeq uint64
 	unwrittenMaxWALSeq uint64
 	committedMaxWALSeq uint64
-	buffered         atomic.Int64
-	inflight         atomic.Int64
-	uncommittedRows  atomic.Int64
-	uncommittedBytes atomic.Int64
+	buffered           atomic.Int64
+	inflight           atomic.Int64
+	uncommittedRows    atomic.Int64
+	uncommittedBytes   atomic.Int64
 	// pending holds the flushes, by number, from the first whose rows are
 	// not durable yet; pendingMu guards it and ended tells of a flush that
 	// ended.

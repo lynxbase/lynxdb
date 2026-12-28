@@ -942,7 +942,7 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 		tracker = SkippedS3TrackerFrom(ctx)
 		partialS3 = tracker != nil && tracker.Policy() == OnUnavailablePartial
 	}
-	needPin := !s.prepared && s.rcuStripe < 0 && s.v.pool != nil && s.v.pool.hasCap()
+	needPin := !s.prepared && s.rcuStripe < 0 && s.v.pool != nil
 	var scanLeases []PartLease
 	if needPin {
 		scanLeases = make([]PartLease, 0, len(parts))
@@ -2210,7 +2210,7 @@ func (s *Snapshot) SampleBlocks(ctx context.Context, opts ScanOptions, maxSample
 	var countedSum uint64
 
 	var sampleLeases []PartLease
-	if !s.prepared && s.rcuStripe < 0 && s.v.pool != nil && s.v.pool.hasCap() {
+	if !s.prepared && s.rcuStripe < 0 && s.v.pool != nil {
 		sampleLeases = make([]PartLease, 0, len(parts))
 		defer func() { releaseLeases(sampleLeases) }()
 	}

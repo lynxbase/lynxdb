@@ -272,7 +272,7 @@ func (s *Snapshot) NeedsPrepare() bool {
 	if s == nil || s.prepared {
 		return false
 	}
-	if s.rcuStripe < 0 && s.v.pool != nil && s.v.pool.hasCap() {
+	if s.rcuStripe < 0 && s.v.pool != nil {
 		return len(s.v.parts) > 0
 	}
 	for _, h := range s.v.parts {

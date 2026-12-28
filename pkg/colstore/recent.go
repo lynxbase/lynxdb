@@ -19,7 +19,7 @@ func (s *Snapshot) Recent(ctx context.Context, limit int) (view *Snapshot, skipp
 	// Pin every resident handle for the duration of this check so pool eviction
 	// cannot unmap a part mid-inspection.
 	var leases []PartLease
-	if !s.prepared && s.rcuStripe < 0 && s.v.pool != nil && s.v.pool.hasCap() {
+	if !s.prepared && s.rcuStripe < 0 && s.v.pool != nil {
 		leases = make([]PartLease, len(parts))
 		for i, h := range parts {
 			_, lease, ok := h.TryPin()
@@ -83,7 +83,7 @@ func (s *Snapshot) Recent(ctx context.Context, limit int) (view *Snapshot, skipp
 	v := &version{parts: make([]*Handle, 0, len(parts)), pool: s.v.pool}
 	v.refs.Store(1)
 	var resultLeases []PartLease
-	if !s.prepared && s.rcuStripe < 0 && s.v.pool != nil && s.v.pool.hasCap() {
+	if !s.prepared && s.rcuStripe < 0 && s.v.pool != nil {
 		resultLeases = make([]PartLease, 0, len(parts))
 	}
 	result := newSnapshot(v, KeyFilter{}, resultLeases == nil)

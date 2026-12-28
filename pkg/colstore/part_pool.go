@@ -51,6 +51,11 @@ type PartPool struct {
 	fdMu sync.Mutex
 	fdCh chan struct{}
 
+	// evictMu serializes bounded -> unbounded hot-reload transitions against
+	// any in-flight evictMapped calls so readers entering the unbounded RCU
+	// fast path never observe a handle mid-eviction.
+	evictMu sync.RWMutex
+
 	// mu guards the intrusive circular CLOCK LRU list of resident handles.
 	// Lock order: Handle.lazyMu -> PartPool.mu (never the reverse).
 	mu     sync.Mutex
@@ -82,7 +87,16 @@ func (p *PartPool) SetLimits(maxOpenFDs, maxMappedParts int) {
 	}
 	p.maxOpenFDs.Store(int64(maxOpenFDs))
 	p.maxMapped.Store(int64(maxMappedParts))
-	p.bounded.Store(maxMappedParts > 0 || (keepFileOpenAfterMmap && maxOpenFDs > 0))
+	wantBounded := maxMappedParts > 0 || (keepFileOpenAfterMmap && maxOpenFDs > 0)
+	if wantBounded {
+		p.bounded.Store(true)
+	} else if p.bounded.Load() {
+		// Wait for any in-flight evictions to finish unmapping before allowing
+		// new snapshots to enter the unbounded RCU fast path.
+		p.evictMu.Lock()
+		p.bounded.Store(false)
+		p.evictMu.Unlock()
+	}
 
 	// Wake any openers waiting on an increased or cleared max_open_fds cap.
 	p.broadcastFD()
@@ -331,7 +345,12 @@ func (p *PartPool) pickEvictCandidateLocked() *Handle {
 }
 
 func (p *PartPool) evictOne() bool {
-	if p == nil || p.hasActiveUnbounded() {
+	if p == nil {
+		return false
+	}
+	p.evictMu.RLock()
+	defer p.evictMu.RUnlock()
+	if !p.overCap() || p.hasActiveUnbounded() {
 		return false
 	}
 	p.mu.Lock()
@@ -344,7 +363,12 @@ func (p *PartPool) evictOne() bool {
 }
 
 func (p *PartPool) evictIfOverCap() {
-	if p == nil || !p.overCap() || p.hasActiveUnbounded() {
+	if p == nil || !p.overCap() {
+		return
+	}
+	p.evictMu.RLock()
+	defer p.evictMu.RUnlock()
+	if !p.overCap() || p.hasActiveUnbounded() {
 		return
 	}
 	misses := 0

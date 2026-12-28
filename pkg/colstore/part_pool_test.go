@@ -245,6 +245,12 @@ func TestPartPoolConcurrentStressAndHotReload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = s.Close()
+		}
+	}()
 
 	// Pre-populate 100 small committed parts across partitions.
 	baseTime := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC).UnixNano()
@@ -381,6 +387,9 @@ func TestPartPoolConcurrentStressAndHotReload(t *testing.T) {
 	if err := s.Sync(); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.Settle(); err != nil {
+		t.Fatal(err)
+	}
 
 	// Final exact row-count verification across all surviving parts.
 	snap, err := s.ReadSnapshot(context.Background())
@@ -402,6 +411,7 @@ func TestPartPoolConcurrentStressAndHotReload(t *testing.T) {
 	if got := pool.MappedParts(); got > 12 {
 		t.Fatalf("final mapped parts = %d, want <= 12", got)
 	}
+	closed = true
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
