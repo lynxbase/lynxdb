@@ -556,8 +556,17 @@ func (s *Store) offloadPartitionToS3(
 		s3Key := manifest.FormatPartKey(s.dir.partsPrefix())
 		entry := h.Entry
 		meta, shaSum, uerr := uploadFn(ctx, s.dir.objStore, s3Key, srcPath, expectedSize)
+		var folds string
 		if uerr == nil {
-			raw, tail, err := h.Part.BuildImpacts(ctx)
+			p, lease, perr := h.Pin(ctx)
+			if perr != nil {
+				return PartitionStats{}, perr
+			}
+			raw, tail, err := p.BuildImpacts(ctx)
+			if err == nil {
+				folds = remoteTimeFolds(p)
+			}
+			lease.Release()
 			if err != nil {
 				return PartitionStats{}, err
 			}
@@ -573,7 +582,7 @@ func (s *Store) offloadPartitionToS3(
 		entry.ETag = meta.ETag
 		entry.SHA256 = shaSum
 		entry.Location = manifest.LocationS3
-		entry.TimeFolds = remoteTimeFolds(h.Part)
+		entry.TimeFolds = folds
 		entry.Size = uint64(expectedSize)
 		s3Entries[i] = entry
 		srcPaths[i] = srcPath
