@@ -510,7 +510,11 @@ func OpenDirWithOptions(path string, opts DirOptions) (*Dir, error) {
 	if len(d.missingCold) > 0 {
 		missingKeys = make(map[string]struct{}, len(d.missingCold))
 		for i := range d.missingCold {
-			missingKeys[d.missingCold[i].Key] = struct{}{}
+			// The directory scans missed this name. Reusing it for a hot
+			// flush would replace the cold entry on manifest replay.
+			key := d.missingCold[i].Key
+			d.skipID(key)
+			missingKeys[key] = struct{}{}
 		}
 	}
 	if len(staleHot) > 0 {

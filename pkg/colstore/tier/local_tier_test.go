@@ -436,13 +436,24 @@ func TestLateArrivalOnMovedPartitionAndCompaction(t *testing.T) {
 
 func TestUnmountedColdVolumeFailAndSetAside(t *testing.T) {
 	t.Parallel()
+	t.Run("missing volume", func(t *testing.T) { testColdSetAside(t, true) })
+	t.Run("missing file", func(t *testing.T) { testColdSetAside(t, false) })
+}
+
+func testColdSetAside(t *testing.T, unmount bool) {
+	t.Helper()
 	hotDir := filepath.Join(t.TempDir(), "hot")
 	coldDir := filepath.Join(t.TempDir(), "cold")
 	coldBackup := filepath.Join(t.TempDir(), "cold-unmounted")
 
 	s := openPartitionedStore(t, hotDir, coldDir, colstore.ColdOnMissingFail)
-	appendDayEvents(t, s, 1, 1, 50)
+	// Flush separately so the cold part owns the highest ID, regardless of
+	// the order in which the store flushes partitions within a batch.
 	appendDayEvents(t, s, 2, 100, 40)
+	if err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	appendDayEvents(t, s, 1, 1, 50)
 	if err := s.Sync(); err != nil {
 		t.Fatal(err)
 	}
@@ -453,8 +464,15 @@ func TestUnmountedColdVolumeFailAndSetAside(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Simulate unmounting/removing the cold volume.
-	if err := os.Rename(coldDir, coldBackup); err != nil {
+	files := listPartFiles(t, coldDir)
+	if len(files) != 1 {
+		t.Fatalf("expected one cold part, got %v", files)
+	}
+	removed := coldDir
+	if !unmount {
+		removed = filepath.Join(coldDir, files[0])
+	}
+	if err := os.Rename(removed, coldBackup); err != nil {
 		t.Fatal(err)
 	}
 
@@ -474,14 +492,14 @@ func TestUnmountedColdVolumeFailAndSetAside(t *testing.T) {
 		t.Fatal("expected ColdUnavailable() == true under set_aside")
 	}
 	missing := degraded.MissingColdParts()
-	if len(missing) == 0 {
-		t.Fatal("expected missing cold parts to be recorded")
+	if len(missing) != 1 || missing[0].Key != files[0] {
+		t.Fatalf("expected missing part %s, got %+v", files[0], missing)
 	}
 	rows, _ := countRows(t, degraded)
 	if rows != 40 {
 		t.Fatalf("hot rows under set_aside = %d, want 40", rows)
 	}
-	// Ingesting new hot events while degraded works cleanly.
+	// A hot flush must not replace the missing manifest entry.
 	appendDayEvents(t, degraded, 2, 200, 10)
 	if err := degraded.Sync(); err != nil {
 		t.Fatal(err)
@@ -490,8 +508,10 @@ func TestUnmountedColdVolumeFailAndSetAside(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Remount cold volume and restart under strict fail policy: all 100 rows intact!
-	if err := os.Rename(coldBackup, coldDir); err != nil {
+	if slices.Contains(listPartFiles(t, hotDir), files[0]) {
+		t.Errorf("hot flush reused missing cold key %s", files[0])
+	}
+	if err := os.Rename(coldBackup, removed); err != nil {
 		t.Fatal(err)
 	}
 	restored := openPartitionedStore(t, hotDir, coldDir, colstore.ColdOnMissingFail)
@@ -499,9 +519,10 @@ func TestUnmountedColdVolumeFailAndSetAside(t *testing.T) {
 	if restored.ColdUnavailable() {
 		t.Fatal("expected ColdUnavailable() == false after remount")
 	}
-	rows, _ = countRows(t, restored)
-	if rows != 100 {
-		t.Fatalf("restored rows = %d, want 100", rows)
+	// IDs 1..50, 100..139 and 200..209 must all survive the restart.
+	rows, sum := countRows(t, restored)
+	if rows != 100 || sum != 8100 {
+		t.Fatalf("restored rows = %d, ID sum = %d, want 100 and 8100", rows, sum)
 	}
 }
 
