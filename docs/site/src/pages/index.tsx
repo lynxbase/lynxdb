@@ -36,8 +36,6 @@ export default function Home(): ReactNode {
     langStorage.set(next);
   };
 
-  const activeCommand = example.variants?.[lang] ?? example.command;
-
   return (
     <Layout
       title="Documentation"
@@ -106,11 +104,20 @@ export default function Home(): ReactNode {
                 </div>
               </figcaption>
               <div className={styles.command}>
-                <CodeBlock language="bash">{activeCommand}</CodeBlock>
+                <CodeBlock language="bash">{example.variants[lang]}</CodeBlock>
               </div>
-              <div className={styles.result} aria-label="Example output">
-                <span>Output</span>
-                <pre>{example.output}</pre>
+              <div className={styles.result}>
+                <table aria-label="Query result">
+                  <thead>
+                    <tr><th scope="col">errors</th><th scope="col">service</th></tr>
+                  </thead>
+                  <tbody>
+                    {example.rows.map(({errors, service}) => (
+                      <tr key={service}><td>{errors}</td><td>{service}</td></tr>
+                    ))}
+                  </tbody>
+                </table>
+                <span>({example.rows.length} rows)</span>
               </div>
             </figure>
           </div>

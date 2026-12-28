@@ -144,8 +144,7 @@
   border: 0;
 }
 
-.command pre,
-.result pre {
+.command pre {
   margin: 0;
   font-size: clamp(0.8125rem, 1.03vw, 0.9375rem);
   line-height: 1.65;
@@ -163,21 +162,53 @@
 }
 
 .result {
-  display: flex;
-  gap: 2rem;
   padding: 1rem 1.375rem;
   background: var(--lynx-surface);
   border-top: 1px solid var(--lynx-border);
+  font: 400 clamp(0.8125rem, 1.03vw, 0.9375rem)/1.6 var(--ifm-font-family-monospace);
+}
+
+.result table {
+  display: table;
+  width: 100%;
+  margin: 0 0 0.5rem;
+  color: var(--lynx-ink);
+  font: inherit;
+}
+
+.result tr,
+.result th,
+.result td {
+  border: none;
+  background: none;
+  padding: 0.1rem 0;
+  text-align: left;
+}
+
+.result th {
+  font-weight: 500;
+  color: var(--lynx-muted);
+  border-bottom: 1px solid var(--lynx-border);
+  padding-bottom: 0.35rem;
+}
+
+.result td:first-child,
+.result th:first-child {
+  width: 6ch;
+  text-align: right;
+}
+
+.result td:first-child {
+  color: var(--lynx-code-number);
+}
+
+.result :is(td, th) + :is(td, th) {
+  padding-left: 4ch;
 }
 
 .result span {
   color: var(--lynx-muted);
-  font-size: 0.875rem;
-}
-
-.result pre {
-  padding: 0;
-  color: var(--lynx-ink);
+  font-size: 0.9em;
 }
 
 .directory {
