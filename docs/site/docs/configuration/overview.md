@@ -128,6 +128,7 @@ A reload does not re-apply server flags. A setting passed as a flag (for example
 Applied on reload:
 
 - `log_level`
+- `storage.merge_memory`, `storage.merge_workers`, `storage.merge_fan_in`, `storage.merge_max_concurrent`, `storage.merge_backlog`, `storage.merge_boost_workers`, `storage.lone_rewrite_workers`, `storage.merge_defer_word_index_tier`
 - `query.timeout`, `query.sync_timeout`, `query.max_memory`, `query.max_total_memory`, `query.default_result_limit`, `query.max_result_limit`, `query.max_query_length`
 - `ingest.max_batch_size`, `ingest.max_line_bytes`, `ingest.max_buffer_bytes`, `ingest.buffer_wait_timeout`, `ingest.max_indexes`
 - `ingest.throttle_runs_to_merge`, `ingest.max_runs_to_merge`, `ingest.throttle_parts`, `ingest.max_parts`, `ingest.backpressure_wait_timeout`
@@ -137,7 +138,7 @@ Applied on reload:
 - `lake.max_total_memory`, `lake.shutdown_timeout`
 - `syslog.index`, `syslog.sourcetype`, `syslog.default_timezone`, `syslog.default_hostname`, `syslog.batch_size`, `syslog.batch_timeout`
 
-Every other setting needs a restart, including `listen`, `data_dir`, `retention`, `storage.*`, `query.max_concurrent`, `query.job_ttl`, `tls.*`, `auth.*`, `http.idle_timeout`, `http.read_header_timeout`, `http.rate_limit`, `ingest.mode`, `ingest.max_body_size`, `ingest.limits.*`, `ingest.es_compat.advertised_version`, `ingest.es_compat.cluster_name`, `ingest.otlp.*`, and the syslog listeners, parser and connection limits.
+Every other setting needs a restart, including `listen`, `data_dir`, `retention`, other `storage.*` settings, `query.max_concurrent`, `query.job_ttl`, `tls.*`, `auth.*`, `http.idle_timeout`, `http.read_header_timeout`, `http.rate_limit`, `ingest.mode`, `ingest.max_body_size`, `ingest.limits.*`, `ingest.es_compat.advertised_version`, `ingest.es_compat.cluster_name`, `ingest.otlp.*`, and the syslog listeners, parser and connection limits.
 
 A setting that needs a restart keeps its running value until then, and `GET /api/v1/config` reports that value. `PATCH /api/v1/config` applies a JSON patch of the settings applied on reload; a patch that changes any other setting answers `400 VALIDATION_ERROR` naming it and changes nothing. When auth is on, it needs the root key.
 

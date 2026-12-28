@@ -46,6 +46,12 @@ lynxdb query 'source=main level=ERROR | stats count() by host'
 | `LYNXDB_STORAGE_MIN_FREE_SPACE` | `storage.min_free_space` | `0` (disabled) |
 | `LYNXDB_STORAGE_MERGE_MEMORY` | [`storage.merge_memory`](./storage.md#merge-memory) | `0` (automatic) |
 | `LYNXDB_STORAGE_MERGE_WORKERS` | `storage.merge_workers` | `0` (automatic) |
+| `LYNXDB_STORAGE_MERGE_FAN_IN` | `storage.merge_fan_in` | `0` (`16`) |
+| `LYNXDB_STORAGE_MERGE_MAX_CONCURRENT` | `storage.merge_max_concurrent` | `0` (automatic) |
+| `LYNXDB_STORAGE_MERGE_BACKLOG` | `storage.merge_backlog` | `0` (`64`) |
+| `LYNXDB_STORAGE_MERGE_BOOST_WORKERS` | `storage.merge_boost_workers` | `0` (`GOMAXPROCS/2`) |
+| `LYNXDB_STORAGE_LONE_REWRITE_WORKERS` | `storage.lone_rewrite_workers` | `0` (up to `2`) |
+| `LYNXDB_STORAGE_MERGE_DEFER_WORD_INDEX_TIER` | `storage.merge_defer_word_index_tier` | `0` (always build) |
 | `LYNXDB_STORAGE_SPILL_DIR` | `storage.spill_dir` | empty (`<data_dir>/spill`) |
 | `LYNXDB_STORAGE_MAX_SPILL_BYTES` | `storage.max_spill_bytes` | `0` (automatic) |
 | `LYNXDB_STORAGE_PARTITION` | `storage.partition` | `24h` |

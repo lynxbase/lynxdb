@@ -145,6 +145,13 @@ func (s *Server) ReloadConfig(updated *config.Config) ([]string, error) {
 	}
 	if s.db != nil {
 		s.db.SetMaxMemory(int64(applied.Query.MaxMemory))
+		if c := mergePolicy(applied.Storage); c != mergePolicy(old.Storage) || applied.Storage.MergeMemory != old.Storage.MergeMemory || applied.Storage.MergeWorkers != old.Storage.MergeWorkers {
+			if clamped := s.db.SetMergePolicy(c, applied.Storage.MergeWorkers, applied.Storage.MergeMemory.Int64()); clamped && s.logger != nil && s.rootPool != nil {
+				s.logger.Warn("storage.merge_memory exceeds effective memory limit; clamping",
+					"configured_bytes", int64(applied.Storage.MergeMemory),
+					"effective_limit_bytes", s.rootPool.EffectiveLimit)
+			}
+		}
 		s.db.SetMaxQueryWorkers(applied.Query.MaxWorkers)
 		s.db.SetResultCacheBytes(int64(applied.Query.ResultCacheBytes))
 		s.db.SetQueryTimeout(applied.Query.Timeout.Duration())

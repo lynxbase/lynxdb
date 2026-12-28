@@ -198,9 +198,10 @@ const (
 	// unknownMemoryPerCore stands in for the memory of a machine that does
 	// not tell it.
 	unknownMemoryPerCore = 2 << 30
-	// defaultMergeBacklog lets a burst of rows be written before the runs
-	// it leaves are merged, and bounds the runs that queries then meet.
-	defaultMergeBacklog = 64
+	// DefaultMergeBacklog lets a burst of rows be written before merges stop
+	// yielding to flushes and bounds the runs that queries then meet.
+	DefaultMergeBacklog = 64
+	defaultMergeBacklog = DefaultMergeBacklog
 )
 
 // Store keeps a table in a directory, takes documents into buffers that
@@ -740,10 +741,12 @@ func (s *Store) CommittedParts() int { return int(s.committedParts.Load()) }
 // MergePressure returns a [0, 1] backlog pressure fraction ramping smoothly
 // from half of MergeBacklog up to MergeBacklog based on schedulable tiered runs.
 func (s *Store) MergePressure() float64 {
-	return mergePressureFor(s.ScheduledRuns(), s.mergePolicy().Backlog)
+	return MergePressureFor(s.ScheduledRuns(), s.mergePolicy().Backlog)
 }
 
-func mergePressureFor(scheduled, backlog int) float64 {
+// MergePressureFor maps schedulable run debt against backlog into [0, 1],
+// starting at half of backlog and saturating at backlog.
+func MergePressureFor(scheduled, backlog int) float64 {
 	if backlog <= 0 {
 		return 0
 	}
