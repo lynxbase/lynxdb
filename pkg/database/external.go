@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"math"
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
@@ -42,15 +43,22 @@ func (db *DB) SetLakeCatalog(cat lake.Catalog) {
 			Budget:  mem.BudgetFrom(ctx),
 		}
 		if scan.Time != nil && !scan.Time.IsZero() {
-			earliest, latest := scan.Time.Resolve(now)
-			if !earliest.IsZero() {
-				filter.MinTime = earliest.UnixNano()
+			hasLo, lo, hasHi, hi, empty := scan.Time.ResolveNanos(now)
+			if empty {
+				filter.MinTime = math.MaxInt64
+				filter.MaxTime = math.MinInt64
 				filter.HasMinTime = true
-			}
-			if !latest.IsZero() {
-				// ir.TimeRange Latest is exclusive; convert to inclusive upper bound.
-				filter.MaxTime = latest.UnixNano() - 1
 				filter.HasMaxTime = true
+			} else {
+				if hasLo {
+					filter.MinTime = lo
+					filter.HasMinTime = true
+				}
+				if hasHi {
+					// ir.TimeRange Latest is exclusive; convert to inclusive upper bound.
+					filter.MaxTime = hi - 1
+					filter.HasMaxTime = true
+				}
 			}
 		}
 

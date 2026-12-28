@@ -1049,6 +1049,75 @@ func (ap *aggPlan) column(o *aggOut, words []int64, h *stateHeap, n int, floats 
 
 		return
 	}
+	if o.fn != Avg {
+		needMixed := false
+		for g := 0; g < n; g++ {
+			ni, nf := word(g, o.countInt), word(g, o.countFloat)
+			if ni > 0 && nf == 0 {
+				needMixed = true
+
+				break
+			}
+			if (o.fn == Min || o.fn == Max) && ni > 0 && nf > 0 {
+				iv := word(g, o.ints)
+				f := 0.0
+				if o.floats >= 0 {
+					f = wordFloat(words[g*stride+o.floats])
+				}
+				if intWinsExtremeExact(o.fn == Max, iv, f) {
+					needMixed = true
+
+					break
+				}
+			}
+		}
+		if needMixed {
+			dst.reset()
+			for g := 0; g < n; g++ {
+				ni, nf := word(g, o.countInt), word(g, o.countFloat)
+				if ni+nf == 0 {
+					dst.appendNull()
+
+					continue
+				}
+				if nf == 0 {
+					if o.fn == Sum {
+						s := sumInt(g)
+						if v, ok := s.Int64(); ok {
+							dst.appendInt(vec.KindInt, v)
+						} else {
+							dst.appendFloat(s.Float64())
+						}
+					} else {
+						dst.appendInt(vec.KindInt, word(g, o.ints))
+					}
+
+					continue
+				}
+				f := 0.0
+				if o.floats >= 0 {
+					f = wordFloat(words[g*stride+o.floats])
+				}
+				switch {
+				case o.fn == Sum:
+					dst.appendFloat(sumInt(g).Float64() + f)
+				case ni == 0:
+					dst.appendFloat(f)
+				default:
+					iv := word(g, o.ints)
+					if intWinsExtremeExact(o.fn == Max, iv, f) {
+						dst.appendInt(vec.KindInt, iv)
+					} else if o.fn == Min {
+						dst.appendFloat(min(float64(iv), f))
+					} else {
+						dst.appendFloat(max(float64(iv), f))
+					}
+				}
+			}
+
+			return
+		}
+	}
 	out := dst.bulkFloats(n)
 	for g := range out {
 		ni, nf := word(g, o.countInt), word(g, o.countFloat)
@@ -1115,22 +1184,36 @@ func (ap *aggPlan) extremes(o *aggOut, words []int64, h *stateHeap, n int, float
 			dst.appendBytes(vec.KindString, s[1:])
 		case ni+nf == 0:
 			dst.appendNull()
-		case !float:
+		case !float || nf == 0:
 			dst.appendInt(vec.KindInt, word(g, o.ints))
 		default:
-			i, f := float64(word(g, o.ints)), wordFloat(word(g, o.floats))
+			iv, f := word(g, o.ints), wordFloat(word(g, o.floats))
 			switch {
 			case ni == 0:
 				dst.appendFloat(f)
-			case nf == 0:
-				dst.appendFloat(i)
+			case intWinsExtremeExact(o.fn == Max, iv, f):
+				dst.appendInt(vec.KindInt, iv)
 			case o.fn == Min:
-				dst.appendFloat(min(i, f))
+				dst.appendFloat(min(float64(iv), f))
 			default:
-				dst.appendFloat(max(i, f))
+				dst.appendFloat(max(float64(iv), f))
 			}
 		}
 	}
 
 	return true
+}
+
+// intWinsExtremeExact reports whether int64 iv strictly wins MIN/MAX over
+// non-NaN float64 f AND cannot be represented without rounding in float64.
+func intWinsExtremeExact(isMax bool, iv int64, f float64) bool {
+	if f != f {
+		return false
+	}
+	cmp := compareIntFloat(iv, f)
+	if (isMax && cmp <= 0) || (!isMax && cmp >= 0) {
+		return false
+	}
+
+	return compareIntFloat(iv, float64(iv)) != 0
 }

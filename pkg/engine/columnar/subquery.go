@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
@@ -158,7 +159,10 @@ func resolveWith(r *run, w *ir.With) (ir.Node, []string, error) {
 			r.ran = map[string]*pushed{}
 		}
 		schema := ctePlan.Schema()
-		r.ran[name] = &pushed{rows: rows, schema: schema}
+		if rows == nil {
+			rows = []map[string]event.Value{}
+		}
+		r.ran[name] = &pushed{rows: rows, hasRows: true, schema: schema}
 		cteScans[cte.Name] = &ir.Scan{Sources: []ir.Source{{Name: name}}, Out: schema}
 	}
 	body := substituteCTERefs(w.Body, cteScans)
@@ -559,13 +563,17 @@ func (r *run) prepareScanSnapshot(scan *ir.Scan) (*colstore.Snapshot, error) {
 	if !snap.NeedsPrepare() {
 		return snap, nil
 	}
-	earliest, latest := scan.Time.Resolve(r.opts.Now)
+	hasLo, lo, hasHi, hi, empty := scan.Time.ResolveNanos(r.opts.Now)
 	minT, maxT := int64(-1<<63), int64(1<<63-1)
-	if !earliest.IsZero() {
-		minT = earliest.UnixNano()
-	}
-	if !latest.IsZero() {
-		maxT = latest.UnixNano()
+	if empty {
+		minT, maxT = math.MaxInt64, math.MinInt64
+	} else {
+		if hasLo {
+			minT = lo
+		}
+		if hasHi {
+			maxT = hi
+		}
 	}
 	prepared, owned, err := snap.PrepareTimeRange(r.ctx, minT, maxT)
 	if err != nil {
@@ -1939,9 +1947,10 @@ func (r *run) estimateScanRows(scan *ir.Scan) (uint64, bool) {
 	}
 	defer snap.Release()
 
-	earliest, latest := scan.Time.Resolve(r.opts.Now)
-	hasMin, hasMax := !earliest.IsZero(), !latest.IsZero()
-	minT, maxT := earliest.UnixNano(), latest.UnixNano()
+	hasMin, minT, hasMax, maxT, empty := scan.Time.ResolveNanos(r.opts.Now)
+	if empty {
+		return 0, true
+	}
 	var total uint64
 	for _, h := range snap.Parts() {
 		lo, hi := h.MetaTimeBounds()

@@ -757,10 +757,15 @@ func TestSeededLimitSkippedGroupFloatPromotionExactness(t *testing.T) {
 		if got.Rows != 1 {
 			t.Fatalf("workers=%d: rows=%d, want 1", workers, got.Rows)
 		}
-		// Both SUM(v) and SUM(v)/4 must be KindFloat regardless of which group won LIMIT 1.
-		if got.Value(0, 1).Kind != vec.KindFloat || got.Value(0, 2).Kind != vec.KindFloat {
-			t.Fatalf("workers=%d: expected KindFloat outputs, got s=%+v q=%+v",
-				workers, got.Value(0, 1), got.Value(0, 2))
+		// Each group preserves its own numeric kind regardless of which group won LIMIT 1:
+		// group k=1 saw only integers (KindInt), while group k=2 saw a float (KindFloat).
+		wantKind := vec.KindInt
+		if got.Value(0, 0).Int == 2 {
+			wantKind = vec.KindFloat
+		}
+		if got.Value(0, 1).Kind != wantKind || got.Value(0, 2).Kind != wantKind {
+			t.Fatalf("workers=%d: key=%d expected %s outputs, got s=%+v q=%+v",
+				workers, got.Value(0, 0).Int, wantKind, got.Value(0, 1), got.Value(0, 2))
 		}
 		gotStr := formatRows(got)[0]
 		if wantStr := wantByKey[got.Value(0, 0).Int]; gotStr != wantStr {

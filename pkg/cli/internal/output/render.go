@@ -97,7 +97,7 @@ func renderOrderedJSON(w io.Writer, cols []string, rows [][]any) error {
 			}
 			var v any
 			if i < len(row) {
-				v = row[i]
+				v = sanitizeJSONValue(row[i])
 			}
 			value, err := json.Marshal(v)
 			if err != nil {

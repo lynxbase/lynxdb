@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
+	"math"
 	"os"
 	"reflect"
 	"sort"
@@ -228,13 +230,68 @@ func (f *TableFormatter) Format(w io.Writer, rows []map[string]interface{}) erro
 	return err
 }
 
+// sanitizeJSONValue replaces non-finite float values (NaN, +Inf, -Inf) with
+// nil so encoding/json emits JSON null, matching the HTTP API encoder.
+func sanitizeJSONValue(v any) any {
+	s, _ := sanitizeJSON(v)
+	return s
+}
+
+func sanitizeJSON(v any) (any, bool) {
+	switch x := v.(type) {
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return nil, true
+		}
+		return v, false
+	case float32:
+		if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
+			return nil, true
+		}
+		return v, false
+	case map[string]any:
+		var out map[string]any
+		for k, val := range x {
+			s, changed := sanitizeJSON(val)
+			if changed && out == nil {
+				out = maps.Clone(x)
+			}
+			if out != nil {
+				out[k] = s
+			}
+		}
+		if out != nil {
+			return out, true
+		}
+		return v, false
+	case []any:
+		var out []any
+		for i, val := range x {
+			s, changed := sanitizeJSON(val)
+			if changed && out == nil {
+				out = make([]any, len(x))
+				copy(out, x[:i])
+			}
+			if out != nil {
+				out[i] = s
+			}
+		}
+		if out != nil {
+			return out, true
+		}
+		return v, false
+	default:
+		return v, false
+	}
+}
+
 // JSONFormatter outputs newline-delimited JSON.
 type JSONFormatter struct{}
 
 func (f *JSONFormatter) Format(w io.Writer, rows []map[string]interface{}) error {
 	enc := json.NewEncoder(w)
 	for _, row := range rows {
-		if err := enc.Encode(row); err != nil {
+		if err := enc.Encode(sanitizeJSONValue(row)); err != nil {
 			return err
 		}
 	}

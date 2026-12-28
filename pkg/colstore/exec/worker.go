@@ -1639,6 +1639,24 @@ func (w *worker) evalInt(e *sexpr, n int, idx []uint32, depth int) (vals []int64
 		if err != nil {
 			return nil, nil, err
 		}
+	} else if e.op == OpNeg {
+		a, va, err := w.evalInt(e.args[0], n, idx, depth+1)
+		if err != nil {
+			return nil, nil, err
+		}
+		if e.memoize {
+			s := &w.outs[e.slot]
+			out = sized(s.ints[0], n)
+			s.ints[0] = out
+		} else {
+			out = sized(w.ints[depth], n)
+			w.ints[depth] = out
+		}
+		a = a[:n]
+		for i := range out {
+			out[i] = -a[i]
+		}
+		valid = va
 	} else {
 		a, va, err := w.evalInt(e.args[0], n, idx, depth+1)
 		if err != nil {

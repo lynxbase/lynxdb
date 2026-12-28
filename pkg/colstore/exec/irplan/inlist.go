@@ -114,6 +114,9 @@ func (t *translator) inList(x ir.Expr, list []ir.Expr, not, twoValued bool) (res
 					l.numbers = make(map[exec.NumberKey]struct{}, len(list))
 				}
 				l.numbers[k] = struct{}{}
+			} else {
+				// NaN compares as unknown against every value.
+				l.null = true
 			}
 			l.number = true
 		default:

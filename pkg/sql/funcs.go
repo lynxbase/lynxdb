@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -1015,16 +1016,27 @@ func parseIntervalParts(iv *ast.IntervalLit) (int64, string, error) {
 	unit := iv.Unit
 	switch v := iv.Value.(type) {
 	case *ast.IntLit:
+		if v.Overflow {
+			return 0, "", typeErr(v, "integer literal %s overflows int64", v.Raw)
+		}
 		amt = v.Value
 	case *ast.UnaryExpr:
 		if v.Op == ast.UnaryMinus {
-			if il, ok := v.Expr.(*ast.IntLit); ok {
+			if isMinInt64Magnitude(v.Expr) {
+				amt = math.MinInt64
+			} else if il, ok := v.Expr.(*ast.IntLit); ok {
+				if il.Overflow {
+					return 0, "", typeErr(il, "integer literal %s overflows int64", il.Raw)
+				}
 				amt = -il.Value
 			} else {
 				return 0, "", semanticErr(iv, "interval value must be an integer or string literal")
 			}
 		} else if v.Op == ast.UnaryPlus {
 			if il, ok := v.Expr.(*ast.IntLit); ok {
+				if il.Overflow {
+					return 0, "", typeErr(il, "integer literal %s overflows int64", il.Raw)
+				}
 				amt = il.Value
 			} else {
 				return 0, "", semanticErr(iv, "interval value must be an integer or string literal")
@@ -1500,10 +1512,16 @@ func (b *exprBinder) constQuantile(e ast.Expr) (float64, error) {
 func (b *exprBinder) constFloat(e ast.Expr) (float64, error) {
 	switch x := e.(type) {
 	case *ast.IntLit:
+		if x.Overflow {
+			return 0, typeErr(x, "integer literal %s overflows int64", x.Raw)
+		}
 		return float64(x.Value), nil
 	case *ast.FloatLit:
 		return x.Value, nil
 	case *ast.UnaryExpr:
+		if x.Op == ast.UnaryMinus && isMinInt64Magnitude(x.Expr) {
+			return float64(math.MinInt64), nil
+		}
 		v, err := b.constFloat(x.Expr)
 		if err != nil {
 			return 0, err

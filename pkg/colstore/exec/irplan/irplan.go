@@ -200,12 +200,16 @@ func (t *translator) node(n ir.Node) error {
 	switch n := n.(type) {
 	case *ir.Scan:
 		t.scanCols = n.Columns
-		earliest, latest := n.Time.Resolve(t.now)
-		if !earliest.IsZero() {
-			t.filter = append(t.filter, exec.Ge(exec.Time(), exec.Int(earliest.UnixNano())))
-		}
-		if !latest.IsZero() {
-			t.filter = append(t.filter, exec.Lt(exec.Time(), exec.Int(latest.UnixNano())))
+		hasLo, lo, hasHi, hi, empty := n.Time.ResolveNanos(t.now)
+		if empty {
+			t.filter = append(t.filter, exec.Bool(false))
+		} else {
+			if hasLo {
+				t.filter = append(t.filter, exec.Ge(exec.Time(), exec.Int(lo)))
+			}
+			if hasHi {
+				t.filter = append(t.filter, exec.Lt(exec.Time(), exec.Int(hi)))
+			}
 		}
 	case *ir.Hide:
 		// A predicate below Hide may itself search every field. It needs a
@@ -1263,12 +1267,65 @@ func literal(l *ir.Literal) (*exec.Expr, error) {
 	case string:
 		return exec.Str(v), nil
 	case time.Time:
+		if v.Before(ir.MinNanoTime) || v.After(ir.MaxNanoTime) {
+			return &exec.Expr{Op: exec.OpLiteral}, nil
+		}
+
 		return exec.Int(v.UnixNano()), nil
 	case time.Duration:
 		return exec.Int(int64(v)), nil
 	}
 
 	return nil, unsupported("the literal %s", l)
+}
+
+// outOfRangeTimeBinary resolves comparisons between a timestamp expression and
+// a constant time.Time literal outside [ir.MinNanoTime, ir.MaxNanoTime] without
+// overflowing UnixNano, preserving 3VL null propagation when the operand is null.
+func (t *translator) outOfRangeTimeBinary(e *ir.Binary) (*exec.Expr, bool, error) {
+	switch e.Op {
+	case ir.OpEq, ir.OpNe, ir.OpLt, ir.OpLe, ir.OpGt, ir.OpGe:
+	default:
+		return nil, false, nil
+	}
+	var other ir.Expr
+	var tm time.Time
+	op := e.Op
+	if lit, ok := e.R.(*ir.Literal); ok {
+		if v, isTime := lit.V.(time.Time); isTime && (v.Before(ir.MinNanoTime) || v.After(ir.MaxNanoTime)) && e.L.Type().Kind == ir.KindTimestamp {
+			other, tm = e.L, v
+		}
+	}
+	if other == nil {
+		if lit, ok := e.L.(*ir.Literal); ok {
+			if v, isTime := lit.V.(time.Time); isTime && (v.Before(ir.MinNanoTime) || v.After(ir.MaxNanoTime)) && e.R.Type().Kind == ir.KindTimestamp {
+				other, tm = e.R, v
+				op = flipIRCompare(op)
+			}
+		}
+	}
+	if other == nil {
+		return nil, false, nil
+	}
+	a, err := t.expr(other)
+	if err != nil {
+		return nil, false, err
+	}
+	below := tm.Before(ir.MinNanoTime)
+	above := tm.After(ir.MaxNanoTime)
+	var holds bool
+	switch op {
+	case ir.OpEq:
+		holds = false
+	case ir.OpNe:
+		holds = true
+	case ir.OpLt, ir.OpLe:
+		holds = above
+	case ir.OpGt, ir.OpGe:
+		holds = below
+	}
+
+	return exec.Case(present(a), exec.Bool(holds)), true, nil
 }
 
 var binaryOps = map[ir.BinaryOp]exec.Op{
@@ -1357,7 +1414,12 @@ func (t *translator) operations(e ir.Expr) (*exec.Expr, error) {
 	case *ir.Index:
 		return t.native(irfunc.Index(e), "[]", []ir.Expr{e.X, e.Key}, true, exec.KindAny)
 	case *ir.RelativeTime:
-		return exec.Int(e.Bound.Resolve(t.now).UnixNano()), nil
+		tm := e.Bound.Resolve(t.now)
+		if tm.Before(ir.MinNanoTime) || tm.After(ir.MaxNanoTime) {
+			return &exec.Expr{Op: exec.OpLiteral}, nil
+		}
+
+		return exec.Int(tm.UnixNano()), nil
 	case *ir.Unary:
 		a, err := t.expr(e.X)
 		if err != nil {
@@ -1367,7 +1429,7 @@ func (t *translator) operations(e ir.Expr) (*exec.Expr, error) {
 			return exec.Not(a), nil
 		}
 
-		return exec.Sub(exec.Int(0), a), nil
+		return exec.Neg(a), nil
 	case *ir.Binary:
 		if e.Op == ir.OpXor {
 			a, err := t.expr(e.L)
@@ -1384,6 +1446,9 @@ func (t *translator) operations(e ir.Expr) (*exec.Expr, error) {
 		op, ok := binaryOps[e.Op]
 		if !ok {
 			return nil, unsupported("the operator %s", e.Op)
+		}
+		if res, handled, err := t.outOfRangeTimeBinary(e); handled || err != nil {
+			return res, err
 		}
 		a, err := t.expr(e.L)
 		if err != nil {
@@ -1406,6 +1471,7 @@ func (t *translator) operations(e ir.Expr) (*exec.Expr, error) {
 		return &exec.Expr{Op: op, Args: []*exec.Expr{a, b}}, nil
 	case *ir.Case:
 		var args []*exec.Expr
+		widen := e.T.Kind == ir.KindFloat
 		for _, w := range e.Whens {
 			cond, err := t.expr(w.Cond)
 			if err != nil {
@@ -1415,12 +1481,18 @@ func (t *translator) operations(e ir.Expr) (*exec.Expr, error) {
 			if err != nil {
 				return nil, err
 			}
+			if widen {
+				then = widenFloatExpr(then, w.Then.Type())
+			}
 			args = append(args, cond, then)
 		}
 		if e.Else != nil {
 			other, err := t.expr(e.Else)
 			if err != nil {
 				return nil, err
+			}
+			if widen {
+				other = widenFloatExpr(other, e.Else.Type())
 			}
 			args = append(args, other)
 		}
@@ -1616,7 +1688,7 @@ func (t *translator) operationCall(c *ir.Call) (*exec.Expr, error) {
 
 		return exec.Int(int64(u.Sub(start))), nil
 	case name == "unix_timestamp" && len(c.Args) == 0:
-		return exec.Float(float64(t.now.UnixNano()) / 1e9), nil
+		return exec.Float(float64(t.now.Unix()) + float64(t.now.Nanosecond())/1e9), nil
 	case name == "date_add" && len(c.Args) == 3 && t.fold && c.Args[0].Type().Kind == ir.KindTimestamp:
 		unit, ok := text(c.Args[2])
 		if !ok {
@@ -1633,6 +1705,10 @@ func (t *translator) operationCall(c *ir.Call) (*exec.Expr, error) {
 		if a0.Op == exec.OpLiteral && a0.Value.Kind == vec.KindInt &&
 			a1.Op == exec.OpLiteral && a1.Value.Kind == vec.KindInt {
 			if out, ok := irfunc.AddCalendar(time.Unix(0, a0.Value.Int).UTC(), a1.Value.Int, unit); ok {
+				if out.Before(ir.MinNanoTime) || out.After(ir.MaxNanoTime) {
+					return &exec.Expr{Op: exec.OpLiteral}, nil
+				}
+
 				return exec.Int(out.UnixNano()), nil
 			}
 		}
@@ -1642,6 +1718,10 @@ func (t *translator) operationCall(c *ir.Call) (*exec.Expr, error) {
 		// Other forms of a time are the native function's to read.
 		if s, ok := text(c.Args[0]); ok {
 			if at, err := time.Parse(time.RFC3339Nano, s); err == nil {
+				if at.Before(ir.MinNanoTime) || at.After(ir.MaxNanoTime) {
+					return &exec.Expr{Op: exec.OpLiteral}, nil
+				}
+
 				return exec.Int(at.UnixNano()), nil
 			}
 		}
@@ -1691,23 +1771,6 @@ func (t *translator) operationCall(c *ir.Call) (*exec.Expr, error) {
 		}
 
 		return timePartExpr(extractTimePartName(c), a), nil
-	case name == "timestampdiff" && len(c.Args) == 3 &&
-		c.Args[1].Type().Kind == ir.KindTimestamp && c.Args[2].Type().Kind == ir.KindTimestamp:
-		unit, _ := text(c.Args[0])
-		width, ok := diffUnits[unit]
-		if !ok {
-			return nil, refused
-		}
-		from, err := t.expr(c.Args[1])
-		if err != nil {
-			return nil, err
-		}
-		to, err := t.expr(c.Args[2])
-		if err != nil {
-			return nil, err
-		}
-
-		return exec.Div(exec.Sub(to, from), exec.Int(int64(width))), nil
 	case name == "json_extract" && len(c.Args) >= 1:
 		var rawPaths []string
 		if len(c.Args) > 1 {
@@ -1855,10 +1918,26 @@ func (t *translator) operationCall(c *ir.Call) (*exec.Expr, error) {
 		if err != nil {
 			return nil, err
 		}
+		if op == exec.OpCoalesce && c.T.Kind == ir.KindFloat {
+			e = widenFloatExpr(e, a.Type())
+		}
 		args[i] = e
 	}
 
 	return &exec.Expr{Op: op, Args: args}, nil
+}
+
+// widenFloatExpr converts an integer-typed expression to float64 when an
+// enclosing CASE or COALESCE unified its result type to float.
+func widenFloatExpr(e *exec.Expr, typ ir.Type) *exec.Expr {
+	if typ.Kind != ir.KindInt {
+		return e
+	}
+	if e.Op == exec.OpLiteral && e.Value.Kind == vec.KindInt {
+		return exec.Float(float64(e.Value.Int))
+	}
+
+	return exec.Add(e, exec.Float(0))
 }
 
 func hasTemporalArg(args []ir.Expr) bool {
@@ -1869,12 +1948,6 @@ func hasTemporalArg(args []ir.Expr) bool {
 	}
 
 	return false
-}
-
-// diffUnits holds the units of a difference of times that have one length.
-var diffUnits = map[string]time.Duration{
-	"microsecond": time.Microsecond, "millisecond": time.Millisecond, "second": time.Second,
-	"minute": time.Minute, "hour": time.Hour, "day": 24 * time.Hour, "week": 7 * 24 * time.Hour,
 }
 
 func extractTimePartName(c *ir.Call) string {
@@ -1982,7 +2055,7 @@ func pattern(c *ir.Call) (tokenfilter.Pattern, error) {
 			exact = b
 		}
 	}
-	if inner, ok := likeSubstring(term); ok {
+	if inner, ok := likeSubstring(term); ok && (exact || isSafeASCIIFold(inner)) {
 		p := tokenfilter.Substring(inner)
 		if !exact {
 			p = p.IgnoreCase()
@@ -2000,6 +2073,21 @@ func pattern(c *ir.Call) (tokenfilter.Pattern, error) {
 	}
 
 	return p, nil
+}
+
+// isSafeASCIIFold reports whether ASCII case-folding (c|0x20) matches RE2's
+// Unicode SimpleFold (?i) for every character in s. Non-ASCII bytes, 'k'/'K'
+// (Kelvin sign U+212A), and 's'/'S' (long s U+017F) fold with non-ASCII runes
+// and must use the Regexp path.
+func isSafeASCIIFold(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 || c|0x20 == 'k' || c|0x20 == 's' {
+			return false
+		}
+	}
+
+	return true
 }
 
 // likeSubstring returns the text between the two percent signs of a LIKE

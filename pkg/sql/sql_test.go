@@ -290,3 +290,35 @@ func TestLoweringMatrixConstructs(t *testing.T) {
 		t.Fatal("nested aggregate in GROUP BY ALL must fail")
 	}
 }
+
+func TestIntLiteralMinInt64AndLeadingZeros(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		query string
+		want  string
+	}{
+		{`SELECT -9223372036854775808 AS n FROM logs`, `n = -9223372036854775808`},
+		{`SELECT -(9223372036854775808) AS n FROM logs`, `n = -9223372036854775808`},
+		{`SELECT -+9223372036854775808 AS n FROM logs`, `n = -9223372036854775808`},
+		{`SELECT -0x8000000000000000 AS n FROM logs`, `n = -9223372036854775808`},
+		{`SELECT 010 AS n FROM logs`, `n = 10`},
+		{`SELECT 08 AS n FROM logs`, `n = 8`},
+		{`SELECT 00000000000000000010 AS n FROM logs`, `n = 10`},
+		{`SELECT 0x10 AS n FROM logs`, `n = 16`},
+	}
+	for _, tc := range cases {
+		res, err := sql.Compile(tc.query)
+		if err != nil {
+			t.Fatalf("Compile(%q) failed: %v", tc.query, err)
+		}
+		got := ir.Render(res.Plan)
+		if !strings.Contains(got, tc.want) {
+			t.Fatalf("Compile(%q) rendered:\n%s\nwant substring %q", tc.query, got, tc.want)
+		}
+	}
+
+	// Positive 2^63 must still fail as int64 overflow.
+	if _, err := sql.Compile(`SELECT 9223372036854775808 AS n FROM logs`); err == nil {
+		t.Fatal("expected positive 9223372036854775808 to fail with int64 overflow")
+	}
+}

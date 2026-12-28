@@ -554,6 +554,16 @@ func refApply(e *exec.Expr, args []exec.Value) exec.Value {
 		}
 
 		return refArith(e.Op, a, b)
+	case exec.OpNeg:
+		n, ok := refNumeric(a)
+		if !ok {
+			return null
+		}
+		if n.Kind == vec.KindInt {
+			return exec.Value{Kind: vec.KindInt, Int: -n.Int}
+		}
+
+		return exec.Value{Kind: vec.KindFloat, Float: -n.Float}
 	case exec.OpSub, exec.OpMul, exec.OpDiv:
 		return refArith(e.Op, a, b)
 	case exec.OpMod:
@@ -840,8 +850,21 @@ func refSameSort(a, b exec.Value) (int, bool) {
 	if n, ok := refNumeric(b); ok {
 		b = n
 	}
-	if a.Kind == vec.KindInt && b.Kind == vec.KindInt {
+	switch {
+	case a.Kind == vec.KindInt && b.Kind == vec.KindInt:
 		return cmpInt(a.Int, b.Int), true
+	case a.Kind == vec.KindInt && b.Kind == vec.KindFloat:
+		if math.IsNaN(b.Float) {
+			return 0, false
+		}
+
+		return refCompareIntFloat(a.Int, b.Float), true
+	case a.Kind == vec.KindFloat && b.Kind == vec.KindInt:
+		if math.IsNaN(a.Float) {
+			return 0, false
+		}
+
+		return -refCompareIntFloat(b.Int, a.Float), true
 	}
 	x, okx := refNumber(a)
 	y, oky := refNumber(b)
@@ -855,6 +878,32 @@ func refSameSort(a, b exec.Value) (int, bool) {
 	}
 
 	return 0, true
+}
+
+func refCompareIntFloat(i int64, f float64) int {
+	const limit = 9223372036854775808.0
+	if f < -limit {
+		return 1
+	}
+	if f >= limit {
+		return -1
+	}
+	t := math.Trunc(f)
+	ti := int64(t)
+	if i < ti {
+		return -1
+	}
+	if i > ti {
+		return 1
+	}
+	if f > t {
+		return -1
+	}
+	if f < t {
+		return 1
+	}
+
+	return 0
 }
 
 // refNumeric reads a string that holds a number, with white space around
@@ -1852,7 +1901,7 @@ func refFinish(a exec.Agg, st *refAgg, float bool) exec.Value {
 
 		return floatValue(math.Sqrt(spread / float64(div)))
 	case exec.Sum:
-		if !float {
+		if !float || st.floats == 0 {
 			if v, ok := st.sumInt.Int64(); ok {
 				return intValue(v)
 			}
@@ -1861,23 +1910,23 @@ func refFinish(a exec.Agg, st *refAgg, float bool) exec.Value {
 		return floatValue(st.sumInt.Float64() + st.sumFloat)
 	case exec.Min:
 		switch {
-		case !float:
+		case !float || st.floats == 0:
 			return intValue(st.minInt)
 		case st.ints == 0:
 			return floatValue(st.minFloat)
-		case st.floats == 0:
-			return floatValue(float64(st.minInt))
+		case !math.IsNaN(st.minFloat) && refCompareIntFloat(st.minInt, st.minFloat) < 0 && refCompareIntFloat(st.minInt, float64(st.minInt)) != 0:
+			return intValue(st.minInt)
 		}
 
 		return floatValue(min(float64(st.minInt), st.minFloat))
 	}
 	switch {
-	case !float:
+	case !float || st.floats == 0:
 		return intValue(st.maxInt)
 	case st.ints == 0:
 		return floatValue(st.maxFlt)
-	case st.floats == 0:
-		return floatValue(float64(st.maxInt))
+	case !math.IsNaN(st.maxFlt) && refCompareIntFloat(st.maxInt, st.maxFlt) > 0 && refCompareIntFloat(st.maxInt, float64(st.maxInt)) != 0:
+		return intValue(st.maxInt)
 	}
 
 	return floatValue(max(float64(st.maxInt), st.maxFlt))

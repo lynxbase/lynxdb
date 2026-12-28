@@ -361,6 +361,7 @@ type run struct {
 type pushed struct {
 	table      *exec.Result
 	rows       []map[string]event.Value
+	hasRows    bool
 	plan       exec.Node
 	snap       *colstore.Snapshot
 	ext        exec.ExternalSource
@@ -745,7 +746,7 @@ func (r *run) source(scan *ir.Scan) (pipeline.Iterator, error) {
 			if part.plan != nil {
 				return &stream{r: r, part: part, snap: part.snap, ext: part.ext, plan: part.plan, schema: part.schema}, nil
 			}
-			if part.rows != nil {
+			if part.hasRows {
 				copied := make([]map[string]event.Value, len(part.rows))
 				for i, row := range part.rows {
 					copied[i] = maps.Clone(row)
@@ -1140,6 +1141,9 @@ func typeName(path string, kinds uint8) string {
 // rowsOfChecked turns the columns of a result into rows while charging their
 // memory to acct and checking ctx for cancellation.
 func rowsOfChecked(ctx context.Context, res *exec.Result, schema ir.Schema, acct *mem.Account) ([]map[string]event.Value, error) {
+	if res == nil {
+		return nil, nil
+	}
 	if acct != nil && res.Rows > 0 {
 		perRow := int64(64 + len(res.Columns)*48)
 		if err := acct.ReserveNow(int64(res.Rows)*perRow + res.RetainedBytes()); err != nil {

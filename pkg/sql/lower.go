@@ -279,25 +279,84 @@ func (c *compiler) lowerSetOp(s *ast.SetOpBody, outer *ast.QueryStmt) (ir.Node, 
 		}
 	case ast.SetIntersect, ast.SetExcept:
 		ls := left.Schema()
-		if ls.Open {
+		rs := right.Schema()
+		if ls.Open || rs.Open {
 			return nil, semanticErr(s, "%s requires explicit column list", s.Op)
 		}
-		keys := make([]ir.Expr, len(ls.Columns))
+		sideCol := c.nextTemp("set_side")
+		lcCol := c.nextTemp("set_lc")
+		rcCol := c.nextTemp("set_rc")
+
+		leftTagged := &ir.Compute{
+			Input:   left,
+			Assigns: []ir.Assign{{Name: sideCol, Expr: ir.IntLit(0)}},
+		}
+		rightTagged := &ir.Compute{
+			Input:   right,
+			Assigns: []ir.Assign{{Name: sideCol, Expr: ir.IntLit(1)}},
+		}
+		node = &ir.Union{Sources: []ir.Node{leftTagged, rightTagged}, Mode: ir.UnionAll}
+
+		outNames := make([]string, len(ls.Columns))
+		groups := make([]ir.NamedExpr, len(ls.Columns), len(ls.Columns)+1)
 		for i, col := range ls.Columns {
-			keys[i] = &ir.FieldRef{Name: col.Name, T: col.Type}
+			t := ir.Unify(col.Type, rs.Columns[i].Type)
+			outNames[i] = col.Name
+			groups[i] = ir.NamedExpr{Name: col.Name, Expr: &ir.FieldRef{Name: col.Name, T: t}}
 		}
-		kind := ir.JoinSemi
-		if s.Op == ast.SetExcept {
-			kind = ir.JoinAnti
-		}
-		node = &ir.Join{Left: left, Right: right, Kind: kind, LeftKeys: keys, RightKeys: keys}
-		if !s.All {
-			groups := make([]ir.NamedExpr, len(ls.Columns))
-			for i, col := range ls.Columns {
-				groups[i] = ir.NamedExpr{Name: col.Name, Expr: &ir.FieldRef{Name: col.Name, T: col.Type}}
+
+		sideRef := &ir.FieldRef{Name: sideCol, T: ir.Int}
+		if s.All {
+			rnCol := c.nextTemp("set_rn")
+			partBy := make([]ir.NamedExpr, len(groups)+1)
+			copy(partBy, groups)
+			partBy[len(groups)] = ir.NamedExpr{Name: sideCol, Expr: sideRef}
+			node = &ir.Window{
+				Input:              node,
+				PartitionBy:        partBy,
+				Funcs:              []ir.NamedAgg{{Name: rnCol, Agg: &ir.AggCall{Func: ir.MustFunc("row_number"), T: ir.Int}}},
+				Frame:              ir.Frame{Kind: ir.FramePartition},
+				DropNullPartitions: false,
 			}
-			node = &ir.Aggregate{Input: node, Groups: groups, DropNullGroups: false}
+			groups = append(groups, ir.NamedExpr{Name: rnCol, Expr: &ir.FieldRef{Name: rnCol, T: ir.Int}})
 		}
+
+		countFn := ir.MustFunc("count")
+		leftCount := ir.NamedAgg{
+			Name: lcCol,
+			Agg: &ir.AggCall{
+				Func:   countFn,
+				Filter: &ir.Binary{Op: ir.OpEq, L: sideRef, R: ir.IntLit(0), T: ir.Bool},
+				T:      ir.Int,
+			},
+		}
+		rightCount := ir.NamedAgg{
+			Name: rcCol,
+			Agg: &ir.AggCall{
+				Func:   countFn,
+				Filter: &ir.Binary{Op: ir.OpEq, L: sideRef, R: ir.IntLit(1), T: ir.Bool},
+				T:      ir.Int,
+			},
+		}
+		node = &ir.Aggregate{
+			Input:          node,
+			Groups:         groups,
+			Aggs:           []ir.NamedAgg{leftCount, rightCount},
+			DropNullGroups: false,
+		}
+
+		lcPos := &ir.Binary{Op: ir.OpGt, L: &ir.FieldRef{Name: lcCol, T: ir.Int}, R: ir.IntLit(0), T: ir.Bool}
+		var rcCond ir.Expr
+		if s.Op == ast.SetIntersect {
+			rcCond = &ir.Binary{Op: ir.OpGt, L: &ir.FieldRef{Name: rcCol, T: ir.Int}, R: ir.IntLit(0), T: ir.Bool}
+		} else {
+			rcCond = &ir.Binary{Op: ir.OpEq, L: &ir.FieldRef{Name: rcCol, T: ir.Int}, R: ir.IntLit(0), T: ir.Bool}
+		}
+		node = &ir.Filter{
+			Input: node,
+			Cond:  &ir.Binary{Op: ir.OpAnd, L: lcPos, R: rcCond, T: ir.Bool},
+		}
+		node = &ir.Project{Input: node, Names: outNames}
 	default:
 		return nil, unsupportedFeature(s, "unsupported set operation %s", s.Op)
 	}
@@ -490,6 +549,7 @@ func (c *compiler) lowerTableRef(ref ast.TableRef, outer *fromScope) (ir.Node, *
 				sc := newFromScope(outer)
 				s := node.Schema()
 				sc.addRel(&relBinding{alias: alias, schema: s, open: s.Open})
+				sc.initClosedStarCols(s)
 				return node, sc, nil
 			}
 		}
@@ -541,6 +601,7 @@ func (c *compiler) lowerTableRef(ref ast.TableRef, outer *fromScope) (ir.Node, *
 		sc := newFromScope(outer)
 		s := sub.Schema()
 		sc.addRel(&relBinding{alias: t.Alias, schema: s, open: s.Open})
+		sc.initClosedStarCols(s)
 		return sub, sc, nil
 
 	case *ast.JoinRef:
@@ -643,7 +704,43 @@ func mapJoinKind(k ast.JoinKind) ir.JoinKind {
 	}
 }
 
+func qualifyFieldRefs(e ir.Expr, qual string) ir.Expr {
+	if e == nil || qual == "" {
+		return e
+	}
+	return ir.RewriteExpr(e, func(cur ir.Expr) ir.Expr {
+		if fr, ok := cur.(*ir.FieldRef); ok {
+			return &ir.FieldRef{Name: qual + "." + fr.Name, T: fr.T}
+		}
+		return cur
+	})
+}
+
+func sideStarCols(sc *fromScope, node ir.Node) []starCol {
+	if len(sc.starCols) > 0 {
+		return sc.starCols
+	}
+	s := node.Schema()
+	if s.Open {
+		return nil
+	}
+	out := make([]starCol, len(s.Columns))
+	for i, col := range s.Columns {
+		out[i] = starCol{name: col.Name, expr: &ir.FieldRef{Name: col.Name, T: col.Type}}
+	}
+	return out
+}
+
 func (c *compiler) combineJoin(n spannable, lNode ir.Node, lScope *fromScope, rNode ir.Node, rScope *fromScope, kind ir.JoinKind, on ast.Expr, using []string, natural bool) (ir.Node, *fromScope, error) {
+	if natural {
+		if on != nil || len(using) > 0 {
+			return nil, nil, semanticErr(n, "NATURAL JOIN cannot specify an ON or USING condition")
+		}
+		if kind == ir.JoinCross {
+			return nil, nil, semanticErr(n, "NATURAL CROSS JOIN is not supported")
+		}
+	}
+
 	j := &ir.Join{
 		Left:      lNode,
 		Right:     rNode,
@@ -653,14 +750,22 @@ func (c *compiler) combineJoin(n spannable, lNode ir.Node, lScope *fromScope, rN
 
 	// Assign LeftQualifier/RightQualifier for single-relation inputs so joined
 	// rows carry "a.<col>" and "b.<col>" without clobbering prior qualifiers in
-	// multi-way joins.
+	// multi-way joins. Anonymous subqueries receive a synthetic internal qualifier.
 	leftSingle := len(lScope.rels) == 1 && lScope.rels[0].qualifier == ""
 	rightSingle := len(rScope.rels) == 1 && rScope.rels[0].qualifier == ""
-	if leftSingle && lScope.rels[0].alias != "" {
-		j.LeftQualifier = lScope.rels[0].alias
+	if leftSingle {
+		if lScope.rels[0].alias != "" {
+			j.LeftQualifier = lScope.rels[0].alias
+		} else {
+			j.LeftQualifier = c.nextTemp("rel")
+		}
 	}
-	if rightSingle && rScope.rels[0].alias != "" {
-		j.RightQualifier = rScope.rels[0].alias
+	if rightSingle {
+		if rScope.rels[0].alias != "" {
+			j.RightQualifier = rScope.rels[0].alias
+		} else {
+			j.RightQualifier = c.nextTemp("rel")
+		}
 	}
 
 	// Build combined scope for ON residual conditions and downstream clauses.
@@ -696,37 +801,90 @@ func (c *compiler) combineJoin(n spannable, lNode ir.Node, lScope *fromScope, rN
 		}
 	}
 
+	ls, rs := lNode.Schema(), rNode.Schema()
+	lStars := sideStarCols(lScope, lNode)
+	rStars := sideStarCols(rScope, rNode)
+
 	if natural {
-		ls, rs := lNode.Schema(), rNode.Schema()
 		if ls.Open || rs.Open {
 			return nil, nil, semanticErr(n, "NATURAL JOIN requires known schemas; use ON or USING")
 		}
-		for _, lc := range ls.Columns {
-			if _, ok := rs.Lookup(lc.Name); ok {
-				using = append(using, lc.Name)
+		rNames := make(map[string]bool, len(rStars))
+		for _, rc := range rStars {
+			rNames[rc.name] = true
+		}
+		seen := make(map[string]bool)
+		for _, lc := range lStars {
+			if rNames[lc.name] && !seen[lc.name] {
+				seen[lc.name] = true
+				using = append(using, lc.name)
+			}
+		}
+		if len(using) == 0 {
+			if kind == ir.JoinInner {
+				kind = ir.JoinCross
+				j.Kind = ir.JoinCross
+			} else {
+				j.Cond = ir.BoolLit(true)
 			}
 		}
 	}
 
+	mergedByCol := map[string]ir.Expr{}
 	if len(using) > 0 {
-		ls, rs := lNode.Schema(), rNode.Schema()
+		lBinder := &exprBinder{c: c, scope: lScope}
+		rBinder := &exprBinder{c: c, scope: rScope}
+		dedupUsing := make([]string, 0, len(using))
+		seen := make(map[string]bool, len(using))
 		for _, col := range using {
-			lt, lok := ls.Resolve(col)
-			if !lok {
-				return nil, nil, semanticErr(n, "USING column %s not found on left side of join", ir.QuoteName(col))
+			if seen[col] {
+				continue
 			}
-			rt, rok := rs.Resolve(col)
-			if !rok {
-				return nil, nil, semanticErr(n, "USING column %s not found on right side of join", ir.QuoteName(col))
+			seen[col] = true
+			dedupUsing = append(dedupUsing, col)
+
+			ident := &ast.IdentRef{Parts: []ast.IdentPart{{Name: col}}}
+			if n != nil {
+				ident.SetSpan(n.Span())
 			}
-			j.LeftKeys = append(j.LeftKeys, &ir.FieldRef{Name: col, T: lt})
-			j.RightKeys = append(j.RightKeys, &ir.FieldRef{Name: col, T: rt})
+			lExpr, err := lBinder.resolveUnqualifiedName(ident, col, false)
+			if err != nil {
+				return nil, nil, semanticErr(n, "USING column %s: %v", ir.QuoteName(col), err)
+			}
+			rExpr, err := rBinder.resolveUnqualifiedName(ident, col, false)
+			if err != nil {
+				return nil, nil, semanticErr(n, "USING column %s: %v", ir.QuoteName(col), err)
+			}
+			j.LeftKeys = append(j.LeftKeys, lExpr)
+			j.RightKeys = append(j.RightKeys, rExpr)
+
+			lPost := lExpr
+			if leftSingle {
+				lPost = qualifyFieldRefs(lPost, j.LeftQualifier)
+			}
+			rPost := rExpr
+			if rightSingle {
+				rPost = qualifyFieldRefs(rPost, j.RightQualifier)
+			}
+			switch kind {
+			case ir.JoinRight:
+				mergedByCol[col] = rPost
+			case ir.JoinFull:
+				mergedByCol[col] = &ir.Call{
+					Func: ir.MustFunc("coalesce"),
+					Args: []ir.Expr{lPost, rPost},
+					T:    ir.Unify(lPost.Type(), rPost.Type()),
+				}
+			default:
+				mergedByCol[col] = lPost
+			}
 		}
+		using = dedupUsing
 	} else if on != nil {
 		if err := c.bindJoinOn(j, on, lScope, rScope, onScope); err != nil {
 			return nil, nil, err
 		}
-	} else if kind != ir.JoinCross {
+	} else if kind != ir.JoinCross && !natural {
 		return nil, nil, semanticErr(n, "%s JOIN requires an ON or USING condition", kind)
 	}
 
@@ -735,6 +893,63 @@ func (c *compiler) combineJoin(n spannable, lNode ir.Node, lScope *fromScope, rN
 		j.LeftQualifier = ""
 		return j, lScope, nil
 	}
+
+	// Propagate merged USING columns into combined scope, dropping any prior
+	// USING column that collides with a column on the opposite side unless it
+	// is also merged by this join.
+	leftQual := ""
+	if leftSingle {
+		leftQual = j.LeftQualifier
+	}
+	rightQual := ""
+	if rightSingle {
+		rightQual = j.RightQualifier
+	}
+	if len(lScope.usingCols) > 0 || len(rScope.usingCols) > 0 || len(mergedByCol) > 0 {
+		combined.usingCols = make(map[string]ir.Expr, len(lScope.usingCols)+len(rScope.usingCols)+len(mergedByCol))
+		for k, e := range lScope.usingCols {
+			if _, reMerged := mergedByCol[k]; !reMerged && !rScope.hasColumn(k) {
+				combined.usingCols[k] = qualifyFieldRefs(e, leftQual)
+			}
+		}
+		for k, e := range rScope.usingCols {
+			if _, reMerged := mergedByCol[k]; !reMerged && !lScope.hasColumn(k) {
+				combined.usingCols[k] = qualifyFieldRefs(e, rightQual)
+			}
+		}
+		for k, e := range mergedByCol {
+			combined.usingCols[k] = e
+		}
+	}
+
+	// Build closed-schema wildcard column order: coalesced USING columns first,
+	// then non-USING left columns, then non-USING right columns.
+	if !ls.Open && !rs.Open {
+		usingSet := toSet(using)
+		combined.starCols = make([]starCol, 0, len(using)+len(lStars)+len(rStars))
+		for _, col := range using {
+			combined.starCols = append(combined.starCols, starCol{name: col, expr: mergedByCol[col]})
+		}
+		for _, lc := range lStars {
+			if usingSet[lc.name] {
+				continue
+			}
+			combined.starCols = append(combined.starCols, starCol{
+				name: lc.name,
+				expr: qualifyFieldRefs(lc.expr, leftQual),
+			})
+		}
+		for _, rc := range rStars {
+			if usingSet[rc.name] {
+				continue
+			}
+			combined.starCols = append(combined.starCols, starCol{
+				name: rc.name,
+				expr: qualifyFieldRefs(rc.expr, rightQual),
+			})
+		}
+	}
+
 	return j, combined, nil
 }
 
@@ -1175,7 +1390,9 @@ func (c *compiler) lowerAggregateAndHaving(node ir.Node, sel *ast.SelectBody, or
 		}
 		name := preferredName
 		if name == "" {
-			if fr, ok := irExpr.(*ir.FieldRef); ok {
+			if id, ok := rawExpr.(*ast.IdentRef); ok && len(id.Parts) == 1 && scope.usingCols[id.Parts[0].Name] != nil {
+				name = id.Parts[0].Name
+			} else if fr, ok := irExpr.(*ir.FieldRef); ok {
 				name = fr.Name
 			} else {
 				name = canon
@@ -1183,7 +1400,11 @@ func (c *compiler) lowerAggregateAndHaving(node ir.Node, sel *ast.SelectBody, or
 		}
 		name = uniqueName(name, usedNames)
 		groups = append(groups, ir.NamedExpr{Name: name, Expr: irExpr})
-		groupByCanon[canon] = &ir.FieldRef{Name: name, T: irExpr.Type()}
+		ref := &ir.FieldRef{Name: name, T: irExpr.Type()}
+		groupByCanon[canon] = ref
+		if id, ok := rawExpr.(*ast.IdentRef); ok && len(id.Parts) == 1 && scope.usingCols[id.Parts[0].Name] != nil {
+			groupByCanon[id.Parts[0].Name] = ref
+		}
 		return nil
 	}
 
@@ -1776,7 +1997,22 @@ func windowSpecSig(partBy []ir.NamedExpr, ordBy []ir.SortKey, frame ir.Frame) st
 // LIMIT / OFFSET.
 func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody, outer *ast.QueryStmt, scope *fromScope, binder *exprBinder) (ir.Node, error) {
 	// Fast path: single wildcard target (SELECT *, SELECT * EXCLUDE (...), SELECT * REPLACE (...)).
-	if len(sel.Targets) == 1 && sel.Targets[0].Star {
+	// Closed-schema multi-table joins (and qualified t.* on closed joins) fall
+	// through to target expansion so output columns follow SQL wildcard order
+	// without leaking internal join qualifier columns (l.k, r.k).
+	singleStarFast := len(sel.Targets) == 1 && sel.Targets[0].Star
+	if singleStarFast {
+		item := sel.Targets[0]
+		if item.StarSpec != nil && len(item.StarSpec.Table) > 0 {
+			qual := joinIdentParts(item.StarSpec.Table)
+			if rel, ok := scope.lookupAlias(qual); ok && !rel.open && len(scope.rels) > 1 {
+				singleStarFast = false
+			}
+		} else if binder.postSchema == nil && len(scope.starCols) > 0 && !node.Schema().Open && len(scope.rels) > 1 {
+			singleStarFast = false
+		}
+	}
+	if singleStarFast {
 		item := sel.Targets[0]
 		if sel.Distinct && len(sel.DistinctOn) == 0 {
 			if node.Schema().Open {
@@ -1814,6 +2050,7 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 	// Expand targets (including qualified stars t.* on closed schemas or single tables).
 	type boundTarget struct {
 		name      string
+		slot      string
 		expr      ir.Expr
 		astExpr   ast.Expr
 		alias     string
@@ -1831,6 +2068,7 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 	// to this SELECT block and subsequent ORDER BY / LIMIT BY clauses.
 	projBinder := *binder
 	isSimpleDistinct := sel.Distinct && len(sel.DistinctOn) == 0
+	var slotDisplay map[string]string
 
 	for _, item := range sel.Targets {
 		if item.Star {
@@ -1875,10 +2113,16 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 					}
 					name := usedNames.unique(col.Name)
 					fr, isRef := expr.(*ir.FieldRef)
+					isDirect := isRef && fr.Name == name
+					slot := name
+					if !isDirect {
+						slot = c.nextTemp("sel")
+					}
 					targets = append(targets, boundTarget{
 						name:      name,
+						slot:      slot,
 						expr:      expr,
-						isDirect:  isRef && fr.Name == name,
+						isDirect:  isDirect,
 						sourceCol: col.Name,
 					})
 				}
@@ -1908,6 +2152,36 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 					replaced[r.Alias] = r.Expr
 				}
 			}
+			if binder.postSchema == nil && len(scope.starCols) > 0 && !s.Open {
+				for _, sc := range scope.starCols {
+					if excluded[sc.name] {
+						continue
+					}
+					expr := sc.expr
+					if rAst, isRep := replaced[sc.name]; isRep {
+						var err error
+						expr, err = projBinder.expr(rAst)
+						if err != nil {
+							return nil, err
+						}
+					}
+					name := usedNames.unique(sc.name)
+					fr, isRef := expr.(*ir.FieldRef)
+					isDirect := isRef && fr.Name == name
+					slot := name
+					if !isDirect {
+						slot = c.nextTemp("sel")
+					}
+					targets = append(targets, boundTarget{
+						name:      name,
+						slot:      slot,
+						expr:      expr,
+						isDirect:  isDirect,
+						sourceCol: sc.name,
+					})
+				}
+				continue
+			}
 			for _, col := range s.Columns {
 				if excluded[col.Name] {
 					continue
@@ -1922,10 +2196,16 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 				}
 				name := usedNames.unique(col.Name)
 				fr, isRef := expr.(*ir.FieldRef)
+				isDirect := isRef && fr.Name == name
+				slot := name
+				if !isDirect {
+					slot = c.nextTemp("sel")
+				}
 				targets = append(targets, boundTarget{
 					name:      name,
+					slot:      slot,
 					expr:      expr,
-					isDirect:  isRef && fr.Name == name,
+					isDirect:  isDirect,
 					sourceCol: col.Name,
 				})
 			}
@@ -1938,28 +2218,38 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 		}
 		name := item.Alias
 		if name == "" {
-			if fr, ok := irExpr.(*ir.FieldRef); ok {
+			displayExpr := rewriteFieldRefs(irExpr, slotDisplay)
+			if id, ok := item.Expr.(*ast.IdentRef); ok && len(id.Parts) == 1 && scope.usingCols[id.Parts[0].Name] != nil {
+				name = id.Parts[0].Name
+			} else if fr, ok := displayExpr.(*ir.FieldRef); ok {
 				// Strip join qualifier for default output column name (e.g. a.id -> id).
 				name = fr.Name
 				if len(scope.rels) > 1 {
 					if dot := strings.IndexByte(name, '.'); dot > 0 {
-						if _, isAlias := scope.lookupAlias(name[:dot]); isAlias {
+						prefix := name[:dot]
+						if _, isAlias := scope.lookupAlias(prefix); isAlias || strings.HasPrefix(prefix, "__rel_") {
 							name = name[dot+1:]
 						}
 					}
 				}
 			} else {
-				name = irExpr.String()
+				name = displayExpr.String()
 			}
 		}
 		name = usedNames.unique(name)
 		fr, isRef := irExpr.(*ir.FieldRef)
+		isDirect := isRef && fr.Name == name
+		slot := name
+		if !isDirect {
+			slot = c.nextTemp("sel")
+		}
 		targets = append(targets, boundTarget{
 			name:     name,
+			slot:     slot,
 			expr:     irExpr,
 			astExpr:  item.Expr,
 			alias:    item.Alias,
-			isDirect: isRef && fr.Name == name,
+			isDirect: isDirect,
 		})
 		// Register explicit aliases as lateral column aliases so subsequent
 		// SELECT targets can build eval-style expression chains.
@@ -1974,28 +2264,135 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 				// ir.Compute, so inline the bound expression directly.
 				projBinder.lateralAliases[item.Alias] = irExpr
 			} else {
-				projBinder.lateralAliases[item.Alias] = &ir.FieldRef{Name: name, T: irExpr.Type()}
+				projBinder.lateralAliases[item.Alias] = &ir.FieldRef{Name: slot, T: irExpr.Type()}
+				if slot != name {
+					if slotDisplay == nil {
+						slotDisplay = make(map[string]string, len(sel.Targets))
+					}
+					slotDisplay[slot] = item.Alias
+				}
 			}
 		}
 	}
 
 	// Open star mixed with extra expressions: Compute extra expressions & drop exclusions.
 	if hasOpenStar {
+		var openSortKeys []ir.SortKey
+		var openLimitByKeys []ir.Expr
+		if outer != nil {
+			if outer.OrderAll {
+				s := node.Schema()
+				if s.Open && len(s.Columns) == 0 {
+					return nil, semanticErr(outer, "ORDER BY ALL requires explicit SELECT columns")
+				}
+				openSortKeys = make([]ir.SortKey, len(s.Columns))
+				for i, col := range s.Columns {
+					openSortKeys[i] = makeSortKey(&ir.FieldRef{Name: col.Name, T: col.Type}, outer.OrderAllDesc, outer.OrderAllNullsFirst)
+				}
+			} else if len(outer.OrderBy) > 0 {
+				openSortKeys = make([]ir.SortKey, len(outer.OrderBy))
+				for i, item := range outer.OrderBy {
+					e, err := projBinder.expr(item.Expr)
+					if err != nil {
+						return nil, err
+					}
+					openSortKeys[i] = makeSortKey(e, item.Desc, item.NullsFirst)
+				}
+			}
+			if len(outer.LimitBy) > 0 {
+				openLimitByKeys = make([]ir.Expr, len(outer.LimitBy))
+				for i, lk := range outer.LimitBy {
+					e, err := projBinder.expr(lk)
+					if err != nil {
+						return nil, err
+					}
+					openLimitByKeys[i] = e
+				}
+			}
+		}
+
+		openOuterReads := map[string]bool{}
+		for _, sk := range openSortKeys {
+			for _, col := range ir.ColumnsRead(sk.Expr) {
+				openOuterReads[col] = true
+			}
+		}
+		for _, lk := range openLimitByKeys {
+			for _, col := range ir.ColumnsRead(lk) {
+				openOuterReads[col] = true
+			}
+		}
+
+		rewriteOpen := map[string]string{}
+		var conflicting []boundTarget
+		for j := range targets {
+			if targets[j].isDirect {
+				continue
+			}
+			conflict := openOuterReads[targets[j].name]
+			if !conflict {
+				for i := j + 1; i < len(targets); i++ {
+					if (targets[i].isDirect && targets[i].name == targets[j].name) || slices.Contains(ir.ColumnsRead(targets[i].expr), targets[j].name) {
+						conflict = true
+						break
+					}
+				}
+			}
+			if !conflict {
+				rewriteOpen[targets[j].slot] = targets[j].name
+			} else {
+				conflicting = append(conflicting, targets[j])
+			}
+		}
+		for i := range openSortKeys {
+			openSortKeys[i].Expr = rewriteFieldRefs(openSortKeys[i].Expr, rewriteOpen)
+		}
+		for i := range openLimitByKeys {
+			openLimitByKeys[i] = rewriteFieldRefs(openLimitByKeys[i], rewriteOpen)
+		}
 		var assigns []ir.Assign
-		assigns = append(assigns, replaceAssigns...)
+		for _, a := range replaceAssigns {
+			assigns = append(assigns, ir.Assign{Name: a.Name, Expr: rewriteFieldRefs(a.Expr, rewriteOpen)})
+		}
 		for _, t := range targets {
 			if !t.isDirect {
-				assigns = append(assigns, ir.Assign{Name: t.name, Expr: t.expr})
+				outCol := t.slot
+				if mapped, ok := rewriteOpen[outCol]; ok {
+					outCol = mapped
+				}
+				assigns = append(assigns, ir.Assign{Name: outCol, Expr: rewriteFieldRefs(t.expr, rewriteOpen)})
 			}
 		}
 		if len(assigns) > 0 {
 			node = &ir.Compute{Input: node, Assigns: assigns}
 		}
-		if len(excludeCols) > 0 {
-			node = &ir.Project{Input: node, Names: excludeCols, Drop: true}
+		if len(openSortKeys) > 0 {
+			node = &ir.Sort{Input: node, Keys: openSortKeys}
+		}
+		if len(openLimitByKeys) > 0 {
+			var err error
+			node, err = c.applyLimitByKeys(node, outer, openSortKeys, openLimitByKeys)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if outer != nil {
-			return c.applyOuterModifiers(node, outer, &projBinder)
+			var err error
+			node, err = c.applyLimitOffset(node, outer)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if len(conflicting) > 0 {
+			finalAssigns := make([]ir.Assign, len(conflicting))
+			for i, t := range conflicting {
+				finalAssigns[i] = ir.Assign{Name: t.name, Expr: &ir.FieldRef{Name: t.slot, T: t.expr.Type()}}
+				excludeCols = append(excludeCols, t.slot)
+			}
+			node = &ir.Compute{Input: node, Assigns: finalAssigns}
+		}
+		if len(excludeCols) > 0 {
+			node = &ir.Project{Input: node, Names: excludeCols, Drop: true}
 		}
 		return node, nil
 	}
@@ -2013,10 +2410,12 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 		return node, nil
 	}
 
-	// Build output column names.
+	// Build output column names and tentative slot names.
 	outNames := make([]string, len(targets))
+	outSlots := make([]string, len(targets))
 	for i, t := range targets {
 		outNames[i] = t.name
+		outSlots[i] = t.slot
 	}
 
 	// Check if node's schema ALREADY matches targets 1:1 (common for Aggregate).
@@ -2036,18 +2435,99 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 	var sortKeys []ir.SortKey
 	var err error
 	if outer != nil && (outer.OrderAll || len(outer.OrderBy) > 0) {
-		sortKeys, err = c.bindOrderBy(outer, outNames, &projBinder)
+		sortKeys, err = c.bindOrderBy(outer, outNames, outSlots, &projBinder)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	// Determine if any non-direct target writes to a column name that sortKeys read
-	// from the pre-projection input.
+	var dedupKeys []ir.Expr
+	if len(sel.DistinctOn) > 0 {
+		dedupKeys = make([]ir.Expr, len(sel.DistinctOn))
+		for i, dk := range sel.DistinctOn {
+			dedupKeys[i], err = projBinder.expr(dk)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	var limitByKeys []ir.Expr
+	if outer != nil && len(outer.LimitBy) > 0 {
+		limitByKeys = make([]ir.Expr, len(outer.LimitBy))
+		for i, lk := range outer.LimitBy {
+			limitByKeys[i], err = projBinder.expr(lk)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	// Detect targets whose output name collides with a pre-projection input
+	// column read by a later target, ORDER BY, DISTINCT ON, or LIMIT BY.
+	// Only conflicting targets keep their temporary slot (renamed back after
+	// Project/Limit); non-conflicting targets collapse to their final name so
+	// normal queries keep identical IR and columnar sort pushdown.
+	outerReads := map[string]bool{}
+	for _, sk := range sortKeys {
+		for _, col := range ir.ColumnsRead(sk.Expr) {
+			outerReads[col] = true
+		}
+	}
+	for _, dk := range dedupKeys {
+		for _, col := range ir.ColumnsRead(dk) {
+			outerReads[col] = true
+		}
+	}
+	for _, lk := range limitByKeys {
+		for _, col := range ir.ColumnsRead(lk) {
+			outerReads[col] = true
+		}
+	}
+
+	slotToName := map[string]string{}
+	var renames []ir.Rename
+	for j := range targets {
+		if targets[j].isDirect {
+			continue
+		}
+		conflict := outerReads[targets[j].name]
+		if !conflict {
+			for i := j + 1; i < len(targets); i++ {
+				if (targets[i].isDirect && targets[i].name == targets[j].name) || slices.Contains(ir.ColumnsRead(targets[i].expr), targets[j].name) {
+					conflict = true
+					break
+				}
+			}
+		}
+		if conflict {
+			renames = append(renames, ir.Rename{From: targets[j].slot, To: targets[j].name})
+		} else {
+			slotToName[targets[j].slot] = targets[j].name
+			targets[j].slot = targets[j].name
+			outSlots[j] = targets[j].name
+		}
+	}
+
+	if len(slotToName) > 0 {
+		for i := range targets {
+			targets[i].expr = rewriteFieldRefs(targets[i].expr, slotToName)
+		}
+		for i := range sortKeys {
+			sortKeys[i].Expr = rewriteFieldRefs(sortKeys[i].Expr, slotToName)
+		}
+		for i := range dedupKeys {
+			dedupKeys[i] = rewriteFieldRefs(dedupKeys[i], slotToName)
+		}
+		for i := range limitByKeys {
+			limitByKeys[i] = rewriteFieldRefs(limitByKeys[i], slotToName)
+		}
+	}
+
 	var assigns []ir.Assign
 	for _, t := range targets {
 		if !t.isDirect {
-			assigns = append(assigns, ir.Assign{Name: t.name, Expr: t.expr})
+			assigns = append(assigns, ir.Assign{Name: t.slot, Expr: t.expr})
 		}
 	}
 
@@ -2059,24 +2539,24 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 		if len(sortKeys) > 0 {
 			node = &ir.Sort{Input: node, Keys: sortKeys}
 		}
-		dedupKeys := make([]ir.Expr, len(sel.DistinctOn))
-		for i, dk := range sel.DistinctOn {
-			dedupKeys[i], err = projBinder.expr(dk)
-			if err != nil {
-				return nil, err
-			}
-		}
 		node = &ir.Dedup{Input: node, Keys: dedupKeys, Count: 1, Nulls: ir.DedupNullGroups}
-		if outer != nil && len(outer.LimitBy) > 0 {
-			node, err = c.applyLimitBy(node, outer, sortKeys, &projBinder)
+		if len(limitByKeys) > 0 {
+			node, err = c.applyLimitByKeys(node, outer, sortKeys, limitByKeys)
 			if err != nil {
 				return nil, err
 			}
 		}
 		if !alreadyExact {
-			node = &ir.Project{Input: node, Names: outNames}
+			node = &ir.Project{Input: node, Names: outSlots}
 		}
-		return c.applyLimitOffset(node, outer)
+		node, err = c.applyLimitOffset(node, outer)
+		if err != nil {
+			return nil, err
+		}
+		if len(renames) > 0 {
+			node = &ir.RenameColumns{Input: node, Renames: renames}
+		}
+		return node, nil
 	}
 
 	if len(assigns) > 0 {
@@ -2090,18 +2570,39 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 		node = &ir.Sort{Input: node, Keys: sortKeys}
 	}
 
-	if outer != nil && len(outer.LimitBy) > 0 {
-		node, err = c.applyLimitBy(node, outer, sortKeys, &projBinder)
+	if len(limitByKeys) > 0 {
+		node, err = c.applyLimitByKeys(node, outer, sortKeys, limitByKeys)
 		if err != nil {
 			return nil, err
 		}
 	}
 
 	if !alreadyExact {
-		node = &ir.Project{Input: node, Names: outNames}
+		node = &ir.Project{Input: node, Names: outSlots}
 	}
 
-	return c.applyLimitOffset(node, outer)
+	node, err = c.applyLimitOffset(node, outer)
+	if err != nil {
+		return nil, err
+	}
+	if len(renames) > 0 {
+		node = &ir.RenameColumns{Input: node, Renames: renames}
+	}
+	return node, nil
+}
+
+func rewriteFieldRefs(e ir.Expr, renames map[string]string) ir.Expr {
+	if e == nil || len(renames) == 0 {
+		return e
+	}
+	return ir.RewriteExpr(e, func(cur ir.Expr) ir.Expr {
+		if fr, ok := cur.(*ir.FieldRef); ok {
+			if to, found := renames[fr.Name]; found {
+				return &ir.FieldRef{Name: to, T: fr.T}
+			}
+		}
+		return cur
+	})
 }
 
 func (c *compiler) applyStarSpec(node ir.Node, item ast.SelectItem, scope *fromScope, binder *exprBinder) (ir.Node, error) {
@@ -2165,10 +2666,13 @@ func (c *compiler) applyDistinctOn(node ir.Node, keys []ast.Expr, outer *ast.Que
 	return &ir.Dedup{Input: node, Keys: irKeys, Count: 1, Nulls: ir.DedupNullGroups}, nil
 }
 
-func (c *compiler) bindOrderBy(outer *ast.QueryStmt, outNames []string, binder *exprBinder) ([]ir.SortKey, error) {
+func (c *compiler) bindOrderBy(outer *ast.QueryStmt, outNames, outSlots []string, binder *exprBinder) ([]ir.SortKey, error) {
+	if outSlots == nil {
+		outSlots = outNames
+	}
 	if outer.OrderAll {
-		keys := make([]ir.SortKey, len(outNames))
-		for i, name := range outNames {
+		keys := make([]ir.SortKey, len(outSlots))
+		for i, name := range outSlots {
 			keys[i] = makeSortKey(&ir.FieldRef{Name: name, T: ir.Any}, outer.OrderAllDesc, outer.OrderAllNullsFirst)
 		}
 		return keys, nil
@@ -2177,33 +2681,25 @@ func (c *compiler) bindOrderBy(outer *ast.QueryStmt, outNames []string, binder *
 		return nil, nil
 	}
 
-	var outColMap map[string]bool
-	if len(outNames) > 12 {
-		outColMap = make(map[string]bool, len(outNames))
-		for _, n := range outNames {
-			outColMap[n] = true
+	outColIdx := make(map[string]int, len(outNames))
+	for i, n := range outNames {
+		if _, exists := outColIdx[n]; !exists {
+			outColIdx[n] = i
 		}
-	}
-	hasOutCol := func(name string) bool {
-		if outColMap != nil {
-			return outColMap[name]
-		}
-		return slices.Contains(outNames, name)
 	}
 
 	keys := make([]ir.SortKey, len(outer.OrderBy))
 	for i, item := range outer.OrderBy {
 		// 1. Positional integer 1..len(outNames).
-		if il, ok := item.Expr.(*ast.IntLit); ok && !il.Overflow && il.Value >= 1 && int(il.Value) <= len(outNames) {
-			name := outNames[il.Value-1]
+		if il, ok := item.Expr.(*ast.IntLit); ok && !il.Overflow && il.Value >= 1 && int(il.Value) <= len(outSlots) {
+			name := outSlots[il.Value-1]
 			keys[i] = makeSortKey(&ir.FieldRef{Name: name, T: ir.Any}, item.Desc, item.NullsFirst)
 			continue
 		}
 		// 2. Single unquoted identifier matching an output column alias.
 		if id, ok := item.Expr.(*ast.IdentRef); ok && len(id.Parts) == 1 && !id.Parts[0].Quoted {
-			name := id.Parts[0].Name
-			if hasOutCol(name) {
-				keys[i] = makeSortKey(&ir.FieldRef{Name: name, T: ir.Any}, item.Desc, item.NullsFirst)
+			if idx, found := outColIdx[id.Parts[0].Name]; found {
+				keys[i] = makeSortKey(&ir.FieldRef{Name: outSlots[idx], T: ir.Any}, item.Desc, item.NullsFirst)
 				continue
 			}
 		}
@@ -2296,6 +2792,18 @@ func (c *compiler) applyOuterModifiers(node ir.Node, outer *ast.QueryStmt, binde
 // the columnar executor handles top-N per group natively. When offset > 0 it
 // filters on row_number() over the BY partition.
 func (c *compiler) applyLimitBy(node ir.Node, outer *ast.QueryStmt, sortKeys []ir.SortKey, binder *exprBinder) (ir.Node, error) {
+	keys := make([]ir.Expr, len(outer.LimitBy))
+	for i, k := range outer.LimitBy {
+		e, err := binder.expr(k)
+		if err != nil {
+			return nil, err
+		}
+		keys[i] = e
+	}
+	return c.applyLimitByKeys(node, outer, sortKeys, keys)
+}
+
+func (c *compiler) applyLimitByKeys(node ir.Node, outer *ast.QueryStmt, sortKeys []ir.SortKey, keys []ir.Expr) (ir.Node, error) {
 	cb := &exprBinder{c: c}
 	count, err := cb.constIntExpr(outer.LimitByCount)
 	if err != nil || count < 0 {
@@ -2312,14 +2820,6 @@ func (c *compiler) applyLimitBy(node ir.Node, outer *ast.QueryStmt, sortKeys []i
 		return &ir.Limit{Input: node, Count: 0}, nil
 	}
 
-	keys := make([]ir.Expr, len(outer.LimitBy))
-	for i, k := range outer.LimitBy {
-		e, err := binder.expr(k)
-		if err != nil {
-			return nil, err
-		}
-		keys[i] = e
-	}
 	if offset == 0 {
 		return &ir.Dedup{
 			Input: node,

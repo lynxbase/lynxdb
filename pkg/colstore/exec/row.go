@@ -456,6 +456,24 @@ func (n *rowNode) value(row Row, gen uint64) Value {
 		} else {
 			v = Value{Kind: vec.KindNull}
 		}
+	case OpNeg:
+		a := n.args[0].value(row, gen)
+		switch a.Kind {
+		case vec.KindInt:
+			v = Value{Kind: vec.KindInt, Int: -a.Int}
+		case vec.KindFloat:
+			v = Value{Kind: vec.KindFloat, Float: -a.Float}
+		default:
+			if num, ok := numeric(a); ok {
+				if num.Kind == vec.KindInt {
+					v = Value{Kind: vec.KindInt, Int: -num.Int}
+				} else {
+					v = Value{Kind: vec.KindFloat, Float: -num.Float}
+				}
+			} else {
+				v = Value{Kind: vec.KindNull}
+			}
+		}
 	case OpAdd, OpSub, OpMul:
 		a := n.args[0].value(row, gen)
 		b := n.args[1].value(row, gen)

@@ -693,7 +693,7 @@ func streamEmitOut(sp *streamPlan, o *streamOut, w []int64, strExts [][]byte, se
 	if ni+nf == 0 {
 		return
 	}
-	isFloat := seenFloats[o.arg]
+	isFloat := seenFloats[o.arg] && nf > 0
 	switch o.fn {
 	case Sum:
 		s := vec.Int128{Lo: uint64(w[o.ints]), Hi: w[o.ints+1]}
@@ -714,14 +714,18 @@ func streamEmitOut(sp *streamPlan, o *streamOut, w []int64, strExts [][]byte, se
 
 			return
 		}
+		f := wordFloat(w[o.floats])
+		if ni > 0 && intWinsExtremeExact(false, w[o.ints], f) {
+			out.putInt(r, w[o.ints], rows)
+
+			return
+		}
 		var v float64
 		switch {
 		case ni == 0:
-			v = wordFloat(w[o.floats])
-		case nf == 0:
-			v = float64(w[o.ints])
+			v = f
 		default:
-			v = min(float64(w[o.ints]), wordFloat(w[o.floats]))
+			v = min(float64(w[o.ints]), f)
 		}
 		out.putFloat(r, v, rows)
 	case Max:
@@ -730,14 +734,18 @@ func streamEmitOut(sp *streamPlan, o *streamOut, w []int64, strExts [][]byte, se
 
 			return
 		}
+		f := wordFloat(w[o.floats])
+		if ni > 0 && intWinsExtremeExact(true, w[o.ints], f) {
+			out.putInt(r, w[o.ints], rows)
+
+			return
+		}
 		var v float64
 		switch {
 		case ni == 0:
-			v = wordFloat(w[o.floats])
-		case nf == 0:
-			v = float64(w[o.ints])
+			v = f
 		default:
-			v = max(float64(w[o.ints]), wordFloat(w[o.floats]))
+			v = max(float64(w[o.ints]), f)
 		}
 		out.putFloat(r, v, rows)
 	}
@@ -2201,12 +2209,10 @@ func (r *streamWinRing) emit(sp *streamPlan, seenFloats []bool, outs []streamOut
 						continue
 					}
 					s := r.intSum[o.arg]
-					if !seenFloats[o.arg] {
-						if iv, ok := s.Int64(); ok {
-							out.putInt(rowIdx, iv, blockRows)
+					if iv, ok := s.Int64(); ok {
+						out.putInt(rowIdx, iv, blockRows)
 
-							continue
-						}
+						continue
 					}
 					out.putFloat(rowIdx, s.Float64(), blockRows)
 				case Avg:

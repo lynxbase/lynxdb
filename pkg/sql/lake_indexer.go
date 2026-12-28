@@ -422,6 +422,9 @@ func evalConfigInt(arg ast.NamedArg) (int64, error) {
 
 		return v.Value, nil
 	case *ast.UnaryExpr:
+		if v.Op == ast.UnaryMinus && isMinInt64Magnitude(v.Expr) {
+			return math.MinInt64, nil
+		}
 		if il, ok := v.Expr.(*ast.IntLit); ok && !il.Overflow {
 			switch v.Op {
 			case ast.UnaryPlus:
@@ -446,6 +449,9 @@ func evalConfigFloat(arg ast.NamedArg) (float64, error) {
 
 		return float64(v.Value), nil
 	case *ast.UnaryExpr:
+		if v.Op == ast.UnaryMinus && isMinInt64Magnitude(v.Expr) {
+			return float64(math.MinInt64), nil
+		}
 		switch inner := v.Expr.(type) {
 		case *ast.FloatLit:
 			if v.Op == ast.UnaryMinus {

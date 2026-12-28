@@ -2,6 +2,7 @@ package output
 
 import (
 	"bytes"
+	"math"
 	"strings"
 	"testing"
 
@@ -276,5 +277,30 @@ func TestRenderTabular_JSONUsesKeys(t *testing.T) {
 		if got, want := buf.String(), `{"zeta":1,"first_event":"x"}`+"\n"+`{"zeta":2,"first_event":null}`+"\n"; got != want {
 			t.Fatalf("%s output = %q, want %q", format, got, want)
 		}
+	}
+}
+
+func TestJSONFormatter_NonFiniteFloatsAsNull(t *testing.T) {
+	var buf bytes.Buffer
+	f := &JSONFormatter{}
+	rows := []map[string]any{
+		{"nan": math.NaN(), "pinf": math.Inf(1), "ninf": math.Inf(-1), "ok": 1.5},
+		{"nested": []any{math.NaN(), map[string]any{"x": math.Inf(1), "y": 2.0}}},
+	}
+	if err := f.Format(&buf, rows); err != nil {
+		t.Fatalf("JSONFormatter.Format failed on non-finite floats: %v", err)
+	}
+	want := `{"nan":null,"ninf":null,"ok":1.5,"pinf":null}` + "\n" +
+		`{"nested":[null,{"x":null,"y":2}]}` + "\n"
+	if got := buf.String(); got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+
+	var tbuf bytes.Buffer
+	if err := RenderTabular(&tbuf, []Column{{"n", "N"}}, [][]any{{math.NaN()}, {math.Inf(1)}}, FormatNDJSON, HumanTableOptions{}); err != nil {
+		t.Fatalf("RenderTabular failed on non-finite floats: %v", err)
+	}
+	if got, want := tbuf.String(), "{\"n\":null}\n{\"n\":null}\n"; got != want {
+		t.Fatalf("RenderTabular got %q, want %q", got, want)
 	}
 }

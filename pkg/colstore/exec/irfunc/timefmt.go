@@ -7,10 +7,16 @@ import (
 	"time"
 )
 
-// secondsTime is the instant f seconds after the epoch.
-func secondsTime(f float64) time.Time {
+// secondsTime is the instant f seconds after the epoch, or false when f is
+// non-finite or overflows Go time.Time's internal int64 second counter.
+func secondsTime(f float64) (time.Time, bool) {
+	// Go's time.Unix adds unixToInternal (62135596800) to sec inside an int64.
+	const maxUnixSec = float64(math.MaxInt64 - 62135596800 - 1024)
+	if math.IsNaN(f) || math.IsInf(f, 0) || f < -9223372036854775808.0 || f > maxUnixSec {
+		return time.Time{}, false
+	}
 	sec, frac := math.Modf(f)
-	return time.Unix(toInt(sec), toInt(frac*1e9)).UTC()
+	return time.Unix(int64(sec), int64(frac*1e9)).UTC(), true
 }
 
 // appendPadN writes n as fmt's %0<width>d does.

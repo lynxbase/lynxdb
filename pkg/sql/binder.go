@@ -5,6 +5,7 @@ import (
 	"math"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,6 +27,11 @@ type relBinding struct {
 	open      bool
 }
 
+type starCol struct {
+	name string
+	expr ir.Expr
+}
+
 // fromScope tracks all relations visible in a SELECT block's FROM clause.
 // Single-table queries (the common case) store the sole relation inline in
 // relsBuf without allocating an aliases map.
@@ -40,7 +46,14 @@ type fromScope struct {
 	// unnestCols maps qualified "alias.col" (and bare "col") produced by
 	// FROM ..., UNNEST(expr) AS alias(col) to the underlying unnested column.
 	unnestCols map[string]ir.Column
-	outer      *fromScope
+	// usingCols maps unqualified column names merged by JOIN ... USING / NATURAL JOIN
+	// to their coalesced post-join expression.
+	usingCols map[string]ir.Expr
+	// starCols holds the ordered SQL wildcard expansion for closed-schema
+	// relations and joins (coalesced USING keys first, then remaining left/right
+	// columns without leaking internal join qualifiers).
+	starCols []starCol
+	outer    *fromScope
 }
 
 func newFromScope(outer *fromScope) *fromScope {
@@ -90,7 +103,51 @@ func (s *fromScope) clone() *fromScope {
 			cp.unnestCols[k] = v
 		}
 	}
+	if len(s.usingCols) > 0 {
+		cp.usingCols = make(map[string]ir.Expr, len(s.usingCols))
+		for k, v := range s.usingCols {
+			cp.usingCols[k] = v
+		}
+	}
+	if len(s.starCols) > 0 {
+		cp.starCols = slices.Clone(s.starCols)
+	}
 	return cp
+}
+
+func (s *fromScope) initClosedStarCols(schema ir.Schema) {
+	if schema.Open {
+		return
+	}
+	s.starCols = make([]starCol, len(schema.Columns))
+	for i, col := range schema.Columns {
+		s.starCols[i] = starCol{
+			name: col.Name,
+			expr: &ir.FieldRef{Name: col.Name, T: col.Type},
+		}
+	}
+}
+
+// hasColumn reports whether name is visible unqualified in s.
+func (s *fromScope) hasColumn(name string) bool {
+	if s == nil {
+		return false
+	}
+	if _, ok := s.usingCols[name]; ok {
+		return true
+	}
+	if _, ok := s.unnestCols[name]; ok {
+		return true
+	}
+	for _, rel := range s.rels {
+		if rel.open {
+			return true
+		}
+		if _, ok := rel.schema.Resolve(name); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *fromScope) addUnnestCol(alias, col string, typ ir.Type) {
@@ -358,6 +415,9 @@ func (b *exprBinder) resolveIdent(n *ast.IdentRef) (ir.Expr, error) {
 				if t, ok := b.postSchema.Resolve(rest); ok {
 					return &ir.FieldRef{Name: rest, T: t}, nil
 				}
+				if ref, ok := b.groupByCanon[rest]; ok {
+					return ref, nil
+				}
 			}
 		}
 		if t, ok := b.postSchema.Resolve(full); ok {
@@ -499,6 +559,13 @@ func (b *exprBinder) resolveUnqualifiedName(n *ast.IdentRef, name string, allowA
 	if b.scope != nil && b.scope.unnestCols != nil {
 		if uc, ok := b.scope.unnestCols[name]; ok {
 			return &ir.FieldRef{Name: uc.Name, T: uc.Type}, nil
+		}
+	}
+
+	// Check merged USING / NATURAL JOIN column bindings.
+	if b.scope != nil && b.scope.usingCols != nil {
+		if expr, ok := b.scope.usingCols[name]; ok {
+			return expr, nil
 		}
 	}
 
@@ -846,7 +913,33 @@ func isSimpleJSONKey(k string) bool {
 	return true
 }
 
+// isMinInt64Magnitude reports whether e (after unwrapping any UnaryPlus) is an
+// overflowing integer literal whose unsigned magnitude is exactly 2^63.
+func isMinInt64Magnitude(e ast.Expr) bool {
+	for {
+		u, ok := e.(*ast.UnaryExpr)
+		if !ok || u.Op != ast.UnaryPlus {
+			break
+		}
+		e = u.Expr
+	}
+	il, ok := e.(*ast.IntLit)
+	if !ok || !il.Overflow {
+		return false
+	}
+	s := il.Raw
+	base := 10
+	if len(s) >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
+		s, base = s[2:], 16
+	}
+	u, err := strconv.ParseUint(s, base, 64)
+	return err == nil && u == 1<<63
+}
+
 func (b *exprBinder) lowerUnary(n *ast.UnaryExpr) (ir.Expr, error) {
+	if n.Op == ast.UnaryMinus && isMinInt64Magnitude(n.Expr) {
+		return ir.IntLit(math.MinInt64), nil
+	}
 	x, err := b.expr(n.Expr)
 	if err != nil {
 		return nil, err
@@ -1405,6 +1498,9 @@ func (b *exprBinder) constIntExpr(e ast.Expr) (int64, error) {
 		}
 		return x.Value, nil
 	case *ast.UnaryExpr:
+		if x.Op == ast.UnaryMinus && isMinInt64Magnitude(x.Expr) {
+			return math.MinInt64, nil
+		}
 		v, err := b.constIntExpr(x.Expr)
 		if err != nil {
 			return 0, err

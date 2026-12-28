@@ -477,8 +477,21 @@ func (p *parser) makeIntLit(t *lexer.CompactToken) *ast.IntLit {
 	lit.Raw = s
 	lit.SetSpan(t.StartPos(), t.EndPos())
 
+	if len(s) >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
+		v, err := strconv.ParseInt(s[2:], 16, 64)
+		if err != nil {
+			if numErr, ok := err.(*strconv.NumError); ok && numErr.Err == strconv.ErrRange {
+				lit.Overflow = true
+			} else {
+				p.fail(t, "invalid integer literal")
+			}
+		}
+		lit.Value = v
+		return lit
+	}
+
 	// Fast path for decimal integers guaranteed not to overflow int64.
-	if len(s) > 0 && len(s) <= 18 && (s[0] != '0' || len(s) == 1) {
+	if len(s) > 0 && len(s) <= 18 {
 		var v int64
 		for i := 0; i < len(s); i++ {
 			v = v*10 + int64(s[i]-'0')
@@ -487,7 +500,7 @@ func (p *parser) makeIntLit(t *lexer.CompactToken) *ast.IntLit {
 		return lit
 	}
 
-	v, err := strconv.ParseInt(s, 0, 64)
+	v, err := strconv.ParseInt(s, 10, 64)
 	if err != nil {
 		if numErr, ok := err.(*strconv.NumError); ok && numErr.Err == strconv.ErrRange {
 			lit.Overflow = true

@@ -417,18 +417,48 @@ func compareValues(a, b Value) int {
 	return bytes.Compare(a.Bytes, b.Bytes)
 }
 
+// compareIntFloat compares an int64 and a float64 by exact mathematical value.
+// NaN sorts after every finite value and infinity, so compareIntFloat(i, NaN) == -1.
+func compareIntFloat(i int64, f float64) int {
+	if f != f {
+		return -1
+	}
+	const limit = 9223372036854775808.0 // 2^63
+	if f < -limit {
+		return 1
+	}
+	if f >= limit {
+		return -1
+	}
+	t := math.Trunc(f)
+	ti := int64(t)
+	if i < ti {
+		return -1
+	}
+	if i > ti {
+		return 1
+	}
+	if f > t {
+		return -1
+	}
+	if f < t {
+		return 1
+	}
+
+	return 0
+}
+
 // compareNumbers orders two numbers; NaN orders after every other number.
 func compareNumbers(a, b Value) int {
-	if a.Kind == vec.KindInt && b.Kind == vec.KindInt {
+	switch {
+	case a.Kind == vec.KindInt && b.Kind == vec.KindInt:
 		return order(a.Int, b.Int)
+	case a.Kind == vec.KindInt:
+		return compareIntFloat(a.Int, b.Float)
+	case b.Kind == vec.KindInt:
+		return -compareIntFloat(b.Int, a.Float)
 	}
 	x, y := a.Float, b.Float
-	if a.Kind == vec.KindInt {
-		x = float64(a.Int)
-	}
-	if b.Kind == vec.KindInt {
-		y = float64(b.Int)
-	}
 	if x != x || y != y {
 		return order(btoi(x != x), btoi(y != y))
 	}

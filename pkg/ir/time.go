@@ -2,8 +2,16 @@ package ir
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
+)
+
+// MinNanoTime and MaxNanoTime are the inclusive bounds of timestamps
+// representable as signed 64-bit nanoseconds since the Unix epoch.
+var (
+	MinNanoTime = time.Unix(0, math.MinInt64).UTC()
+	MaxNanoTime = time.Unix(0, math.MaxInt64).UTC()
 )
 
 // TimeUnit is a calendar or clock unit used by relative time bounds.
@@ -181,4 +189,31 @@ func (r *TimeRange) Resolve(now time.Time) (earliest, latest time.Time) {
 		latest = r.Latest.Resolve(now)
 	}
 	return
+}
+
+// ResolveNanos resolves r to half-open signed nanosecond bounds [lo, hi)
+// without overflowing time.Time.UnixNano at the int64 endpoints. When empty is
+// true, no representable nanosecond timestamp falls inside r.
+func (r *TimeRange) ResolveNanos(now time.Time) (hasLo bool, lo int64, hasHi bool, hi int64, empty bool) {
+	earliest, latest := r.Resolve(now)
+	if !earliest.IsZero() {
+		if earliest.After(MaxNanoTime) {
+			return false, 0, false, 0, true
+		}
+		if !earliest.Before(MinNanoTime) {
+			hasLo, lo = true, earliest.UnixNano()
+		}
+	}
+	if !latest.IsZero() {
+		if !latest.After(MinNanoTime) {
+			return false, 0, false, 0, true
+		}
+		if !latest.After(MaxNanoTime) {
+			hasHi, hi = true, latest.UnixNano()
+		}
+	}
+	if hasLo && hasHi && lo >= hi {
+		return false, 0, false, 0, true
+	}
+	return hasLo, lo, hasHi, hi, false
 }

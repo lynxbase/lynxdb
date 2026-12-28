@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec/irplan"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/query"
+	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
 func TestBindScanTimeAndFoldNow(t *testing.T) {
@@ -350,4 +352,92 @@ func TestScanTimeRangeZeroAlloc(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMaxNanoTimeRangePushdown(t *testing.T) {
+	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+	for _, q := range []string{
+		`source=logs | where _time = timestamp('2262-04-11T23:47:16.854775807Z')`,
+		`source=logs | where _time <= timestamp('2262-04-11T23:47:16.854775807Z')`,
+	} {
+		c, err := query.Compile(q)
+		if err != nil {
+			t.Fatalf("compile %q: %v", q, err)
+		}
+		plan, err := irplan.Plan(c.Plan, irplan.Options{Now: now})
+		if err != nil {
+			t.Fatalf("irplan.Plan(%q): %v", q, err)
+		}
+		var scan *exec.Scan
+		for n := plan; n != nil; {
+			switch x := n.(type) {
+			case *exec.Scan:
+				scan = x
+				n = nil
+			case *exec.Sort:
+				n = x.Input
+			case *exec.Project:
+				n = x.Input
+			case *exec.Filter:
+				n = x.Input
+			default:
+				n = nil
+			}
+		}
+		if scan == nil || scan.Filter == nil {
+			t.Fatalf("%q: expected scan with filter", q)
+		}
+		re := exec.NewRowExpr(scan.Filter)
+		if !re.True(maxTimeRow(math.MaxInt64)) {
+			t.Fatalf("%q: filter rejected MaxInt64 timestamp", q)
+		}
+	}
+
+	// Out-of-range RFC3339 timestamp() must evaluate to null, not wrap to 1715.
+	tsCall := &ir.Call{
+		Func: ir.MustFunc("timestamp"),
+		Args: []ir.Expr{ir.StringLit("2300-01-01T00:00:00Z")},
+		T:    ir.Timestamp,
+	}
+	e, err := irplan.Expr(tsCall, irplan.Options{Now: now})
+	if err != nil {
+		t.Fatalf("irplan.Expr(timestamp(2300)): %v", err)
+	}
+	if v := exec.NewRowExpr(e).Value(maxTimeRow(0)); v.Kind != vec.KindNull && v.Kind != exec.KindAny {
+		t.Fatalf("timestamp('2300-01-01T00:00:00Z') = %+v, want null", v)
+	}
+
+	// Out-of-range time literal comparisons must not wrap UnixNano.
+	cmpLow := &ir.Binary{
+		Op: ir.OpGe,
+		L:  &ir.FieldRef{Name: "_time", T: ir.Timestamp},
+		R:  ir.TimestampLit(time.Date(1600, 1, 1, 0, 0, 0, 0, time.UTC)),
+		T:  ir.Bool,
+	}
+	eLow, err := irplan.Expr(cmpLow, irplan.Options{Now: now})
+	if err != nil {
+		t.Fatalf("irplan.Expr(_time >= 1600): %v", err)
+	}
+	if !exec.NewRowExpr(eLow).True(maxTimeRow(now.UnixNano())) {
+		t.Fatalf("_time >= 1600-01-01 rejected modern timestamp")
+	}
+
+	// ScanTimeRange must report empty for _time > MaxNanoTime.
+	scan := &ir.Scan{Time: &ir.TimeRange{Earliest: ir.AbsoluteBound(ir.MaxNanoTime.Add(1))}}
+	if _, _, empty := irplan.ScanTimeRange(scan, nil, now); !empty {
+		t.Fatalf("ScanTimeRange(earliest > MaxNanoTime) expected empty=true")
+	}
+}
+
+type maxTimeRow int64
+
+func (r maxTimeRow) Field(path string) exec.Value {
+	if path == "_time" {
+		return exec.Value{Kind: vec.KindInt, Int: int64(r)}
+	}
+	return exec.Value{}
+}
+
+func (r maxTimeRow) Values(fn func(exec.Value) bool) {
+	fn(exec.Value{Kind: vec.KindInt, Int: int64(r)})
 }

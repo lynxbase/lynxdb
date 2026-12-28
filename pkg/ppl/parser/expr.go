@@ -157,6 +157,7 @@ func (p *parser) unary() ast.Expr {
 		x := p.unary()
 		p.depth--
 		if lit, ok := x.(*ast.Literal); ok && t.End.Offset == lit.Span.Start.Offset &&
+			!strings.HasPrefix(lit.Text, "-") &&
 			(lit.Kind == ast.LitInt || lit.Kind == ast.LitDecimal || lit.Kind == ast.LitDouble || lit.Kind == ast.LitFloat) {
 			if t.Kind == lexer.Minus {
 				lit.Text = "-" + lit.Text

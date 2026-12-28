@@ -238,7 +238,7 @@ func TestPruneFDGroupKeysExactness(t *testing.T) {
 			name:    "sql_pure_float53_add_and_cmp",
 			src:     `SELECT x, x + 1 AS y, x = 9007199254740993 AS eq, COUNT(*) AS n FROM pure_float53 GROUP BY x, x + 1, x = 9007199254740993`,
 			dialect: query.DialectSQL,
-			want:    "eq=bool:true n=int:1 x=int:9007199254740992 y=int:9007199254740992",
+			want:    "eq=bool:false n=int:1 x=int:9007199254740992 y=int:9007199254740992",
 		},
 		{
 			name:    "sql_mixed_small_float_lower_length",
