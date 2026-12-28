@@ -381,7 +381,7 @@ func PlanScan(
 			if tasks[i].DeletionVector != nil || del.sequenceNumber < tasks[i].SequenceNumber {
 				continue
 			}
-			if !deletePartitionsCompatible(del, survivingData[i], false, specs) {
+			if !deletePartitionsCompatible(del, survivingData[i], false, specs, snap) {
 				continue
 			}
 			if hasPathBounds && (tasks[i].DataFilePath < pathLB || tasks[i].DataFilePath > pathUB) {
@@ -407,7 +407,7 @@ func PlanScan(
 			if del.sequenceNumber <= tasks[i].SequenceNumber {
 				continue
 			}
-			if !deletePartitionsCompatible(del, survivingData[i], true, specs) {
+			if !deletePartitionsCompatible(del, survivingData[i], true, specs, snap) {
 				continue
 			}
 			tasks[i].EqDeleteFiles = append(tasks[i].EqDeleteFiles, ref)
@@ -452,7 +452,7 @@ func makeDeleteFileRef(del manifestDataEntry) DeleteFileRef {
 //     their partition spec or values.
 //   - Otherwise, a delete file applies only when the data file has the exact
 //     same partition spec ID and equal values for every active partition field.
-func deletePartitionsCompatible(del, data manifestDataEntry, isEquality bool, specs map[int32]PartitionSpec) bool {
+func deletePartitionsCompatible(del, data manifestDataEntry, isEquality bool, specs map[int32]PartitionSpec, snap *TableSnapshot) bool {
 	delSpec, hasDelSpec := specs[del.partitionSpecID]
 	if isEquality {
 		if hasDelSpec {
@@ -475,7 +475,7 @@ func deletePartitionsCompatible(del, data manifestDataEntry, isEquality bool, sp
 			}
 			dv := lookupPartitionFieldValue(del, pf)
 			av := lookupPartitionFieldValue(data, pf)
-			if !partitionValueEqual(dv, av) {
+			if !partitionValueEqual(dv, av, isDecimalPartitionField(pf, snap)) {
 				return false
 			}
 		}
@@ -488,12 +488,33 @@ func deletePartitionsCompatible(del, data manifestDataEntry, isEquality bool, sp
 	}
 	for k, dv := range del.partitionByName {
 		av, ok := data.partitionByName[k]
-		if !ok || !partitionValueEqual(dv, av) {
+		if !ok || !partitionValueEqual(dv, av, false) {
 			return false
 		}
 	}
 
 	return true
+}
+
+func isDecimalPartitionField(pf PartitionField, snap *TableSnapshot) bool {
+	if snap == nil || (pf.Kind != TransformIdentity && pf.Kind != TransformTruncate) {
+		return false
+	}
+	if snap.Schema != nil {
+		if sf := snap.Schema.ByID[pf.SourceID]; sf != nil {
+			return strings.HasPrefix(sf.Type, "decimal(")
+		}
+	}
+	for _, s := range snap.AllSchemas {
+		if s == nil {
+			continue
+		}
+		if sf := s.ByID[pf.SourceID]; sf != nil {
+			return strings.HasPrefix(sf.Type, "decimal(")
+		}
+	}
+
+	return false
 }
 
 func lookupPartitionFieldValue(ent manifestDataEntry, pf PartitionField) any {
@@ -511,7 +532,7 @@ func lookupPartitionFieldValue(ent manifestDataEntry, pf PartitionField) any {
 	return nil
 }
 
-func partitionValueEqual(a, b any) bool {
+func partitionValueEqual(a, b any, isDecimal bool) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}
@@ -522,8 +543,14 @@ func partitionValueEqual(a, b any) bool {
 		return ok && av == bv
 	case []byte:
 		bv, ok := b.([]byte)
+		if !ok {
+			return false
+		}
+		if isDecimal {
+			return decimalBytesEqual(av, bv)
+		}
 
-		return ok && bytes.Equal(av, bv)
+		return bytes.Equal(av, bv)
 	case bool:
 		bv, ok := b.(bool)
 
@@ -577,12 +604,39 @@ func asFloat64Value(v any) (float64, bool) {
 	}
 }
 
+// floatValuesEqual compares Iceberg partition float/double values using
+// Iceberg/Java Double.compare identity semantics: NaN == NaN, while -0.0 and
+// +0.0 are distinct partition keys.
 func floatValuesEqual(a, b float64) bool {
 	if math.IsNaN(a) && math.IsNaN(b) {
 		return true
 	}
 
-	return a == b
+	return math.Float64bits(a) == math.Float64bits(b)
+}
+
+func decimalBytesEqual(a, b []byte) bool {
+	return bytes.Equal(trimTwosComplement(a), trimTwosComplement(b))
+}
+
+// trimTwosComplement strips redundant leading sign-extension bytes from a
+// big-endian two's-complement integer encoding (as used by Iceberg Avro
+// decimal fixed/bytes fields across precision-widening schema evolution).
+func trimTwosComplement(b []byte) []byte {
+	if len(b) <= 1 {
+		return b
+	}
+	if b[0]&0x80 != 0 {
+		for len(b) > 1 && b[0] == 0xFF && b[1]&0x80 != 0 {
+			b = b[1:]
+		}
+	} else {
+		for len(b) > 1 && b[0] == 0x00 && b[1]&0x80 == 0 {
+			b = b[1:]
+		}
+	}
+
+	return b
 }
 
 func loadManifestList(
@@ -686,7 +740,7 @@ func loadManifestFile(
 		return nil, false, fmt.Errorf("catalog: read manifest %q: %w", ml.ManifestPath, err)
 	}
 	defer opts.Budget.Release(int64(len(raw)))
-	meta, entries, err := decodeAvroOCF(raw)
+	meta, entrySchema, entries, err := decodeAvroOCFWithSchema(raw)
 	if err != nil {
 		return nil, false, fmt.Errorf("catalog: decode manifest %q: %w", ml.ManifestPath, err)
 	}
@@ -730,8 +784,40 @@ func loadManifestFile(
 	}
 
 	fieldIDByPartName := make(map[string]int, len(spec.Fields))
+	var partNameByFieldID map[int]string
 	for _, pf := range spec.Fields {
 		fieldIDByPartName[pf.Name] = int(pf.FieldID)
+	}
+
+	// Resolve Iceberg Avro partition field IDs (and optional Avro aliases) from
+	// the manifest Avro schema so sanitized Avro names (e.g. "p-name" ->
+	// "p_x2Dname") map back to their authoritative Iceberg field ID and name.
+	var avroPartFieldIDByName map[string]int
+	if partRec := findAvroRecordField(findAvroRecordField(entrySchema, "data_file"), "partition"); partRec != nil {
+		for _, af := range partRec.Fields {
+			pid := int(af.FieldID)
+			if pid <= 0 && len(af.Aliases) > 0 {
+				for _, alias := range af.Aliases {
+					if id, ok := fieldIDByPartName[alias]; ok {
+						pid = id
+
+						break
+					}
+				}
+			}
+			if pid > 0 {
+				if avroPartFieldIDByName == nil {
+					avroPartFieldIDByName = make(map[string]int, len(partRec.Fields))
+				}
+				avroPartFieldIDByName[af.Name] = pid
+			}
+		}
+	}
+	if len(avroPartFieldIDByName) > 0 && len(spec.Fields) > 0 {
+		partNameByFieldID = make(map[int]string, len(spec.Fields))
+		for _, pf := range spec.Fields {
+			partNameByFieldID[int(pf.FieldID)] = pf.Name
+		}
 	}
 
 	dm := &decodedManifest{
@@ -768,10 +854,19 @@ func loadManifestFile(
 			partByName = make(map[string]any, len(pm))
 			partByID = make(map[int]any, len(pm))
 			for k, v := range pm {
-				partByName[k] = v
-				if pid, found := fieldIDByPartName[k]; found {
-					partByID[pid] = v
+				pid, found := avroPartFieldIDByName[k]
+				if !found {
+					pid, found = fieldIDByPartName[k]
 				}
+				if found {
+					partByID[pid] = v
+					if canonName, ok := partNameByFieldID[pid]; ok && canonName != "" {
+						partByName[canonName] = v
+
+						continue
+					}
+				}
+				partByName[k] = v
 			}
 		}
 
@@ -825,6 +920,38 @@ func loadManifestFile(
 	}
 
 	return dm, hit, nil
+}
+
+func findAvroRecordField(rec *avroSchema, name string) *avroSchema {
+	rec = unwrapAvroRecord(rec)
+	if rec == nil {
+		return nil
+	}
+	for i := range rec.Fields {
+		if rec.Fields[i].Name == name {
+			return unwrapAvroRecord(rec.Fields[i].Schema)
+		}
+	}
+
+	return nil
+}
+
+func unwrapAvroRecord(s *avroSchema) *avroSchema {
+	if s == nil {
+		return nil
+	}
+	if s.Kind == avroRecord {
+		return s
+	}
+	if s.Kind == avroUnion {
+		for _, b := range s.Branches {
+			if b != nil && b.Kind == avroRecord {
+				return b
+			}
+		}
+	}
+
+	return nil
 }
 
 // decodeIcebergIntLongMap decodes Iceberg's Avro representation of map<int, long>

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -644,6 +645,350 @@ func TestIcebergV3MultiBlobDVAndMetadataRejection(t *testing.T) {
 			_, err := exec.RunLake(ctx, src, compileLakeQuery(t, "SELECT id FROM main ORDER BY id", query.DialectSQL), exec.Options{Workers: 1})
 			if !errors.Is(err, mut.wantErr) {
 				t.Fatalf("expected error %v, got %v", mut.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestIcebergEqualityDeleteSignedZeroDecimalWidenAndAvroAlias(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	type rowDouble struct {
+		ID     int64   `parquet:"id"`
+		P      float64 `parquet:"p"`
+		Marker string  `parquet:"marker"`
+	}
+	type rowDecimal struct {
+		ID     int64    `parquet:"id"`
+		P      [16]byte `parquet:"p"`
+		Marker string   `parquet:"marker"`
+	}
+	type rowString struct {
+		ID     int64  `parquet:"id"`
+		P      string `parquet:"p"`
+		Marker string `parquet:"marker"`
+	}
+	type eqRow struct {
+		ID int64 `parquet:"id"`
+	}
+
+	eqSchema := parquet.NewSchema("eq", parquet.Group{
+		"id": parquet.FieldID(parquet.Int(64), 1),
+	})
+	var eqBuf bytes.Buffer
+	eqW := parquet.NewGenericWriter[eqRow](&eqBuf, eqSchema)
+	if _, err := eqW.Write([]eqRow{{ID: 7}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eqW.Close(); err != nil {
+		t.Fatal(err)
+	}
+	eqBytes := eqBuf.Bytes()
+
+	negZero := math.Copysign(0, -1)
+	doubleSchema := parquet.NewSchema("root", parquet.Group{
+		"id":     parquet.FieldID(parquet.Int(64), 1),
+		"p":      parquet.FieldID(parquet.Leaf(parquet.DoubleType), 2),
+		"marker": parquet.FieldID(parquet.String(), 3),
+	})
+	writeDouble := func(p float64, marker string) []byte {
+		var buf bytes.Buffer
+		w := parquet.NewGenericWriter[rowDouble](&buf, doubleSchema)
+		if _, err := w.Write([]rowDouble{{ID: 7, P: p, Marker: marker}, {ID: 8, P: p, Marker: marker}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		return buf.Bytes()
+	}
+
+	decSchema := parquet.NewSchema("root", parquet.Group{
+		"id":     parquet.FieldID(parquet.Int(64), 1),
+		"p":      parquet.FieldID(parquet.Decimal(1, 2, parquet.FixedLenByteArrayType(16)), 2),
+		"marker": parquet.FieldID(parquet.String(), 3),
+	})
+	var decNeg7, decPos8 [16]byte
+	for i := range decNeg7 {
+		decNeg7[i] = 0xFF
+	}
+	decNeg7[15] = 0xF9 // -0.7
+	decPos8[15] = 0x08 // +0.8
+	writeDecimal := func(p [16]byte, marker string) []byte {
+		var buf bytes.Buffer
+		w := parquet.NewGenericWriter[rowDecimal](&buf, decSchema)
+		if _, err := w.Write([]rowDecimal{{ID: 7, P: p, Marker: marker}, {ID: 8, P: p, Marker: marker}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		return buf.Bytes()
+	}
+
+	strSchema := parquet.NewSchema("root", parquet.Group{
+		"id":     parquet.FieldID(parquet.Int(64), 1),
+		"p":      parquet.FieldID(parquet.String(), 2),
+		"marker": parquet.FieldID(parquet.String(), 3),
+	})
+	writeString := func(p, marker string) []byte {
+		var buf bytes.Buffer
+		w := parquet.NewGenericWriter[rowString](&buf, strSchema)
+		if _, err := w.Write([]rowString{{ID: 7, P: p, Marker: marker}, {ID: 8, P: p, Marker: marker}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		return buf.Bytes()
+	}
+
+	mlSchema := `{"type":"record","name":"manifest_file","fields":[
+		{"name":"manifest_path","type":"string"},
+		{"name":"manifest_length","type":"long"},
+		{"name":"partition_spec_id","type":"int"},
+		{"name":"content","type":"int"},
+		{"name":"sequence_number","type":"long"}
+	]}`
+	encML := func(path string, length, content, seq int64) []byte {
+		var b []byte
+		b = appendAvroStr(b, path)
+		b = binary.AppendVarint(b, length)
+		b = binary.AppendVarint(b, 0)
+		b = binary.AppendVarint(b, content)
+		b = binary.AppendVarint(b, seq)
+
+		return b
+	}
+	makeEntrySchema := func(partFieldJSON string) string {
+		return fmt.Sprintf(`{"type":"record","name":"manifest_entry","fields":[
+			{"name":"status","type":"int"},
+			{"name":"sequence_number","type":"long"},
+			{"name":"data_file","type":{"type":"record","name":"r2","fields":[
+				{"name":"content","type":"int"},
+				{"name":"file_path","type":"string"},
+				{"name":"file_format","type":"string"},
+				{"name":"partition","type":{"type":"record","name":"r102","fields":[%s]}},
+				{"name":"record_count","type":"long"},
+				{"name":"file_size_in_bytes","type":"long"},
+				{"name":"equality_ids","type":["null",{"type":"array","items":"int"}]}
+			]}}
+		]}`, partFieldJSON)
+	}
+	encEntry := func(seq, content int64, path string, encPart []byte, recs, sz int64, eqIDs []int32) []byte {
+		var b []byte
+		b = binary.AppendVarint(b, 1)
+		b = binary.AppendVarint(b, seq)
+		b = binary.AppendVarint(b, content)
+		b = appendAvroStr(b, path)
+		b = appendAvroStr(b, "PARQUET")
+		b = append(b, encPart...)
+		b = binary.AppendVarint(b, recs)
+		b = binary.AppendVarint(b, sz)
+		if len(eqIDs) == 0 {
+			b = binary.AppendVarint(b, 0)
+		} else {
+			b = binary.AppendVarint(b, 1)
+			b = binary.AppendVarint(b, int64(len(eqIDs)))
+			for _, id := range eqIDs {
+				b = binary.AppendVarint(b, int64(id))
+			}
+			b = binary.AppendVarint(b, 0)
+		}
+
+		return b
+	}
+	encNullableDouble := func(v float64) []byte {
+		var b []byte
+		b = binary.AppendVarint(b, 1)
+		var raw [8]byte
+		binary.LittleEndian.PutUint64(raw[:], math.Float64bits(v))
+
+		return append(b, raw[:]...)
+	}
+	encNullableFixed := func(raw []byte) []byte {
+		var b []byte
+		b = binary.AppendVarint(b, 1)
+
+		return append(b, raw...)
+	}
+	encNullableStr := func(s string) []byte {
+		var b []byte
+		b = binary.AppendVarint(b, 1)
+
+		return appendAvroStr(b, s)
+	}
+
+	cases := []struct {
+		name         string
+		partName     string
+		typ0, typ1   string
+		oldFieldJSON string
+		newFieldJSON string
+		aPQ, bPQ     []byte
+		partA, partB []byte
+		delPartA     []byte
+	}{
+		{
+			name:         "signed-zero",
+			partName:     "p",
+			typ0:         "double",
+			typ1:         "double",
+			oldFieldJSON: `{"name":"p","field-id":1000,"type":["null","double"]}`,
+			newFieldJSON: `{"name":"p","field-id":1000,"type":["null","double"]}`,
+			aPQ:          writeDouble(negZero, "a"),
+			bPQ:          writeDouble(0.0, "b"),
+			partA:        encNullableDouble(negZero),
+			partB:        encNullableDouble(0.0),
+			delPartA:     encNullableDouble(negZero),
+		},
+		{
+			name:         "decimal-widen",
+			partName:     "p",
+			typ0:         "decimal(2, 1)",
+			typ1:         "decimal(4, 1)",
+			oldFieldJSON: `{"name":"p","field-id":1000,"type":["null",{"type":"fixed","name":"fixed_1","size":1,"logicalType":"decimal","precision":2,"scale":1}]}`,
+			newFieldJSON: `{"name":"p","field-id":1000,"type":["null",{"type":"fixed","name":"fixed_2","size":2,"logicalType":"decimal","precision":4,"scale":1}]}`,
+			aPQ:          writeDecimal(decNeg7, "a"),
+			bPQ:          writeDecimal(decPos8, "b"),
+			partA:        encNullableFixed([]byte{0xF9}),
+			partB:        encNullableFixed([]byte{0x08}),
+			delPartA:     encNullableFixed([]byte{0xFF, 0xF9}),
+		},
+		{
+			name:         "avro-alias",
+			partName:     "p-name",
+			typ0:         "string",
+			typ1:         "string",
+			oldFieldJSON: `{"name":"p_x2Dname","field-id":1000,"type":["null","string"]}`,
+			newFieldJSON: `{"name":"p_x2Dname","field-id":1000,"type":["null","string"]}`,
+			aPQ:          writeString("a", "a"),
+			bPQ:          writeString("b", "b"),
+			partA:        encNullableStr("a"),
+			partB:        encNullableStr("b"),
+			delPartA:     encNullableStr("a"),
+		},
+	}
+
+	queries := []struct {
+		name    string
+		q       string
+		dialect query.Dialect
+	}{
+		{"SQL", "SELECT id, marker FROM main ORDER BY marker, id", query.DialectSQL},
+		{"PPL", "source=main | fields id, marker | sort marker, id", query.DialectPPL},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store := objstore.NewMemStore()
+			bucket := "eq-" + tc.name
+			putBytes(t, store, "tbl/data/a.parquet", tc.aPQ)
+			putBytes(t, store, "tbl/data/b.parquet", tc.bPQ)
+			putBytes(t, store, "tbl/data/equality-a.parquet", eqBytes)
+
+			mData := writeMinimalAvroOCF(makeEntrySchema(tc.oldFieldJSON), [][]byte{
+				encEntry(1, 0, "s3://"+bucket+"/tbl/data/a.parquet", tc.partA, 2, int64(len(tc.aPQ)), nil),
+				encEntry(1, 0, "s3://"+bucket+"/tbl/data/b.parquet", tc.partB, 2, int64(len(tc.bPQ)), nil),
+			})
+			mDel := writeMinimalAvroOCF(makeEntrySchema(tc.newFieldJSON), [][]byte{
+				encEntry(2, 2, "s3://"+bucket+"/tbl/data/equality-a.parquet", tc.delPartA, 1, int64(len(eqBytes)), []int32{1}),
+			})
+			putBytes(t, store, "tbl/metadata/m-data.avro", mData)
+			putBytes(t, store, "tbl/metadata/m-deletes.avro", mDel)
+			putBytes(t, store, "tbl/metadata/snap-100.avro", writeMinimalAvroOCF(mlSchema, [][]byte{
+				encML("s3://"+bucket+"/tbl/metadata/m-data.avro", int64(len(mData)), 0, 1),
+			}))
+			putBytes(t, store, "tbl/metadata/snap-200.avro", writeMinimalAvroOCF(mlSchema, [][]byte{
+				encML("s3://"+bucket+"/tbl/metadata/m-data.avro", int64(len(mData)), 0, 1),
+				encML("s3://"+bucket+"/tbl/metadata/m-deletes.avro", int64(len(mDel)), 1, 2),
+			}))
+
+			metaRaw, _ := json.Marshal(map[string]any{
+				"format-version": 2, "table-uuid": "exec-" + tc.name, "location": "s3://" + bucket + "/tbl",
+				"current-schema-id": 1, "current-snapshot-id": 200, "default-spec-id": 0,
+				"schemas": []map[string]any{
+					{
+						"schema-id": 0, "type": "struct",
+						"fields": []map[string]any{
+							{"id": 1, "name": "id", "required": true, "type": "long"},
+							{"id": 2, "name": "p", "required": true, "type": tc.typ0},
+							{"id": 3, "name": "marker", "required": true, "type": "string"},
+						},
+					},
+					{
+						"schema-id": 1, "type": "struct",
+						"fields": []map[string]any{
+							{"id": 1, "name": "id", "required": true, "type": "long"},
+							{"id": 2, "name": "p", "required": true, "type": tc.typ1},
+							{"id": 3, "name": "marker", "required": true, "type": "string"},
+						},
+					},
+				},
+				"partition-specs": []map[string]any{{
+					"spec-id": 0,
+					"fields":  []map[string]any{{"source-id": 2, "field-id": 1000, "name": tc.partName, "transform": "identity"}},
+				}},
+				"snapshots": []map[string]any{
+					{"snapshot-id": 100, "sequence-number": 1, "schema-id": 0, "manifest-list": "s3://" + bucket + "/tbl/metadata/snap-100.avro"},
+					{"snapshot-id": 200, "sequence-number": 2, "schema-id": 1, "manifest-list": "s3://" + bucket + "/tbl/metadata/snap-200.avro"},
+				},
+			})
+			putBytes(t, store, "tbl/metadata/v1.metadata.json", metaRaw)
+			putBytes(t, store, "tbl/metadata/version-hint.text", []byte("1\n"))
+
+			for _, snapTC := range []struct {
+				snapID int64
+				want   []string
+			}{
+				{100, []string{"(7,a)", "(8,a)", "(7,b)", "(8,b)"}},
+				{200, []string{"(8,a)", "(7,b)", "(8,b)"}},
+			} {
+				for _, q := range queries {
+					t.Run(fmt.Sprintf("snap%d/%s", snapTC.snapID, q.name), func(t *testing.T) {
+						src := &lakeexec.LakeSource{
+							Catalog:         &catalog.AutoCatalog{Store: store, Bucket: bucket},
+							SourceStore:     store,
+							TableURI:        "s3://" + bucket + "/tbl/",
+							SnapshotID:      snapTC.snapID,
+							DisableSidecars: true,
+							Metrics:         lakeexec.NewMetrics(nil),
+						}
+						res, err := exec.RunLake(ctx, src, compileLakeQuery(t, q.q, q.dialect), exec.Options{Workers: 2})
+						if err != nil {
+							t.Fatalf("RunLake: %v", err)
+						}
+						idIdx, mIdx := -1, -1
+						for i, c := range res.Columns {
+							switch c.Name {
+							case "id":
+								idIdx = i
+							case "marker":
+								mIdx = i
+							}
+						}
+						if idIdx < 0 || mIdx < 0 {
+							t.Fatalf("missing id/marker cols: %+v", res.Columns)
+						}
+						got := make([]string, res.Rows)
+						for r := range res.Rows {
+							got[r] = fmt.Sprintf("(%d,%s)", res.Value(r, idIdx).Int, string(res.Value(r, mIdx).Bytes))
+						}
+						if len(got) != len(snapTC.want) {
+							t.Fatalf("got %v, want %v", got, snapTC.want)
+						}
+						for i := range got {
+							if got[i] != snapTC.want[i] {
+								t.Fatalf("row %d: got %s, want %s (full: %v)", i, got[i], snapTC.want[i], got)
+							}
+						}
+					})
+				}
 			}
 		})
 	}
