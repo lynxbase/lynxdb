@@ -512,6 +512,11 @@ func (c *Conversion) convertNanosAt(r *rawPage, i int) (int64, bool) {
 }
 
 // convertFloatAt converts physical value i to float64. Valid for OpFloat32, OpFloat64, OpFloat16, and float OpDecimal.
+// MaxDecimalBytes bounds the physical byte width of Parquet DECIMAL byte
+// arrays (covering Decimal128, Decimal256 up to 32 bytes, and wider
+// byte-array decimals while guarding against pathological allocations).
+const MaxDecimalBytes = 64
+
 func (c *Conversion) convertFloatAt(r *rawPage, i int, bigScratch *big.Int) (float64, error) {
 	switch c.Op {
 	case OpFloat64:
@@ -521,12 +526,7 @@ func (c *Conversion) convertFloatAt(r *rawPage, i int, bigScratch *big.Int) (flo
 	case OpFloat16:
 		return HalfFloat(binary.LittleEndian.Uint16(r.data[2*i:])), nil
 	case OpDecimal:
-		small, err := c.decimalSmallInt(r, i, bigScratch)
-		if err != nil {
-			return 0, err
-		}
-
-		return float64(small) / math.Pow10(int(c.Scale)), nil
+		return c.decimalFloat(r, i, bigScratch)
 	default:
 		return 0, nil
 	}
@@ -557,7 +557,7 @@ func (c *Conversion) convertNumberAt(dst []byte, r *rawPage, i int, bigScratch *
 		return r.i64[i], true, dst, nil
 	default:
 		b := r.bytesAt(i)
-		if len(b) > 16 {
+		if len(b) > MaxDecimalBytes {
 			return 0, false, dst, fmt.Errorf("%w: decimal of %d bytes", ErrCorruptPage, len(b))
 		}
 		v, ok := TwosComplement(b, bigScratch)
@@ -569,21 +569,26 @@ func (c *Conversion) convertNumberAt(dst []byte, r *rawPage, i int, bigScratch *
 	}
 }
 
-func (c *Conversion) decimalSmallInt(r *rawPage, i int, bigScratch *big.Int) (int64, error) {
+func (c *Conversion) decimalFloat(r *rawPage, i int, bigScratch *big.Int) (float64, error) {
+	var small int64
+	fits := true
 	switch c.Physical {
 	case format.Int32:
-		return int64(r.i32[i]), nil
+		small = int64(r.i32[i])
 	case format.Int64:
-		return r.i64[i], nil
+		small = r.i64[i]
 	default:
 		b := r.bytesAt(i)
-		if len(b) > 16 {
+		if len(b) > MaxDecimalBytes {
 			return 0, fmt.Errorf("%w: decimal of %d bytes", ErrCorruptPage, len(b))
 		}
-		v, _ := TwosComplement(b, bigScratch)
-
-		return v, nil
+		small, fits = TwosComplement(b, bigScratch)
 	}
+	if fits {
+		return float64(small) / math.Pow10(int(c.Scale)), nil
+	}
+	f, _ := bigScratch.Float64()
+	return f / math.Pow10(int(c.Scale)), nil
 }
 
 // appendTextAt appends the text representation of physical value i to dst.
@@ -633,7 +638,7 @@ func (c *Conversion) appendTextAt(dst []byte, r *rawPage, i int, bigScratch *big
 			small = r.i64[i]
 		default:
 			b := r.bytesAt(i)
-			if len(b) > 16 {
+			if len(b) > MaxDecimalBytes {
 				return dst, fmt.Errorf("%w: decimal of %d bytes", ErrCorruptPage, len(b))
 			}
 			small, fits = TwosComplement(b, bigScratch)

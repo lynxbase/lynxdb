@@ -547,6 +547,31 @@ func ArrayBody(v []byte) ([]byte, bool) {
 	return v[5 : 5+size], true
 }
 
+// ObjectBody reports whether v starts with a variant object and returns its
+// concatenated (key, value) member bytes without allocating.
+func ObjectBody(v []byte) ([]byte, bool) {
+	if len(v) < 5 || v[0] != tagObject {
+		return nil, false
+	}
+	size := int(binary.LittleEndian.Uint32(v[1:5]))
+	if size > len(v)-5 {
+		return nil, false
+	}
+	return v[5 : 5+size], true
+}
+
+// DecodeKey decodes the next object member key from an ObjectBody slice
+// without allocating, returning the key bytes and the remaining slice starting
+// at the member value.
+func DecodeKey(body []byte) (key, rest []byte, ok bool) {
+	u, n := binary.Uvarint(body)
+	if n <= 0 || u > uint64(len(body)-n) {
+		return nil, nil, false
+	}
+	end := n + int(u)
+	return body[n:end], body[end:], true
+}
+
 // ElemKind classifies a decoded scalar variant element.
 type ElemKind uint8
 

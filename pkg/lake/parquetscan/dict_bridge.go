@@ -552,6 +552,8 @@ func lookupVariantObjectKey(obj, wantKey []byte) ([]byte, bool) {
 		return nil, false
 	}
 	pos := 5
+	var found []byte
+	var matched bool
 	for pos < end {
 		kLen, n := binary.Uvarint(obj[pos:end])
 		if n <= 0 || pos+n+int(kLen) > end {
@@ -565,12 +567,13 @@ func lookupVariantObjectKey(obj, wantKey []byte) ([]byte, bool) {
 			return nil, false
 		}
 		if len(wantKey) == int(kLen) && string(obj[kStart:kEnd]) == string(wantKey) {
-			return obj[vStart:vEnd], true
+			found = obj[vStart:vEnd]
+			matched = true
 		}
 		pos = vEnd
 	}
 
-	return nil, false
+	return found, matched
 }
 
 func skipVariantValue(b []byte, pos, end int) (int, bool) {

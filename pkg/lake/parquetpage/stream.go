@@ -1194,7 +1194,7 @@ func emitStreamConvertedValue(
 			}
 		default:
 			b := src.bytesAt(elemIdx)
-			if len(b) > 16 {
+			if len(b) > MaxDecimalBytes {
 				return fmt.Errorf("%w: decimal of %d bytes", ErrCorruptPage, len(b))
 			}
 			small, fits := TwosComplement(b, &sc.bigInt)

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	pq "github.com/lynxbase/parquet-go"
+
 	"github.com/lynxbase/lynxdb/pkg/lake/parquetpage"
 )
 
@@ -121,8 +123,8 @@ func TestOlderWriters(t *testing.T) {
 			`{"_time":7,"c0":1593604801,"c1":"616263","v11":42.125}`, `{"_time":7,"c0":1593604801,"c1":"646566","v11":7.7}`,
 		},
 		"nested_maps.snappy.parquet": {
-			`{"_time":7,"a.a.1":true,"a.a.2":false,"b":1,"c":1.0}`, `{"_time":7,"a.a.1":true,"b":1,"c":1.0}`,
-			`{"_time":7,"b":1,"c":1.0}`, `{"_time":7,"b":1,"c":1.0}`, `{"_time":7,"a.a.1":true,"b":1,"c":1.0}`,
+			`{"_time":7,"a.a.1":true,"a.a.2":false,"b":1,"c":1.0}`, `{"_time":7,"a.b.1":true,"b":1,"c":1.0}`,
+			`{"_time":7,"b":1,"c":1.0}`, `{"_time":7,"b":1,"c":1.0}`, `{"_time":7,"a.e.1":true,"b":1,"c":1.0}`,
 			`{"_time":7,"a.f.3":true,"a.f.4":false,"a.f.5":true,"b":1,"c":1.0}`,
 		},
 		"nested_lists.snappy.parquet": {
@@ -247,5 +249,94 @@ func TestDamagedFilesStoreNothing(t *testing.T) {
 		if err != nil && !errors.As(err, &rg) && !strings.Contains(err.Error(), "parquet") {
 			t.Fatalf("byte %d: an error without the row group: %v", at, err)
 		}
+	}
+}
+
+func TestMapDuplicateKeysLastWinsAndNullOverride(t *testing.T) {
+	// Construct a Parquet file whose MAP<STRING, INT64> column has duplicate keys:
+	// row 0: [("a", 1), ("a", 2)]        -> m.a = 2 (last wins, no gathered array)
+	// row 1: [("a", 1), ("a", null)]     -> m.a absent (null overrides earlier non-null)
+	// row 2: [("a", 1), ("b", 10), ("a", 3)] -> m.a = 3, m.b = 10
+	schema := pq.NewSchema("root", pq.Group{
+		"m": pq.Optional(pq.Map(pq.String(), pq.Optional(pq.Int(64)))),
+	})
+	var buf bytes.Buffer
+	w := pq.NewWriter(&buf, schema)
+	rows := []pq.Row{
+		{
+			pq.ValueOf("a").Level(0, 2, 0),
+			pq.ValueOf("a").Level(1, 2, 0),
+			pq.ValueOf(int64(1)).Level(0, 3, 1),
+			pq.ValueOf(int64(2)).Level(1, 3, 1),
+		},
+		{
+			pq.ValueOf("a").Level(0, 2, 0),
+			pq.ValueOf("a").Level(1, 2, 0),
+			pq.ValueOf(int64(1)).Level(0, 3, 1),
+			pq.NullValue().Level(1, 2, 1),
+		},
+		{
+			pq.ValueOf("a").Level(0, 2, 0),
+			pq.ValueOf("b").Level(1, 2, 0),
+			pq.ValueOf("a").Level(1, 2, 0),
+			pq.ValueOf(int64(1)).Level(0, 3, 1),
+			pq.ValueOf(int64(10)).Level(1, 3, 1),
+			pq.ValueOf(int64(3)).Level(1, 3, 1),
+		},
+	}
+	if _, err := w.WriteRows(rows); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(t.TempDir(), "mapdup.parquet")
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, sum, err := readFile(t, path, Options{At: 7, Since: math.MinInt64})
+	if err != nil {
+		t.Fatalf("readFile: %v", err)
+	}
+	if len(sum.Gathered) != 0 {
+		t.Fatalf("expected no gathered fields for MAP duplicate keys, got %v", sum.Gathered)
+	}
+	want := []event{
+		{"_time": int64(7), "m.a": int64(2)},
+		{"_time": int64(7)},
+		{"_time": int64(7), "m.a": int64(3), "m.b": int64(10)},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("MAP last-wins mismatch:\n got  %#v\n want %#v", got, want)
+	}
+}
+
+func TestWideDecimalOver16Bytes(t *testing.T) {
+	// 17-byte FIXED_LEN_BYTE_ARRAY DECIMAL(39, 2) holding 1.23 (unscaled 123).
+	schema := pq.NewSchema("root", pq.Group{
+		"d": pq.Decimal(2, 39, pq.FixedLenByteArrayType(17)),
+	})
+	var buf bytes.Buffer
+	w := pq.NewWriter(&buf, schema)
+	raw17 := make([]byte, 17)
+	raw17[16] = 123
+	if _, err := w.WriteRows([]pq.Row{{pq.FixedLenByteArrayValue(raw17).Level(0, 0, 0)}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(t.TempDir(), "wide.parquet")
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := readFile(t, path, Options{At: 7, Since: math.MinInt64})
+	if err != nil {
+		t.Fatalf("Read 17-byte decimal: %v", err)
+	}
+	if len(got) != 1 || got[0]["d"] != "1.23" {
+		t.Fatalf("17-byte decimal got %#v, want d=\"1.23\"", got)
 	}
 }

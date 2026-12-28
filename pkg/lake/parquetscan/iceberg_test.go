@@ -480,6 +480,56 @@ func TestIcebergProviderDirectS3TimeTravel(t *testing.T) {
 	_ = fmt.Sprint
 }
 
+func TestProvider_OpenTable_BareS3Prefix(t *testing.T) {
+	store := objstore.NewMemStore()
+	type row struct {
+		ID int64 `parquet:"id"`
+	}
+	pqSchema := parquet.NewSchema("root", parquet.Group{
+		"id": parquet.Int(64),
+	})
+	f1 := writeGenericParquet(t, []row{{ID: 1}, {ID: 2}}, pqSchema)
+	putBytes(t, store, "flat/f.parquet", f1)
+	putBytes(t, store, "flat/", nil) // 0-byte folder marker must be ignored
+	putBytes(t, store, "flat/_SUCCESS", []byte("ok"))
+
+	cfg := config.DefaultConfig().Ingest.Load
+	cfg.AllowedS3Buckets = []string{"ingestqa"}
+	guard := load.NewDefaultPolicyGuard(cfg)
+
+	prov := parquetscan.NewProvider(parquetscan.ProviderOptions{
+		PolicyGuard: guard,
+		S3Factory: func(_ context.Context, bucket, _, _ string, _ bool) (objstore.Store, error) {
+			if bucket != "ingestqa" {
+				return nil, objstore.ErrAccessDenied
+			}
+			return nopCloseStore{store}, nil
+		},
+	})
+
+	for _, uri := range []string{
+		"s3://ingestqa/flat/",
+		"s3://ingestqa/flat",
+		"s3://ingestqa/flat/*.parquet",
+	} {
+		t.Run(uri, func(t *testing.T) {
+			src, err := prov.OpenTable(context.Background(), auth.KeyInfo{}, lake.ExternalTableSpec{
+				Name:   "bare",
+				URI:    uri,
+				Format: lake.FormatParquet,
+			}, lake.RowFilter{})
+			if err != nil {
+				t.Fatalf("OpenTable(%q): %v", uri, err)
+			}
+			defer src.(interface{ Close() error }).Close()
+			res := runPPLOnSource(t, context.Background(), src, `source=t | stats count() as cnt`)
+			if got := res.Value(0, 0).Int; got != 2 {
+				t.Fatalf("OpenTable(%q) count = %d, want 2", uri, got)
+			}
+		})
+	}
+}
+
 func putIcebergTwoSnapshotTable(t *testing.T, store *objstore.MemStore, f1, f2 []byte) {
 	t.Helper()
 	// Build minimal valid Avro OCF files inline (null codec, standard Avro header).
