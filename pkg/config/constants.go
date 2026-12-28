@@ -297,6 +297,12 @@ const (
 	// LYNXDB_STORAGE_MERGE_DEFER_WORD_INDEX_TIER defers shallow tier indexes below this output tier.
 	// YAML key: storage.merge_defer_word_index_tier. Default: 0 (always build).
 	LYNXDB_STORAGE_MERGE_DEFER_WORD_INDEX_TIER = "LYNXDB_STORAGE_MERGE_DEFER_WORD_INDEX_TIER"
+	// LYNXDB_STORAGE_MAX_OPEN_FDS bounds open local part and sidecar file descriptors across all indexes.
+	// YAML key: storage.max_open_fds. Default: 0 (unlimited).
+	LYNXDB_STORAGE_MAX_OPEN_FDS = "LYNXDB_STORAGE_MAX_OPEN_FDS"
+	// LYNXDB_STORAGE_MAX_MAPPED_PARTS bounds active local mapped parts and sidecars across all indexes.
+	// YAML key: storage.max_mapped_parts. Default: 0 (unlimited).
+	LYNXDB_STORAGE_MAX_MAPPED_PARTS = "LYNXDB_STORAGE_MAX_MAPPED_PARTS"
 	// LYNXDB_STORAGE_MODE selects the storage engine mode: local, hybrid, or s3_primary.
 	// YAML key: storage.mode. Default: local.
 	LYNXDB_STORAGE_MODE = "LYNXDB_STORAGE_MODE"

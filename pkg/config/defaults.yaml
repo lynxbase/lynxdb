@@ -26,6 +26,8 @@
 #   merge_boost_workers: 0          # Busy worker ceiling under backlog in auto mode (0 = half of CPUs)
 #   lone_rewrite_workers: 0         # Concurrent single-run rewrites across indexes (0 = up to 2)
 #   merge_defer_word_index_tier: 0  # Build word lists, n-grams, and dicts at this tier or on final rewrite (0 = always)
+#   max_open_fds: 0                 # Max open local part and sidecar file descriptors across all indexes (0 = unlimited)
+#   max_mapped_parts: 0             # Max active local mapped parts and sidecars across all indexes (0 = unlimited)
 #   spill_dir: ""                   # Scratch directory for out-of-core spill files (empty = <data_dir>/spill)
 #   max_spill_bytes: 0              # Max disk bytes for out-of-core spill files (0 = auto: min(64gb, 50% of free space))
 #   cold_local_dir: ""              # Second local volume for older partitions (empty = disabled)

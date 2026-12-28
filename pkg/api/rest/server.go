@@ -207,6 +207,8 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 		runtimeCfg.Storage.MergeBoostWorkers = cfg.Storage.MergeBoostWorkers
 		runtimeCfg.Storage.LoneRewriteWorkers = cfg.Storage.LoneRewriteWorkers
 		runtimeCfg.Storage.MergeDeferWordIndexTier = cfg.Storage.MergeDeferWordIndexTier
+		runtimeCfg.Storage.MaxOpenFDs = cfg.Storage.MaxOpenFDs
+		runtimeCfg.Storage.MaxMappedParts = cfg.Storage.MaxMappedParts
 		runtimeCfg.Storage.SpillDir = cfg.Storage.SpillDir
 		runtimeCfg.Storage.MaxSpillBytes = cfg.Storage.MaxSpillBytes
 		if cfg.Storage.Partition > 0 {
@@ -381,6 +383,8 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 			MergeMemory:             runtimeCfg.Storage.MergeMemory.Int64(),
 			MergeWorkers:            runtimeCfg.Storage.MergeWorkers,
 			MergePolicy:             mergePolicy(runtimeCfg.Storage),
+			MaxOpenFDs:              runtimeCfg.Storage.MaxOpenFDs,
+			MaxMappedParts:          runtimeCfg.Storage.MaxMappedParts,
 			MaxQueryWorkers:         runtimeCfg.Query.MaxWorkers,
 			Partition:               cfg.Storage.Partition.Duration(),
 			ColdRecompactRatio:      cfg.Storage.ColdRecompactRatio,

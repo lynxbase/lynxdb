@@ -1,6 +1,7 @@
 package colstore
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
@@ -59,7 +60,7 @@ func (s *Store) PartsDiag(wantActive, wantInactive, wantFilters, wantCreatedAt b
 	var out []PartDiag
 
 	if wantActive {
-		snap := s.Table().Snapshot()
+		snap := s.Table().metaSnapshot()
 		parts := snap.Parts()
 		out = make([]PartDiag, 0, len(parts))
 		for _, h := range parts {
@@ -68,15 +69,33 @@ func (s *Store) PartsDiag(wantActive, wantInactive, wantFilters, wantCreatedAt b
 			loc := h.Entry.Location
 			minT, maxT := h.MetaTimeBounds()
 			var rawBytes int64
+			var filterB, ngramB int64
 			if h.Entry.RawBytes > 0 {
 				rawBytes = int64(h.Entry.RawBytes)
-			} else if h.IsOpen() {
-				rawBytes = int64(h.Part.RawBytes)
 			}
-			var filterB, ngramB int64
-			if wantFilters && h.IsOpen() {
-				filterB = h.FilterBytes()
-				ngramB = h.NgramBytes()
+			if wantFilters {
+				if loc != manifest.LocationS3 {
+					if p, lease, err := h.Pin(context.Background()); err == nil && p != nil {
+						if rawBytes == 0 {
+							rawBytes = int64(p.RawBytes)
+						}
+						filterB = p.FilterBytes()
+						ngramB = p.NgramBytes()
+						lease.Release()
+					}
+				} else if p, lease, ok := h.TryPin(); ok {
+					if rawBytes == 0 {
+						rawBytes = int64(p.RawBytes)
+					}
+					filterB = p.FilterBytes()
+					ngramB = p.NgramBytes()
+					lease.Release()
+				}
+			} else if rawBytes == 0 {
+				if p, lease, ok := h.TryPin(); ok {
+					rawBytes = int64(p.RawBytes)
+					lease.Release()
+				}
 			}
 			var createdNs int64
 			if wantCreatedAt {
@@ -119,7 +138,7 @@ func (s *Store) PartsDiag(wantActive, wantInactive, wantFilters, wantCreatedAt b
 				name: ref.name,
 				loc:  ref.loc,
 				meta: ref.meta,
-				size: int64(len(ref.data)),
+				size: ref.size,
 			})
 		}
 		s.dir.retiredMu.Unlock()

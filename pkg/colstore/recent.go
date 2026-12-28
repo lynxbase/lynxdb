@@ -14,11 +14,27 @@ func (s *Snapshot) Recent(ctx context.Context, limit int) (view *Snapshot, skipp
 	if limit <= 0 || !s.key.empty() {
 		return nil, 0, nil
 	}
-	// If any handle is an unopened lazy remote part, defer to the descending
+	// If any handle is an unopened lazy/evicted part, defer to the descending
 	// time-bounded Scan path so older cold parts are never opened unnecessarily.
-	for _, h := range parts {
-		if !h.IsOpen() {
-			return nil, 0, nil
+	// Pin every resident handle for the duration of this check so pool eviction
+	// cannot unmap a part mid-inspection.
+	var leases []PartLease
+	if !s.prepared && s.rcuStripe < 0 && s.v.pool != nil {
+		leases = make([]PartLease, len(parts))
+		for i, h := range parts {
+			_, lease, ok := h.TryPin()
+			if !ok {
+				releaseLeases(leases[:i])
+				return nil, 0, nil
+			}
+			leases[i] = lease
+		}
+		defer releaseLeases(leases)
+	} else {
+		for _, h := range parts {
+			if !h.IsOpen() {
+				return nil, 0, nil
+			}
 		}
 	}
 	if !slices.ContainsFunc(parts, func(h *Handle) bool { return h.RecentCount() >= limit }) {
@@ -64,11 +80,16 @@ func (s *Snapshot) Recent(ctx context.Context, limit int) (view *Snapshot, skipp
 			h.AheadRecent()
 		}
 	}
-	v := &version{parts: make([]*Handle, 0, len(parts))}
+	v := &version{parts: make([]*Handle, 0, len(parts)), pool: s.v.pool}
 	v.refs.Store(1)
-	result := &Snapshot{v: v}
+	var resultLeases []PartLease
+	if !s.prepared && s.rcuStripe < 0 && s.v.pool != nil {
+		resultLeases = make([]PartLease, 0, len(parts))
+	}
+	result := newSnapshot(v, KeyFilter{}, resultLeases == nil)
 	for _, h := range parts {
 		if err := ctx.Err(); err != nil {
+			releaseLeases(resultLeases)
 			result.Release()
 			return nil, 0, err
 		}
@@ -81,16 +102,45 @@ func (s *Snapshot) Recent(ctx context.Context, limit int) (view *Snapshot, skipp
 		if h.RecentCount() >= limit {
 			small, err := h.RecentBlock()
 			if err != nil {
+				releaseLeases(resultLeases)
 				result.Release()
 				return nil, 0, err
 			}
-			// The secondary block shares its parent's mapping.
+			// The secondary block shares its parent's mapping; keep both the
+			// handle ref and mapping lease alive until viewHandle is released.
 			h.refs.Add(1)
-			viewHandle = NewHandle(small, h.unref)
+			if resultLeases != nil {
+				_, parentLease, ok := h.TryPin()
+				if !ok {
+					h.unref()
+					releaseLeases(resultLeases)
+					result.Release()
+					return nil, 0, nil
+				}
+				parent := h
+				viewHandle = NewHandle(small, func() {
+					parentLease.Release()
+					parent.unref()
+				})
+			} else {
+				viewHandle = NewHandle(small, h.unref)
+			}
 			skipped += n - 1
+		} else if resultLeases != nil {
+			_, lease, ok := h.TryPin()
+			if !ok {
+				releaseLeases(resultLeases)
+				result.Release()
+				return nil, 0, nil
+			}
+			resultLeases = append(resultLeases, lease)
 		}
 		viewHandle.refs.Add(1)
 		v.parts = append(v.parts, viewHandle)
+	}
+	if len(resultLeases) > 0 {
+		result.leases = resultLeases
+		result.prepared = true
 	}
 	return result, skipped, nil
 }

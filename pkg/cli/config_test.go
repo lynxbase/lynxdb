@@ -651,3 +651,22 @@ func TestMergePolicyFlags(t *testing.T) {
 		t.Fatalf("unexpected merge CLI overrides: %+v (storage=%+v)", overrides, s)
 	}
 }
+
+func TestPartPoolFlags(t *testing.T) {
+	resetConfigFlags(t)
+	cmd := newServerCmd(nil)
+	if err := cmd.ParseFlags([]string{
+		"--storage-max-open-fds=32",
+		"--storage-max-mapped-parts=128",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultConfig()
+	overrides, _, err := applyCLIOverrides(cmd, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(overrides) != 2 || cfg.Storage.MaxOpenFDs != 32 || cfg.Storage.MaxMappedParts != 128 {
+		t.Fatalf("unexpected part pool CLI overrides: %+v (storage=%+v)", overrides, cfg.Storage)
+	}
+}

@@ -70,6 +70,7 @@ func openStagedPart(path string) (mappedPart, error) {
 	if err != nil {
 		return mappedPart{}, err
 	}
+	m.f = closeFileAfterMmap(m.f)
 	if readAdvice {
 		adviseSequential(m.data)
 	}

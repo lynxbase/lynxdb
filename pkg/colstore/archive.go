@@ -1,7 +1,6 @@
 package colstore
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -267,11 +266,32 @@ func (w *archiveWriter) add(ctx context.Context, handles []*Handle) error {
 		if ref == nil {
 			return ErrUnknownPart
 		}
-		f, err := w.create(archivePartName(len(w.manifest.Parts)))
+		srcPath := w.dir.partPath(ref.name, ref.loc)
+		if w.dir.pool != nil {
+			if err := w.dir.pool.acquireFD(ctx); err != nil {
+				return err
+			}
+		}
+		srcFile, err := os.Open(srcPath)
 		if err != nil {
+			if w.dir.pool != nil {
+				w.dir.pool.releaseFD()
+			}
 			return err
 		}
-		info, err := copyArchivePart(ctx, f, bytes.NewReader(ref.data))
+		f, err := w.create(archivePartName(len(w.manifest.Parts)))
+		if err != nil {
+			_ = srcFile.Close()
+			if w.dir.pool != nil {
+				w.dir.pool.releaseFD()
+			}
+			return err
+		}
+		info, err := copyArchivePart(ctx, f, srcFile)
+		_ = srcFile.Close()
+		if w.dir.pool != nil {
+			w.dir.pool.releaseFD()
+		}
 		if err == nil {
 			err = syncFile(f)
 		}

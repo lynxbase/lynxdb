@@ -185,6 +185,12 @@ func (s *Store) publishFlush(rec *flushRecord, files []*PartFile) ([]*Handle, er
 		if err := s.Table().Apply(add, remove); err != nil {
 			return err
 		}
+		if rec.events.Rows > 0 {
+			s.uncommittedRows.Add(-int64(rec.events.Rows))
+		}
+		if rec.events.Bytes > 0 {
+			s.uncommittedBytes.Add(-rec.events.Bytes)
+		}
 		if rec.maxWALSeq > s.committedMaxWALSeq {
 			s.committedMaxWALSeq = rec.maxWALSeq
 		}

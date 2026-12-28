@@ -1037,15 +1037,20 @@ func (r *run) leftLacksField(n ir.Node, col string) bool {
 			}
 			defer snap.Release()
 			for _, h := range snap.Parts() {
-				if !h.IsOpen() || h.HasRest() || h.HasObject(col) {
+				p, lease, ok := h.TryPin()
+				if !ok || p.HasRest() || p.HasObject(col) {
+					lease.Release()
 					return false
 				}
-				if _, ok := h.PathID(col); ok {
+				if _, ok := p.PathID(col); ok {
+					lease.Release()
 					return false
 				}
-				if _, ok := h.PathID(shred.RestPath); ok {
+				if _, ok := p.PathID(shred.RestPath); ok {
+					lease.Release()
 					return false
 				}
+				lease.Release()
 			}
 
 			return true

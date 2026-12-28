@@ -112,6 +112,9 @@ type DirOptions struct {
 	// LedgerRetention controls how long committed LoadLedgerEntry records are
 	// retained across manifest compaction/rewrites (default 30 days).
 	LedgerRetention time.Duration
+	// PartPool optionally bounds open local part FDs and active mmap mappings
+	// across all directories of a server.
+	PartPool *PartPool
 	// Logger receives runtime diagnostics such as unreadable part errors.
 	Logger *slog.Logger
 }
@@ -141,6 +144,7 @@ type Dir struct {
 	uploadPool       *mem.BytePool
 	uploadFileFn     UploadFileFunc
 	logger           *slog.Logger
+	pool             *PartPool
 	staging          *s3StagingQueue
 	table            *Table
 	nextID           atomic.Uint64
@@ -205,8 +209,9 @@ type partFileRef struct {
 	// staged is true for locally staged outage files in s3_primary mode.
 	staged bool
 	meta   PartMeta
+	size   int64
 	// data maps the part file, and blocks maps it once more for the
-	// column chunks when they have advice of their own.
+	// column chunks when they have advice of their own (nil when pooled).
 	data   []byte
 	blocks []byte
 }
@@ -255,7 +260,8 @@ func OpenDirWithOptions(path string, opts DirOptions) (*Dir, error) {
 		uploadFileFn:     opts.UploadFile,
 		ledgerRetention:  ledgerRetention,
 		logger:           opts.Logger,
-		table:            NewTable(),
+		pool:             opts.PartPool,
+		table:            NewTableWithPool(opts.PartPool),
 		writerID:         manifest.NewUUIDv7(),
 		live:             map[*Handle]*partFileRef{},
 		retired:          map[retiredKey]*partFileRef{},
@@ -854,14 +860,30 @@ func (d *Dir) newRemoteHandle(entry manifest.PartEntry) (*Handle, *partFileRef) 
 // openStagedFile maps a locally staged s3_primary outage file so flushed rows
 // remain immediately queryable while awaiting FIFO upload to S3.
 func (d *Dir) openStagedFile(filePath, name string, meta PartMeta) (*Handle, *partFileRef, error) {
+	if d.pool != nil {
+		if err := d.pool.acquireFD(context.Background()); err != nil {
+			return nil, nil, err
+		}
+	}
 	f, err := os.Open(filePath)
 	if err != nil {
+		if d.pool != nil {
+			d.pool.releaseFD()
+		}
 		return nil, nil, err
 	}
 	data, err := mmap.Map(f, mmap.RDONLY, 0)
 	if err != nil {
 		f.Close()
+		if d.pool != nil {
+			d.pool.releaseFD()
+		}
 		return nil, nil, err
+	}
+	f = closeFileAfterMmap(f)
+	holdsFD := f != nil
+	if !holdsFD && d.pool != nil {
+		d.pool.releaseFD()
 	}
 	var hint part.TailHint
 	if len(data) >= 64 {
@@ -874,19 +896,30 @@ func (d *Dir) openStagedFile(filePath, name string, meta PartMeta) (*Handle, *pa
 		data:   data,
 		policy: part.LocalIOPolicy(),
 		advise: false,
+		pool:   d.pool,
 	}
 	p, err := part.OpenSource(context.Background(), src, hint)
 	if err != nil {
 		_ = data.Unmap()
-		f.Close()
+		if f != nil {
+			f.Close()
+		}
+		if holdsFD && d.pool != nil {
+			d.pool.releaseFD()
+		}
 		return nil, nil, err
 	}
 	entry := buildPartEntry(name, manifest.LocationLocal, meta, p, uint64(len(data)))
-	ref := &partFileRef{name: name, loc: manifest.LocationLocal, staged: true, meta: meta, data: data}
+	ref := &partFileRef{name: name, loc: manifest.LocationLocal, staged: true, meta: meta, size: int64(len(data)), data: data}
 	rk := retiredKey{name: name, loc: manifest.LocationLocal}
 	h := NewHandle(p, func() {
 		_ = data.Unmap()
-		f.Close()
+		if f != nil {
+			f.Close()
+		}
+		if holdsFD && d.pool != nil {
+			d.pool.releaseFD()
+		}
 		d.retiredMu.Lock()
 		if d.retired[rk] == ref {
 			_ = os.Remove(filePath)
@@ -1182,6 +1215,7 @@ type localMMapSource struct {
 	policy part.IOPolicy
 	advise bool
 	dir    string
+	pool   *PartPool
 }
 
 var (
@@ -1189,12 +1223,35 @@ var (
 	_ part.BlobSidecarOpener = (*localMMapSource)(nil)
 )
 
-func (s *localMMapSource) OpenBlobSidecar(_ context.Context, ref part.BlobSidecarRef) (part.PartSource, error) {
+func (s *localMMapSource) OpenBlobSidecar(ctx context.Context, ref part.BlobSidecarRef) (part.PartSource, error) {
 	if s.dir == "" || ref.Name == "" {
 		return nil, part.ErrCorrupt
 	}
-
-	return part.OpenLocalBlobSidecar(filepath.Join(s.dir, filepath.Base(ref.Name)), ref.Name)
+	path := filepath.Join(s.dir, filepath.Base(ref.Name))
+	if s.pool == nil {
+		return part.OpenLocalBlobSidecar(path, ref.Name)
+	}
+	if err := s.pool.acquireFD(ctx); err != nil {
+		return nil, err
+	}
+	sc, err := part.OpenLocalBlobSidecar(path, ref.Name)
+	if err != nil {
+		s.pool.releaseFD()
+		return nil, err
+	}
+	holdsFD := part.KeepFileOpenAfterMmap
+	if !holdsFD {
+		s.pool.releaseFD()
+	}
+	s.pool.mapped.Add(1)
+	if s.pool.overCap() {
+		s.pool.evictIfOverCap()
+	}
+	return &pooledSidecarSource{
+		LocalFileBlobSidecarSource: sc,
+		pool:                       s.pool,
+		holdsFD:                    holdsFD,
+	}, nil
 }
 
 func (s *localMMapSource) ID() part.PartID         { return s.id }
@@ -1381,20 +1438,26 @@ func (d *Dir) open(name string, meta PartMeta) (*Handle, *partFileRef, error) {
 	return d.openAt(name, manifest.LocationLocal, meta)
 }
 
-// openAt maps a part file at loc (LocationLocal or LocationLocalCold) using
-// identical zero-copy mmap DirectPartSource and wraps it in a handle that
-// unmaps it, and deletes it once dead, when its last reader is gone.
-func (d *Dir) openAt(name string, loc manifest.Location, meta PartMeta) (*Handle, *partFileRef, error) {
-	file := d.partPath(name, loc)
+func (d *Dir) openLocalMapping(ctx context.Context, file, name string, loc manifest.Location) (*localMapping, error) {
+	if d.pool != nil {
+		if err := d.pool.acquireFD(ctx); err != nil {
+			return nil, err
+		}
+	}
 	f, err := os.Open(file)
 	if err != nil {
-		return nil, nil, err
+		if d.pool != nil {
+			d.pool.releaseFD()
+		}
+		return nil, err
 	}
 	data, err := mmap.Map(f, mmap.RDONLY, 0)
 	if err != nil {
 		f.Close()
-
-		return nil, nil, err
+		if d.pool != nil {
+			d.pool.releaseFD()
+		}
+		return nil, err
 	}
 	var hint part.TailHint
 	var blocks mmap.MMap
@@ -1413,14 +1476,21 @@ func (d *Dir) openAt(name string, loc manifest.Location, meta PartMeta) (*Handle
 		if blocks, err = mmap.Map(f, mmap.RDONLY, 0); err != nil {
 			_ = data.Unmap()
 			f.Close()
-
-			return nil, nil, err
+			if d.pool != nil {
+				d.pool.releaseFD()
+			}
+			return nil, err
 		}
 		adviseRandom(blocks)
 	}
 	var etag string
 	if fi, serr := f.Stat(); serr == nil {
 		etag = fmt.Sprintf("%x-%x", fi.ModTime().UnixNano(), fi.Size())
+	}
+	f = closeFileAfterMmap(f)
+	holdsFD := f != nil
+	if !holdsFD && d.pool != nil {
+		d.pool.releaseFD()
 	}
 	src := &localMMapSource{
 		id:     part.PartID{Key: name, ETag: etag, Size: int64(len(data))},
@@ -1429,30 +1499,77 @@ func (d *Dir) openAt(name string, loc manifest.Location, meta PartMeta) (*Handle
 		policy: part.LocalIOPolicy(),
 		advise: readAdvice,
 		dir:    d.dirForLocation(loc),
+		pool:   d.pool,
 	}
-	p, err := part.OpenSource(context.Background(), src, hint)
+	p, err := part.OpenSource(ctx, src, hint)
 	if err != nil {
 		_ = data.Unmap()
 		if blocks != nil {
 			_ = blocks.Unmap()
 		}
-		f.Close()
-
-		return nil, nil, err
+		if f != nil {
+			f.Close()
+		}
+		if holdsFD && d.pool != nil {
+			d.pool.releaseFD()
+		}
+		return nil, err
 	}
 	if readAdvice {
 		p.Detach()
 		p.SetDirReadAhead(func(off, n int) { adviseWillNeed(data, off, n) })
 	}
-	entry := buildPartEntry(name, loc, meta, p, uint64(len(data)))
-	ref := &partFileRef{name: name, loc: loc, meta: meta, data: data, blocks: blocks}
+	return &localMapping{
+		part:    p,
+		data:    data,
+		blocks:  blocks,
+		f:       f,
+		holdsFD: holdsFD,
+	}, nil
+}
+
+// openAt maps a part file at loc (LocationLocal or LocationLocalCold) using
+// identical zero-copy mmap DirectPartSource and wraps it in a handle that
+// unmaps it, and deletes it once dead, when its last reader is gone.
+func (d *Dir) openAt(name string, loc manifest.Location, meta PartMeta) (*Handle, *partFileRef, error) {
+	file := d.partPath(name, loc)
+	m, err := d.openLocalMapping(context.Background(), file, name, loc)
+	if err != nil {
+		return nil, nil, err
+	}
+	entry := buildPartEntry(name, loc, meta, m.part, uint64(len(m.data)))
 	rk := retiredKey{name: name, loc: loc}
-	h := NewHandle(p, func() {
-		_ = data.Unmap()
-		if blocks != nil {
-			_ = blocks.Unmap()
+	if d.pool != nil {
+		ref := &partFileRef{name: name, loc: loc, meta: meta, size: int64(len(m.data))}
+		h := newPooledHandle(
+			entry,
+			d.pool,
+			m,
+			func(ctx context.Context) (*localMapping, error) {
+				return d.openLocalMapping(ctx, file, name, loc)
+			},
+			func() {
+				d.retiredMu.Lock()
+				if d.retired[rk] == ref {
+					os.Remove(file)
+					delete(d.retired, rk)
+				}
+				d.retiredMu.Unlock()
+			},
+		)
+		h.IndexName = d.indexName
+		h.onDamaged = d.markHandleDamaged
+		return h, ref, nil
+	}
+	ref := &partFileRef{name: name, loc: loc, meta: meta, size: int64(len(m.data)), data: m.data, blocks: m.blocks}
+	h := NewHandle(m.part, func() {
+		_ = m.data.Unmap()
+		if m.blocks != nil {
+			_ = m.blocks.Unmap()
 		}
-		f.Close()
+		if m.f != nil {
+			m.f.Close()
+		}
 		d.retiredMu.Lock()
 		if d.retired[rk] == ref {
 			os.Remove(file)
@@ -1463,7 +1580,7 @@ func (d *Dir) openAt(name string, loc manifest.Location, meta PartMeta) (*Handle
 	h.PartMeta = meta
 	h.Entry = entry
 	h.IndexName = d.indexName
-	h.setMappedRanges(data, blocks)
+	h.setMappedRanges(m.data, m.blocks)
 	h.onDamaged = d.markHandleDamaged
 
 	return h, ref, nil
@@ -1590,6 +1707,10 @@ func (d *Dir) ReleasePages() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for h, ref := range d.live {
+		if h.pool != nil {
+			h.releasePages()
+			continue
+		}
 		if ref.data != nil {
 			adviseDontNeed(ref.data)
 		}
@@ -2314,8 +2435,8 @@ func (d *Dir) commitWithWALAndLedger(add []*PartFile, remove []*Handle, walFn wa
 	}
 	if d.onRetire != nil {
 		for _, h := range remove {
-			if h.IsOpen() {
-				d.onRetire(h.CacheID())
+			if cid := h.MetaCacheID(); cid != 0 {
+				d.onRetire(cid)
 			}
 		}
 	}
@@ -2460,7 +2581,9 @@ func (d *Dir) CommitLocationSwap(old []*Handle, target manifest.Location, hooks 
 	}
 	if d.onRetire != nil {
 		for _, h := range old {
-			d.onRetire(h.CacheID())
+			if cid := h.MetaCacheID(); cid != 0 {
+				d.onRetire(cid)
+			}
 		}
 	}
 	d.trim()
@@ -2724,7 +2847,7 @@ func (d *Dir) rewrite() error {
 		return nil
 	}
 	entries := make([]manifest.PartEntry, 0, len(d.live)+len(d.missingCold))
-	snap := d.table.Snapshot()
+	snap := d.table.metaSnapshot()
 	defer snap.Release()
 	for _, h := range snap.Parts() {
 		entries = append(entries, h.Entry)
@@ -2829,8 +2952,8 @@ func (d *Dir) Close() error {
 	d.failed.CompareAndSwap(nil, &ErrClosed)
 	if d.onRetire != nil {
 		for h := range d.live {
-			if h.IsOpen() {
-				d.onRetire(h.CacheID())
+			if cid := h.MetaCacheID(); cid != 0 {
+				d.onRetire(cid)
 			}
 		}
 	}

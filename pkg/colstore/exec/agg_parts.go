@@ -386,27 +386,28 @@ func (x *execution) sumPartInts(snap *colstore.Snapshot) (*countedParts, error) 
 		if err := x.check(); err != nil {
 			return nil, err
 		}
-		if h.Rows == 0 {
+		if h.MetaRows() == 0 {
 			continue
 		}
 		hMinT, hMaxT := h.MetaTimeBounds()
 		if lo > hi || hMaxT < lo || hMinT > hi {
-			if h.IsOpen() {
-				skippedByTime += int64(h.NumBlocks())
+			if p, lease, ok := h.TryPin(); ok {
+				skippedByTime += int64(p.NumBlocks())
+				lease.Release()
 			} else {
 				skippedByTime++
 			}
 
 			continue
 		}
-		if !h.IsOpen() {
-			if _, err := h.EnsureOpen(x.ctx); err != nil {
-				allDone = false
+		p, lease, err := h.Pin(x.ctx)
+		if err != nil {
+			allDone = false
 
-				continue
-			}
+			continue
 		}
-		if h.HasRest() || !h.HasPartIntSums() {
+		if p.HasRest() || !p.HasPartIntSums() {
+			lease.Release()
 			allDone = false
 
 			continue
@@ -415,13 +416,13 @@ func (x *execution) sumPartInts(snap *colstore.Snapshot) (*countedParts, error) 
 		partOK := true
 		for ai := range ap.args {
 			e := ap.args[ai].expr
-			pid, hasPath := h.PathID(q.paths[e.path])
+			pid, hasPath := p.PathID(q.paths[e.path])
 			if !hasPath {
 				argSums[ai] = nil
 
 				continue
 			}
-			stored, known := h.CachedKinds(pid)
+			stored, known := p.CachedKinds(pid)
 			if e.kind == KindAny {
 				if !known || stored&^(kindBit(vec.KindInt)|kindBit(vec.KindNull)) != 0 {
 					partOK = false
@@ -438,8 +439,9 @@ func (x *execution) sumPartInts(snap *colstore.Snapshot) (*countedParts, error) 
 
 				continue
 			}
-			pis, err := h.PartIntSums(pid)
+			pis, err := p.PartIntSums(pid)
 			if err != nil {
+				lease.Release()
 				return nil, err
 			}
 			if pis == nil {
@@ -450,18 +452,19 @@ func (x *execution) sumPartInts(snap *colstore.Snapshot) (*countedParts, error) 
 			argSums[ai] = pis
 		}
 		if !partOK {
+			lease.Release()
 			allDone = false
 
 			continue
 		}
 
-		numBlocks := h.NumBlocks()
-		if h.MinTime >= lo && h.MaxTime <= hi {
+		numBlocks := p.NumBlocks()
+		if p.MinTime >= lo && p.MaxTime <= hi {
 			ensureWorker()
 			for wi, ws := range ap.words {
 				switch ws.op {
 				case wordRows:
-					a.words[wi] += int64(h.Rows)
+					a.words[wi] += int64(p.Rows)
 				case wordCount, wordCountInt:
 					if pis := argSums[ws.arg]; pis != nil {
 						a.words[wi] += int64(pis.TotalCount)
@@ -472,12 +475,13 @@ func (x *execution) sumPartInts(snap *colstore.Snapshot) (*countedParts, error) 
 					}
 				}
 			}
-			c.parts[h.Part] = struct{}{}
+			c.parts[p] = struct{}{}
 			nBlocks := int64(numBlocks)
 			c.blocks += nBlocks
 			a.w.byDirectory += nBlocks
 			a.w.blocks += nBlocks
-			a.w.matched += int64(h.Rows)
+			a.w.matched += int64(p.Rows)
+			lease.Release()
 
 			continue
 		}
@@ -485,7 +489,7 @@ func (x *execution) sumPartInts(snap *colstore.Snapshot) (*countedParts, error) 
 		// Part straddles [lo, hi]: settle interior blocks in O(blocks) and leave
 		// only boundary-straddling blocks for snap.Scan.
 		for blk := range numBlocks {
-			bRows, bMinT, bMaxT := h.BlockStats(blk)
+			bRows, bMinT, bMaxT := p.BlockStats(blk)
 			if bMaxT < lo || bMinT > hi {
 				skippedByTime++
 
@@ -512,12 +516,13 @@ func (x *execution) sumPartInts(snap *colstore.Snapshot) (*countedParts, error) 
 					}
 				}
 			}
-			c.markBlock(h.Part, blk, numBlocks)
+			c.markBlock(p, blk, numBlocks)
 			c.blocks++
 			a.w.byDirectory++
 			a.w.blocks++
 			a.w.matched += int64(bRows)
 		}
+		lease.Release()
 	}
 
 	if c != nil {

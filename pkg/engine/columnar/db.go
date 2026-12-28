@@ -60,6 +60,10 @@ type Config struct {
 	MergePolicy          colstore.MergePolicy
 	Backpressure         colstore.BackpressureConfig
 	BackpressureObserver colstore.BackpressureObserver
+	// MaxOpenFDs bounds open local part and sidecar file descriptors across all indexes (0 = unlimited).
+	MaxOpenFDs int
+	// MaxMappedParts bounds active local mapped parts and sidecars across all indexes (0 = unlimited).
+	MaxMappedParts int
 	// MaxQueryWorkers caps per-query scan parallelism; zero uses GOMAXPROCS
 	// when idle and 3/4 of GOMAXPROCS under active ingest pressure.
 	MaxQueryWorkers int
@@ -195,6 +199,17 @@ func Open(cfg Config) (*DB, error) {
 	}
 	if cfg.MaxQueryWorkers < 0 {
 		return nil, errors.New("columnar: max query workers must not be negative")
+	}
+	if cfg.MaxOpenFDs < 0 {
+		return nil, errors.New("columnar: max open fds must not be negative")
+	}
+	if cfg.MaxMappedParts < 0 {
+		return nil, errors.New("columnar: max mapped parts must not be negative")
+	}
+	if cfg.Store.PartPool == nil {
+		cfg.Store.PartPool = colstore.NewPartPool(cfg.MaxOpenFDs, cfg.MaxMappedParts)
+	} else if cfg.MaxOpenFDs > 0 || cfg.MaxMappedParts > 0 {
+		cfg.Store.PartPool.SetLimits(cfg.MaxOpenFDs, cfg.MaxMappedParts)
 	}
 	cfg.Store.MergeBudget = cfg.Store.MergeMemoryBudget()
 	if cfg.MergePolicy != (colstore.MergePolicy{}) {
@@ -1123,6 +1138,22 @@ func (db *DB) SetMergePolicy(policy colstore.MergePolicy, workers int) {
 	}
 }
 
+// SetPartPoolLimits dynamically updates server-wide local part FD and active
+// mapping caps and evicts excess unpinned LRU entries immediately.
+func (db *DB) SetPartPoolLimits(maxOpenFDs, maxMappedParts int) {
+	if db.cfg.Store.PartPool != nil {
+		db.cfg.Store.PartPool.SetLimits(maxOpenFDs, maxMappedParts)
+	}
+}
+
+// PartPoolStats returns live server-wide local part mapping pool statistics.
+func (db *DB) PartPoolStats() colstore.PartPoolStats {
+	if db.cfg.Store.PartPool == nil {
+		return colstore.PartPoolStats{}
+	}
+	return db.cfg.Store.PartPool.Stats()
+}
+
 // AdmitIngest checks pressure before a durable write enters the WAL.
 // Replay and application of admitted records must not reject them again.
 func (db *DB) AdmitIngest(ctx context.Context) error { return db.cfg.Store.Admission.Admit(ctx) }
@@ -2010,16 +2041,65 @@ type IndexStats struct {
 	Settings Settings
 }
 
+// IndexMetrics holds lock-free O(1) aggregate metrics for one index,
+// dedicated to Prometheus /metrics scrapes without O(parts) work or lock contention.
+type IndexMetrics struct {
+	Name string
+	colstore.StoreMetrics
+}
+
 // BufferedBytes counts accepted input awaiting a committed flush across
-// all indexes, including those with no disk parts.
+// all indexes, including those with no disk parts, without locking shards.
 func (db *DB) BufferedBytes() int64 {
 	var total int64
 	for _, s := range db.all() {
-		snap, buffered := s.StatsSnapshot()
-		snap.Release()
-		total += buffered.Bytes
+		total += s.UncommittedBytes()
 	}
 	return total
+}
+
+// LargestIndexMetrics returns lock-free O(1) aggregate metrics for up to limit
+// indexes ordered by committed bytes descending (ties broken by name ascending)
+// and reports how many indexes were omitted.
+func (db *DB) LargestIndexMetrics(limit int) ([]IndexMetrics, int) {
+	type namedStore struct {
+		name  string
+		store *colstore.Store
+	}
+	db.mu.RLock()
+	if db.closed || len(db.stores) == 0 {
+		db.mu.RUnlock()
+		return nil, 0
+	}
+	total := len(db.stores)
+	if limit <= 0 {
+		db.mu.RUnlock()
+		return nil, total
+	}
+	items := make([]namedStore, 0, total)
+	for name, s := range db.stores {
+		items = append(items, namedStore{name: name, store: s})
+	}
+	db.mu.RUnlock()
+
+	metrics := make([]IndexMetrics, len(items))
+	for i, it := range items {
+		metrics[i] = IndexMetrics{
+			Name:         it.name,
+			StoreMetrics: it.store.MetricsSnapshot(),
+		}
+	}
+	if len(metrics) <= limit {
+		sort.Slice(metrics, func(i, j int) bool { return metrics[i].Name < metrics[j].Name })
+		return metrics, 0
+	}
+	sort.Slice(metrics, func(i, j int) bool {
+		if metrics[i].Bytes != metrics[j].Bytes {
+			return metrics[i].Bytes > metrics[j].Bytes
+		}
+		return metrics[i].Name < metrics[j].Name
+	})
+	return metrics[:limit], len(metrics) - limit
 }
 
 // LargestIndexes describes up to limit indexes by committed bytes and
@@ -2094,9 +2174,16 @@ func (db *DB) Index(name string) (IndexStats, bool) {
 		default:
 			st.LocalHotBytes += sz
 		}
-		if h.IsOpen() {
-			st.FilterBytes += h.FilterBytes()
-			st.NgramBytes += h.NgramBytes()
+		if h.Entry.Location != manifest.LocationS3 {
+			if p, lease, err := h.Pin(context.Background()); err == nil && p != nil {
+				st.FilterBytes += p.FilterBytes()
+				st.NgramBytes += p.NgramBytes()
+				lease.Release()
+			}
+		} else if p, lease, ok := h.TryPin(); ok {
+			st.FilterBytes += p.FilterBytes()
+			st.NgramBytes += p.NgramBytes()
+			lease.Release()
 		}
 		st.Parts++
 	}
@@ -2132,11 +2219,16 @@ func (db *DB) Usage(index string, sections func(path string) bool) (u IndexUsage
 	defer snap.Release()
 	u.Tiers = map[int]*TierUsage{}
 	for _, h := range snap.Parts() {
-		if _, err := h.EnsureOpen(context.Background()); err != nil {
+		p, lease, err := h.Pin(context.Background())
+		if err != nil {
 			return u, true, fmt.Errorf("columnar: index %s: %w", index, err)
 		}
-		if err := h.AddUsage(&u.Usage, sections); err != nil {
-			return u, true, fmt.Errorf("columnar: index %s: %w", index, err)
+		aerr := p.AddUsage(&u.Usage, sections)
+		rows := p.Rows
+		size := int64(p.Size())
+		lease.Release()
+		if aerr != nil {
+			return u, true, fmt.Errorf("columnar: index %s: %w", index, aerr)
 		}
 		t := u.Tiers[h.Tier]
 		if t == nil {
@@ -2144,8 +2236,8 @@ func (db *DB) Usage(index string, sections func(path string) bool) (u IndexUsage
 			u.Tiers[h.Tier] = t
 		}
 		t.Parts++
-		t.Rows += h.Rows
-		t.Bytes += int64(h.Size())
+		t.Rows += rows
+		t.Bytes += size
 	}
 
 	return u, true, nil
@@ -2178,15 +2270,24 @@ func (db *DB) OpenPartsUsage(index string) (u part.Usage, settings Settings, ok 
 	snap := store.Table().Snapshot()
 	defer snap.Release()
 	for _, h := range snap.Parts() {
+		var p *part.Part
+		var lease colstore.PartLease
 		if h.Entry.Location != manifest.LocationS3 {
-			if _, oerr := h.EnsureOpen(context.Background()); oerr != nil {
+			var oerr error
+			p, lease, oerr = h.Pin(context.Background())
+			if oerr != nil {
 				return u, st, true, fmt.Errorf("columnar: index %s: %w", index, oerr)
 			}
+		} else {
+			var ok bool
+			p, lease, ok = h.TryPin()
+			if !ok {
+				continue
+			}
 		}
-		if !h.IsOpen() {
-			continue
-		}
-		if aerr := h.AddUsage(&u, nil); aerr != nil {
+		aerr := p.AddUsage(&u, nil)
+		lease.Release()
+		if aerr != nil {
 			return u, st, true, fmt.Errorf("columnar: index %s: %w", index, aerr)
 		}
 	}
@@ -2225,14 +2326,8 @@ func (db *DB) Compact(index string) (Compaction, bool, error) {
 }
 
 func partsAndBytes(s *colstore.Store) (parts int, bytes int64) {
-	snap := s.Table().Snapshot()
-	defer snap.Release()
-	for _, h := range snap.Parts() {
-		parts++
-		bytes += int64(h.MetaSize())
-	}
-
-	return parts, bytes
+	sum := s.Table().Summary()
+	return sum.Parts, sum.Bytes
 }
 
 // ExplainColumn tells, for the string column of path, what an even sample
@@ -2247,7 +2342,12 @@ func (db *DB) ExplainColumn(index, path string, blocks int) (e part.ColumnExplai
 	defer snap.Release()
 	total := 0
 	for _, h := range snap.Parts() {
-		total += h.NumBlocks()
+		p, lease, perr := h.Pin(context.Background())
+		if perr != nil {
+			return e, true, fmt.Errorf("columnar: index %s: %w", index, perr)
+		}
+		total += p.NumBlocks()
+		lease.Release()
 	}
 	every := max((total+blocks-1)/max(blocks, 1), 1)
 	seen := 0
@@ -2258,8 +2358,14 @@ func (db *DB) ExplainColumn(index, path string, blocks int) (e part.ColumnExplai
 	}
 	e.Path = path
 	for _, h := range snap.Parts() {
-		if err := h.ExplainColumn(&e, pick); err != nil {
-			return e, true, fmt.Errorf("columnar: index %s: %w", index, err)
+		p, lease, perr := h.Pin(context.Background())
+		if perr != nil {
+			return e, true, fmt.Errorf("columnar: index %s: %w", index, perr)
+		}
+		xerr := p.ExplainColumn(&e, pick)
+		lease.Release()
+		if xerr != nil {
+			return e, true, fmt.Errorf("columnar: index %s: %w", index, xerr)
 		}
 	}
 

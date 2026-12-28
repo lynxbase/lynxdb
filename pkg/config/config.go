@@ -97,6 +97,10 @@ type StorageConfig struct {
 	LoneRewriteWorkers int `yaml:"lone_rewrite_workers" json:"lone_rewrite_workers"`
 	// MergeDeferWordIndexTier defers word index, n-gram filter, and dictionary construction on local intermediate tiers below this output tier (0 = always build).
 	MergeDeferWordIndexTier int `yaml:"merge_defer_word_index_tier" json:"merge_defer_word_index_tier"`
+	// MaxOpenFDs bounds open local part and sidecar file descriptors across all indexes (0 = unlimited).
+	MaxOpenFDs int `yaml:"max_open_fds" json:"max_open_fds"`
+	// MaxMappedParts bounds active local mapped parts and sidecars across all indexes via refcounted LRU eviction (0 = unlimited).
+	MaxMappedParts int `yaml:"max_mapped_parts" json:"max_mapped_parts"`
 	// SpillDir holds out-of-core spill scratch files. Empty defaults to <data_dir>/spill.
 	SpillDir string `yaml:"spill_dir" json:"spill_dir"`
 	// MaxSpillBytes caps disk bytes used by out-of-core spill files. Zero auto-sizes to min(64gb, 50% of free space on spill_dir).

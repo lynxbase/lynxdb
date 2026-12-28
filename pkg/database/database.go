@@ -92,6 +92,10 @@ type Config struct {
 	// MergePolicy configures live-reloadable merge concurrency, fan-in,
 	// backlog pacing, and deferred indexing controls.
 	MergePolicy colstore.MergePolicy
+	// MaxOpenFDs bounds open local part and sidecar file descriptors across all indexes (0 = unlimited).
+	MaxOpenFDs int
+	// MaxMappedParts bounds active local mapped parts and sidecars across all indexes (0 = unlimited).
+	MaxMappedParts int
 	// Catalog optionally binds index creation, deletion, and settings updates
 	// to an S3 CAS catalog assigning immutable ULID index_id directories.
 	Catalog *manifest.S3Catalog
@@ -397,6 +401,8 @@ func Open(cfg Config) (*DB, error) {
 		},
 		Backpressure:         cfg.Backpressure,
 		BackpressureObserver: cfg.BackpressureObserver,
+		MaxOpenFDs:           cfg.MaxOpenFDs,
+		MaxMappedParts:       cfg.MaxMappedParts,
 		Store: colstore.StoreOptions{
 			WriteObserver:          writeObs,
 			OnDiskFull:             db.noteFull,
@@ -662,6 +668,17 @@ func (db *DB) SetIngestBufferWaitTimeout(d time.Duration) {
 	db.ingestBudget.SetWaitTimeout(d)
 }
 
+// SetPartPoolLimits dynamically updates the server-wide open local part FD
+// and active mapped part limits, evicting excess unpinned mappings immediately.
+func (db *DB) SetPartPoolLimits(maxOpenFDs, maxMappedParts int) {
+	db.core.SetPartPoolLimits(maxOpenFDs, maxMappedParts)
+}
+
+// PartPoolStats returns live server-wide local part mapping pool statistics.
+func (db *DB) PartPoolStats() colstore.PartPoolStats {
+	return db.core.PartPoolStats()
+}
+
 // SetMaxIndexes updates the maximum allowed index count (0 = unlimited).
 func (db *DB) SetMaxIndexes(limit int) {
 	db.core.SetMaxIndexes(limit)
@@ -734,6 +751,12 @@ func (db *DB) BufferedBytes() int64 { return db.core.BufferedBytes() }
 // LargestIndexes returns statistics for the largest indexes and the number omitted.
 func (db *DB) LargestIndexes(limit int) ([]columnar.IndexStats, int) {
 	return db.core.LargestIndexes(limit)
+}
+
+// LargestIndexMetrics returns lock-free O(1) aggregate metrics for up to limit
+// indexes ordered by committed bytes descending and reports how many were omitted.
+func (db *DB) LargestIndexMetrics(limit int) ([]columnar.IndexMetrics, int) {
+	return db.core.LargestIndexMetrics(limit)
 }
 
 // Stats describes every index in the order of their names.
@@ -812,22 +835,27 @@ func (db *DB) Fields(index string) ([]string, bool) {
 	defer b.Release()
 	var restCol vec.Column
 	for _, h := range snap.Parts() {
-		for _, p := range h.Paths() {
-			if !seen[p] {
-				seen[p] = true
-				out = append(out, p)
-			}
-		}
-		restID, hasRest := h.PathID(shred.RestPath)
-		if !hasRest || !h.IsOpen() {
+		p, lease, err := h.Pin(context.Background())
+		if err != nil {
 			continue
 		}
-		for i := 0; i < h.NumBlocks(); i++ {
-			has, err := h.HasColumnKindContext(context.Background(), i, restID, vec.KindVariant)
+		for _, path := range p.Paths() {
+			if !seen[path] {
+				seen[path] = true
+				out = append(out, path)
+			}
+		}
+		restID, hasRest := p.PathID(shred.RestPath)
+		if !hasRest {
+			lease.Release()
+			continue
+		}
+		for i := 0; i < p.NumBlocks(); i++ {
+			has, err := p.HasColumnKindContext(context.Background(), i, restID, vec.KindVariant)
 			if err != nil || !has {
 				continue
 			}
-			if err := h.OpenBlock(i, &b); err != nil {
+			if err := p.OpenBlock(i, &b); err != nil {
 				continue
 			}
 			ref, ok := b.Column(restID, vec.KindVariant)
@@ -852,6 +880,8 @@ func (db *DB) Fields(index string) ([]string, bool) {
 				})
 			}
 		}
+		b.Release()
+		lease.Release()
 	}
 	sort.Strings(out)
 

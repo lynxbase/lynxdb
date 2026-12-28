@@ -61,6 +61,8 @@ var (
 	flagStorageMergeBoostWorkers       int
 	flagStorageLoneRewriteWorkers      int
 	flagStorageMergeDeferWordIndexTier int
+	flagStorageMaxOpenFDs              int
+	flagStorageMaxMappedParts          int
 	flagStorageSpillDir                string
 	flagStorageMaxSpillBytes           string
 	flagStorageColdLocalDir            string
@@ -131,6 +133,8 @@ func newServerCmd(app *App) *cobra.Command {
 	serverCmd.Flags().IntVar(&flagStorageMergeBoostWorkers, "storage-merge-boost-workers", 0, "Busy worker ceiling under backlog in auto mode (0 = half of CPUs)")
 	serverCmd.Flags().IntVar(&flagStorageLoneRewriteWorkers, "storage-lone-rewrite-workers", 0, "Concurrent single-run rewrites across indexes (0 = up to 2)")
 	serverCmd.Flags().IntVar(&flagStorageMergeDeferWordIndexTier, "storage-merge-defer-word-index-tier", 0, "Build word lists, n-grams, and dicts at this output tier or on final rewrite (0 = always)")
+	serverCmd.Flags().IntVar(&flagStorageMaxOpenFDs, "storage-max-open-fds", 0, "Max open local part and sidecar file descriptors across all indexes (0 = unlimited)")
+	serverCmd.Flags().IntVar(&flagStorageMaxMappedParts, "storage-max-mapped-parts", 0, "Max active local mapped parts and sidecars across all indexes (0 = unlimited)")
 	serverCmd.Flags().StringVar(&flagStorageSpillDir, "storage-spill-dir", "", "Scratch directory for out-of-core spill files (empty = <data_dir>/spill)")
 	serverCmd.Flags().StringVar(&flagStorageMaxSpillBytes, "storage-max-spill-bytes", "", "Max disk bytes for out-of-core spill files (0 = auto)")
 	serverCmd.Flags().StringVar(&flagStorageColdLocalDir, "storage-cold-local-dir", "", "Second local volume directory for older partitions (empty = disabled)")

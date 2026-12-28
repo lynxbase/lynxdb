@@ -272,6 +272,14 @@ var nextPartCacheID atomic.Uint64
 // CacheID returns the process-unique identifier for this immutable part.
 func (p *Part) CacheID() uint64 { return p.cacheID }
 
+// SetCacheID overrides the part's process-unique cache identifier so an
+// immutable local part remapped after pool eviction preserves result-cache identity.
+func (p *Part) SetCacheID(id uint64) {
+	if p != nil && id != 0 {
+		p.cacheID = id
+	}
+}
+
 func (p *Part) hasGroupWordIndex() bool {
 	return p.incompatFlags&IncompatGroupWordIndex != 0
 }

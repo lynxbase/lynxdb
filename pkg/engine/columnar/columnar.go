@@ -816,10 +816,13 @@ func snapshotHasPath(snap *colstore.Snapshot, name string) bool {
 		return false
 	}
 	for _, h := range snap.Parts() {
-		if !h.IsOpen() {
+		p, lease, ok := h.TryPin()
+		if !ok {
 			continue
 		}
-		if _, ok := h.PathID(name); ok {
+		_, found := p.PathID(name)
+		lease.Release()
+		if found {
 			return true
 		}
 	}
@@ -1024,21 +1027,29 @@ func (r *run) describe(src ir.Source) ([]map[string]event.Value, error) {
 		if err := r.ctx.Err(); err != nil {
 			return nil, err
 		}
-		paths := h.Paths()
+		p, lease, err := h.Pin(r.ctx)
+		if err != nil {
+			return nil, err
+		}
+		paths := p.Paths()
 		for _, path := range paths {
 			if _, seen := kinds[path]; !seen {
 				kinds[path] = 0
 				names = append(names, path)
 			}
 		}
-		restID, hasRest := h.PathID(shred.RestPath)
+		restID, hasRest := p.PathID(shred.RestPath)
 		// The first and the last block, then blocks spread between them.
-		n := h.NumBlocks()
+		n := p.NumBlocks()
 		for _, i := range spread(n, describedBlocks) {
 			if err := r.ctx.Err(); err != nil {
+				b.Release()
+				lease.Release()
 				return nil, err
 			}
-			if err := h.OpenBlock(i, &b); err != nil {
+			if err := p.OpenBlock(i, &b); err != nil {
+				b.Release()
+				lease.Release()
 				return nil, err
 			}
 			for _, ref := range b.Columns() {
@@ -1067,6 +1078,8 @@ func (r *run) describe(src ir.Source) ([]map[string]event.Value, error) {
 				}
 			}
 		}
+		b.Release()
+		lease.Release()
 	}
 	sort.Strings(names)
 	rows := make([]map[string]event.Value, len(names))

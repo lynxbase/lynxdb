@@ -265,12 +265,15 @@ func ManifestTailHint(e manifest.PartEntry) part.TailHint {
 }
 
 // NeedsPrepare reports whether s contains any unopened lazy or LocationS3
-// handle that requires time-range pruning and remote open preparation.
-// In local mmap mode, every handle is eagerly open and non-S3 so this inlines
-// to a tight pointer/location loop with zero allocations.
+// handle, or requires bounded-pool pinning before reading.
+// In unbounded local mmap mode, every handle is eagerly open and non-S3 so
+// this inlines to a tight pointer/location loop with zero allocations.
 func (s *Snapshot) NeedsPrepare() bool {
-	if s == nil {
+	if s == nil || s.prepared {
 		return false
+	}
+	if s.rcuStripe < 0 && s.v.pool != nil {
+		return len(s.v.parts) > 0
 	}
 	for _, h := range s.v.parts {
 		if !h.IsOpen() || h.Entry.Location == manifest.LocationS3 {
@@ -281,11 +284,12 @@ func (s *Snapshot) NeedsPrepare() bool {
 }
 
 // PrepareTimeRange prunes parts outside [minT, maxT] using manifest metadata
-// before opening any surviving lazy LocationS3 handles concurrently.
+// before opening and pinning any surviving lazy/pooled handles concurrently.
 //
-// In local mmap mode (all handles already open and non-S3), PrepareTimeRange
-// inlines its fast path and returns (s, false, nil) with zero allocations.
-// When owned is true, the caller must call prepared.Release() when done.
+// In unbounded local mmap mode (all handles already open and non-S3),
+// PrepareTimeRange inlines its fast path and returns (s, false, nil) with zero
+// allocations. When owned is true, the caller must call prepared.Release()
+// when done.
 func (s *Snapshot) PrepareTimeRange(ctx context.Context, minT, maxT int64) (prepared *Snapshot, owned bool, err error) {
 	if !s.NeedsPrepare() {
 		return s, false, nil
@@ -300,24 +304,29 @@ func (s *Snapshot) prepareTimeRangeSlow(ctx context.Context, minT, maxT int64) (
 		minT, maxT = math.MinInt64, math.MaxInt64
 	}
 	if minT > maxT {
-		return keepWithKey(nil, s.key), true, nil
+		return keepPrepared(nil, s.key, nil), true, nil
 	}
 
-	// Prune by manifest time bounds BEFORE opening lazy S3 parts (0 S3 GETs for pruned parts).
+	// Prune by manifest time bounds BEFORE opening lazy S3 or evicted local parts.
 	surviving := make([]*Handle, 0, len(parts))
+	leases := make([]PartLease, 0, len(parts))
 	var needOpen []int
 	for _, h := range parts {
 		lo, hi := h.MetaTimeBounds()
 		if hi < minT || lo > maxT {
 			continue
 		}
-		if !h.IsOpen() {
-			needOpen = append(needOpen, len(surviving))
-		}
+		idx := len(surviving)
 		surviving = append(surviving, h)
+		if _, lease, ok := h.TryPin(); ok {
+			leases = append(leases, lease)
+		} else {
+			leases = append(leases, PartLease{})
+			needOpen = append(needOpen, idx)
+		}
 	}
 	if len(surviving) == 0 {
-		return keepWithKey(nil, s.key), true, nil
+		return keepPrepared(nil, s.key, nil), true, nil
 	}
 
 	tracker := SkippedS3TrackerFrom(ctx)
@@ -328,7 +337,8 @@ func (s *Snapshot) prepareTimeRangeSlow(ctx context.Context, minT, maxT int64) (
 		openErrs := make([]error, len(needOpen))
 		workers := min(len(needOpen), max(4, runtime.GOMAXPROCS(0)))
 		if workers == 1 {
-			_, openErrs[0] = surviving[needOpen[0]].EnsureOpen(ctx)
+			idx := needOpen[0]
+			_, leases[idx], openErrs[0] = surviving[idx].Pin(ctx)
 		} else {
 			var next atomic.Int64
 			var wg sync.WaitGroup
@@ -341,7 +351,8 @@ func (s *Snapshot) prepareTimeRangeSlow(ctx context.Context, minT, maxT int64) (
 							openErrs[i] = ctx.Err()
 							continue
 						}
-						_, openErrs[i] = surviving[needOpen[i]].EnsureOpen(ctx)
+						idx := needOpen[i]
+						_, leases[idx], openErrs[i] = surviving[idx].Pin(ctx)
 					}
 				}()
 			}
@@ -362,8 +373,10 @@ func (s *Snapshot) prepareTimeRangeSlow(ctx context.Context, minT, maxT int64) (
 					skipped[idx] = true
 					continue
 				}
+				releaseLeases(leases)
 				return nil, false, fmt.Errorf("%w: %w", ErrS3Unavailable, oerr)
 			}
+			releaseLeases(leases)
 			if isPartReadFault(oerr) {
 				return nil, false, h.MarkDamaged(oerr)
 			}
@@ -373,14 +386,22 @@ func (s *Snapshot) prepareTimeRangeSlow(ctx context.Context, minT, maxT int64) (
 
 	ioStats := objstore.IOStatsFrom(ctx)
 	kept := surviving[:0]
+	keptLeases := leases[:0]
 	for i, h := range surviving {
 		if skipped != nil && skipped[i] {
+			leases[i].Release()
 			continue
 		}
 		if h.Entry.Location == manifest.LocationS3 {
 			ioStats.RecordPartRead()
 		}
 		kept = append(kept, h)
+		if leases[i].h != nil {
+			keptLeases = append(keptLeases, leases[i])
+		}
 	}
-	return keepWithKey(kept, s.key), true, nil
+	if len(keptLeases) == 0 {
+		keptLeases = nil
+	}
+	return keepPrepared(kept, s.key, keptLeases), true, nil
 }
