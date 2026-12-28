@@ -44,23 +44,30 @@ func snapshotRestHasKeys(ctx context.Context, snap *colstore.Snapshot, want []st
 	defer b.Release()
 	var col vec.Column
 	for _, h := range snap.Parts() {
-		if !h.IsOpen() || remaining == 0 {
-			continue
+		if remaining == 0 {
+			break
 		}
-		restID, ok := h.PathID(shred.RestPath)
+		p, lease, ok := h.TryPin()
 		if !ok {
 			continue
 		}
-		n := h.NumBlocks()
+		restID, ok := p.PathID(shred.RestPath)
+		if !ok {
+			lease.Release()
+			continue
+		}
+		n := p.NumBlocks()
 		for i := 0; i < n && remaining > 0; i++ {
 			if ctx != nil && ctx.Err() != nil {
+				b.Release()
+				lease.Release()
 				return found
 			}
-			has, err := h.HasColumnKindContext(ctx, i, restID, vec.KindVariant)
+			has, err := p.HasColumnKindContext(ctx, i, restID, vec.KindVariant)
 			if err != nil || !has {
 				continue
 			}
-			if err := h.OpenBlock(i, &b); err != nil {
+			if err := p.OpenBlock(i, &b); err != nil {
 				continue
 			}
 			ref, ok := b.Column(restID, vec.KindVariant)
@@ -90,6 +97,8 @@ func snapshotRestHasKeys(ctx context.Context, snap *colstore.Snapshot, want []st
 				})
 			}
 		}
+		b.Release()
+		lease.Release()
 	}
 
 	return found
@@ -266,20 +275,22 @@ func (r *run) absentFrom(scan *ir.Scan, read []string) []string {
 			defer snap.Release()
 			partHasRest := false
 			for _, h := range snap.Parts() {
-				if !h.IsOpen() {
+				p, lease, ok := h.TryPin()
+				if !ok {
 					hasUnopened = true
 					continue
 				}
-				events = events || h.Rows > 0
-				if _, ok := h.PathID(shred.RestPath); ok {
+				events = events || p.Rows > 0
+				if _, ok := p.PathID(shred.RestPath); ok {
 					partHasRest = true
 					hasRest = true
 				}
 				for i, f := range read {
-					if _, ok := h.PathID(f); ok || h.HasObject(f) {
+					if _, ok := p.PathID(f); ok || p.HasObject(f) {
 						held[i] = true
 					}
 				}
+				lease.Release()
 			}
 			if partHasRest {
 				var missing []string

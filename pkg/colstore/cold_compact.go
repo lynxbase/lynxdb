@@ -575,33 +575,33 @@ func canPromoteInPlace(job *coldCompactJob) bool {
 	return true
 }
 
-// openHandlesForMerge opens only the selected inputs concurrently when
-// multiple unopened lazy handles must be fetched.
-func openHandlesForMerge(ctx context.Context, inputs []*Handle) ([]*part.Part, error) {
+// openHandlesForMerge opens and pins only the selected inputs concurrently when
+// multiple unopened lazy or evicted handles must be loaded.
+func openHandlesForMerge(ctx context.Context, inputs []*Handle) ([]*part.Part, []PartLease, error) {
 	srcs := make([]*part.Part, len(inputs))
+	leases := make([]PartLease, len(inputs))
 	var needOpen []int
 	for i, h := range inputs {
-		if h.IsOpen() {
-			p, err := h.EnsureOpen(ctx)
-			if err != nil {
-				return nil, err
-			}
+		if p, lease, ok := h.TryPin(); ok {
 			srcs[i] = p
+			leases[i] = lease
 			continue
 		}
 		needOpen = append(needOpen, i)
 	}
 	if len(needOpen) == 0 {
-		return srcs, nil
+		return srcs, leases, nil
 	}
 	if len(needOpen) == 1 {
 		idx := needOpen[0]
-		p, err := inputs[idx].EnsureOpen(ctx)
+		p, lease, err := inputs[idx].Pin(ctx)
 		if err != nil {
-			return nil, err
+			releaseLeases(leases)
+			return nil, nil, err
 		}
 		srcs[idx] = p
-		return srcs, nil
+		leases[idx] = lease
+		return srcs, leases, nil
 	}
 	errs := make([]error, len(needOpen))
 	workers := min(len(needOpen), max(4, runtime.GOMAXPROCS(0)))
@@ -617,17 +617,18 @@ func openHandlesForMerge(ctx context.Context, inputs []*Handle) ([]*part.Part, e
 					continue
 				}
 				idx := needOpen[k]
-				srcs[idx], errs[k] = inputs[idx].EnsureOpen(ctx)
+				srcs[idx], leases[idx], errs[k] = inputs[idx].Pin(ctx)
 			}
 		}()
 	}
 	wg.Wait()
 	for _, err := range errs {
 		if err != nil {
-			return nil, err
+			releaseLeases(leases)
+			return nil, nil, err
 		}
 	}
-	return srcs, nil
+	return srcs, leases, nil
 }
 
 // mergeColdOverlap downloads and merges ONLY job.coldInputs + job.deltaInputs,
@@ -664,13 +665,14 @@ func (s *Store) mergeColdOverlap(job coldCompactJob) (err error) {
 		coldBytesRead += int64(h.MetaSize())
 	}
 
-	srcs, err := openHandlesForMerge(s.mergeCtx, inputs)
+	srcs, leases, err := openHandlesForMerge(s.mergeCtx, inputs)
 	if err != nil {
 		if s.closed.Load() {
 			return errStopped
 		}
 		return err
 	}
+	defer releaseLeases(leases)
 
 	var rows uint64
 	for _, p := range srcs {

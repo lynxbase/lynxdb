@@ -177,6 +177,9 @@ type StoreOptions struct {
 	// LedgerRetention controls how long committed LoadLedgerEntry records are
 	// retained across manifest rewrites (zero uses default 30 days).
 	LedgerRetention time.Duration
+	// PartPool optionally bounds open local part FDs and active mmap mappings
+	// across all stores of a server.
+	PartPool *PartPool
 }
 
 const (
@@ -437,6 +440,7 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 		UploadPool:       opts.UploadPool,
 		UploadFile:       opts.UploadFile,
 		LedgerRetention:  opts.LedgerRetention,
+		PartPool:         opts.PartPool,
 		Logger:           opts.Logger,
 	})
 	if err != nil {
@@ -2613,14 +2617,19 @@ func (s *Store) runWordIndexMismatch(run sortedRun) bool {
 	}
 	wantWordIndex := !s.noWordIndex.Load()
 	for _, h := range run.parts {
-		if !h.IsOpen() || h.Part == nil {
+		p, lease, ok := h.TryPin()
+		if !ok || p == nil {
+			lease.Release()
 			continue
 		}
+		var mismatch bool
 		if wantWordIndex {
-			if h.Part.NoWordIndex() && h.Part.HasStringColumns() {
-				return true
-			}
-		} else if h.Part.HasWordIndex() {
+			mismatch = p.NoWordIndex() && p.HasStringColumns()
+		} else {
+			mismatch = p.HasWordIndex()
+		}
+		lease.Release()
+		if mismatch {
 			return true
 		}
 	}
@@ -2990,11 +2999,12 @@ const recheckEvery = time.Hour
 
 // recheck has every read of the parts check what it reads again.
 func (s *Store) recheck() {
-	snap := s.Table().Snapshot()
+	snap := s.Table().metaSnapshot()
 	defer snap.Release()
 	for _, h := range snap.Parts() {
-		if h.IsOpen() {
-			h.Recheck()
+		if p, lease, ok := h.TryPin(); ok {
+			p.Recheck()
+			lease.Release()
 		}
 	}
 }
@@ -3414,6 +3424,8 @@ func (s *Store) mergeRuns(runs []sortedRun, intermediate, lone bool) (err error)
 	started := time.Now()
 	var inputs []*Handle
 	var srcs []*part.Part
+	var leases []PartLease
+	defer func() { releaseLeases(leases) }()
 	var rows uint64
 	tier := 0
 	targetLoc := manifest.LocationLocal
@@ -3424,12 +3436,15 @@ func (s *Store) mergeRuns(runs []sortedRun, intermediate, lone bool) (err error)
 	for _, r := range runs {
 		tier = max(tier, r.tier)
 		for _, h := range r.parts {
-			p, oerr := h.EnsureOpen(s.mergeCtx)
+			p, lease, oerr := h.Pin(s.mergeCtx)
 			if oerr != nil {
 				return oerr
 			}
 			inputs = append(inputs, h)
 			srcs = append(srcs, p)
+			if lease.h != nil {
+				leases = append(leases, lease)
+			}
 			rows += p.Rows
 			if h.Entry.Location == manifest.LocationS3 && s.dir.objStore != nil && s.dir.s3Manifest != nil {
 				targetLoc = manifest.LocationS3
@@ -3485,6 +3500,9 @@ func (s *Store) mergeRuns(runs []sortedRun, intermediate, lone bool) (err error)
 	}
 	if err := rm.plan(s.mergeCtx, n); err != nil {
 		if errors.Is(err, ErrMergeMemory) && len(runs) > 2 {
+			// Release input mapping leases before splitting into smaller sub-merges.
+			releaseLeases(leases)
+			leases = nil
 			// Leave an unmatched run for the next turn. Each commit
 			// replaces only its own inputs and strictly reduces the count.
 			mid := (len(runs) + 1) / 2

@@ -1,6 +1,7 @@
 package colstore
 
 import (
+	"context"
 	"encoding/binary"
 	"slices"
 	"strings"
@@ -53,13 +54,22 @@ func (v *version) foldedNames(candidates timeFolds) []string {
 	// A column can first appear in any part. Collect proofs first, then
 	// check only their paths against the in-memory path tables.
 	for _, h := range v.parts {
-		if h.lazyOpen != nil || h.Part == nil {
+		if h.lazyOpen != nil {
 			if !candidates.addRemote(h.Entry.TimeFolds) {
 				return nil
 			}
-		} else {
-			h.RangeTimeFolds(candidates.add)
+			continue
 		}
+		p, lease, err := h.Pin(context.Background())
+		if err != nil || p == nil {
+			lease.Release()
+			if !candidates.addRemote(h.Entry.TimeFolds) {
+				return nil
+			}
+			continue
+		}
+		p.RangeTimeFolds(candidates.add)
+		lease.Release()
 	}
 	var names []string
 	for path, f := range candidates {
@@ -67,14 +77,20 @@ func (v *version) foldedNames(candidates timeFolds) []string {
 			continue
 		}
 		for _, h := range v.parts {
-			if h.lazyOpen != nil || h.Part == nil {
+			if h.lazyOpen != nil {
 				continue
 			}
-			if id, ok := h.PathID(path); ok {
-				f = f.Intersect(h.TimeFold(id))
-				if !f.Valid() {
-					break
-				}
+			p, lease, err := h.Pin(context.Background())
+			if err != nil || p == nil {
+				lease.Release()
+				continue
+			}
+			if id, ok := p.PathID(path); ok {
+				f = f.Intersect(p.TimeFold(id))
+			}
+			lease.Release()
+			if !f.Valid() {
+				break
 			}
 		}
 		if f.Valid() {

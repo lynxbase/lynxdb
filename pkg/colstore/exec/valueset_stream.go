@@ -1025,6 +1025,17 @@ var estimateBlockPool = mem.Pool[part.Block]{Reset: func(b *part.Block) bool {
 // over snap by evaluating only the filter on up to 16 evenly-spaced blocks
 // across time-matching parts without decoding the projected key column.
 func EstimateFilterRows(ctx context.Context, snap *colstore.Snapshot, plan Node, opts ValueSetOptions) (estRows, totalRows uint64, err error) {
+	if snap.NeedsPrepare() {
+		minT, maxT := scanTimeBounds(plan)
+		prepared, owned, perr := snap.PrepareTimeRange(ctx, minT, maxT)
+		if perr != nil {
+			return 0, 0, perr
+		}
+		if owned {
+			defer prepared.Release()
+			snap = prepared
+		}
+	}
 	q, err := compileContext(ctx, snap, plan)
 	if err != nil {
 		return 0, 0, err
@@ -1041,7 +1052,7 @@ func EstimateFilterRows(ctx context.Context, snap *colstore.Snapshot, plan Node,
 		if hasTime && (hi < q.opts.MinTime || lo > q.opts.MaxTime) {
 			continue
 		}
-		totalRows += h.Rows
+		totalRows += h.MetaRows()
 		if q.filter == nil {
 			continue
 		}

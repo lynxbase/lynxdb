@@ -88,7 +88,7 @@ func (d *Dir) PinBackupSnapshot(ctx context.Context) (*BackupSnapshot, error) {
 		d.mu.Unlock()
 		return nil, ErrClosed
 	}
-	snap := d.table.Snapshot()
+	snap := d.table.metaSnapshot()
 	seq := d.seq
 	epoch := d.epoch
 	walWM := d.walWatermarkSeq.Load()

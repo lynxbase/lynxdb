@@ -812,22 +812,27 @@ func (db *DB) Fields(index string) ([]string, bool) {
 	defer b.Release()
 	var restCol vec.Column
 	for _, h := range snap.Parts() {
-		for _, p := range h.Paths() {
-			if !seen[p] {
-				seen[p] = true
-				out = append(out, p)
-			}
-		}
-		restID, hasRest := h.PathID(shred.RestPath)
-		if !hasRest || !h.IsOpen() {
+		p, lease, err := h.Pin(context.Background())
+		if err != nil {
 			continue
 		}
-		for i := 0; i < h.NumBlocks(); i++ {
-			has, err := h.HasColumnKindContext(context.Background(), i, restID, vec.KindVariant)
+		for _, path := range p.Paths() {
+			if !seen[path] {
+				seen[path] = true
+				out = append(out, path)
+			}
+		}
+		restID, hasRest := p.PathID(shred.RestPath)
+		if !hasRest {
+			lease.Release()
+			continue
+		}
+		for i := 0; i < p.NumBlocks(); i++ {
+			has, err := p.HasColumnKindContext(context.Background(), i, restID, vec.KindVariant)
 			if err != nil || !has {
 				continue
 			}
-			if err := h.OpenBlock(i, &b); err != nil {
+			if err := p.OpenBlock(i, &b); err != nil {
 				continue
 			}
 			ref, ok := b.Column(restID, vec.KindVariant)
@@ -852,6 +857,8 @@ func (db *DB) Fields(index string) ([]string, bool) {
 				})
 			}
 		}
+		b.Release()
+		lease.Release()
 	}
 	sort.Strings(out)
 

@@ -2094,9 +2094,16 @@ func (db *DB) Index(name string) (IndexStats, bool) {
 		default:
 			st.LocalHotBytes += sz
 		}
-		if h.IsOpen() {
-			st.FilterBytes += h.FilterBytes()
-			st.NgramBytes += h.NgramBytes()
+		if h.Entry.Location != manifest.LocationS3 {
+			if p, lease, err := h.Pin(context.Background()); err == nil && p != nil {
+				st.FilterBytes += p.FilterBytes()
+				st.NgramBytes += p.NgramBytes()
+				lease.Release()
+			}
+		} else if p, lease, ok := h.TryPin(); ok {
+			st.FilterBytes += p.FilterBytes()
+			st.NgramBytes += p.NgramBytes()
+			lease.Release()
 		}
 		st.Parts++
 	}
@@ -2132,11 +2139,16 @@ func (db *DB) Usage(index string, sections func(path string) bool) (u IndexUsage
 	defer snap.Release()
 	u.Tiers = map[int]*TierUsage{}
 	for _, h := range snap.Parts() {
-		if _, err := h.EnsureOpen(context.Background()); err != nil {
+		p, lease, err := h.Pin(context.Background())
+		if err != nil {
 			return u, true, fmt.Errorf("columnar: index %s: %w", index, err)
 		}
-		if err := h.AddUsage(&u.Usage, sections); err != nil {
-			return u, true, fmt.Errorf("columnar: index %s: %w", index, err)
+		aerr := p.AddUsage(&u.Usage, sections)
+		rows := p.Rows
+		size := int64(p.Size())
+		lease.Release()
+		if aerr != nil {
+			return u, true, fmt.Errorf("columnar: index %s: %w", index, aerr)
 		}
 		t := u.Tiers[h.Tier]
 		if t == nil {
@@ -2144,8 +2156,8 @@ func (db *DB) Usage(index string, sections func(path string) bool) (u IndexUsage
 			u.Tiers[h.Tier] = t
 		}
 		t.Parts++
-		t.Rows += h.Rows
-		t.Bytes += int64(h.Size())
+		t.Rows += rows
+		t.Bytes += size
 	}
 
 	return u, true, nil
@@ -2178,15 +2190,24 @@ func (db *DB) OpenPartsUsage(index string) (u part.Usage, settings Settings, ok 
 	snap := store.Table().Snapshot()
 	defer snap.Release()
 	for _, h := range snap.Parts() {
+		var p *part.Part
+		var lease colstore.PartLease
 		if h.Entry.Location != manifest.LocationS3 {
-			if _, oerr := h.EnsureOpen(context.Background()); oerr != nil {
+			var oerr error
+			p, lease, oerr = h.Pin(context.Background())
+			if oerr != nil {
 				return u, st, true, fmt.Errorf("columnar: index %s: %w", index, oerr)
 			}
+		} else {
+			var ok bool
+			p, lease, ok = h.TryPin()
+			if !ok {
+				continue
+			}
 		}
-		if !h.IsOpen() {
-			continue
-		}
-		if aerr := h.AddUsage(&u, nil); aerr != nil {
+		aerr := p.AddUsage(&u, nil)
+		lease.Release()
+		if aerr != nil {
 			return u, st, true, fmt.Errorf("columnar: index %s: %w", index, aerr)
 		}
 	}
@@ -2247,7 +2268,12 @@ func (db *DB) ExplainColumn(index, path string, blocks int) (e part.ColumnExplai
 	defer snap.Release()
 	total := 0
 	for _, h := range snap.Parts() {
-		total += h.NumBlocks()
+		p, lease, perr := h.Pin(context.Background())
+		if perr != nil {
+			return e, true, fmt.Errorf("columnar: index %s: %w", index, perr)
+		}
+		total += p.NumBlocks()
+		lease.Release()
 	}
 	every := max((total+blocks-1)/max(blocks, 1), 1)
 	seen := 0
@@ -2258,8 +2284,14 @@ func (db *DB) ExplainColumn(index, path string, blocks int) (e part.ColumnExplai
 	}
 	e.Path = path
 	for _, h := range snap.Parts() {
-		if err := h.ExplainColumn(&e, pick); err != nil {
-			return e, true, fmt.Errorf("columnar: index %s: %w", index, err)
+		p, lease, perr := h.Pin(context.Background())
+		if perr != nil {
+			return e, true, fmt.Errorf("columnar: index %s: %w", index, perr)
+		}
+		xerr := p.ExplainColumn(&e, pick)
+		lease.Release()
+		if xerr != nil {
+			return e, true, fmt.Errorf("columnar: index %s: %w", index, xerr)
 		}
 	}
 

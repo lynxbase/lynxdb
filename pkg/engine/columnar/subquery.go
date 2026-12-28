@@ -520,24 +520,29 @@ func snapshotStringOnly(snap *colstore.Snapshot, path string) bool {
 		strOrNull = uint8(1<<vec.KindString) | nullBit
 	)
 	for _, h := range snap.Parts() {
-		if !h.IsOpen() || h.HasRest() || h.HasObject(path) {
+		p, lease, ok := h.TryPin()
+		if !ok || p.HasRest() || p.HasObject(path) {
+			lease.Release()
 			return false
 		}
 		for i := 1; i < len(path); i++ {
 			if path[i] == '.' {
-				if ancID, ok := h.PathID(path[:i]); ok {
-					kinds, known := h.CachedKinds(ancID)
+				if ancID, ok := p.PathID(path[:i]); ok {
+					kinds, known := p.CachedKinds(ancID)
 					if !known || kinds&^nullBit != 0 {
+						lease.Release()
 						return false
 					}
 				}
 			}
 		}
-		id, ok := h.PathID(path)
+		id, ok := p.PathID(path)
 		if !ok {
+			lease.Release()
 			continue
 		}
-		kinds, ok := h.CachedKinds(id)
+		kinds, ok := p.CachedKinds(id)
+		lease.Release()
 		if !ok || kinds&^strOrNull != 0 {
 			return false
 		}
@@ -1939,13 +1944,14 @@ func (r *run) estimateScanRows(scan *ir.Scan) (uint64, bool) {
 	minT, maxT := earliest.UnixNano(), latest.UnixNano()
 	var total uint64
 	for _, h := range snap.Parts() {
-		if hasMin && h.MaxTime < minT {
+		lo, hi := h.MetaTimeBounds()
+		if hasMin && hi < minT {
 			continue
 		}
-		if hasMax && h.MinTime >= maxT {
+		if hasMax && lo >= maxT {
 			continue
 		}
-		total += h.Rows
+		total += h.MetaRows()
 	}
 
 	return total, true

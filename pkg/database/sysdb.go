@@ -452,8 +452,9 @@ func (db *DB) sysTableSummary(name string, wantSnapshotExtras bool) (sysdb.UserT
 			for _, h := range parts {
 				if h.Entry.RawBytes > 0 {
 					uncompressedBytes += int64(h.Entry.RawBytes)
-				} else if h.IsOpen() {
-					uncompressedBytes += int64(h.Part.RawBytes)
+				} else if p, lease, ok := h.TryPin(); ok {
+					uncompressedBytes += int64(p.RawBytes)
+					lease.Release()
 				}
 				partIDs[h.Partition] = struct{}{}
 			}

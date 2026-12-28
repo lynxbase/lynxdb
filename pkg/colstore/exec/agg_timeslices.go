@@ -181,30 +181,31 @@ func (x *execution) countByTimeSlices(ctx context.Context, snap *colstore.Snapsh
 	allPartsCovered := true
 
 	for _, h := range parts {
-		if h.Rows == 0 {
+		if h.MetaRows() == 0 {
 			continue
 		}
 		hMinT, hMaxT := h.MetaTimeBounds()
 		if hMaxT < lo || hMinT > hi {
-			if h.IsOpen() {
-				skippedOutOfRange += int64(h.NumBlocks())
+			if p, lease, ok := h.TryPin(); ok {
+				skippedOutOfRange += int64(p.NumBlocks())
+				lease.Release()
 			} else {
 				skippedOutOfRange++
 			}
 			continue
+		}
+		if !h.IsOpen() {
+			if _, err := h.EnsureOpen(ctx); err != nil {
+				// Leave unopened/unavailable remote parts to snap.Scan error policy.
+				allPartsCovered = false
+				continue
+			}
 		}
 		if counted != nil && counted.skip(h.Part, 0) {
 			continue
 		}
 		if cachedParts != nil {
 			if _, ok := cachedParts[h.Part]; ok {
-				allPartsCovered = false
-				continue
-			}
-		}
-		if !h.IsOpen() {
-			if _, err := h.EnsureOpen(ctx); err != nil {
-				// Leave unopened/unavailable remote parts to snap.Scan error policy.
 				allPartsCovered = false
 				continue
 			}

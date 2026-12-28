@@ -168,47 +168,56 @@ func (r *run) computeColumnStats(names []string, col string) (opt.ColumnStats, b
 
 	for _, snap := range snaps {
 		for _, h := range snap.Parts() {
-			if h.Rows == 0 {
+			if h.MetaRows() == 0 {
 				continue
 			}
-			if !h.IsOpen() || h.HasRest() || h.HasObject(col) {
+			p, lease, ok := h.TryPin()
+			if !ok || p.HasRest() || p.HasObject(col) {
+				lease.Release()
 				return opt.ColumnStats{}, false
 			}
 			for i := 1; i < len(col); i++ {
 				if col[i] == '.' {
-					if ancID, ok := h.PathID(col[:i]); ok {
-						stored, known := h.CachedKinds(ancID)
+					if ancID, ok := p.PathID(col[:i]); ok {
+						stored, known := p.CachedKinds(ancID)
 						if !known || stored&^nullBit != 0 {
+							lease.Release()
 							return opt.ColumnStats{}, false
 						}
 					}
 				}
 			}
-			pid, hasPath := h.PathID(col)
+			pid, hasPath := p.PathID(col)
 			if !hasPath {
+				lease.Release()
 				continue
 			}
-			stored, known := h.CachedKinds(pid)
+			stored, known := p.CachedKinds(pid)
 			if known {
 				nonNull := stored &^ nullBit
 				observedKinds |= nonNull
 				if observedKinds != 0 && observedKinds != intBit && observedKinds != strBit {
+					lease.Release()
 					return opt.ColumnStats{}, false
 				}
 				if nonNull == 0 {
+					lease.Release()
 					continue
 				}
 				if nonNull == strBit {
 					var carry uint64
-					maxRows, carry = bits.Add64(maxRows, h.Rows, 0)
+					maxRows, carry = bits.Add64(maxRows, p.Rows, 0)
+					lease.Release()
 					if carry != 0 {
 						return opt.ColumnStats{}, false
 					}
 					continue
 				}
-				numBlocks := h.NumBlocks()
+				numBlocks := p.NumBlocks()
 				for blk := range numBlocks {
-					if err := h.OpenBlock(blk, &b); err != nil {
+					if err := p.OpenBlock(blk, &b); err != nil {
+						b.Release()
+						lease.Release()
 						return opt.ColumnStats{}, false
 					}
 					ref, ok := b.Column(pid, vec.KindInt)
@@ -224,17 +233,23 @@ func (r *run) computeColumnStats(names []string, col string) (opt.ColumnStats, b
 					var carry uint64
 					maxRows, carry = bits.Add64(maxRows, uint64(ref.Count), 0)
 					if carry != 0 {
+						b.Release()
+						lease.Release()
 						return opt.ColumnStats{}, false
 					}
 				}
+				b.Release()
+				lease.Release()
 				continue
 			}
 
 			// Fallback when part-level CachedKinds is unavailable: inspect
 			// block directories directly without decoding chunks.
-			numBlocks := h.NumBlocks()
+			numBlocks := p.NumBlocks()
 			for blk := range numBlocks {
-				if err := h.OpenBlock(blk, &b); err != nil {
+				if err := p.OpenBlock(blk, &b); err != nil {
+					b.Release()
+					lease.Release()
 					return opt.ColumnStats{}, false
 				}
 				for kind := vec.KindBool; kind <= vec.KindVariant; kind++ {
@@ -244,6 +259,8 @@ func (r *run) computeColumnStats(names []string, col string) (opt.ColumnStats, b
 					}
 					observedKinds |= uint8(1) << kind
 					if observedKinds != intBit && observedKinds != strBit {
+						b.Release()
+						lease.Release()
 						return opt.ColumnStats{}, false
 					}
 					if kind == vec.KindInt {
@@ -257,10 +274,14 @@ func (r *run) computeColumnStats(names []string, col string) (opt.ColumnStats, b
 					var carry uint64
 					maxRows, carry = bits.Add64(maxRows, uint64(ref.Count), 0)
 					if carry != 0 {
+						b.Release()
+						lease.Release()
 						return opt.ColumnStats{}, false
 					}
 				}
 			}
+			b.Release()
+			lease.Release()
 		}
 	}
 

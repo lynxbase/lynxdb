@@ -1,0 +1,479 @@
+package colstore
+
+import (
+	"context"
+	"os"
+	"sync"
+	"sync/atomic"
+	"unsafe"
+
+	"github.com/blevesearch/mmap-go"
+
+	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/objstore"
+)
+
+// PartPoolStats reports live counters of a server-wide PartPool.
+type PartPoolStats struct {
+	MaxOpenFDs     int64
+	MaxMappedParts int64
+	OpenFDs        int64
+	MappedParts    int64
+	Evictions      uint64
+}
+
+type rcuStripe struct {
+	active atomic.Int64
+	_      [56]byte
+}
+
+// PartPool bounds active local part mappings (storage.max_mapped_parts) and
+// open local part file descriptors (storage.max_open_fds) across all indexes
+// in a server using a refcounted CLOCK (second-chance) LRU.
+//
+// Hot-path Handle.Pin hits on resident handles perform a single handle-local
+// atomic CAS without acquiring pool.mu and with zero heap allocations. When
+// both limits are 0 (unbounded), snapshots enter a cache-line-striped RCU fast
+// path so unbounded queries incur zero per-part pinning while still supporting
+// safe live hot-reload transitions to bounded caps.
+type PartPool struct {
+	maxOpenFDs atomic.Int64
+	maxMapped  atomic.Int64
+	bounded    atomic.Bool
+
+	mapped    atomic.Int64
+	openFDs   atomic.Int64
+	evictions atomic.Uint64
+
+	rcu [64]rcuStripe
+
+	// fdMu/fdCh coordinate concurrent os.Open syscalls when max_open_fds > 0.
+	fdMu sync.Mutex
+	fdCh chan struct{}
+
+	// mu guards the intrusive circular CLOCK LRU list of resident handles.
+	// Lock order: Handle.lazyMu -> PartPool.mu (never the reverse).
+	mu     sync.Mutex
+	head   *Handle
+	lruLen int
+}
+
+// NewPartPool creates a server-wide PartPool with the given caps.
+// A limit of 0 disables that cap (unlimited).
+func NewPartPool(maxOpenFDs, maxMappedParts int) *PartPool {
+	p := &PartPool{
+		fdCh: make(chan struct{}),
+	}
+	p.SetLimits(maxOpenFDs, maxMappedParts)
+	return p
+}
+
+// SetLimits dynamically updates the open-FD and mapped-part caps and evicts
+// excess unpinned LRU mappings immediately when shrinking.
+func (p *PartPool) SetLimits(maxOpenFDs, maxMappedParts int) {
+	if p == nil {
+		return
+	}
+	if maxOpenFDs < 0 {
+		maxOpenFDs = 0
+	}
+	if maxMappedParts < 0 {
+		maxMappedParts = 0
+	}
+	p.maxOpenFDs.Store(int64(maxOpenFDs))
+	p.maxMapped.Store(int64(maxMappedParts))
+	p.bounded.Store(maxMappedParts > 0 || (keepFileOpenAfterMmap && maxOpenFDs > 0))
+
+	// Wake any openers waiting on an increased or cleared max_open_fds cap.
+	p.broadcastFD()
+
+	if p.overCap() {
+		p.evictIfOverCap()
+	}
+}
+
+// MaxOpenFDs returns the configured open local part FD limit (0 = unlimited).
+func (p *PartPool) MaxOpenFDs() int64 {
+	if p == nil {
+		return 0
+	}
+	return p.maxOpenFDs.Load()
+}
+
+// MaxMappedParts returns the configured active mapped part limit (0 = unlimited).
+func (p *PartPool) MaxMappedParts() int64 {
+	if p == nil {
+		return 0
+	}
+	return p.maxMapped.Load()
+}
+
+// MappedParts returns the number of currently mapped local parts and .lxblob sidecars.
+func (p *PartPool) MappedParts() int64 {
+	if p == nil {
+		return 0
+	}
+	return p.mapped.Load()
+}
+
+// OpenFDs returns the number of currently open local part and .lxblob file descriptors.
+func (p *PartPool) OpenFDs() int64 {
+	if p == nil {
+		return 0
+	}
+	return p.openFDs.Load()
+}
+
+// Stats returns a point-in-time snapshot of pool limits and live counters.
+func (p *PartPool) Stats() PartPoolStats {
+	if p == nil {
+		return PartPoolStats{}
+	}
+	return PartPoolStats{
+		MaxOpenFDs:     p.maxOpenFDs.Load(),
+		MaxMappedParts: p.maxMapped.Load(),
+		OpenFDs:        p.openFDs.Load(),
+		MappedParts:    p.mapped.Load(),
+		Evictions:      p.evictions.Load(),
+	}
+}
+
+func (p *PartPool) hasCap() bool {
+	return p != nil && p.bounded.Load()
+}
+
+func (p *PartPool) overCap() bool {
+	if p == nil {
+		return false
+	}
+	if maxM := p.maxMapped.Load(); maxM > 0 && p.mapped.Load() > maxM {
+		return true
+	}
+	if keepFileOpenAfterMmap {
+		if maxFD := p.maxOpenFDs.Load(); maxFD > 0 && p.openFDs.Load() > maxFD {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *PartPool) enterUnbounded(key uintptr) (int, bool) {
+	if p == nil || p.bounded.Load() {
+		return -1, false
+	}
+	stripe := int((key >> 6) & 63)
+	p.rcu[stripe].active.Add(1)
+	if p.bounded.Load() {
+		if p.rcu[stripe].active.Add(-1) == 0 && p.overCap() {
+			p.evictIfOverCap()
+		}
+		return -1, false
+	}
+	return stripe, true
+}
+
+func (p *PartPool) exitUnbounded(stripe int) {
+	if p == nil || stripe < 0 {
+		return
+	}
+	if p.rcu[stripe].active.Add(-1) == 0 && p.overCap() {
+		p.evictIfOverCap()
+	}
+}
+
+func (p *PartPool) hasActiveUnbounded() bool {
+	for i := range p.rcu {
+		if p.rcu[i].active.Load() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *PartPool) broadcastFD() {
+	p.fdMu.Lock()
+	close(p.fdCh)
+	p.fdCh = make(chan struct{})
+	p.fdMu.Unlock()
+}
+
+// acquireFD reserves one open-FD slot before os.Open on a local part or sidecar.
+// On POSIX, the slot is released immediately after closeFileAfterMmap(f), so
+// waiting on max_open_fds bounds concurrent open syscalls without deadlocking.
+// On non-POSIX platforms where FDs stay open for the mapping lifetime, hitting
+// max_open_fds evicts unpinned LRU mappings and permits temporary overshoot
+// when all resident mappings are actively pinned so queries/merges never deadlock.
+func (p *PartPool) acquireFD(ctx context.Context) error {
+	if p == nil {
+		return nil
+	}
+	for {
+		limit := p.maxOpenFDs.Load()
+		if limit <= 0 {
+			p.openFDs.Add(1)
+			return nil
+		}
+		cur := p.openFDs.Load()
+		if cur < limit {
+			if p.openFDs.CompareAndSwap(cur, cur+1) {
+				return nil
+			}
+			continue
+		}
+		if keepFileOpenAfterMmap {
+			// Evict an unpinned FD-holding mapping if available; if every
+			// resident mapping is currently pinned, allow temporary overshoot.
+			if p.evictOne() {
+				continue
+			}
+			p.openFDs.Add(1)
+			return nil
+		}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		p.fdMu.Lock()
+		limit = p.maxOpenFDs.Load()
+		cur = p.openFDs.Load()
+		if limit <= 0 || cur < limit {
+			p.fdMu.Unlock()
+			continue
+		}
+		ch := p.fdCh
+		p.fdMu.Unlock()
+		if ctx == nil {
+			<-ch
+			continue
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (p *PartPool) releaseFD() {
+	if p == nil {
+		return
+	}
+	cur := p.openFDs.Add(-1)
+	if limit := p.maxOpenFDs.Load(); limit > 0 && cur < limit {
+		p.broadcastFD()
+	}
+}
+
+func (p *PartPool) insertLocked(h *Handle) {
+	if h.inLRU {
+		return
+	}
+	if p.head == nil {
+		h.lruPrev = h
+		h.lruNext = h
+		p.head = h
+	} else {
+		tail := p.head.lruPrev
+		h.lruNext = p.head
+		h.lruPrev = tail
+		tail.lruNext = h
+		p.head.lruPrev = h
+	}
+	h.inLRU = true
+	p.lruLen++
+}
+
+func (p *PartPool) removeLocked(h *Handle) {
+	if !h.inLRU {
+		return
+	}
+	if h.lruNext == h {
+		p.head = nil
+	} else {
+		h.lruPrev.lruNext = h.lruNext
+		h.lruNext.lruPrev = h.lruPrev
+		if p.head == h {
+			p.head = h.lruNext
+		}
+	}
+	h.lruPrev = nil
+	h.lruNext = nil
+	h.inLRU = false
+	p.lruLen--
+}
+
+// pickEvictCandidateLocked advances the CLOCK hand up to two full sweeps to
+// claim an unpinned (pinState == 1) handle by atomically transitioning 1 -> -1.
+func (p *PartPool) pickEvictCandidateLocked() *Handle {
+	if p.head == nil || p.lruLen == 0 {
+		return nil
+	}
+	steps := 2 * p.lruLen
+	for range steps {
+		cand := p.head
+		if cand == nil {
+			return nil
+		}
+		p.head = cand.lruNext
+		if cand.pinState.Load() != 1 {
+			continue
+		}
+		if cand.lruRef.Swap(false) {
+			continue
+		}
+		if cand.pinState.CompareAndSwap(1, -1) {
+			p.removeLocked(cand)
+			return cand
+		}
+	}
+	return nil
+}
+
+func (p *PartPool) evictOne() bool {
+	if p == nil || p.hasActiveUnbounded() {
+		return false
+	}
+	p.mu.Lock()
+	cand := p.pickEvictCandidateLocked()
+	p.mu.Unlock()
+	if cand == nil {
+		return false
+	}
+	return cand.evictMapped()
+}
+
+func (p *PartPool) evictIfOverCap() {
+	if p == nil || !p.overCap() || p.hasActiveUnbounded() {
+		return
+	}
+	misses := 0
+	for p.overCap() {
+		if p.hasActiveUnbounded() {
+			return
+		}
+		p.mu.Lock()
+		cand := p.pickEvictCandidateLocked()
+		limit := max(p.lruLen, 1)
+		p.mu.Unlock()
+		if cand == nil {
+			return
+		}
+		if cand.evictMapped() {
+			misses = 0
+		} else {
+			misses++
+			if misses >= limit {
+				return
+			}
+		}
+	}
+}
+
+func (p *PartPool) registerResident(h *Handle) {
+	p.mapped.Add(1)
+	p.mu.Lock()
+	p.insertLocked(h)
+	p.mu.Unlock()
+	if p.overCap() {
+		p.evictIfOverCap()
+	}
+}
+
+// localMapping holds the active mmap slices, optional file handle (non-POSIX),
+// and opened *part.Part for a pooled local part handle.
+type localMapping struct {
+	part    *part.Part
+	data    mmap.MMap
+	blocks  mmap.MMap
+	f       *os.File
+	holdsFD bool
+}
+
+func (m *localMapping) close(pool *PartPool) {
+	if m == nil {
+		return
+	}
+	if m.part != nil {
+		_ = m.part.Close()
+		m.part = nil
+	}
+	if m.data != nil {
+		_ = m.data.Unmap()
+		m.data = nil
+	}
+	if m.blocks != nil {
+		_ = m.blocks.Unmap()
+		m.blocks = nil
+	}
+	if m.f != nil {
+		_ = m.f.Close()
+		m.f = nil
+	}
+	if m.holdsFD {
+		m.holdsFD = false
+		pool.releaseFD()
+	}
+}
+
+// PartLease pins a Handle's active mapping in memory until Release is called.
+// Zero-value PartLease is valid and its Release is a no-op.
+type PartLease struct {
+	h *Handle
+}
+
+// Release unpins the handle's mapping, allowing the PartPool to evict it if
+// no other readers hold a lease and the pool exceeds its configured cap.
+func (l *PartLease) Release() {
+	if h := l.h; h != nil {
+		l.h = nil
+		h.unpin()
+	}
+}
+
+func releaseLeases(leases []PartLease) {
+	for i := range leases {
+		leases[i].Release()
+	}
+}
+
+// pooledSidecarSource wraps a local .lxblob mapping so it is accounted in
+// PartPool.mapped (and PartPool.openFDs on non-POSIX) and triggers eviction.
+type pooledSidecarSource struct {
+	*part.LocalFileBlobSidecarSource
+	pool    *PartPool
+	holdsFD bool
+	once    sync.Once
+}
+
+var (
+	_ part.DirectPartSource = (*pooledSidecarSource)(nil)
+	_ part.ClassPartSource  = (*pooledSidecarSource)(nil)
+)
+
+func (s *pooledSidecarSource) PinSectionClass(ctx context.Context, off, length int64, class objstore.PriorityClass) (part.SectionView, error) {
+	return s.LocalFileBlobSidecarSource.PinSectionClass(ctx, off, length, class)
+}
+
+func (s *pooledSidecarSource) PrefetchSectionClass(ctx context.Context, ranges []part.ByteRange, class objstore.PriorityClass) {
+	s.LocalFileBlobSidecarSource.PrefetchSectionClass(ctx, ranges, class)
+}
+
+func (s *pooledSidecarSource) Close() error {
+	var err error
+	s.once.Do(func() {
+		err = s.LocalFileBlobSidecarSource.Close()
+		if s.pool != nil {
+			s.pool.mapped.Add(-1)
+			if s.holdsFD {
+				s.holdsFD = false
+				s.pool.releaseFD()
+			}
+		}
+	})
+	return err
+}
+
+func snapshotRCUKey(s *Snapshot) uintptr {
+	return uintptr(unsafe.Pointer(s))
+}

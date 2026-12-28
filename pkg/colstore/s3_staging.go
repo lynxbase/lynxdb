@@ -540,7 +540,17 @@ func (q *s3StagingQueue) drainItem(ctx context.Context, it *stagedItem) error {
 	entry.ETag = meta.ETag
 	entry.SHA256 = shaSum
 	entry.Location = manifest.LocationS3
-	entry.TimeFolds = remoteTimeFolds(it.handle.Part)
+	var folds string
+	if p, lease, perr := it.handle.Pin(ctx); perr == nil && p != nil {
+		folds = remoteTimeFolds(p)
+		lease.Release()
+	} else {
+		lease.Release()
+		if perr != nil {
+			return perr
+		}
+	}
+	entry.TimeFolds = folds
 	entry.Size = uint64(it.size)
 
 	// Warm NVMe L2 + L1 cache from the staged file before unlinking.
@@ -906,8 +916,8 @@ func (d *Dir) commitS3WithWALAndLedger(add []*PartFile, remove []*Handle, walFn 
 	}
 	if d.onRetire != nil {
 		for _, h := range remove {
-			if h.IsOpen() {
-				d.onRetire(h.CacheID())
+			if cid := h.MetaCacheID(); cid != 0 {
+				d.onRetire(cid)
 			}
 		}
 	}
@@ -1079,8 +1089,8 @@ func (d *Dir) CommitS3Offload(
 	}
 	if d.onRetire != nil {
 		for _, h := range old {
-			if h.IsOpen() {
-				d.onRetire(h.CacheID())
+			if cid := h.MetaCacheID(); cid != 0 {
+				d.onRetire(cid)
 			}
 		}
 	}
