@@ -115,11 +115,10 @@ pruning path.
 | --- | --- | --- |
 | **[SQL](./sql/overview.md)** | Supported | `lynxdb sql`, `lynxdb query --sql`, `/api/v1/sql`, ClickHouse HTTP `/ch` |
 | **[OpenSearch PPL](./ppl/overview.md)** | Supported | `lynxdb query`, `/api/v1/query`, `/api/v1/query/stream` |
-| **LogsQL** | Coming soon | Not yet supported; planned as a third frontend targeting the same relational IR |
 
-Because all dialects share one relational representation, queries written in
-SQL or PPL operate over the same local indexes, S3 Parquet prefixes, Iceberg
-tables, and `system.*` introspection tables with the same execution performance:
+SQL and PPL share the same relational representation and execution engine.
+Both can query local indexes, S3 Parquet prefixes, Iceberg tables, and
+`system.*` introspection tables:
 
 <Tabs groupId="query-lang">
 <TabItem value="sql" label="SQL" default>
@@ -144,11 +143,9 @@ source=main level=ERROR earliest=-1h
 </TabItem>
 </Tabs>
 
-:::info LogsQL support
-LogsQL (VictoriaLogs query syntax) is on the roadmap and is not yet accepted by
-the CLI or HTTP endpoints. When added, it will compile into the same relational
-IR (`pkg/ir`) so LogsQL, SQL, and PPL share identical filtering, aggregation,
-join, and lake-pruning execution.
+:::note VictoriaLogs queries
+LynxDB supports SQL and OpenSearch PPL, not LogsQL. Translate existing LogsQL
+queries into one of the supported languages before running them.
 :::
 
 ## Next steps
