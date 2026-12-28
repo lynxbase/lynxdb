@@ -170,13 +170,19 @@ func MapTracesToBatchesWithOptions(dst []IndexBatch, resourceSpans []*tracepb.Re
 				}
 			}
 
-			// Skip leading vacuous or oversized spans before acquiring a pooled
-			// batch or consuming a destination index slot.
+			// Skip leading vacuous, oversized, or out-of-range-timestamp spans before
+			// acquiring a pooled batch or consuming a destination index slot.
 			first := 0
 			for first < len(spans) {
 				sp := spans[first]
 				if !isNonVacuousSpan(sp) {
 					stats.EmptyRecords++
+					stats.Rejected++
+					first++
+					continue
+				}
+				if !spanHasValidTime(sp) {
+					stats.InvalidRecords++
 					stats.Rejected++
 					first++
 					continue
@@ -206,6 +212,7 @@ func MapTracesToBatchesWithOptions(dst []IndexBatch, resourceSpans []*tracepb.Re
 				source, host, serviceName = m.resolveResource(batch, resAttrs)
 				resResolvedBatch = batch
 			}
+			m.resolveScopeAttributes(batch, scope.GetAttributes())
 			m.appendScopeSpans(t, batch, spans[first:], source, host, serviceName, scopeName, scopeVersion, now, maxSpanBytes, &stats)
 		}
 	}
@@ -479,6 +486,10 @@ func (m *batchMapper) appendScopeSpans(
 	for _, span := range spans {
 		if !isNonVacuousSpan(span) {
 			emptyCount++
+			continue
+		}
+		if !spanHasValidTime(span) {
+			invalidCount++
 			continue
 		}
 		if maxSpanBytes > 0 && spanExceedsBytes(span, maxSpanBytes) {
@@ -816,6 +827,7 @@ func (m *batchMapper) appendScopeSpans(
 				rowBytes += len("scope.version") + len(scopeVersion)
 			}
 		}
+		rowBytes += m.emitScopeEntries(batch, row)
 		if serviceName != "" {
 			if fServiceName == nil {
 				fServiceName = lookupFieldCold(batch, "service.name")
@@ -1007,6 +1019,21 @@ func (m *batchMapper) projectEvalLogAttributes(
 		}
 	}
 	return total
+}
+
+func spanHasValidTime(sp *tracepb.Span) bool {
+	if sp == nil {
+		return false
+	}
+	if sp.GetStartTimeUnixNano() > math.MaxInt64 || sp.GetEndTimeUnixNano() > math.MaxInt64 {
+		return false
+	}
+	for _, ev := range sp.GetEvents() {
+		if ev != nil && ev.GetTimeUnixNano() > math.MaxInt64 {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *batchMapper) appendVariantSpanEvents(dst []byte, events []*tracepb.Span_Event) ([]byte, error) {

@@ -272,10 +272,12 @@ func buildTimesFromColumn(dst []int64, col *vec.Column, leaf *parquetpage.Leaf, 
 	case vec.KindInt:
 		for i := 0; i < rows; i++ {
 			if col.IsValid(i) {
-				dst[i] = shred.EpochNanos(col.Int(i))
-			} else {
-				dst[i] = 0
+				if ns, ok := shred.EpochNanosChecked(col.Int(i)); ok {
+					dst[i] = ns
+					continue
+				}
 			}
+			dst[i] = 0
 		}
 	case vec.KindFloat:
 		for i := 0; i < rows; i++ {

@@ -3,6 +3,7 @@ package otlpcommon
 
 import (
 	"encoding/hex"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -29,13 +30,13 @@ func LogsToEvents(resourceLogs []*logspb.ResourceLogs) []*event.Event {
 		for _, sl := range rl.ScopeLogs {
 			scope := sl.GetScope()
 			for _, rec := range sl.LogRecords {
-				if !isNonVacuous(rec) {
+				if !isNonVacuous(rec) || !logRecordHasValidTime(rec) {
 					continue
 				}
 				ts := now
-				if t := rec.GetTimeUnixNano(); t != 0 {
+				if t := rec.GetTimeUnixNano(); t != 0 && t <= math.MaxInt64 {
 					ts = time.Unix(0, int64(t))
-				} else if t := rec.GetObservedTimeUnixNano(); t != 0 {
+				} else if t := rec.GetObservedTimeUnixNano(); t != 0 && t <= math.MaxInt64 {
 					ts = time.Unix(0, int64(t))
 				}
 
@@ -59,6 +60,12 @@ func LogsToEvents(resourceLogs []*logspb.ResourceLogs) []*event.Event {
 				}
 				if scope.GetVersion() != "" {
 					ev.SetField("scope.version", event.StringValue(scope.GetVersion()))
+				}
+				for _, attr := range scope.GetAttributes() {
+					if attr == nil {
+						continue
+					}
+					ev.SetField("scope.attributes."+attr.GetKey(), anyValueEventValue(attr.GetValue()))
 				}
 				if rec.GetEventName() != "" {
 					ev.SetField("event.name", event.StringValue(rec.GetEventName()))

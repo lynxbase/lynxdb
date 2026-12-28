@@ -705,14 +705,14 @@ func decodeRawAsTimeNanos(raw []byte, leaf *parquetpage.Leaf) (int64, bool) {
 		}
 		v := int64(binary.LittleEndian.Uint64(raw))
 
-		return shred.EpochNanos(v), true
+		return shred.EpochNanosChecked(v)
 	case parquetpage.OpInt32:
 		if len(raw) != 4 {
 			return 0, false
 		}
 		v := int64(int32(binary.LittleEndian.Uint32(raw)))
 
-		return shred.EpochNanos(v), true
+		return shred.EpochNanosChecked(v)
 	default:
 		return 0, false
 	}

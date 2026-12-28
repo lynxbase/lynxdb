@@ -331,10 +331,10 @@ func (c *conversion) convertTimes(v *values, r *raw, n int) error {
 		ok := false
 		switch c.out {
 		case outInt:
-			t, ok = shred.EpochNanos(conv.ints[i]), true
+			t, ok = shred.EpochNanosChecked(conv.ints[i])
 		case outNumber:
 			if !conv.big[i] {
-				t, ok = shred.EpochNanos(conv.ints[i]), true
+				t, ok = shred.EpochNanosChecked(conv.ints[i])
 			}
 		case outFloat:
 			t, ok = shred.EpochFloat(conv.floats[i])

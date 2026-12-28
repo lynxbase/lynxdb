@@ -21,6 +21,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
+	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlphttp"
 	"github.com/lynxbase/lynxdb/pkg/panicerr"
 )
 
@@ -257,6 +258,7 @@ func respondAuthError(w http.ResponseWriter, r *http.Request, err error) {
 // otlpHTTPAuth requires a principal with the ingest scope on the OTLP/HTTP listener.
 func (s *Server) otlpHTTPAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		encoding := otlphttp.RequestEncodingForHeader(r.Header.Get("Content-Type"))
 		p, err := authenticateHeader(r.Context(), s.authenticator, r.Header.Get("Authorization"))
 		if err != nil {
 			s.emitAudit(r.Context(), r, auth.AuditEvent{
@@ -265,7 +267,7 @@ func (s *Server) otlpHTTPAuth(next http.Handler) http.Handler {
 				StatusCode: http.StatusUnauthorized,
 				ErrorCode:  string(ErrCodeInvalidToken),
 			})
-			http.Error(w, err.Error(), http.StatusUnauthorized)
+			otlphttp.WriteStatusError(w, encoding, http.StatusUnauthorized, codes.Unauthenticated, err.Error(), 0)
 
 			return
 		}
@@ -276,7 +278,7 @@ func (s *Server) otlpHTTPAuth(next http.Handler) http.Handler {
 				StatusCode: http.StatusForbidden,
 				ErrorCode:  string(ErrCodeForbidden),
 			})
-			http.Error(w, "the API key lacks the ingest scope", http.StatusForbidden)
+			otlphttp.WriteStatusError(w, encoding, http.StatusForbidden, codes.PermissionDenied, "the API key lacks the ingest scope", 0)
 
 			return
 		}
