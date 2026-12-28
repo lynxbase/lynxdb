@@ -272,7 +272,7 @@ curl -s -X PUT localhost:3100/api/v1/indexes/bluesky \
 | `max_time_range` | Server `query.max_time_range` | Widest query time span allowed for scans reading this index, such as `90d` or `6h`. Set `0` to disable the limit for this index. |
 | `part_dictionary` | `storage.part_dictionary` | `true` keeps one dictionary per part for the string columns whose values repeat across its blocks, `false` none; see [Part dictionary](../configuration/storage.md#part-dictionary) for what it costs and gains |
 | `word_index` | `storage.word_index` | `true` keeps in each block lists of the rows of the frequent words of large text columns, `false` none; see [Word index](../configuration/storage.md#word-index) |
-| `ngram_filter` | `storage.ngram_filter` | `true` keeps per-block 4-gram (and high-entropy character) filters for substring, wildcard and regex pruning, `false` none; see [N-gram filter](../configuration/storage.md#ngram-filter) |
+| `ngram_filter` | `storage.ngram_filter` | `true` keeps per-block 4-gram (and high-entropy character) filters for substring, wildcard and regex pruning, `false` none; see [N-gram filter](../configuration/storage.md#n-gram-filter) |
 
 Every setting is optional, and the body may be left out. A field path names a nested member by its path, such as `commit.collection`; it has no empty segment and no control character, and a list names it once.
 

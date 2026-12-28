@@ -4,12 +4,24 @@
   "lead": "S3-native search and analytics for logs, security events, and AI telemetry. Run SQL or OpenSearch PPL on local files, stdin, S3 Parquet, Apache Iceberg tables, or a persistent server from one binary.",
   "example": {
     "title": "Count HTTP 5xx responses by service",
-    "command": "lynxdb sql --file access.ndjson --format csv --no-stats '\n  SELECT count(*) AS errors, service\n  FROM main\n  WHERE status >= 500\n  GROUP BY service'",
     "variants": {
-      "sql": "lynxdb sql --file access.ndjson --format csv --no-stats '\n  SELECT count(*) AS errors, service\n  FROM main\n  WHERE status >= 500\n  GROUP BY service'",
-      "ppl": "lynxdb query --file access.ndjson --format csv --no-stats '\n  source=main\n  | where status >= 500\n  | stats count() as errors by service'"
+      "sql": "lynxdb sql --file access.ndjson \\\n  --format table --no-stats '\n  SELECT count(*) AS errors, service\n  FROM main\n  WHERE status >= 500\n  GROUP BY service ORDER BY errors DESC'",
+      "ppl": "lynxdb query --file access.ndjson \\\n  --format table --no-stats '\n  source=main\n  | where status >= 500\n  | stats count() as errors by service\n  | sort -errors'"
     },
-    "output": "errors,service\n2,api"
+    "rows": [
+      {
+        "errors": 3,
+        "service": "api"
+      },
+      {
+        "errors": 2,
+        "service": "auth"
+      },
+      {
+        "errors": 1,
+        "service": "checkout"
+      }
+    ]
   },
   "actions": [
     {

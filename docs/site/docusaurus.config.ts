@@ -25,7 +25,7 @@ const codeTheme: PrismTheme = {
 const config: Config = {
   title: 'LynxDB',
   tagline: 'S3-native search and analytics in one binary',
-  favicon: 'img/lynxdb-appicon-moss.svg',
+  favicon: 'img/lynxdb-favicon-dark.svg',
   url: docsUrl,
   baseUrl: '/',
   trailingSlash: true,
@@ -34,6 +34,10 @@ const config: Config = {
   onBrokenLinks: 'throw',
 
   headTags: [
+    {
+      tagName: 'link',
+      attributes: {rel: 'apple-touch-icon', href: '/img/apple-touch-icon.png'},
+    },
     {
       tagName: 'link',
       attributes: {rel: 'describedby', href: `${docsUrl}/llms.txt`},
@@ -111,17 +115,19 @@ const config: Config = {
 
   themeConfig: {
     image: 'img/lynxdb-share.jpg',
-    metadata: [{property: 'og:site_name', content: 'LynxDB'}],
+    metadata: [
+      {property: 'og:site_name', content: 'LynxDB'},
+      {name: 'theme-color', content: '#07080f'},
+    ],
     colorMode: {
-      defaultMode: 'light',
-      respectPrefersColorScheme: true,
+      defaultMode: 'dark',
+      disableSwitch: true,
     },
     navbar: {
       title: 'LynxDB',
       logo: {
         alt: '',
-        src: 'img/lynxdb-mark-faceted-on-light.svg',
-        srcDark: 'img/lynxdb-mark-faceted-on-dark.svg',
+        src: 'img/lynxdb-mark-paper.svg',
         width: 22,
         height: 30,
       },
@@ -156,7 +162,7 @@ const config: Config = {
       ],
     },
     footer: {
-      style: 'light',
+      style: 'dark',
       links: [
         {
           title: 'Docs',

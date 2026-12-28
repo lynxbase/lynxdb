@@ -26,6 +26,10 @@ cat > access.ndjson <<'NDJSON'
 {"status":200,"service":"api"}
 {"status":503,"service":"api"}
 {"status":502,"service":"api"}
+{"status":500,"service":"checkout"}
+{"status":504,"service":"api"}
+{"status":502,"service":"auth"}
+{"status":500,"service":"auth"}
 NDJSON
 ```
 
@@ -40,8 +44,8 @@ lynxdb sql --file access.ndjson '
   SELECT count(*) AS errors, service
   FROM main
   WHERE status >= 500
-  GROUP BY service' \
-  --format csv --no-stats
+  GROUP BY service ORDER BY errors DESC' \
+  --format table --no-stats
 ```
 
 </TabItem>
@@ -51,16 +55,23 @@ lynxdb sql --file access.ndjson '
 lynxdb query --file access.ndjson '
   source=main
   | where status >= 500
-  | stats count() as errors by service' \
-  --format csv --no-stats
+  | stats count() as errors by service
+  | sort -errors' \
+  --format table --no-stats
 ```
 
 </TabItem>
 </Tabs>
 
-```csv
-errors,service
-2,api
+```text
+┌────────┬──────────┐
+│ errors │ service  │
+├────────┼──────────┤
+│      3 │ api      │
+│      2 │ auth     │
+│      1 │ checkout │
+└────────┴──────────┘
+(3 rows)
 ```
 
 `--file` loads the input into a temporary index named `main`. The CLI deletes
@@ -94,8 +105,8 @@ lynxdb sql '
   SELECT count(*) AS errors, service
   FROM web
   WHERE status >= 500
-  GROUP BY service' \
-  --format csv --no-stats
+  GROUP BY service ORDER BY errors DESC' \
+  --format table --no-stats
 ```
 
 </TabItem>
@@ -105,14 +116,15 @@ lynxdb sql '
 lynxdb query '
   source=web
   | where status >= 500
-  | stats count() as errors by service' \
-  --format csv --no-stats
+  | stats count() as errors by service
+  | sort -errors' \
+  --format table --no-stats
 ```
 
 </TabItem>
 </Tabs>
 
-The result is again `2,api` after a single upload. Stop the server with
+After one upload, the query returns the same three rows. Stop the server with
 `Ctrl+C` when you're done. The events stay in `quickstart-data`.
 
 ## Read a query

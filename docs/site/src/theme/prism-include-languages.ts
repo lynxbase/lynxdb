@@ -100,6 +100,31 @@ function registerSQL(Prism: typeof PrismNamespace): void {
   };
 }
 
+function registerShellQueries(Prism: typeof PrismNamespace): void {
+  // Match a quoted query after flags, continued lines and quoted --file globs.
+  // Keep the command prefix and trailing flags in the shell grammar.
+  const options = String.raw`(?:--file[ \t]+(?:'[^'\n]*'|"[^"\n]*")|\\\r?\n|[^'"\\\n|;&])*`;
+  const query = (command: string, language: 'sql' | 'ppl') => ({
+    pattern: new RegExp(
+      String.raw`((?:^|\|)[ \t]*(?:if[ \t]+)?(?:\./)?lynxdb[ \t]+${command}\b${options})(?:'[^']+'|"(?!\$)(?:\\.|[^"\\])+")`,
+      'm',
+    ),
+    greedy: true,
+    lookbehind: true,
+    inside: {
+      [language]: {
+        pattern: /(^['"])[\s\S]+(?=['"]$)/,
+        lookbehind: true,
+        inside: Prism.languages[language],
+      },
+      punctuation: /['"]/,
+    },
+  });
+  Prism.languages.insertBefore('bash', 'string', {
+    'lynxdb-query': [query(/(?:sql|query[ \t]+--sql)/.source, 'sql'), query('query', 'ppl')],
+  });
+}
+
 export default function prismIncludeLanguages(
   PrismObject: typeof PrismNamespace,
 ): void {
@@ -122,6 +147,7 @@ export default function prismIncludeLanguages(
 
   registerPPL(PrismObject);
   registerSQL(PrismObject);
+  registerShellQueries(PrismObject);
 
   delete (globalThis as Optional<typeof globalThis, 'Prism'>).Prism;
   if (typeof PrismBefore !== 'undefined') {
