@@ -91,6 +91,7 @@ func (db *DB) AppendEventsWithDurability(ctx context.Context, events []*event.Ev
 			totals.Events += t.Events
 			totals.Bytes += t.Bytes
 			totals.Refused += t.Refused
+			totals.Expired += t.Expired
 			if err != nil {
 				errs = append(errs, err)
 			}
@@ -108,6 +109,7 @@ func (db *DB) AppendEventsWithDurability(ctx context.Context, events []*event.Ev
 		totals.Events += t.Events
 		totals.Bytes += t.Bytes
 		totals.Refused += t.Refused
+		totals.Expired += t.Expired
 	}
 	return totals, err
 }

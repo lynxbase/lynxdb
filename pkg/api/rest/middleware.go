@@ -187,7 +187,7 @@ func keyAuthExempt(path string) bool {
 	case "/health", "/ready",
 		"/ch", "/ch/", "/ch/ping",
 		"/services/collector", "/services/collector/event", "/services/collector/event/1.0", "/services/collector/raw",
-		"/services/collector/ack", "/services/collector/health":
+		"/services/collector/ack", "/services/collector/health", "/services/collector/health/1.0":
 		return true
 	}
 

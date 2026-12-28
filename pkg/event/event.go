@@ -1,6 +1,7 @@
 package event
 
 import (
+	"encoding/json"
 	"fmt"
 	"time"
 )
@@ -21,6 +22,11 @@ type Event struct {
 	Index string
 	// Fields holds extracted key-value fields.
 	Fields map[string]Value
+	// RawJSONObjects holds raw JSON object payloads whose top-level members
+	// should be emitted verbatim into NDJSON so colstore/shred preserves exact
+	// 64-bit integers, duplicate keys, dotted/nested collisions, and nested
+	// objects without float64 or Go map round-trips.
+	RawJSONObjects []json.RawMessage
 	// ParseError is true when JSON/KV parsing failed for this event.
 	// The event still carries _raw and metadata; only field extraction is missing.
 	ParseError bool

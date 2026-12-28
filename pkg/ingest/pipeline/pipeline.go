@@ -2,6 +2,7 @@
 package pipeline
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -45,23 +46,37 @@ type JSONParser struct{}
 
 func (p *JSONParser) Process(events []*event.Event) ([]*event.Event, error) {
 	for _, e := range events {
-		if e.Raw == "" {
+		raw := strings.TrimSpace(e.Raw)
+		if raw == "" {
 			continue
 		}
+		if raw[0] != '{' || !json.Valid([]byte(raw)) {
+			e.ParseError = true
+			continue // Not a JSON object, skip.
+		}
+		dec := json.NewDecoder(strings.NewReader(raw))
+		dec.UseNumber()
 		var fields map[string]interface{}
-		if err := json.Unmarshal([]byte(e.Raw), &fields); err != nil {
+		if err := dec.Decode(&fields); err != nil {
 			e.ParseError = true
 			continue // Not JSON, skip.
+		}
+		// Preserve the exact compacted JSON object so NDJSON/shred keeps exact
+		// 64-bit integers, duplicate keys, dotted/nested collisions, and nested
+		// fields on a single line.
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, []byte(raw)); err == nil {
+			e.RawJSONObjects = append(e.RawJSONObjects, json.RawMessage(compact.Bytes()))
 		}
 		for k, v := range fields {
 			switch val := v.(type) {
 			case string:
 				e.SetField(k, event.StringValue(val))
-			case float64:
-				if val == float64(int64(val)) {
-					e.SetField(k, event.IntValue(int64(val)))
-				} else {
-					e.SetField(k, event.FloatValue(val))
+			case json.Number:
+				if i, err := val.Int64(); err == nil {
+					e.SetField(k, event.IntValue(i))
+				} else if f, err := val.Float64(); err == nil {
+					e.SetField(k, event.FloatValue(f))
 				}
 			case bool:
 				e.SetField(k, event.BoolValue(val))
