@@ -265,6 +265,7 @@ func OpenLocalBlobSidecar(path, name string) (*LocalFileBlobSidecarSource, error
 
 		return nil, err
 	}
+	f = closeFileAfterMmap(f)
 	if name == "" {
 		name = filepath.Base(path)
 	}

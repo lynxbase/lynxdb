@@ -863,6 +863,7 @@ func (d *Dir) openStagedFile(filePath, name string, meta PartMeta) (*Handle, *pa
 		f.Close()
 		return nil, nil, err
 	}
+	f = closeFileAfterMmap(f)
 	var hint part.TailHint
 	if len(data) >= 64 {
 		if h, herr := part.ParseTailHint(data[len(data)-64:], int64(len(data))); herr == nil {
@@ -878,7 +879,9 @@ func (d *Dir) openStagedFile(filePath, name string, meta PartMeta) (*Handle, *pa
 	p, err := part.OpenSource(context.Background(), src, hint)
 	if err != nil {
 		_ = data.Unmap()
-		f.Close()
+		if f != nil {
+			f.Close()
+		}
 		return nil, nil, err
 	}
 	entry := buildPartEntry(name, manifest.LocationLocal, meta, p, uint64(len(data)))
@@ -886,7 +889,9 @@ func (d *Dir) openStagedFile(filePath, name string, meta PartMeta) (*Handle, *pa
 	rk := retiredKey{name: name, loc: manifest.LocationLocal}
 	h := NewHandle(p, func() {
 		_ = data.Unmap()
-		f.Close()
+		if f != nil {
+			f.Close()
+		}
 		d.retiredMu.Lock()
 		if d.retired[rk] == ref {
 			_ = os.Remove(filePath)
@@ -1422,6 +1427,7 @@ func (d *Dir) openAt(name string, loc manifest.Location, meta PartMeta) (*Handle
 	if fi, serr := f.Stat(); serr == nil {
 		etag = fmt.Sprintf("%x-%x", fi.ModTime().UnixNano(), fi.Size())
 	}
+	f = closeFileAfterMmap(f)
 	src := &localMMapSource{
 		id:     part.PartID{Key: name, ETag: etag, Size: int64(len(data))},
 		data:   data,
@@ -1436,7 +1442,9 @@ func (d *Dir) openAt(name string, loc manifest.Location, meta PartMeta) (*Handle
 		if blocks != nil {
 			_ = blocks.Unmap()
 		}
-		f.Close()
+		if f != nil {
+			f.Close()
+		}
 
 		return nil, nil, err
 	}
@@ -1452,7 +1460,9 @@ func (d *Dir) openAt(name string, loc manifest.Location, meta PartMeta) (*Handle
 		if blocks != nil {
 			_ = blocks.Unmap()
 		}
-		f.Close()
+		if f != nil {
+			f.Close()
+		}
 		d.retiredMu.Lock()
 		if d.retired[rk] == ref {
 			os.Remove(file)
