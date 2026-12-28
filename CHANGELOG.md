@@ -2,6 +2,36 @@
 
 Every release of LynxDB, newest first. A version reads year.month.patch.build.
 
+## 26.12.7.24 (2026-12-28)
+
+### New Feature
+
+- Add AWS EC2 monitoring stack and Linux fleet dashboards (#532) ([1324a38](https://github.com/lynxbase/lynxdb/commit/1324a38b1d018c02298caac1b0d84770c9f078f4))
+- Pace ingest against committed compaction debt (#554) ([f6ac3b5](https://github.com/lynxbase/lynxdb/commit/f6ac3b5a2a3edf79d27e093cf92fd6b367adf000))
+
+### Performance Improvement
+
+- Optimize IR, aggregation, semi-join, and word indexes (#534) ([7791d8b](https://github.com/lynxbase/lynxdb/commit/7791d8b576b15b08a53e885ef391b00eb484d272))
+- Parallelize intra-partition merges and expose compaction controls (#556) ([cbc25c1](https://github.com/lynxbase/lynxdb/commit/cbc25c11b98cfb752193f18406db30336afc76a2))
+- Bound storage part fds/mappings and make /metrics O(1) (#559) ([2dcf62d](https://github.com/lynxbase/lynxdb/commit/2dcf62d2791769b5d39a9c0025db21428314443e))
+- Add configurable ingest flush sizing and coarse cutRun controls (#562) ([912d953](https://github.com/lynxbase/lynxdb/commit/912d95337c64acccad05f37235eacaf8c92a9625))
+
+### Bug Fix
+
+- Reject incomplete query streams (#533) ([b8807d6](https://github.com/lynxbase/lynxdb/commit/b8807d6884d2686c062a4012d344218cd2f717f5))
+- Reject late fields in streamed CSV and TSV (#535) ([2e1013c](https://github.com/lynxbase/lynxdb/commit/2e1013ccc024789f0f95309bd9dc859aa04b46ec))
+- Preserve derived lake columns during pruning (#550) ([31f92bb](https://github.com/lynxbase/lynxdb/commit/31f92bb160e54e6c694b133a7bb79defdb3e7200))
+- Guard affine aggregate and fd group-key rewrites (#538) ([0a7ac7c](https://github.com/lynxbase/lynxdb/commit/0a7ac7ceef18566642bcec8f9f8410c56e164220))
+- Preserve S3 range offsets through HTTP proxies (#551) ([0ba8f1a](https://github.com/lynxbase/lynxdb/commit/0ba8f1a645fc115a23b5437b2366dacf4a274b26))
+- Account for discarded S3 range response bytes (#552) ([c45b1eb](https://github.com/lynxbase/lynxdb/commit/c45b1eb985f93e197b13f25a58a74747dcf0c974))
+- Read complete S3 objects beyond 32 MiB (#553) ([e2d0731](https://github.com/lynxbase/lynxdb/commit/e2d07311db846d01832a4d46d5b55b4da49707fa))
+- Reserve manifest part IDs during startup (#557) ([0072931](https://github.com/lynxbase/lynxdb/commit/00729318bbf440999839e07ceb18fa4779a7a9ac))
+- Harden ingest backpressure EWMA, pacing, and admission boundaries (#558) ([b0391ec](https://github.com/lynxbase/lynxdb/commit/b0391ec1b8954d7c8191e6dc85000c1aed8b879a))
+- Bound active part mappings for broad queries (#564) ([ee50828](https://github.com/lynxbase/lynxdb/commit/ee508283c764b87915a89930c4d3b128a7cfe606))
+- Resolve query correctness issues across exec, irfunc, and SQL (#568) ([868aaf4](https://github.com/lynxbase/lynxdb/commit/868aaf46e3030e6dc3dd8bffb022e66f60790d4d))
+- Resolve ingestion compatibility and data integrity QA findings (#570) ([7d55630](https://github.com/lynxbase/lynxdb/commit/7d5563040e4d919545c158946ea7643203862f0c))
+- Scope iceberg equality deletes and validate v3 deletion vectors (#571) ([3396c4d](https://github.com/lynxbase/lynxdb/commit/3396c4dbeba3efff70ee70b12636f8b697d90b66))
+
 ## 26.12.6.17 (2026-12-26)
 
 ### New Feature
