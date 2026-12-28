@@ -8,6 +8,7 @@ import Heading from '@theme/Heading';
 import Layout from '@theme/Layout';
 
 import MarkdownAlternate from '../components/MarkdownAlternate';
+import QueryWave from '../components/QueryWave';
 import content from '../../homepage.json';
 
 import styles from './index.module.css';
@@ -16,7 +17,7 @@ const QUERY_LANG_STORAGE_KEY = 'docusaurus.tab.query-lang';
 type QueryLang = 'sql' | 'ppl';
 
 const {title, description, lead, example, actions, guides, references} = content;
-const [quickStart, install] = actions;
+const [install, quickStart] = actions;
 
 function Arrow(): ReactNode {
   return (
@@ -74,7 +75,8 @@ export default function Home(): ReactNode {
       </Head>
       <main>
         <header className={styles.hero}>
-          <div className={`wrap ${styles.heroGrid}`}>
+          <QueryWave className={styles.wave} />
+          <div className={styles.heroGrid}>
             <div className={styles.intro}>
               <Heading as="h1">{title}</Heading>
               <p>{lead}</p>
@@ -85,23 +87,19 @@ export default function Home(): ReactNode {
                 <Link className={styles.secondary} to={install.to}>{install.title}</Link>
               </div>
             </div>
-            <figure className={`${styles.example} terminal`}>
+            <figure className={styles.example}>
               <figcaption className={styles.exampleHeader}>
                 <span>{example.title}</span>
-                <div className={styles.langSwitch} role="tablist" aria-label="Query language">
+                <div className={styles.langSwitch} role="group" aria-label="Query language">
                   <button
                     type="button"
-                    role="tab"
-                    aria-selected={lang === 'sql'}
-                    className={lang === 'sql' ? styles.langButtonActive : styles.langButton}
+                    aria-pressed={lang === 'sql'}
                     onClick={() => selectLang('sql')}>
                     SQL
                   </button>
                   <button
                     type="button"
-                    role="tab"
-                    aria-selected={lang === 'ppl'}
-                    className={lang === 'ppl' ? styles.langButtonActive : styles.langButton}
+                    aria-pressed={lang === 'ppl'}
                     onClick={() => selectLang('ppl')}>
                     PPL
                   </button>
@@ -111,13 +109,14 @@ export default function Home(): ReactNode {
                 <CodeBlock language="bash">{activeCommand}</CodeBlock>
               </div>
               <div className={styles.result} aria-label="Example output">
+                <span>Output</span>
                 <pre>{example.output}</pre>
               </div>
             </figure>
           </div>
         </header>
 
-        <div className={`wrap ${styles.directory}`}>
+        <div className={styles.directory}>
           <section aria-labelledby="guides-title">
             <Heading as="h2" id="guides-title">Guides</Heading>
             <ul>
