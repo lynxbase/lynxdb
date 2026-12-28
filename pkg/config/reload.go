@@ -27,6 +27,8 @@ var hotReloadableExactFields = map[string]struct{}{
 	"storage.merge_boost_workers":         {},
 	"storage.lone_rewrite_workers":        {},
 	"storage.merge_defer_word_index_tier": {},
+	"storage.max_open_fds":                {},
+	"storage.max_mapped_parts":            {},
 	"ingest.max_batch_size":               {},
 	"ingest.max_line_bytes":               {},
 	"ingest.max_buffer_bytes":             {},

@@ -200,6 +200,8 @@ var envBindings = []envBinding{
 	storageIntBinding(LYNXDB_STORAGE_MERGE_BOOST_WORKERS, "storage.merge_boost_workers", func(s *StorageConfig) *int { return &s.MergeBoostWorkers }),
 	storageIntBinding(LYNXDB_STORAGE_LONE_REWRITE_WORKERS, "storage.lone_rewrite_workers", func(s *StorageConfig) *int { return &s.LoneRewriteWorkers }),
 	storageIntBinding(LYNXDB_STORAGE_MERGE_DEFER_WORD_INDEX_TIER, "storage.merge_defer_word_index_tier", func(s *StorageConfig) *int { return &s.MergeDeferWordIndexTier }),
+	storageIntBinding(LYNXDB_STORAGE_MAX_OPEN_FDS, "storage.max_open_fds", func(s *StorageConfig) *int { return &s.MaxOpenFDs }),
+	storageIntBinding(LYNXDB_STORAGE_MAX_MAPPED_PARTS, "storage.max_mapped_parts", func(s *StorageConfig) *int { return &s.MaxMappedParts }),
 	{LYNXDB_STORAGE_SPILL_DIR, "storage.spill_dir",
 		func(c *Config, v string) error {
 			c.Storage.SpillDir = v

@@ -92,6 +92,10 @@ type Config struct {
 	// MergePolicy configures live-reloadable merge concurrency, fan-in,
 	// backlog pacing, and deferred indexing controls.
 	MergePolicy colstore.MergePolicy
+	// MaxOpenFDs bounds open local part and sidecar file descriptors across all indexes (0 = unlimited).
+	MaxOpenFDs int
+	// MaxMappedParts bounds active local mapped parts and sidecars across all indexes (0 = unlimited).
+	MaxMappedParts int
 	// Catalog optionally binds index creation, deletion, and settings updates
 	// to an S3 CAS catalog assigning immutable ULID index_id directories.
 	Catalog *manifest.S3Catalog
@@ -397,6 +401,8 @@ func Open(cfg Config) (*DB, error) {
 		},
 		Backpressure:         cfg.Backpressure,
 		BackpressureObserver: cfg.BackpressureObserver,
+		MaxOpenFDs:           cfg.MaxOpenFDs,
+		MaxMappedParts:       cfg.MaxMappedParts,
 		Store: colstore.StoreOptions{
 			WriteObserver:          writeObs,
 			OnDiskFull:             db.noteFull,
@@ -660,6 +666,17 @@ func (db *DB) SetMergePolicy(policy colstore.MergePolicy, workers int, memory in
 // buffer pool is full. Values <= 0 reject immediately.
 func (db *DB) SetIngestBufferWaitTimeout(d time.Duration) {
 	db.ingestBudget.SetWaitTimeout(d)
+}
+
+// SetPartPoolLimits dynamically updates the server-wide open local part FD
+// and active mapped part limits, evicting excess unpinned mappings immediately.
+func (db *DB) SetPartPoolLimits(maxOpenFDs, maxMappedParts int) {
+	db.core.SetPartPoolLimits(maxOpenFDs, maxMappedParts)
+}
+
+// PartPoolStats returns live server-wide local part mapping pool statistics.
+func (db *DB) PartPoolStats() colstore.PartPoolStats {
+	return db.core.PartPoolStats()
 }
 
 // SetMaxIndexes updates the maximum allowed index count (0 = unlimited).

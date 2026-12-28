@@ -60,6 +60,10 @@ type Config struct {
 	MergePolicy          colstore.MergePolicy
 	Backpressure         colstore.BackpressureConfig
 	BackpressureObserver colstore.BackpressureObserver
+	// MaxOpenFDs bounds open local part and sidecar file descriptors across all indexes (0 = unlimited).
+	MaxOpenFDs int
+	// MaxMappedParts bounds active local mapped parts and sidecars across all indexes (0 = unlimited).
+	MaxMappedParts int
 	// MaxQueryWorkers caps per-query scan parallelism; zero uses GOMAXPROCS
 	// when idle and 3/4 of GOMAXPROCS under active ingest pressure.
 	MaxQueryWorkers int
@@ -195,6 +199,17 @@ func Open(cfg Config) (*DB, error) {
 	}
 	if cfg.MaxQueryWorkers < 0 {
 		return nil, errors.New("columnar: max query workers must not be negative")
+	}
+	if cfg.MaxOpenFDs < 0 {
+		return nil, errors.New("columnar: max open fds must not be negative")
+	}
+	if cfg.MaxMappedParts < 0 {
+		return nil, errors.New("columnar: max mapped parts must not be negative")
+	}
+	if cfg.Store.PartPool == nil {
+		cfg.Store.PartPool = colstore.NewPartPool(cfg.MaxOpenFDs, cfg.MaxMappedParts)
+	} else if cfg.MaxOpenFDs > 0 || cfg.MaxMappedParts > 0 {
+		cfg.Store.PartPool.SetLimits(cfg.MaxOpenFDs, cfg.MaxMappedParts)
 	}
 	cfg.Store.MergeBudget = cfg.Store.MergeMemoryBudget()
 	if cfg.MergePolicy != (colstore.MergePolicy{}) {
@@ -1121,6 +1136,22 @@ func (db *DB) SetMergePolicy(policy colstore.MergePolicy, workers int) {
 	for _, store := range db.all() {
 		store.RefreshMerges()
 	}
+}
+
+// SetPartPoolLimits dynamically updates server-wide local part FD and active
+// mapping caps and evicts excess unpinned LRU entries immediately.
+func (db *DB) SetPartPoolLimits(maxOpenFDs, maxMappedParts int) {
+	if db.cfg.Store.PartPool != nil {
+		db.cfg.Store.PartPool.SetLimits(maxOpenFDs, maxMappedParts)
+	}
+}
+
+// PartPoolStats returns live server-wide local part mapping pool statistics.
+func (db *DB) PartPoolStats() colstore.PartPoolStats {
+	if db.cfg.Store.PartPool == nil {
+		return colstore.PartPoolStats{}
+	}
+	return db.cfg.Store.PartPool.Stats()
 }
 
 // AdmitIngest checks pressure before a durable write enters the WAL.

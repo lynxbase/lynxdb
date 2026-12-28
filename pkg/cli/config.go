@@ -314,6 +314,8 @@ func applyCLIOverrides(cmd *cobra.Command, cfg *config.Config) ([]config.CLIOver
 		{"merge_boost_workers", &cfg.Storage.MergeBoostWorkers, flagStorageMergeBoostWorkers},
 		{"lone_rewrite_workers", &cfg.Storage.LoneRewriteWorkers, flagStorageLoneRewriteWorkers},
 		{"merge_defer_word_index_tier", &cfg.Storage.MergeDeferWordIndexTier, flagStorageMergeDeferWordIndexTier},
+		{"max_open_fds", &cfg.Storage.MaxOpenFDs, flagStorageMaxOpenFDs},
+		{"max_mapped_parts", &cfg.Storage.MaxMappedParts, flagStorageMaxMappedParts},
 	} {
 		name := "storage-" + strings.ReplaceAll(item.key, "_", "-")
 		if cmd.Flags().Changed(name) {

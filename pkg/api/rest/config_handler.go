@@ -152,6 +152,9 @@ func (s *Server) ReloadConfig(updated *config.Config) ([]string, error) {
 					"effective_limit_bytes", s.rootPool.EffectiveLimit)
 			}
 		}
+		if applied.Storage.MaxOpenFDs != old.Storage.MaxOpenFDs || applied.Storage.MaxMappedParts != old.Storage.MaxMappedParts {
+			s.db.SetPartPoolLimits(applied.Storage.MaxOpenFDs, applied.Storage.MaxMappedParts)
+		}
 		s.db.SetMaxQueryWorkers(applied.Query.MaxWorkers)
 		s.db.SetResultCacheBytes(int64(applied.Query.ResultCacheBytes))
 		s.db.SetQueryTimeout(applied.Query.Timeout.Duration())

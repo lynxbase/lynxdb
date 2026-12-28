@@ -119,3 +119,42 @@ func TestMergePolicyEnvValidateAndReload(t *testing.T) {
 		}
 	}
 }
+
+func TestPartPoolLimitsEnvValidateAndReload(t *testing.T) {
+	t.Setenv(LYNXDB_STORAGE_MAX_OPEN_FDS, "64")
+	t.Setenv(LYNXDB_STORAGE_MAX_MAPPED_PARTS, "128")
+
+	cfg, _, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Storage.MaxOpenFDs != 64 || cfg.Storage.MaxMappedParts != 128 {
+		t.Fatalf("loaded storage limits = (%d, %d), want (64, 128)", cfg.Storage.MaxOpenFDs, cfg.Storage.MaxMappedParts)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	applied, changes := Reload(DefaultConfig(), cfg)
+	if applied.Storage.MaxOpenFDs != 64 || applied.Storage.MaxMappedParts != 128 {
+		t.Fatalf("reloaded storage limits = (%d, %d), want (64, 128)", applied.Storage.MaxOpenFDs, applied.Storage.MaxMappedParts)
+	}
+	assertContains(t, changes.HotReloaded, "storage.max_open_fds")
+	assertContains(t, changes.HotReloaded, "storage.max_mapped_parts")
+
+	for _, tc := range []struct {
+		name string
+		edit func(*StorageConfig)
+		want string
+	}{
+		{"negative max_open_fds", func(s *StorageConfig) { s.MaxOpenFDs = -1 }, "storage.max_open_fds"},
+		{"negative max_mapped_parts", func(s *StorageConfig) { s.MaxMappedParts = -1 }, "storage.max_mapped_parts"},
+	} {
+		bad := *applied
+		tc.edit(&bad.Storage)
+		err := bad.Validate()
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: Validate() = %v, want %q", tc.name, err, tc.want)
+		}
+	}
+}

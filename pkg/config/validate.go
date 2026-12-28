@@ -194,6 +194,12 @@ func (s *StorageConfig) validate(dataDir string, queryTimeout time.Duration) err
 	if s.MergeDeferWordIndexTier < 0 || s.MergeDeferWordIndexTier > 64 {
 		return validationErr("storage", "merge_defer_word_index_tier", fmt.Sprintf("%d", s.MergeDeferWordIndexTier), "must be between 0 and 64")
 	}
+	if s.MaxOpenFDs < 0 {
+		return validationErr("storage", "max_open_fds", fmt.Sprintf("%d", s.MaxOpenFDs), "must not be negative")
+	}
+	if s.MaxMappedParts < 0 {
+		return validationErr("storage", "max_mapped_parts", fmt.Sprintf("%d", s.MaxMappedParts), "must not be negative")
+	}
 	for _, field := range []struct {
 		name string
 		val  int
