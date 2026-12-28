@@ -100,3 +100,61 @@ func TestRFC3164WithoutPriority(t *testing.T) {
 		}
 	}
 }
+
+func TestRFC5424StructuredDataEscapesAndQuotedBrackets(t *testing.T) {
+	const header = "<165>1 2026-12-28T02:00:00.123456+02:00 h app 7 ID "
+	wantTime := time.Date(2026, 12, 28, 0, 0, 0, 123456000, time.UTC)
+
+	for _, tc := range []struct {
+		name   string
+		sd     string
+		fields map[string]string
+	}{
+		{
+			name:   "escaped closing bracket",
+			sd:     `[x@32473 p="a\]b"]`,
+			fields: map[string]string{"sd_x_32473_p": "a]b"},
+		},
+		{
+			name: "escaped quote bracket backslash",
+			sd:   `[x@32473 q="a\"b" k="a\]b" z="a\\b"]`,
+			fields: map[string]string{
+				"sd_x_32473_q": `a"b`,
+				"sd_x_32473_k": `a]b`,
+				"sd_x_32473_z": `a\b`,
+			},
+		},
+		{
+			name:   "unescaped opening bracket in quotes",
+			sd:     `[x@32473 p="["]`,
+			fields: map[string]string{"sd_x_32473_p": "["},
+		},
+		{
+			name: "multiple elements with quoted bracket",
+			sd:   `[a@1 p="arr[0\]"][b@2 q="ok"]`,
+			fields: map[string]string{
+				"sd_a_1_p": "arr[0]",
+				"sd_b_2_q": "ok",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			line := header + tc.sd + " test"
+			e := event.NewEvent(time.Time{}, line)
+			if err := Parse(e, line, RFC5424, time.UTC, 2026); err != nil {
+				t.Fatalf("Parse(%q): %v", line, err)
+			}
+			if !e.Time.Equal(wantTime) {
+				t.Errorf("time = %v, want %v", e.Time, wantTime)
+			}
+			if e.Host != "h" || e.GetField("message").AsString() != "test" {
+				t.Errorf("host=%q message=%q, want h / test", e.Host, e.GetField("message").AsString())
+			}
+			for k, want := range tc.fields {
+				if got := e.GetField(k).AsString(); got != want {
+					t.Errorf("field %s = %q, want %q", k, got, want)
+				}
+			}
+		})
+	}
+}

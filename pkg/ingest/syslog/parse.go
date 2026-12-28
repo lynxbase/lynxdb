@@ -224,17 +224,27 @@ func splitStructuredDataAndMessage(s string) (string, string, error) {
 		return "", "", fmt.Errorf("rfc5424: missing structured data")
 	}
 	depth := 0
+	inQuote := false
 	escaped := false
 	for i, r := range s {
-		if escaped {
-			escaped = false
-			continue
-		}
-		if r == '\\' {
-			escaped = true
+		if inQuote {
+			if escaped {
+				escaped = false
+				continue
+			}
+			switch r {
+			case '\\':
+				escaped = true
+			case '"':
+				inQuote = false
+			}
 			continue
 		}
 		switch r {
+		case '"':
+			if depth > 0 {
+				inQuote = true
+			}
 		case '[':
 			depth++
 		case ']':
@@ -261,18 +271,24 @@ func parseStructuredData(e *event.Event, sd string) {
 		return
 	}
 	for _, elem := range splitSDElements(sd) {
-		inner := strings.Trim(elem, "[]")
+		if len(elem) < 2 || elem[0] != '[' || elem[len(elem)-1] != ']' {
+			continue
+		}
+		inner := elem[1 : len(elem)-1]
 		id, params, _ := strings.Cut(inner, " ")
 		id = sanitizeSDKey(id)
 		for len(params) > 0 {
 			params = strings.TrimLeft(params, " ")
+			if params == "" {
+				break
+			}
 			key, rest, ok := cutUntil(params, '=')
 			if !ok || len(rest) < 2 || rest[0] != '"' {
-				return
+				break
 			}
 			val, rem, ok := readQuoted(rest)
 			if !ok {
-				return
+				break
 			}
 			e.SetField("sd_"+id+"_"+sanitizeSDKey(key), event.StringValue(val))
 			params = rem
@@ -284,26 +300,37 @@ func splitSDElements(sd string) []string {
 	var elems []string
 	start := -1
 	depth := 0
+	inQuote := false
 	escaped := false
 	for i, r := range sd {
-		if escaped {
-			escaped = false
+		if inQuote {
+			if escaped {
+				escaped = false
+				continue
+			}
+			switch r {
+			case '\\':
+				escaped = true
+			case '"':
+				inQuote = false
+			}
 			continue
 		}
-		if r == '\\' {
-			escaped = true
-			continue
-		}
-		if r == '[' {
+		switch r {
+		case '"':
+			if depth > 0 {
+				inQuote = true
+			}
+		case '[':
 			if depth == 0 {
 				start = i
 			}
 			depth++
-		}
-		if r == ']' {
+		case ']':
 			depth--
 			if depth == 0 && start >= 0 {
 				elems = append(elems, sd[start:i+1])
+				start = -1
 			}
 		}
 	}
@@ -321,10 +348,17 @@ func readQuoted(s string) (string, string, bool) {
 			return b.String(), s[i+size:], true
 		}
 		if r == '\\' {
-			if i+size >= len(s) {
+			i += size
+			if i >= len(s) {
 				return "", "", false
 			}
-			r, size = utf8.DecodeRuneInString(s[i+size:])
+			r, size = utf8.DecodeRuneInString(s[i:])
+			if r == utf8.RuneError && size == 1 {
+				return "", "", false
+			}
+			if r != '"' && r != '\\' && r != ']' {
+				b.WriteByte('\\')
+			}
 		}
 		b.WriteRune(r)
 		i += size
