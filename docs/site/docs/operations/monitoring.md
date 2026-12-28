@@ -161,10 +161,12 @@ The server anchors subsystem memory pools to `GOMEMLIMIT` when set, or to 85% of
 | `lynxdb_memory_pool_peak_bytes` | `pool` | Peak bytes reserved in the pool since startup |
 | `lynxdb_cache_evicted_for_query_bytes_total` | | L1 cache bytes evicted on demand to satisfy query memory pressure |
 | `lynxdb_merge_workers_active` | | Background merge workers currently holding a server-wide worker permit |
-| `lynxdb_merge_runs_backlog` | | Sorted runs waiting to merge across all open indexes |
+| `lynxdb_merge_runs_backlog` | | Committed runs due across open indexes, including inputs of active jobs until commit |
 | `lynxdb_query_workers_cap` | | Current effective per-query scan worker ceiling |
 | `lynxdb_spill_disk_used_bytes` | | Disk bytes currently reserved by out-of-core spill scratch files |
 | `lynxdb_spill_disk_limit_bytes` | | Effective disk byte quota for out-of-core spill scratch files |
+
+One [merge job](../configuration/storage.md#merge-scheduling) can use several workers. A zero value of `lynxdb_storage_runs_to_merge` can mean that active jobs have claimed all remaining work. Check that `lynxdb_storage_merges_running` is also zero before treating the backlog as drained.
 
 The histograms count only successful commits. For example, `rate(lynxdb_storage_merge_duration_seconds_count[5m])` gives merges per second, including explicit compaction. Merge bytes measure part sizes on disk. A retention pass runs at startup and once a minute. If one index fails, the removal counters still include partitions successfully removed from other indexes.
 
@@ -183,7 +185,7 @@ Each series below carries an `index` label. Dropping an index removes its series
 | `lynxdb_storage_bytes` | Bytes in committed parts |
 | `lynxdb_storage_parts` | Committed parts |
 | `lynxdb_storage_merges_running` | Merges in progress |
-| `lynxdb_storage_runs_to_merge` | Sorted runs waiting to merge |
+| `lynxdb_storage_runs_to_merge` | Runs due for merge, excluding inputs already being merged |
 | `lynxdb_storage_buffered_bytes` | Input bytes of accepted events waiting for a committed flush, excluding line separators |
 | `lynxdb_retention_index_events_removed_total` | Events removed by retention |
 | `lynxdb_retention_index_partitions_removed_total` | Partitions removed by retention |

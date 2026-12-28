@@ -165,7 +165,7 @@ sudo systemctl reload lynxdb
 sudo -u lynxdb lynxdb config reload --config /etc/lynxdb/config.yaml
 ```
 
-A reload re-reads the config file and environment and applies `log_level`, the `query.*` settings except `query.max_concurrent` and `query.job_ttl`, and parts of `ingest.*` and `syslog.*`. `retention`, `storage.*`, listen addresses, `data_dir`, TLS and auth need a restart; the server logs the changes it left unapplied. The full list is in [Configuration Overview](../configuration/overview.md#reloading-a-running-server).
+A reload reads the configuration file and environment again. You can adjust [merge scheduling and memory](../configuration/storage.md#merge-scheduling) while the server is running. Changes to retention, storage paths, listen addresses, TLS and authentication require a restart. The server logs unapplied changes. See [all reloadable settings](../configuration/overview.md#reloading-a-running-server).
 
 ## Sizing
 

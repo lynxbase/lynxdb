@@ -45,7 +45,15 @@ lynxdb query 'source=main level=ERROR | stats count() by host'
 | `LYNXDB_STORAGE_MAX_BYTES` | `storage.max_bytes` | `0` (unlimited) |
 | `LYNXDB_STORAGE_MIN_FREE_SPACE` | `storage.min_free_space` | `0` (disabled) |
 | `LYNXDB_STORAGE_MERGE_MEMORY` | [`storage.merge_memory`](./storage.md#merge-memory) | `0` (automatic) |
-| `LYNXDB_STORAGE_MERGE_WORKERS` | `storage.merge_workers` | `0` (automatic) |
+| `LYNXDB_STORAGE_MERGE_WORKERS` | [`storage.merge_workers`](./storage.md#merge-scheduling) | `0` (automatic) |
+| `LYNXDB_STORAGE_MERGE_FAN_IN` | [`storage.merge_fan_in`](./storage.md#merge-scheduling) | `0` (16 runs) |
+| `LYNXDB_STORAGE_MERGE_MAX_CONCURRENT` | [`storage.merge_max_concurrent`](./storage.md#merge-scheduling) | `0` (four background jobs per index) |
+| `LYNXDB_STORAGE_MERGE_BACKLOG` | [`storage.merge_backlog`](./storage.md#merge-scheduling) | `0` (64 runs) |
+| `LYNXDB_STORAGE_MERGE_BOOST_WORKERS` | [`storage.merge_boost_workers`](./storage.md#merge-scheduling) | `0` (automatic) |
+| `LYNXDB_STORAGE_LONE_REWRITE_WORKERS` | [`storage.lone_rewrite_workers`](./storage.md#merge-scheduling) | `0` (up to two) |
+| `LYNXDB_STORAGE_MERGE_DEFER_WORD_INDEX_TIER` | [`storage.merge_defer_word_index_tier`](./storage.md#deferred-indexing) | `0` (no deferral) |
+| `LYNXDB_STORAGE_COLD_LOCAL_DIR` | [`storage.cold_local_dir`](./storage.md#missing-cold-parts) | empty |
+| `LYNXDB_STORAGE_COLD_LOCAL_ON_MISSING` | [`storage.cold_local_on_missing`](./storage.md#missing-cold-parts) | `fail` |
 | `LYNXDB_STORAGE_SPILL_DIR` | `storage.spill_dir` | empty (`<data_dir>/spill`) |
 | `LYNXDB_STORAGE_MAX_SPILL_BYTES` | `storage.max_spill_bytes` | `0` (automatic) |
 | `LYNXDB_STORAGE_PARTITION` | `storage.partition` | `24h` |

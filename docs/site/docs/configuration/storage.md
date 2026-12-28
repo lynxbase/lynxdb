@@ -13,8 +13,8 @@ The `storage` section sets defaults for new indexes and the flush interval for a
 | `retention` | `LYNXDB_RETENTION` | `7d` | Default age limit. `0` disables age retention for indexes that inherit it. |
 | `storage.min_free_space` | `LYNXDB_STORAGE_MIN_FREE_SPACE` | `0` | Pause ingest below this much free space on the index volume, for example `2gb`. Zero disables the threshold. A full disk still pauses ingest. |
 | `storage.max_bytes` | `LYNXDB_STORAGE_MAX_BYTES` | `0` | Remove the oldest partitions above this combined size of all indexes. Zero disables the limit. |
-| `storage.merge_memory` | `LYNXDB_STORAGE_MERGE_MEMORY` | `0` | [Memory for merges](#merge-memory) across all indexes, for example `16gb`. Zero auto-sizes to 20% of effective host or cgroup memory (`RootPool.Merge`). |
-| `storage.merge_workers` | `LYNXDB_STORAGE_MERGE_WORKERS` | `0` | Server-wide cap on concurrent background merge workers across all indexes. Zero enables automatic adaptive pacing (`max(2, GOMAXPROCS/4)` under contention, boosting to `GOMAXPROCS/2` under merge backlog, and using all `GOMAXPROCS` when idle). |
+| `storage.cold_local_dir` | `LYNXDB_STORAGE_COLD_LOCAL_DIR` | `""` | Second local volume for older partitions. Its path must be separate from `data_dir`. |
+| `storage.cold_local_on_missing` | `LYNXDB_STORAGE_COLD_LOCAL_ON_MISSING` | `fail` | [Startup policy for missing cold parts](#missing-cold-parts). |
 | `storage.spill_dir` | `LYNXDB_STORAGE_SPILL_DIR` | `""` | Scratch directory for out-of-core spill files. Empty defaults to `<data_dir>/spill`. |
 | `storage.max_spill_bytes` | `LYNXDB_STORAGE_MAX_SPILL_BYTES` | `0` | Hard disk byte cap for out-of-core spill files. Zero auto-sizes to `min(64gb, 50% of free space on spill_dir)`. |
 | `storage.partition` | `LYNXDB_STORAGE_PARTITION` | `24h` (shown as `1d`) | Default partition width for a new index. `0` means `24h`. |
@@ -25,17 +25,67 @@ The `storage` section sets defaults for new indexes and the flush interval for a
 | `storage.word_index` | `LYNXDB_STORAGE_WORD_INDEX` | `true` | Whether new indexes keep lists of the frequent words of their large text columns. See [Word index](#word-index). |
 | `storage.ngram_filter` | `LYNXDB_STORAGE_NGRAM_FILTER` | `true` | Whether new indexes keep per-block 4-gram filters for substring, wildcard and regex pruning. See [N-gram filter](#ngram-filter). |
 
-Changes to these server settings take effect on restart. Existing indexes reopen with their saved sort key, time fields, partition width, part dictionary, word index and n-gram filter settings.
+The settings above require a restart. Existing indexes reopen with their saved sort key, time fields, partition width, part dictionary, word index and n-gram filter settings.
+
+## Merge scheduling
+
+A backfill into one day can run several merges at once. Each job takes a separate group of sorted runs in that partition. A job can use several workers to merge key ranges. All indexes share the worker pool and [merge memory](#merge-memory).
+
+All eight settings below default to `0` and support [live reload](./overview.md#reloading-a-running-server). The last column explains what zero selects.
+
+| Key | Nonzero values | Default behavior |
+|-----|----------------|------------------|
+| `storage.merge_fan_in` | 2 to 64 runs from the same tier per group | Group 16 runs. |
+| `storage.merge_max_concurrent` | 1 to 65536 jobs per index, including explicit compaction | Allow four background jobs per index. Explicit compaction has no additional per-index cap. |
+| `storage.merge_workers` | 1 to 65536 workers across the server | Adjust to foreground activity and backlog. |
+| `storage.merge_backlog` | Positive number of runs due in one index | Start increasing worker capacity at 32 runs and reach the full boost at 64. |
+| `storage.merge_boost_workers` | 1 to 65536 workers during contention in automatic mode | Boost up to half of `GOMAXPROCS`, with at least one worker. |
+| `storage.lone_rewrite_workers` | 1 to 65536 concurrent rewrites of single flushed runs across indexes | Allow up to two, limited by `GOMAXPROCS`. |
+| `storage.merge_memory` | Positive byte size such as `4gb` | Start at 20% of effective process memory and borrow idle query capacity. |
+| `storage.merge_defer_word_index_tier` | Output tier from 1 to 64 | Build configured word lists and dictionaries on every merge. |
+
+For example, to allow two jobs per index and delay expensive text indexing until tier 2, put these settings in the server configuration file.
+
+```yaml
+storage:
+  merge_max_concurrent: 2
+  merge_fan_in: 16
+  merge_defer_word_index_tier: 2
+```
+
+Run `lynxdb config validate` and then `lynxdb config reload` against the same file the server uses. You can also [patch the running configuration](../api/server.md#patch-apiv1config). Lowering a limit lets existing jobs finish and keeps their reservations charged until release. Use the [environment variables](./environment-variables.md#storage) or [server flags](../cli/server.md#merge-settings) for startup overrides. Reload reads the file and environment again without reapplying flags.
+
+### Tuning a backfill
+
+With a fan-in of 16, 48 new runs can supply three jobs in the same partition if the job cap, workers and memory permit. Starting at half the backlog threshold, the scheduler prefers lower tiers so new flushes can coalesce while deeper merges wait. The threshold counts runs, and a run can contain several part files.
+
+With automatic workers, an idle server can use all of `GOMAXPROCS`. During contention on a 32-CPU server the default allowance grows from 8 to 16 workers as the busiest index accumulates runs. On servers with more than one CPU, the automatic boost leaves at least one CPU for foreground work. A positive `merge_workers` fixes the worker limit and overrides `merge_boost_workers`.
+
+Watch [merge and ingest metrics](../operations/monitoring.md) together. If `lynxdb_storage_parts` and `lynxdb_storage_runs_to_merge` keep growing while workers and memory are available, try increasing `merge_max_concurrent`. If ingest slows or buffer waits rise, reduce the job or worker limit. Compare both ingest rate and time from the first write until `lynxdb_storage_runs_to_merge` and `lynxdb_storage_merges_running` reach zero.
+
+### Deferred indexing
+
+Tier 0 holds flushed runs. With `merge_defer_word_index_tier: 2`, an intermediate local merge producing tier 1 skips word lists, part dictionaries and Zstd dictionary training. Queries still return exact results by scanning the relevant columns or text pages when lists are absent. Text queries can read more data until the next rewrite.
+
+Higher tiers, quiet closed-partition rewrites, explicit compaction and cold compaction use the index's configured settings. A marker on each deferred part survives restarts so even a single remaining run can be rewritten. Setting the threshold back to zero affects new merges. To trigger the final rewrite after a backfill, request [explicit compaction](../api/ingest.md#post-indexesindexcompact).
 
 ## Merge memory
 
-Set `storage.merge_memory` to limit the memory used by merges across all indexes. Merges during Parquet loads share the budget with background merges and explicit compactions.
+Background merges, explicit compactions and Parquet loads share `storage.merge_memory` across indexes. The automatic budget starts at 20% of effective process memory and can reach 45% by borrowing idle query capacity. The server uses `GOMEMLIMIT` when set, otherwise 85% of host or cgroup memory. A positive value sets a fixed ceiling capped at the effective memory limit.
 
-The default is `20%` of effective process memory (`GOMEMLIMIT` when set, or `85%` of host or cgroup v2 `memory.max` RAM otherwise), unified with ingest, cache, and query pools under `RootPool`. Values exceeding the effective memory limit are clamped with a startup warning.
+The budget covers reservations for decoded blocks and dictionaries. Leave room for memory-mapped files, query results, ingest buffers and the Go runtime. The process's resident memory can exceed the merge budget.
 
-The budget covers reservations for decoded blocks and the dictionaries that merges gather. Leave room for memory-mapped files, query results, ingest buffers and the Go runtime. The process's resident memory can exceed the merge budget.
+When a range would exceed the budget, the store merges fewer runs at a time. If even the smallest merge cannot fit, increase `storage.merge_memory` and reload the configuration.
 
-When a range would exceed the budget, the store merges fewer runs at a time. If even the smallest merge cannot fit, increase `storage.merge_memory` and restart the server.
+## Missing cold parts
+
+Keep `storage.cold_local_on_missing: fail` to refuse startup when the manifest references a missing cold volume or part file. Use `set_aside` only if you can accept incomplete query results while that data is unavailable.
+
+In `set_aside` mode, the server opens the available parts and accepts new writes on the hot volume. The manifest keeps the missing entries and reserves their file names. Queries omit rows in the missing parts.
+
+If an earlier version accepted writes with the cold volume offline, stop the server and preserve copies of both volumes before restarting. A reused file name can leave a cold part without its original manifest entry. Remounting alone cannot recover that entry. See [backup and restore](../operations/backup-restore.md).
+
+To bring the missing parts back, stop the server, restore the original volume or files at the configured path, set the policy to `fail` and restart. Verify row counts for the affected time ranges.
 
 ## Sort key
 
@@ -91,7 +141,7 @@ curl -s -X PUT localhost:3100/api/v1/indexes/metrics \
 
 `storage.word_index: false` makes it the default for indexes created afterwards. An index keeps the value it was created with, and a `settings.json` that lacks the field belongs to an index with lists. Turn it off for an index that is filtered by fields and aggregated rather than searched for words; the lists cost load time, and a search for a word without them reads the text of every block it does not rule out, as the [indexing guide](../architecture/indexing.md#lists-of-frequent-words) measures.
 
-## N-gram filter
+## N-gram filter {#ngram-filter}
 
 An index created with `ngram_filter: true`, the default, stores per-block 4-gram filters (and a 32-byte canonical character filter on dedicated high-entropy columns that exceed 32,768 distinct 4-grams in a block) alongside its token filters, so substring, wildcard and regular-expression predicates of at least four canonical folded bytes (`contains`, `like`, `ilike`, `*text*`, `regexp_match`) skip blocks and unrelated columns before decoding text; see [Token filters](../architecture/indexing.md#token-filters). `GET /api/v1/indexes`, `GET /api/v1/indexes/{index}` and `GET /api/v1/stats` report the bytes used by these filters as `ngram_bytes` (a subset of `filter_bytes`). Set `ngram_filter: false` for one index when you create it to omit n-gram filters:
 

@@ -25,6 +25,23 @@ The server loads its config file (see [config](./config-cmd.md) for the search o
 | `--data-dir` | Data directory; `""` keeps the indexes in a temporary directory that is removed at shutdown |
 | `--log-level` | `debug`, `info`, `warn` or `error` |
 | `--profile-runtime` | Turn on Go mutex and block profiling for the pprof endpoints (about 2-5% overhead) |
+| `--storage-cold-local-dir` | Store older partitions on a separate local volume. |
+| `--storage-cold-local-on-missing` | Choose [`fail` or `set_aside`](../configuration/storage.md#missing-cold-parts) when cold parts are missing at startup. |
+
+### Merge settings
+
+All flags default to `0`. See [merge scheduling](../configuration/storage.md#merge-scheduling) for automatic limits, valid ranges and tuning examples.
+
+| Flag | Description |
+|------|-------------|
+| `--storage-merge-workers` | Fix the server-wide worker limit. |
+| `--storage-merge-memory` | Set a shared memory ceiling, for example `4gb`. |
+| `--storage-merge-fan-in` | Group this many runs from one tier. |
+| `--storage-merge-max-concurrent` | Limit concurrent merge jobs per index. |
+| `--storage-merge-backlog` | Set the number of runs due for full worker boost. |
+| `--storage-merge-boost-workers` | Limit the automatic worker boost during contention. |
+| `--storage-lone-rewrite-workers` | Limit concurrent single-run rewrites across indexes. |
+| `--storage-merge-defer-word-index-tier` | Defer word lists and dictionaries below this output tier. |
 
 ### Security
 
@@ -144,16 +161,7 @@ See [auth](./auth.md) and [TLS & Authentication](../deployment/tls-auth.md).
 
 ### What a reload changes
 
-A reload reads the config file and the environment again; it does not re-apply the flags the server started with. It applies these settings without a restart:
-
-- `log_level`
-- `query.timeout` (new queries only), `query.sync_timeout`, `query.max_memory`, `query.max_total_memory`, `query.default_result_limit`, `query.max_result_limit`, `query.max_query_length`
-- `ingest.max_batch_size`, `ingest.max_line_bytes`
-- `ingest.es_compat.enabled`, `ingest.splunk_hec.enabled`
-- `http.shutdown_timeout`
-- `syslog.index`, `syslog.sourcetype`, `syslog.default_timezone`, `syslog.default_hostname`, `syslog.batch_size`, `syslog.batch_timeout`
-
-Any other change, such as `listen`, `data_dir`, `retention`, `storage.*`, `query.max_concurrent`, `query.job_ttl`, `ingest.mode`, TLS, auth, the OTLP listeners or the body limits, needs a restart; the server logs the fields it left unapplied and keeps running with their old values.
+A reload reads the config file and environment again without reapplying startup flags. All eight [merge settings](#merge-settings) take effect on running indexes. Keep overrides in the config file to preserve them across reloads. See [the full list of reloadable settings](../configuration/overview.md#reloading-a-running-server).
 
 ## systemd
 
