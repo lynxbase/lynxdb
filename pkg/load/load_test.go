@@ -863,6 +863,33 @@ func TestLoadHTTPLoadDoesNotIncrementS3Gets(t *testing.T) {
 	if final.HTTPGets == 0 {
 		t.Fatalf("HTTP-only load reported http_gets=0, want > 0")
 	}
+
+	// A 200 OK empty NDJSON response (no Range support) must also record http_gets == 1.
+	tsEmpty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer tsEmpty.Close()
+	mgrEmpty := load.NewManager(load.ManagerOptions{
+		Config:            config.LoadConfig{AllowedHTTPPrefixes: []string{tsEmpty.URL + "/"}},
+		Target:            db,
+		AllowLoopbackHTTP: true,
+	})
+	defer mgrEmpty.Close()
+	snapEmpty, err := mgrEmpty.Submit(t.Context(), auth.KeyInfo{}, load.SourceSpec{
+		Sources: []string{tsEmpty.URL + "/empty.ndjson"},
+		Index:   "empty_http",
+		Format:  "ndjson",
+	})
+	if err != nil {
+		t.Fatalf("empty Submit: %v", err)
+	}
+	finalEmpty := waitJob(t, mgrEmpty, snapEmpty.ID)
+	if finalEmpty.Status != load.StatusDone {
+		t.Fatalf("empty HTTP load failed: %+v", finalEmpty)
+	}
+	if finalEmpty.HTTPGets != 1 || finalEmpty.S3Gets != 0 {
+		t.Fatalf("empty 200 OK load telemetry = {http_gets:%d s3_gets:%d}, want {1, 0}", finalEmpty.HTTPGets, finalEmpty.S3Gets)
+	}
 }
 
 // Keep io import referenced if needed.

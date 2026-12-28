@@ -824,8 +824,15 @@ func isExternalParquetKey(key string, size int64) bool {
 	if size <= 0 || strings.HasSuffix(key, "/") {
 		return false
 	}
+	for s := key; s != ""; {
+		seg, rest, _ := strings.Cut(s, "/")
+		if strings.HasPrefix(seg, ".") || strings.HasPrefix(seg, "_") {
+			return false
+		}
+		s = rest
+	}
 	base := path.Base(key)
-	if base == "" || base == "." || strings.HasPrefix(base, ".") || strings.HasPrefix(base, "_") {
+	if base == "" {
 		return false
 	}
 	return strings.HasSuffix(strings.ToLower(base), ".parquet")

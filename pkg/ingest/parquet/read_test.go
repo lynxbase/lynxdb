@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -338,5 +339,63 @@ func TestWideDecimalOver16Bytes(t *testing.T) {
 	}
 	if len(got) != 1 || got[0]["d"] != "1.23" {
 		t.Fatalf("17-byte decimal got %#v, want d=\"1.23\"", got)
+	}
+}
+
+func TestMapAcrossMultipleDataPages(t *testing.T) {
+	// Tiny PageBufferSize forces MAP key/value columns to span many data pages
+	// so entry 1 of both single-entry and multi-entry rows lands at page ends.
+	schema := pq.NewSchema("root", pq.Group{
+		"m": pq.Optional(pq.Map(pq.String(), pq.Optional(pq.Int(64)))),
+	})
+	var buf bytes.Buffer
+	w := pq.NewWriter(&buf, schema, pq.PageBufferSize(128))
+
+	const numRows = 80
+	rows := make([]pq.Row, 0, numRows)
+	want := make([]event, 0, numRows)
+	for i := range numRows {
+		k1 := fmt.Sprintf("k_%03d_aaaaaaaaaaaa", i)
+		if i%2 == 0 {
+			// Single-entry map row.
+			rows = append(rows, pq.Row{
+				pq.ValueOf(k1).Level(0, 2, 0),
+				pq.ValueOf(int64(i)).Level(0, 3, 1),
+			})
+			want = append(want, event{"_time": int64(7), "m." + k1: int64(i)})
+		} else {
+			// Multi-entry map row with a duplicate key (last-wins) and a second key.
+			k2 := fmt.Sprintf("other_%03d_bbbbbbbb", i)
+			rows = append(rows, pq.Row{
+				pq.ValueOf(k1).Level(0, 2, 0),
+				pq.ValueOf(k2).Level(1, 2, 0),
+				pq.ValueOf(k1).Level(1, 2, 0),
+				pq.ValueOf(int64(i)).Level(0, 3, 1),
+				pq.ValueOf(int64(i*10)).Level(1, 3, 1),
+				pq.ValueOf(int64(i+1000)).Level(1, 3, 1),
+			})
+			want = append(want, event{"_time": int64(7), "m." + k1: int64(i + 1000), "m." + k2: int64(i * 10)})
+		}
+	}
+	if _, err := w.WriteRows(rows); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(t.TempDir(), "map_multipage.parquet")
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, sum, err := readFile(t, path, Options{At: 7, Since: math.MinInt64})
+	if err != nil {
+		t.Fatalf("readFile: %v", err)
+	}
+	if len(sum.Gathered) != 0 {
+		t.Fatalf("expected no gathered fields, got %v", sum.Gathered)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("multi-page MAP mismatch (got %d rows, want %d)", len(got), len(want))
 	}
 }

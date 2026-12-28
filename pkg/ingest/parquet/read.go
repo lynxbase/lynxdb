@@ -946,12 +946,40 @@ func (w *worker) putMap(n *node, row int) error {
 func (w *worker) putLeafMap(n *node, first, kc *cursor, value *node, cache *keyCache, prefix, row int) error {
 	vc := w.cursors[value.column]
 
-	// Read first entry; if the map has only one entry (common case), emit
-	// directly with zero buffering.
+	// Read entry 1's key metadata BEFORE calling first.peek(): first and kc
+	// alias the same cursor, so first.peek() can advance kc to the next data
+	// page and release the current page's buffers.
 	_, ki, err := kc.next()
 	if err != nil {
 		return err
 	}
+	var (
+		firstF        *shred.Field
+		firstHasField bool
+		firstSkip     bool
+		firstKey      []byte
+	)
+	if ki >= 0 {
+		if kc.idx != nil {
+			var fullPath []byte
+			firstF, fullPath, firstSkip = w.cachedField(cache, kc, ki, prefix)
+			firstHasField = true
+			if firstF == nil {
+				if len(fullPath) > prefix+1 {
+					w.key = append(w.key[:0], fullPath[prefix+1:]...)
+					firstKey = w.key
+				} else {
+					w.key = appendKey(w.key[:0], kc.vals, ki)
+					firstKey = w.key
+				}
+			}
+			w.path = w.path[:prefix]
+		} else {
+			w.key = appendKey(w.key[:0], kc.vals, ki)
+			firstKey = w.key
+		}
+	}
+
 	rep, _, more, err := first.peek()
 	if err != nil {
 		return err
@@ -960,15 +988,21 @@ func (w *worker) putLeafMap(n *node, first, kc *cursor, value *node, cache *keyC
 		if ki < 0 {
 			return w.skipNode(value)
 		}
-		if kc.idx != nil {
-			f, path, skip := w.cachedField(cache, kc, ki, prefix)
-			if skip {
+		if firstHasField {
+			if firstSkip {
 				_, _, err = vc.next()
 				return err
 			}
-			return w.putLeaf(value, f, path, row)
+			var path []byte
+			if firstF == nil {
+				w.path = append(append(w.path[:prefix], '.'), firstKey...)
+				path = w.path
+			}
+			err = w.putLeaf(value, firstF, path, row)
+			w.path = w.path[:prefix]
+			return err
 		}
-		w.path = appendKey(append(w.path[:prefix], '.'), kc.vals, ki)
+		w.path = append(append(w.path[:prefix], '.'), firstKey...)
 		if w.f.wanted(w.path) {
 			err = w.putLeaf(value, w.batch.FieldOf(w.path), w.path, row)
 		} else {
@@ -984,32 +1018,7 @@ func (w *worker) putLeafMap(n *node, first, kc *cursor, value *node, cache *keyC
 	buf := w.mapBuf[:0]
 	var keyIdx map[string]int
 
-	recordEntry := func(ki int) error {
-		if ki < 0 {
-			return w.skipNode(value)
-		}
-		var (
-			f        *shred.Field
-			hasField bool
-			skip     bool
-			keySlice []byte
-		)
-		if kc.idx != nil {
-			var fullPath []byte
-			f, fullPath, skip = w.cachedField(cache, kc, ki, prefix)
-			hasField = true
-			if f != nil {
-				keySlice = []byte(f.Path()[prefix+1:])
-			} else if len(fullPath) > prefix+1 {
-				keySlice = fullPath[prefix+1:]
-			} else {
-				w.key = appendKey(w.key[:0], kc.vals, ki)
-				keySlice = w.key
-			}
-		} else {
-			w.key = appendKey(w.key[:0], kc.vals, ki)
-			keySlice = w.key
-		}
+	recordResolvedEntry := func(f *shred.Field, hasField, skip bool, keySlice []byte) error {
 		_, vi, err := vc.next()
 		if err != nil {
 			return err
@@ -1084,8 +1093,50 @@ func (w *worker) putLeafMap(n *node, first, kc *cursor, value *node, cache *keyC
 		return nil
 	}
 
-	if err := recordEntry(ki); err != nil {
-		return err
+	recordEntry := func(ki int) error {
+		if ki < 0 {
+			return w.skipNode(value)
+		}
+		var (
+			f        *shred.Field
+			hasField bool
+			skip     bool
+			keySlice []byte
+		)
+		if kc.idx != nil {
+			var fullPath []byte
+			f, fullPath, skip = w.cachedField(cache, kc, ki, prefix)
+			hasField = true
+			if f != nil {
+				w.key = append(w.key[:0], f.Path()[prefix+1:]...)
+				keySlice = w.key
+			} else if len(fullPath) > prefix+1 {
+				w.key = append(w.key[:0], fullPath[prefix+1:]...)
+				keySlice = w.key
+			} else {
+				w.key = appendKey(w.key[:0], kc.vals, ki)
+				keySlice = w.key
+			}
+			w.path = w.path[:prefix]
+		} else {
+			w.key = appendKey(w.key[:0], kc.vals, ki)
+			keySlice = w.key
+		}
+		return recordResolvedEntry(f, hasField, skip, keySlice)
+	}
+
+	if ki < 0 {
+		if err := w.skipNode(value); err != nil {
+			return err
+		}
+	} else {
+		if firstF != nil {
+			w.key = append(w.key[:0], firstF.Path()[prefix+1:]...)
+			firstKey = w.key
+		}
+		if err := recordResolvedEntry(firstF, firstHasField, firstSkip, firstKey); err != nil {
+			return err
+		}
 	}
 	for {
 		_, ki, err = kc.next()

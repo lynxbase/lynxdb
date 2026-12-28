@@ -275,6 +275,7 @@ func openHTTPStream(ctx context.Context, client *http.Client, obj *SourceObject,
 		if resp.ContentLength >= 0 {
 			obj.Size = resp.ContentLength
 		}
+		stats.RecordGet(0)
 		return &countingReadCloser{rc: resp.Body, onBytes: onBytes, stats: stats}, nil
 
 	default:
@@ -291,16 +292,12 @@ type countingReadCloser struct {
 	rc      io.ReadCloser
 	onBytes func(int64)
 	stats   *httpIOStats
-	started bool
 }
 
 func (c *countingReadCloser) Read(p []byte) (int, error) {
 	n, err := c.rc.Read(p)
 	if n > 0 {
-		if !c.started {
-			c.started = true
-			c.stats.RecordGet(int64(n))
-		} else if c.stats != nil {
+		if c.stats != nil {
 			c.stats.AddBytes(int64(n))
 		}
 		if c.onBytes != nil {

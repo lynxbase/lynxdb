@@ -492,6 +492,8 @@ func TestProvider_OpenTable_BareS3Prefix(t *testing.T) {
 	putBytes(t, store, "flat/f.parquet", f1)
 	putBytes(t, store, "flat/", nil) // 0-byte folder marker must be ignored
 	putBytes(t, store, "flat/_SUCCESS", []byte("ok"))
+	putBytes(t, store, "flat/_delta_log/00000.checkpoint.parquet", f1)
+	putBytes(t, store, "flat/.hidden/extra.parquet", f1)
 
 	cfg := config.DefaultConfig().Ingest.Load
 	cfg.AllowedS3Buckets = []string{"ingestqa"}
