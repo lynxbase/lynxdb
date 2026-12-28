@@ -34,18 +34,102 @@ func positive(f func(float64) float64) func(float64) float64 {
 	}
 }
 
-func roundHalfAway(x float64) float64 {
-	if x < 0 {
-		return -math.Floor(-x + 0.5)
-	}
+var pow10Uint = [...]uint64{
+	1,
+	10,
+	100,
+	1_000,
+	10_000,
+	100_000,
+	1_000_000,
+	10_000_000,
+	100_000_000,
+	1_000_000_000,
+	10_000_000_000,
+	100_000_000_000,
+	1_000_000_000_000,
+	10_000_000_000_000,
+	100_000_000_000_000,
+	1_000_000_000_000_000,
+	10_000_000_000_000_000,
+	100_000_000_000_000_000,
+	1_000_000_000_000_000_000,
+}
 
-	return math.Floor(x + 0.5)
+func roundInt64(n, d int64) (int64, bool) {
+	if d >= 0 {
+		return n, true
+	}
+	if d <= -20 {
+		return 0, true
+	}
+	neg := n < 0
+	var u uint64
+	if neg {
+		u = uint64(-n)
+	} else {
+		u = uint64(n)
+	}
+	if d == -19 {
+		if u < 5_000_000_000_000_000_000 {
+			return 0, true
+		}
+		return 0, false
+	}
+	scale := pow10Uint[-d]
+	q, rem := u/scale, u%scale
+	if rem >= scale/2 {
+		q++
+	}
+	// 2^63 is not divisible by 10, so q*scale fits in int64 iff q*scale <= MaxInt64.
+	if q > math.MaxInt64/scale {
+		return 0, false
+	}
+	res := int64(q * scale)
+	if neg {
+		return -res, true
+	}
+	return res, true
+}
+
+func roundFloat64(x float64, d int64) (float64, bool) {
+	if math.IsNaN(x) || math.IsInf(x, 0) {
+		return 0, false
+	}
+	if d == 0 {
+		return math.Round(x), true
+	}
+	if d > 0 {
+		if x == math.Trunc(x) || d > 324 || (d >= 53 && math.Abs(x) >= 1) {
+			return x, true
+		}
+		if d <= 308 {
+			p := math.Pow(10, float64(d))
+			return math.Round(x*p) / p, true
+		}
+		// 308 < d <= 324 and |x| < 1: scale in two steps to avoid Pow10 overflow.
+		const p1 = 1e300
+		p2 := math.Pow(10, float64(d-300))
+		return (math.Round((x*p1)*p2) / p2) / p1, true
+	}
+	if d <= -309 {
+		return math.Copysign(0, x), true
+	}
+	q := math.Pow(10, float64(-d))
+	r := math.Round(x/q) * q
+	if math.IsInf(r, 0) {
+		return 0, false
+	}
+	return r, true
 }
 
 func init() {
 	fixed("abs", strict(func(_ *ctx, a []val) val {
 		if a[0].k == kInt {
 			n := a[0].n
+			if n == math.MinInt64 {
+				return null
+			}
 			if n < 0 {
 				n = -n
 			}
@@ -80,18 +164,21 @@ func init() {
 			}
 		}
 		if a[0].k == kInt {
-			if d >= 0 {
-				return a[0]
+			v, ok := roundInt64(a[0].n, d)
+			if !ok {
+				return null
 			}
-			p := math.Pow(10, float64(-d))
-			return intVal(toInt(roundHalfAway(float64(a[0].n)/p) * p))
+			return intVal(v)
 		}
 		x, ok := numFloat(a[0])
 		if !ok {
 			return null
 		}
-		p := math.Pow(10, float64(d))
-		return floatVal(roundHalfAway(x*p) / p)
+		v, ok := roundFloat64(x, d)
+		if !ok {
+			return null
+		}
+		return floatVal(v)
 	}))
 	fixed("rint", floatFn(math.RoundToEven))
 	fixed("sqrt", floatFn(math.Sqrt))
