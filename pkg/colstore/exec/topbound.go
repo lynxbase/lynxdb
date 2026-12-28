@@ -1141,7 +1141,7 @@ func (w *worker) filterByTopBound(n int, idx []uint32) (int, []uint32, bool, err
 		return n, idx, false, nil
 	case kinds != 1:
 		return n, idx, false, nil
-	case only == vec.KindInt && (snap.worst.Kind == vec.KindInt || snap.worst.Kind == vec.KindFloat):
+	case only == vec.KindInt && plan.castKind != vec.KindFloat && (snap.worst.Kind == vec.KindInt || snap.worst.Kind == vec.KindFloat):
 		var lo, hi int64
 		var ok bool
 		if snap.worst.Kind == vec.KindInt {

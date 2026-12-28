@@ -27,6 +27,12 @@ func TestRoundFloat64Exact(t *testing.T) {
 		{-1.25, 1, -1.3, true},
 		{1234.5, -2, 1200, true},
 		{1250.0, -2, 1300, true},
+		{4503599627370495.5, 1, 4503599627370495.5, true},
+		{1000000000000000.5, 1, 1000000000000000.5, true},
+		{1000000000000000.25, 2, 1000000000000000.25, true},
+		{0.5, 309, 0.5, true},
+		{0.5, 320, 0.5, true},
+		{math.SmallestNonzeroFloat64, 320, 0, true},
 		{1e10, 300, 1e10, true},
 		{1.5, 400, 1.5, true},
 		{1.5, -400, 0, true},
@@ -89,5 +95,32 @@ func TestAbsMinInt64ReturnsNull(t *testing.T) {
 	}
 	if got, _ := fn([]exec.Value{{Kind: vec.KindInt, Int: math.MinInt64 + 1}}, nil); got.Kind != vec.KindInt || got.Int != math.MaxInt64 {
 		t.Fatalf("abs(MinInt64+1) = %+v, want MaxInt64", got)
+	}
+}
+
+func TestGreatestLeastNumericWidening(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"greatest", "least"} {
+		builder, ok := Lookup(name)
+		if !ok {
+			t.Fatalf("%s not registered", name)
+		}
+		var args []ir.Expr
+		var vals []exec.Value
+		if name == "greatest" {
+			args = []ir.Expr{ir.IntLit(1), ir.FloatLit(0.0)}
+			vals = []exec.Value{{Kind: vec.KindInt, Int: 1}, {Kind: vec.KindFloat, Float: 0.0}}
+		} else {
+			args = []ir.Expr{ir.IntLit(1), ir.FloatLit(2.0)}
+			vals = []exec.Value{{Kind: vec.KindInt, Int: 1}, {Kind: vec.KindFloat, Float: 2.0}}
+		}
+		mk, err := builder(&ir.Call{Func: ir.MustFunc(name), Args: args, T: ir.Float}, Env{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := mk()(vals, nil)
+		if got.Kind != vec.KindFloat || got.Float != 1.0 {
+			t.Fatalf("%s(1, float) = %+v, want KindFloat(1.0)", name, got)
+		}
 	}
 }

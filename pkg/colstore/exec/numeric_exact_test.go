@@ -232,4 +232,15 @@ func TestPerGroupIntPrecisionInMixedAggregate(t *testing.T) {
 			t.Fatalf("group 1 %s = %+v, want KindFloat(0.5)", name, got1[i])
 		}
 	}
+
+	// Single group mixing an unrepresentable int64 (>2^53) and a float64 keeps exact int64 MAX/MIN.
+	acc.Add(2, []Value{{Kind: vec.KindInt, Int: bigInt}, {Kind: vec.KindInt, Int: -bigInt}, {Kind: vec.KindInt, Int: 1}}, 3)
+	acc.Add(2, []Value{{Kind: vec.KindFloat, Float: 0.5}, {Kind: vec.KindFloat, Float: 0.5}, {Kind: vec.KindFloat, Float: 0.5}}, 4)
+	got2 := acc.Result(2, nil)
+	if got2[0].Kind != vec.KindInt || got2[0].Int != bigInt {
+		t.Fatalf("single mixed group max = %+v, want KindInt(%d)", got2[0], bigInt)
+	}
+	if got2[1].Kind != vec.KindInt || got2[1].Int != -bigInt {
+		t.Fatalf("single mixed group min = %+v, want KindInt(%d)", got2[1], -bigInt)
+	}
 }

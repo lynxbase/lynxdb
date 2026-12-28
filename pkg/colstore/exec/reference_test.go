@@ -1914,6 +1914,8 @@ func refFinish(a exec.Agg, st *refAgg, float bool) exec.Value {
 			return intValue(st.minInt)
 		case st.ints == 0:
 			return floatValue(st.minFloat)
+		case !math.IsNaN(st.minFloat) && refCompareIntFloat(st.minInt, st.minFloat) < 0 && refCompareIntFloat(st.minInt, float64(st.minInt)) != 0:
+			return intValue(st.minInt)
 		}
 
 		return floatValue(min(float64(st.minInt), st.minFloat))
@@ -1923,6 +1925,8 @@ func refFinish(a exec.Agg, st *refAgg, float bool) exec.Value {
 		return intValue(st.maxInt)
 	case st.ints == 0:
 		return floatValue(st.maxFlt)
+	case !math.IsNaN(st.maxFlt) && refCompareIntFloat(st.maxInt, st.maxFlt) > 0 && refCompareIntFloat(st.maxInt, float64(st.maxInt)) != 0:
+		return intValue(st.maxInt)
 	}
 
 	return floatValue(max(float64(st.maxInt), st.maxFlt))
