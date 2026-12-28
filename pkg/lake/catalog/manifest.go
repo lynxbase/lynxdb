@@ -1,9 +1,12 @@
 package catalog
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
+	"math"
 	"runtime"
 	"slices"
 	"strconv"
@@ -15,14 +18,15 @@ import (
 )
 
 type manifestListRecord struct {
-	ManifestPath    string
-	ManifestLength  int64
-	PartitionSpecID int32
-	Content         int32
-	SequenceNumber  int64
-	MinSeqNumber    int64
-	AddedSnapshotID int64
-	Partitions      []fieldSummary
+	ManifestPath       string
+	ManifestLength     int64
+	PartitionSpecID    int32
+	HasPartitionSpecID bool
+	Content            int32
+	SequenceNumber     int64
+	MinSeqNumber       int64
+	AddedSnapshotID    int64
+	Partitions         []fieldSummary
 }
 
 type manifestDataEntry struct {
@@ -48,6 +52,8 @@ type manifestDataEntry struct {
 
 type decodedManifest struct {
 	partitionSpecID int32
+	hasHeaderSpec   bool
+	headerSpec      PartitionSpec
 	entries         []manifestDataEntry
 }
 
@@ -163,6 +169,8 @@ func PlanScan(
 	}
 
 	// Collect surviving data files and all active delete file entries.
+	// Merge any partition specs discovered only in Avro manifest headers.
+	specs := snap.PartitionSpecs
 	var survivingData []manifestDataEntry
 	var allDeletes []manifestDataEntry
 	for i, dm := range decoded {
@@ -170,7 +178,19 @@ func PlanScan(
 			continue
 		}
 		ml := toDecode[i]
-		spec := snap.PartitionSpecs[ml.PartitionSpecID]
+		specID := dm.partitionSpecID
+		spec, hasSpec := specs[specID]
+		if !hasSpec && dm.hasHeaderSpec {
+			if specs == nil || len(specs) == len(snap.PartitionSpecs) {
+				cloned := make(map[int32]PartitionSpec, len(snap.PartitionSpecs)+1)
+				for k, v := range snap.PartitionSpecs {
+					cloned[k] = v
+				}
+				specs = cloned
+			}
+			specs[specID] = dm.headerSpec
+			spec = dm.headerSpec
+		}
 		for j := range dm.entries {
 			ent := &dm.entries[j]
 			if ml.Content == icebergManifestContentData && ent.content == icebergFileContentData {
@@ -243,7 +263,7 @@ func PlanScan(
 						if del.sequenceNumber < tasks[i].SequenceNumber {
 							continue
 						}
-						if !deletePartitionsCompatible(del, survivingData[i]) {
+						if !deletePartitionsCompatible(del, survivingData[i], false, specs) {
 							continue
 						}
 						tasks[i].DeletionVector = &DeletionVectorRef{
@@ -286,7 +306,7 @@ func PlanScan(
 				if del.sequenceNumber < tasks[i].SequenceNumber {
 					continue
 				}
-				if !deletePartitionsCompatible(del, survivingData[i]) {
+				if !deletePartitionsCompatible(del, survivingData[i], false, specs) {
 					continue
 				}
 				if hasPathBounds && (tasks[i].DataFilePath < pathLB || tasks[i].DataFilePath > pathUB) {
@@ -310,7 +330,7 @@ func PlanScan(
 				if del.sequenceNumber <= tasks[i].SequenceNumber {
 					continue
 				}
-				if !deletePartitionsCompatible(del, survivingData[i]) {
+				if !deletePartitionsCompatible(del, survivingData[i], true, specs) {
 					continue
 				}
 				tasks[i].EqDeleteFiles = append(tasks[i].EqDeleteFiles, ref)
@@ -367,24 +387,144 @@ func makeDeleteFileRef(del manifestDataEntry) DeleteFileRef {
 	}
 }
 
-func deletePartitionsCompatible(del, data manifestDataEntry) bool {
-	if len(del.partitionByID) == 0 || len(data.partitionByID) == 0 {
-		return true
-	}
-	if del.partitionSpecID != data.partitionSpecID {
-		return true
-	}
-	for k, dv := range del.partitionByID {
-		av, ok := data.partitionByID[k]
-		if !ok {
-			continue
+// deletePartitionsCompatible implements Apache Iceberg v2/v3 scan-planning
+// partition scoping between a delete file and a data file:
+//   - An equality delete stored under an unpartitioned spec (no active non-void
+//     partition fields) is global and applies to all data files regardless of
+//     their partition spec or values.
+//   - Otherwise, a delete file applies only when the data file has the exact
+//     same partition spec ID and equal values for every active partition field.
+func deletePartitionsCompatible(del, data manifestDataEntry, isEquality bool, specs map[int32]PartitionSpec) bool {
+	delSpec, hasDelSpec := specs[del.partitionSpecID]
+	if isEquality {
+		if hasDelSpec {
+			if delSpec.IsUnpartitioned() {
+				return true
+			}
+		} else if len(del.partitionByID) == 0 && len(del.partitionByName) == 0 {
+			return true
 		}
-		if fmt.Sprint(dv) != fmt.Sprint(av) {
+	}
+
+	if del.partitionSpecID != data.partitionSpecID {
+		return false
+	}
+
+	if hasDelSpec {
+		for _, pf := range delSpec.Fields {
+			if pf.Kind == TransformVoid {
+				continue
+			}
+			dv := lookupPartitionFieldValue(del, pf)
+			av := lookupPartitionFieldValue(data, pf)
+			if !partitionValueEqual(dv, av) {
+				return false
+			}
+		}
+
+		return true
+	}
+
+	if len(del.partitionByName) != len(data.partitionByName) {
+		return false
+	}
+	for k, dv := range del.partitionByName {
+		av, ok := data.partitionByName[k]
+		if !ok || !partitionValueEqual(dv, av) {
 			return false
 		}
 	}
 
 	return true
+}
+
+func lookupPartitionFieldValue(ent manifestDataEntry, pf PartitionField) any {
+	if ent.partitionByID != nil {
+		if v, ok := ent.partitionByID[int(pf.FieldID)]; ok {
+			return v
+		}
+	}
+	if ent.partitionByName != nil {
+		if v, ok := ent.partitionByName[pf.Name]; ok {
+			return v
+		}
+	}
+
+	return nil
+}
+
+func partitionValueEqual(a, b any) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	switch av := a.(type) {
+	case string:
+		bv, ok := b.(string)
+
+		return ok && av == bv
+	case []byte:
+		bv, ok := b.([]byte)
+
+		return ok && bytes.Equal(av, bv)
+	case bool:
+		bv, ok := b.(bool)
+
+		return ok && av == bv
+	case int:
+		bi, ok := asInt64Value(b)
+
+		return ok && int64(av) == bi
+	case int32:
+		bi, ok := asInt64Value(b)
+
+		return ok && int64(av) == bi
+	case int64:
+		bi, ok := asInt64Value(b)
+
+		return ok && av == bi
+	case float32:
+		bf, ok := asFloat64Value(b)
+
+		return ok && floatValuesEqual(float64(av), bf)
+	case float64:
+		bf, ok := asFloat64Value(b)
+
+		return ok && floatValuesEqual(av, bf)
+	default:
+		return fmt.Sprint(a) == fmt.Sprint(b)
+	}
+}
+
+func asInt64Value(v any) (int64, bool) {
+	switch x := v.(type) {
+	case int:
+		return int64(x), true
+	case int32:
+		return int64(x), true
+	case int64:
+		return x, true
+	default:
+		return 0, false
+	}
+}
+
+func asFloat64Value(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float32:
+		return float64(x), true
+	case float64:
+		return x, true
+	default:
+		return 0, false
+	}
+}
+
+func floatValuesEqual(a, b float64) bool {
+	if math.IsNaN(a) && math.IsNaN(b) {
+		return true
+	}
+
+	return a == b
 }
 
 func loadManifestList(
@@ -421,14 +561,16 @@ func loadManifestList(
 		if mp == "" {
 			continue
 		}
+		specVal, hasSpecID := r["partition_spec_id"]
 		mlr := manifestListRecord{
-			ManifestPath:    canonicalIcebergURI(mp, bucket),
-			ManifestLength:  toInt64(r["manifest_length"]),
-			PartitionSpecID: int32(toInt64(r["partition_spec_id"])),
-			Content:         int32(toInt64(r["content"])),
-			SequenceNumber:  toInt64(r["sequence_number"]),
-			MinSeqNumber:    toInt64(r["min_sequence_number"]),
-			AddedSnapshotID: toInt64(r["added_snapshot_id"]),
+			ManifestPath:       canonicalIcebergURI(mp, bucket),
+			ManifestLength:     toInt64(r["manifest_length"]),
+			PartitionSpecID:    int32(toInt64(specVal)),
+			HasPartitionSpecID: hasSpecID && specVal != nil,
+			Content:            int32(toInt64(r["content"])),
+			SequenceNumber:     toInt64(r["sequence_number"]),
+			MinSeqNumber:       toInt64(r["min_sequence_number"]),
+			AddedSnapshotID:    toInt64(r["added_snapshot_id"]),
 		}
 		if rawParts, ok := r["partitions"].([]any); ok && len(rawParts) > 0 {
 			mlr.Partitions = make([]fieldSummary, len(rawParts))
@@ -484,19 +626,59 @@ func loadManifestFile(
 		return nil, false, fmt.Errorf("catalog: read manifest %q: %w", ml.ManifestPath, err)
 	}
 	defer opts.Budget.Release(int64(len(raw)))
-	_, entries, err := decodeAvroOCF(raw)
+	meta, entries, err := decodeAvroOCF(raw)
 	if err != nil {
 		return nil, false, fmt.Errorf("catalog: decode manifest %q: %w", ml.ManifestPath, err)
 	}
 
-	spec := snap.PartitionSpecs[ml.PartitionSpecID]
+	specID := ml.PartitionSpecID
+	if !ml.HasPartitionSpecID {
+		if rawID, ok := meta["partition-spec-id"]; ok {
+			if parsed, perr := strconv.ParseInt(strings.TrimSpace(string(rawID)), 10, 32); perr == nil {
+				specID = int32(parsed)
+			}
+		} else {
+			specID = snap.DefaultSpecID
+		}
+	}
+
+	spec, hasSpec := snap.PartitionSpecs[specID]
+	var hasHeaderSpec bool
+	var headerSpec PartitionSpec
+	if !hasSpec {
+		if rawSpec, ok := meta["partition-spec"]; ok && len(bytes.TrimSpace(rawSpec)) > 0 {
+			var rawFields []icebergPartitionFieldRaw
+			if jerr := json.Unmarshal(rawSpec, &rawFields); jerr == nil {
+				headerSpec = PartitionSpec{
+					SpecID: specID,
+					Fields: make([]PartitionField, len(rawFields)),
+				}
+				for i, f := range rawFields {
+					kind, arg := ParseTransform(f.Transform)
+					headerSpec.Fields[i] = PartitionField{
+						SourceID:  f.SourceID,
+						FieldID:   f.FieldID,
+						Name:      f.Name,
+						Transform: f.Transform,
+						Kind:      kind,
+						Arg:       arg,
+					}
+				}
+				spec = headerSpec
+				hasHeaderSpec = true
+			}
+		}
+	}
+
 	fieldIDByPartName := make(map[string]int, len(spec.Fields))
 	for _, pf := range spec.Fields {
 		fieldIDByPartName[pf.Name] = int(pf.FieldID)
 	}
 
 	dm := &decodedManifest{
-		partitionSpecID: ml.PartitionSpecID,
+		partitionSpecID: specID,
+		hasHeaderSpec:   hasHeaderSpec,
+		headerSpec:      headerSpec,
 		entries:         make([]manifestDataEntry, 0, len(entries)),
 	}
 	for _, ent := range entries {
@@ -550,7 +732,7 @@ func loadManifestFile(
 			fileSizeInBytes:    toInt64(df["file_size_in_bytes"]),
 			recordCount:        toInt64(df["record_count"]),
 			sequenceNumber:     seqNum,
-			partitionSpecID:    ml.PartitionSpecID,
+			partitionSpecID:    specID,
 			partitionByID:      partByID,
 			partitionByName:    partByName,
 			valueCounts:        decodeIcebergIntLongMap(df["value_counts"]),

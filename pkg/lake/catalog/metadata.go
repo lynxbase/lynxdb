@@ -84,6 +84,29 @@ type icebergPartitionFieldRaw struct {
 	Transform string `json:"transform"`
 }
 
+type icebergSnapshot struct {
+	SnapshotID     int64             `json:"snapshot-id"`
+	SequenceNumber int64             `json:"sequence-number"`
+	SchemaID       *int32            `json:"schema-id"`
+	ManifestList   string            `json:"manifest-list"`
+	Summary        map[string]string `json:"summary"`
+}
+
+type icebergStatsFile struct {
+	SnapshotID      int64             `json:"snapshot-id"`
+	StatisticsPath  string            `json:"statistics-path"`
+	FileSizeInBytes int64             `json:"file-size-in-bytes"`
+	BlobMetadata    []icebergBlobMeta `json:"blob-metadata"`
+}
+
+type icebergBlobMeta struct {
+	Type           string            `json:"type"`
+	SnapshotID     int64             `json:"snapshot-id"`
+	SequenceNumber int64             `json:"sequence-number"`
+	Fields         []int32           `json:"fields"`
+	Properties     map[string]string `json:"properties"`
+}
+
 // ParseTableMetadata parses an Iceberg v2/v3 metadata.json document and selects
 // snapshotID (0 selects current-snapshot-id) into a TableSnapshot.
 func ParseTableMetadata(raw []byte, metaLocation string, snapshotID int64) (*TableSnapshot, error) {

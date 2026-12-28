@@ -143,6 +143,19 @@ type PartitionSpec struct {
 	Fields []PartitionField
 }
 
+// IsUnpartitioned reports whether the spec has no active (non-void) partition
+// fields. Per the Iceberg spec, equality deletes written with an unpartitioned
+// spec act as global deletes across all data files.
+func (s PartitionSpec) IsUnpartitioned() bool {
+	for _, f := range s.Fields {
+		if f.Kind != TransformVoid {
+			return false
+		}
+	}
+
+	return true
+}
+
 // StatsFile mirrors an Iceberg table metadata statistics entry pointing to a
 // Puffin file associated with a snapshot.
 type StatsFile struct {

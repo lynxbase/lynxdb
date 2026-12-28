@@ -647,3 +647,464 @@ func TestRESTCatalogConfigOAuth2AndVendedCredentials(t *testing.T) {
 		t.Fatalf("unexpected call counts: token=%d config=%d table=%d", tokenCalls.Load(), configCalls.Load(), tableCalls.Load())
 	}
 }
+
+func TestEqualityDeletePartitionScopingAndSpecEvolution(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	type row struct {
+		ID int64  `parquet:"id"`
+		P  string `parquet:"p"`
+	}
+	dataSchema := parquet.NewSchema("root", parquet.Group{
+		"id": parquet.FieldID(parquet.Int(64), 1),
+		"p":  parquet.FieldID(parquet.String(), 2),
+	})
+	type eqRow struct {
+		ID int64 `parquet:"id"`
+	}
+	eqSchema := parquet.NewSchema("eq", parquet.Group{
+		"id": parquet.FieldID(parquet.Int(64), 1),
+	})
+
+	manifestListSchema := `{
+		"type":"record","name":"manifest_file","fields":[
+			{"name":"manifest_path","type":"string"},
+			{"name":"manifest_length","type":"long"},
+			{"name":"partition_spec_id","type":"int"},
+			{"name":"content","type":"int"},
+			{"name":"sequence_number","type":"long"}
+		]
+	}`
+	spec0ManifestSchema := `{
+		"type":"record","name":"manifest_entry","fields":[
+			{"name":"status","type":"int"},
+			{"name":"sequence_number","type":["null","long"]},
+			{"name":"data_file","type":{"type":"record","name":"r2","fields":[
+				{"name":"content","type":"int"},
+				{"name":"file_path","type":"string"},
+				{"name":"file_format","type":"string"},
+				{"name":"partition","type":{"type":"record","name":"r102","fields":[
+					{"name":"p","type":["null","string"]}
+				]}},
+				{"name":"record_count","type":"long"},
+				{"name":"file_size_in_bytes","type":"long"},
+				{"name":"equality_ids","type":["null",{"type":"array","items":"int"}]}
+			]}}
+		]
+	}`
+	spec1VoidManifestSchema := `{
+		"type":"record","name":"manifest_entry","fields":[
+			{"name":"status","type":"int"},
+			{"name":"sequence_number","type":["null","long"]},
+			{"name":"data_file","type":{"type":"record","name":"r2","fields":[
+				{"name":"content","type":"int"},
+				{"name":"file_path","type":"string"},
+				{"name":"file_format","type":"string"},
+				{"name":"partition","type":{"type":"record","name":"r102","fields":[
+					{"name":"p_void","type":["null","string"]}
+				]}},
+				{"name":"record_count","type":"long"},
+				{"name":"file_size_in_bytes","type":"long"},
+				{"name":"equality_ids","type":["null",{"type":"array","items":"int"}]}
+			]}}
+		]
+	}`
+	spec2ManifestSchema := `{
+		"type":"record","name":"manifest_entry","fields":[
+			{"name":"status","type":"int"},
+			{"name":"sequence_number","type":["null","long"]},
+			{"name":"data_file","type":{"type":"record","name":"r2","fields":[
+				{"name":"content","type":"int"},
+				{"name":"file_path","type":"string"},
+				{"name":"file_format","type":"string"},
+				{"name":"partition","type":{"type":"record","name":"r102","fields":[
+					{"name":"p","type":["null","string"]},
+					{"name":"q","type":["null","string"]}
+				]}},
+				{"name":"record_count","type":"long"},
+				{"name":"file_size_in_bytes","type":"long"},
+				{"name":"equality_ids","type":["null",{"type":"array","items":"int"}]}
+			]}}
+		]
+	}`
+
+	t.Run("partitioned_null_seq_and_global_void_spec", func(t *testing.T) {
+		t.Parallel()
+		store := objstore.NewMemStore()
+		bucket := "eq-lake"
+
+		aBytes := writeTestParquetBytes(t, []row{{ID: 7, P: "a"}, {ID: 8, P: "a"}}, dataSchema)
+		bBytes := writeTestParquetBytes(t, []row{{ID: 7, P: "b"}, {ID: 8, P: "b"}}, dataSchema)
+		a2Bytes := writeTestParquetBytes(t, []row{{ID: 7, P: "a"}, {ID: 9, P: "a"}}, dataSchema)
+		nullBytes := writeTestParquetBytes(t, []row{{ID: 7, P: ""}}, dataSchema)
+		eqABytes := writeTestParquetBytes(t, []eqRow{{ID: 7}}, eqSchema)
+		eqNullBytes := writeTestParquetBytes(t, []eqRow{{ID: 7}}, eqSchema)
+		eqGlobalBytes := writeTestParquetBytes(t, []eqRow{{ID: 8}}, eqSchema)
+
+		putMemBytes(t, store, "tbl/data/a.parquet", aBytes)
+		putMemBytes(t, store, "tbl/data/b.parquet", bBytes)
+		putMemBytes(t, store, "tbl/data/a2.parquet", a2Bytes)
+		putMemBytes(t, store, "tbl/data/null.parquet", nullBytes)
+		putMemBytes(t, store, "tbl/data/eq-a.parquet", eqABytes)
+		putMemBytes(t, store, "tbl/data/eq-null.parquet", eqNullBytes)
+		putMemBytes(t, store, "tbl/data/eq-global.parquet", eqGlobalBytes)
+
+		mData, err := encodeAvroOCF(spec0ManifestSchema, "null", []map[string]any{
+			{
+				"status": int32(1), "sequence_number": int64(1),
+				"data_file": map[string]any{
+					"content": int32(0), "file_path": "s3://eq-lake/tbl/data/a.parquet",
+					"file_format": "PARQUET", "partition": map[string]any{"p": "a"},
+					"record_count": int64(2), "file_size_in_bytes": int64(len(aBytes)), "equality_ids": nil,
+				},
+			},
+			{
+				"status": int32(1), "sequence_number": int64(1),
+				"data_file": map[string]any{
+					"content": int32(0), "file_path": "s3://eq-lake/tbl/data/b.parquet",
+					"file_format": "PARQUET", "partition": map[string]any{"p": "b"},
+					"record_count": int64(2), "file_size_in_bytes": int64(len(bBytes)), "equality_ids": nil,
+				},
+			},
+			{
+				// Same partition p=a, but seq=2 == eq-a seq=2: must NOT receive eq-a.
+				"status": int32(1), "sequence_number": int64(2),
+				"data_file": map[string]any{
+					"content": int32(0), "file_path": "s3://eq-lake/tbl/data/a2.parquet",
+					"file_format": "PARQUET", "partition": map[string]any{"p": "a"},
+					"record_count": int64(2), "file_size_in_bytes": int64(len(a2Bytes)), "equality_ids": nil,
+				},
+			},
+			{
+				"status": int32(1), "sequence_number": int64(1),
+				"data_file": map[string]any{
+					"content": int32(0), "file_path": "s3://eq-lake/tbl/data/null.parquet",
+					"file_format": "PARQUET", "partition": map[string]any{"p": nil},
+					"record_count": int64(1), "file_size_in_bytes": int64(len(nullBytes)), "equality_ids": nil,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		putMemBytes(t, store, "tbl/metadata/m-data.avro", mData)
+
+		mDelPart, err := encodeAvroOCF(spec0ManifestSchema, "null", []map[string]any{
+			{
+				"status": int32(1), "sequence_number": int64(2),
+				"data_file": map[string]any{
+					"content": int32(2), "file_path": "s3://eq-lake/tbl/data/eq-a.parquet",
+					"file_format": "PARQUET", "partition": map[string]any{"p": "a"},
+					"record_count": int64(1), "file_size_in_bytes": int64(len(eqABytes)), "equality_ids": []int32{1},
+				},
+			},
+			{
+				"status": int32(1), "sequence_number": int64(2),
+				"data_file": map[string]any{
+					"content": int32(2), "file_path": "s3://eq-lake/tbl/data/eq-null.parquet",
+					"file_format": "PARQUET", "partition": map[string]any{"p": nil},
+					"record_count": int64(1), "file_size_in_bytes": int64(len(eqNullBytes)), "equality_ids": []int32{1},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		putMemBytes(t, store, "tbl/metadata/m-del-part.avro", mDelPart)
+
+		mDelGlobal, err := encodeAvroOCF(spec1VoidManifestSchema, "null", []map[string]any{
+			{
+				"status": int32(1), "sequence_number": int64(3),
+				"data_file": map[string]any{
+					"content": int32(2), "file_path": "s3://eq-lake/tbl/data/eq-global.parquet",
+					"file_format": "PARQUET", "partition": map[string]any{"p_void": nil},
+					"record_count": int64(1), "file_size_in_bytes": int64(len(eqGlobalBytes)), "equality_ids": []int32{1},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		putMemBytes(t, store, "tbl/metadata/m-del-global.avro", mDelGlobal)
+
+		ml100, err := encodeAvroOCF(manifestListSchema, "null", []map[string]any{
+			{"manifest_path": "s3://eq-lake/tbl/metadata/m-data.avro", "manifest_length": int64(len(mData)), "partition_spec_id": int32(0), "content": int32(0), "sequence_number": int64(1)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ml200, err := encodeAvroOCF(manifestListSchema, "null", []map[string]any{
+			{"manifest_path": "s3://eq-lake/tbl/metadata/m-data.avro", "manifest_length": int64(len(mData)), "partition_spec_id": int32(0), "content": int32(0), "sequence_number": int64(1)},
+			{"manifest_path": "s3://eq-lake/tbl/metadata/m-del-part.avro", "manifest_length": int64(len(mDelPart)), "partition_spec_id": int32(0), "content": int32(1), "sequence_number": int64(2)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ml300, err := encodeAvroOCF(manifestListSchema, "null", []map[string]any{
+			{"manifest_path": "s3://eq-lake/tbl/metadata/m-data.avro", "manifest_length": int64(len(mData)), "partition_spec_id": int32(0), "content": int32(0), "sequence_number": int64(1)},
+			{"manifest_path": "s3://eq-lake/tbl/metadata/m-del-part.avro", "manifest_length": int64(len(mDelPart)), "partition_spec_id": int32(0), "content": int32(1), "sequence_number": int64(2)},
+			{"manifest_path": "s3://eq-lake/tbl/metadata/m-del-global.avro", "manifest_length": int64(len(mDelGlobal)), "partition_spec_id": int32(1), "content": int32(1), "sequence_number": int64(3)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		putMemBytes(t, store, "tbl/metadata/snap-100.avro", ml100)
+		putMemBytes(t, store, "tbl/metadata/snap-200.avro", ml200)
+		putMemBytes(t, store, "tbl/metadata/snap-300.avro", ml300)
+
+		metaRaw, _ := json.Marshal(map[string]any{
+			"format-version":      2,
+			"table-uuid":          "eq-part-uuid",
+			"location":            "s3://eq-lake/tbl",
+			"current-schema-id":   0,
+			"current-snapshot-id": 200,
+			"default-spec-id":     0,
+			"schemas": []map[string]any{{
+				"schema-id": 0, "type": "struct",
+				"fields": []map[string]any{
+					{"id": 1, "name": "id", "required": true, "type": "long"},
+					{"id": 2, "name": "p", "required": false, "type": "string"},
+				},
+			}},
+			"partition-specs": []map[string]any{
+				{"spec-id": 0, "fields": []map[string]any{
+					{"source-id": 2, "field-id": 1000, "name": "p", "transform": "identity"},
+				}},
+				{"spec-id": 1, "fields": []map[string]any{
+					{"source-id": 2, "field-id": 1000, "name": "p_void", "transform": "void"},
+				}},
+			},
+			"snapshots": []map[string]any{
+				{"snapshot-id": 100, "sequence-number": 1, "schema-id": 0, "manifest-list": "s3://eq-lake/tbl/metadata/snap-100.avro"},
+				{"snapshot-id": 200, "sequence-number": 2, "schema-id": 0, "manifest-list": "s3://eq-lake/tbl/metadata/snap-200.avro"},
+				{"snapshot-id": 300, "sequence-number": 3, "schema-id": 0, "manifest-list": "s3://eq-lake/tbl/metadata/snap-300.avro"},
+			},
+		})
+		putMemBytes(t, store, "tbl/metadata/v1.metadata.json", metaRaw)
+		putMemBytes(t, store, "tbl/metadata/version-hint.text", []byte("1\n"))
+
+		direct := &DirectS3Catalog{Store: store, Bucket: bucket}
+		autoCat := &AutoCatalog{Store: store, Bucket: bucket}
+
+		// Snapshot 200: partitioned eq deletes apply ONLY to matching partition and strictly older seq.
+		snap200, err := direct.LoadTable(ctx, TableIdent{Location: "s3://eq-lake/tbl"}, LoadOptions{SnapshotID: 200})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tasks200, _, err := PlanScan(ctx, snap200, store, bucket, "", nil, LoadOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want200 := map[string][]string{
+			"s3://eq-lake/tbl/data/a.parquet":    {"s3://eq-lake/tbl/data/eq-a.parquet"},
+			"s3://eq-lake/tbl/data/a2.parquet":   nil,
+			"s3://eq-lake/tbl/data/b.parquet":    nil,
+			"s3://eq-lake/tbl/data/null.parquet": {"s3://eq-lake/tbl/data/eq-null.parquet"},
+		}
+		for _, task := range tasks200 {
+			got := make([]string, len(task.EqDeleteFiles))
+			for i, d := range task.EqDeleteFiles {
+				got[i] = d.FilePath
+			}
+			want := want200[task.DataFilePath]
+			if len(got) != len(want) || (len(want) == 1 && got[0] != want[0]) {
+				t.Fatalf("snap200 PlanScan %s: got eq deletes %v, want %v", task.DataFilePath, got, want)
+			}
+		}
+
+		// Verify AutoCatalog/IcebergCatalog parity on Snapshot 200.
+		files200, err := autoCat.ListFiles(ctx, "s3://eq-lake/tbl", 200)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range files200 {
+			wantHas := len(want200[f.URI]) > 0
+			if f.HasEqualityDeletes != wantHas {
+				t.Fatalf("snap200 AutoCatalog %s: HasEqualityDeletes=%v, want %v", f.URI, f.HasEqualityDeletes, wantHas)
+			}
+		}
+
+		// Snapshot 300: unpartitioned (void-only spec 1) equality delete at seq 3 applies globally to ALL 4 files!
+		snap300, err := direct.LoadTable(ctx, TableIdent{Location: "s3://eq-lake/tbl"}, LoadOptions{SnapshotID: 300})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tasks300, _, err := PlanScan(ctx, snap300, store, bucket, "", nil, LoadOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, task := range tasks300 {
+			wantCount := len(want200[task.DataFilePath]) + 1
+			if len(task.EqDeleteFiles) != wantCount {
+				t.Fatalf("snap300 PlanScan %s: got %d eq deletes (%+v), want %d", task.DataFilePath, len(task.EqDeleteFiles), task.EqDeleteFiles, wantCount)
+			}
+		}
+		files300, err := autoCat.ListFiles(ctx, "s3://eq-lake/tbl", 300)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range files300 {
+			wantCount := len(want200[f.URI]) + 1
+			if len(f.EqualityDeleteSets) != wantCount {
+				t.Fatalf("snap300 AutoCatalog %s: got %d eq delete sets, want %d", f.URI, len(f.EqualityDeleteSets), wantCount)
+			}
+		}
+
+		// Snapshot 100: zero equality deletes on all files.
+		files100, err := autoCat.ListFiles(ctx, "s3://eq-lake/tbl", 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range files100 {
+			if f.HasEqualityDeletes {
+				t.Fatalf("snap100 %s must have no equality deletes", f.URI)
+			}
+		}
+	})
+
+	t.Run("spec_evolution_different_spec_ids_isolated", func(t *testing.T) {
+		t.Parallel()
+		store := objstore.NewMemStore()
+		bucket := "evo-eq"
+
+		dBytes := writeTestParquetBytes(t, []row{{ID: 7, P: "a"}}, dataSchema)
+		eqBytes := writeTestParquetBytes(t, []eqRow{{ID: 7}}, eqSchema)
+		putMemBytes(t, store, "tbl/data/unpart.parquet", dBytes)
+		putMemBytes(t, store, "tbl/data/spec0-a.parquet", dBytes)
+		putMemBytes(t, store, "tbl/data/spec2-ax.parquet", dBytes)
+		putMemBytes(t, store, "tbl/data/spec2-ay.parquet", dBytes)
+		putMemBytes(t, store, "tbl/data/eq-spec2-ax.parquet", eqBytes)
+
+		unpartSchema := `{
+			"type":"record","name":"manifest_entry","fields":[
+				{"name":"status","type":"int"},
+				{"name":"sequence_number","type":["null","long"]},
+				{"name":"data_file","type":{"type":"record","name":"r2","fields":[
+					{"name":"content","type":"int"},
+					{"name":"file_path","type":"string"},
+					{"name":"file_format","type":"string"},
+					{"name":"record_count","type":"long"},
+					{"name":"file_size_in_bytes","type":"long"},
+					{"name":"equality_ids","type":["null",{"type":"array","items":"int"}]}
+				]}}
+			]
+		}`
+		mUnpart, err := encodeAvroOCF(unpartSchema, "null", []map[string]any{{
+			"status": int32(1), "sequence_number": int64(1),
+			"data_file": map[string]any{
+				"content": int32(0), "file_path": "s3://evo-eq/tbl/data/unpart.parquet",
+				"file_format": "PARQUET", "record_count": int64(1), "file_size_in_bytes": int64(len(dBytes)), "equality_ids": nil,
+			},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mSpec0, err := encodeAvroOCF(spec0ManifestSchema, "null", []map[string]any{{
+			"status": int32(1), "sequence_number": int64(1),
+			"data_file": map[string]any{
+				"content": int32(0), "file_path": "s3://evo-eq/tbl/data/spec0-a.parquet",
+				"file_format": "PARQUET", "partition": map[string]any{"p": "a"},
+				"record_count": int64(1), "file_size_in_bytes": int64(len(dBytes)), "equality_ids": nil,
+			},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mSpec2Data, err := encodeAvroOCF(spec2ManifestSchema, "null", []map[string]any{
+			{
+				"status": int32(1), "sequence_number": int64(2),
+				"data_file": map[string]any{
+					"content": int32(0), "file_path": "s3://evo-eq/tbl/data/spec2-ax.parquet",
+					"file_format": "PARQUET", "partition": map[string]any{"p": "a", "q": "x"},
+					"record_count": int64(1), "file_size_in_bytes": int64(len(dBytes)), "equality_ids": nil,
+				},
+			},
+			{
+				"status": int32(1), "sequence_number": int64(2),
+				"data_file": map[string]any{
+					"content": int32(0), "file_path": "s3://evo-eq/tbl/data/spec2-ay.parquet",
+					"file_format": "PARQUET", "partition": map[string]any{"p": "a", "q": "y"},
+					"record_count": int64(1), "file_size_in_bytes": int64(len(dBytes)), "equality_ids": nil,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mSpec2Del, err := encodeAvroOCF(spec2ManifestSchema, "null", []map[string]any{{
+			"status": int32(1), "sequence_number": int64(3),
+			"data_file": map[string]any{
+				"content": int32(2), "file_path": "s3://evo-eq/tbl/data/eq-spec2-ax.parquet",
+				"file_format": "PARQUET", "partition": map[string]any{"p": "a", "q": "x"},
+				"record_count": int64(1), "file_size_in_bytes": int64(len(eqBytes)), "equality_ids": []int32{1},
+			},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		putMemBytes(t, store, "tbl/metadata/m-unpart.avro", mUnpart)
+		putMemBytes(t, store, "tbl/metadata/m-spec0.avro", mSpec0)
+		putMemBytes(t, store, "tbl/metadata/m-spec2-data.avro", mSpec2Data)
+		putMemBytes(t, store, "tbl/metadata/m-spec2-del.avro", mSpec2Del)
+
+		ml, err := encodeAvroOCF(manifestListSchema, "null", []map[string]any{
+			{"manifest_path": "s3://evo-eq/tbl/metadata/m-unpart.avro", "manifest_length": int64(len(mUnpart)), "partition_spec_id": int32(0), "content": int32(0), "sequence_number": int64(1)},
+			{"manifest_path": "s3://evo-eq/tbl/metadata/m-spec0.avro", "manifest_length": int64(len(mSpec0)), "partition_spec_id": int32(1), "content": int32(0), "sequence_number": int64(1)},
+			{"manifest_path": "s3://evo-eq/tbl/metadata/m-spec2-data.avro", "manifest_length": int64(len(mSpec2Data)), "partition_spec_id": int32(2), "content": int32(0), "sequence_number": int64(2)},
+			{"manifest_path": "s3://evo-eq/tbl/metadata/m-spec2-del.avro", "manifest_length": int64(len(mSpec2Del)), "partition_spec_id": int32(2), "content": int32(1), "sequence_number": int64(3)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		putMemBytes(t, store, "tbl/metadata/snap-1.avro", ml)
+
+		metaRaw, _ := json.Marshal(map[string]any{
+			"format-version":      2,
+			"table-uuid":          "evo-spec-uuid",
+			"location":            "s3://evo-eq/tbl",
+			"current-schema-id":   0,
+			"current-snapshot-id": 1,
+			"default-spec-id":     2,
+			"schemas": []map[string]any{{
+				"schema-id": 0, "type": "struct",
+				"fields": []map[string]any{
+					{"id": 1, "name": "id", "required": true, "type": "long"},
+					{"id": 2, "name": "p", "required": false, "type": "string"},
+					{"id": 3, "name": "q", "required": false, "type": "string"},
+				},
+			}},
+			"partition-specs": []map[string]any{
+				{"spec-id": 0, "fields": []map[string]any{}},
+				{"spec-id": 1, "fields": []map[string]any{
+					{"source-id": 2, "field-id": 1000, "name": "p", "transform": "identity"},
+				}},
+				{"spec-id": 2, "fields": []map[string]any{
+					{"source-id": 2, "field-id": 1000, "name": "p", "transform": "identity"},
+					{"source-id": 3, "field-id": 1001, "name": "q", "transform": "identity"},
+				}},
+			},
+			"snapshots": []map[string]any{
+				{"snapshot-id": 1, "sequence-number": 3, "schema-id": 0, "manifest-list": "s3://evo-eq/tbl/metadata/snap-1.avro"},
+			},
+		})
+		putMemBytes(t, store, "tbl/metadata/v1.metadata.json", metaRaw)
+		putMemBytes(t, store, "tbl/metadata/version-hint.text", []byte("1\n"))
+
+		// Partitioned eq delete under spec 2 (p=a, q=x) must ONLY match spec2-ax.parquet,
+		// NOT spec2-ay.parquet, NOT spec0-a.parquet (spec 1), and NOT unpart.parquet (spec 0).
+		files, err := (&AutoCatalog{Store: store, Bucket: bucket}).ListFiles(ctx, "s3://evo-eq/tbl", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(files) != 4 {
+			t.Fatalf("got %d files, want 4", len(files))
+		}
+		for _, f := range files {
+			want := f.URI == "s3://evo-eq/tbl/data/spec2-ax.parquet"
+			if f.HasEqualityDeletes != want {
+				t.Fatalf("%s: HasEqualityDeletes=%v, want %v", f.URI, f.HasEqualityDeletes, want)
+			}
+		}
+	})
+}
