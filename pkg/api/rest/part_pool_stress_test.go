@@ -320,7 +320,14 @@ func TestQueryStreamBoundedActivePeakAndCancellation(t *testing.T) {
 		}
 	}()
 
-	base := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	// Keep the fixture's distinct hourly partitions open for the entire
+	// test. A historical tier-0 run can be rewritten asynchronously after
+	// the partition goes quiet (10s), even with only one run per partition.
+	// SyncIndex waits for durability, not that background merge. The pool
+	// counters below are server-wide, so background merge leases would make
+	// pinned=0 and the single-query active cap assertions nondeterministic.
+	// Explicit compaction is still exercised below.
+	base := time.Now().UTC().Truncate(time.Hour).Add(time.Hour)
 	pad := strings.Repeat("x", payloadBytes-16)
 	for i := range numParts {
 		var buf bytes.Buffer
@@ -357,14 +364,17 @@ func TestQueryStreamBoundedActivePeakAndCancellation(t *testing.T) {
 	sampleDuring := func(name string, fn func(onSample func())) {
 		t.Helper()
 		var peakMapped, peakPinned atomic.Int64
+		recordPeak := func(peak *atomic.Int64, n int64) {
+			for old := peak.Load(); n > old; old = peak.Load() {
+				if peak.CompareAndSwap(old, n) {
+					break
+				}
+			}
+		}
 		record := func() {
 			st := srv.db.PartPoolStats()
-			if st.MappedParts > peakMapped.Load() {
-				peakMapped.Store(st.MappedParts)
-			}
-			if st.PinnedParts > peakPinned.Load() {
-				peakPinned.Store(st.PinnedParts)
-			}
+			recordPeak(&peakMapped, st.MappedParts)
+			recordPeak(&peakPinned, st.PinnedParts)
 		}
 		stop := make(chan struct{})
 		var wg sync.WaitGroup
@@ -469,6 +479,12 @@ func TestQueryStreamBoundedActivePeakAndCancellation(t *testing.T) {
 		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/query/stream",
 			strings.NewReader(`{"q":"SELECT seq, msg FROM audit","lang":"sql","format":"ndjson"}`))
 		handler.ServeHTTP(rec, req)
+		if ctx.Err() != context.Canceled || bytesWritten.Load() < 512<<10 {
+			t.Fatalf("stream never reached cancellation threshold: bytes=%d err=%v", bytesWritten.Load(), ctx.Err())
+		}
+		if rec.Body.Len() >= wantRows*payloadBytes {
+			t.Fatalf("cancelled stream produced a full response: bytes=%d", rec.Body.Len())
+		}
 	})
 
 	// 3. Control SQL and PPL aggregates while sampling active peak.
@@ -520,6 +536,12 @@ func TestQueryStreamBoundedActivePeakAndCancellation(t *testing.T) {
 		if !strings.Contains(metricsBody, metric) {
 			t.Fatalf("GET /metrics missing %s", metric)
 		}
+	}
+
+	// Sampling does not necessarily see brief mapping spikes. Before
+	// deliberately removing the cap, also assert the pool's high-water mark.
+	if st := srv.db.PartPoolStats(); st.PeakMappedParts > capMapped {
+		t.Fatalf("bounded stream/aggregate high-water mark = %d, want <= %d", st.PeakMappedParts, capMapped)
 	}
 
 	// 5. Unbounded <-> bounded reload + compaction verification.
