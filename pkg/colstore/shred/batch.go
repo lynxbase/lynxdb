@@ -82,6 +82,12 @@ type Batch struct {
 	paths map[string]*Field
 	root  *node
 
+	// Merge cursors bind columns once and keep their pointers across resets.
+	// While merging is set, cols[:bound] holds only this merge's columns in
+	// discovery order so a prior pool owner's schema does not leak into output.
+	merging bool
+	bound   int32
+
 	src []byte
 	pos int
 
@@ -157,13 +163,30 @@ func (b *Batch) init() {
 	clear(b.cols)
 	clear(b.timeCols)
 	b.cols = b.cols[:0]
+	b.bound = 0
 	b.paths = make(map[string]*Field, 64)
 	b.root = &node{}
 	b.timeCols, b.timePaths = b.timeCols[:0], -1
 }
 
-// Columns returns every column, including ones without values in this batch.
-func (b *Batch) Columns() []*Column { return b.cols }
+// BeginMerge prepares an empty batch for writes through Col and CopyRows.
+// Pooled columns are reused in the order this merge requests them, isolating
+// path IDs and physical column order from earlier pool owners.
+func (b *Batch) BeginMerge() {
+	b.merging = true
+	b.bound = 0
+}
+
+func (b *Batch) activeCols() []*Column {
+	if b.merging {
+		return b.cols[:b.bound]
+	}
+
+	return b.cols
+}
+
+// Columns returns every active column, including ones without values in this batch.
+func (b *Batch) Columns() []*Column { return b.activeCols() }
 
 // ColumnSize is the number of values and payload bytes a column held.
 type ColumnSize struct {
@@ -326,13 +349,19 @@ func (b *Batch) Reset() {
 			b.Times = nil
 		}
 	}
-	for _, c := range b.cols {
+	cols, paths := b.activeCols(), len(b.paths)
+	if b.merging {
+		// Unbound columns must not count as idle for this merge, unless total
+		// retained pooled columns grow past the pool cap.
+		paths = int(b.bound)
+	}
+	for _, c := range cols {
 		if c.Count == 0 {
 			idle++
 		}
 		c.reset()
 	}
-	if len(b.paths) > b.opts.MaxColumns/2 && 4*idle > len(b.cols) {
+	if (paths > b.opts.MaxColumns/2 && 4*idle > len(cols)) || (b.merging && len(b.cols) > min(2*b.opts.MaxColumns, maxPooledColumns)) {
 		b.init()
 	}
 	b.slabs.reset()
@@ -399,6 +428,7 @@ var batchPool = mem.Pool[Batch]{Reset: func(b *Batch) bool {
 		b.slabs.reset()
 		return false
 	}
+	b.merging = false
 	b.Reset()
 
 	return true
@@ -422,7 +452,7 @@ func Get(opts Options) *Batch {
 func Put(b *Batch) { batchPool.Put(b) }
 
 func (b *Batch) newColumn(f *Field, kind vec.Kind) *Column {
-	c := &Column{Path: f.path, Kind: kind, lastRow: -1}
+	c := &Column{Path: f.path, Kind: kind, lastRow: -1, index: int32(len(b.cols))}
 	if b.opts.TargetBytes > 0 && (kind == vec.KindString || kind == vec.KindVariant) {
 		c.arena = &b.slabs
 	}
