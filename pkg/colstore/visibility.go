@@ -3,8 +3,10 @@ package colstore
 import (
 	"bytes"
 	"context"
+	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
@@ -280,19 +282,71 @@ func (s *Store) ReadSnapshot(ctx context.Context) (*Snapshot, error) {
 			s.discardViews()
 		}
 	}()
-	parts := make([]*Handle, 0, len(disk.Parts())+len(blocks))
-	parts = append(parts, disk.Parts()...)
-	for _, block := range blocks {
+	diskParts := disk.Parts()
+	parts := make([]*Handle, len(diskParts)+len(blocks))
+	copy(parts, diskParts)
+	if len(blocks) == 1 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		opening = true
-		h, err := block.open()
+		h, err := blocks[0].open()
 		opening = false
 		if err != nil {
 			return nil, err
 		}
-		parts = append(parts, h)
+		parts[len(diskParts)] = h
+		return keep(parts), nil
+	}
+	workers := min(len(blocks), max(1, runtime.GOMAXPROCS(0)))
+	var next atomic.Int64
+	var firstErr atomic.Pointer[error]
+	var panicked atomic.Bool
+	var panicVal atomic.Pointer[any]
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				if firstErr.Load() != nil || panicked.Load() {
+					return
+				}
+				if err := ctx.Err(); err != nil {
+					firstErr.CompareAndSwap(nil, &err)
+					return
+				}
+				i := int(next.Add(1) - 1)
+				if i >= len(blocks) {
+					return
+				}
+				h, err := func() (h *Handle, err error) {
+					defer func() {
+						if v := recover(); v != nil {
+							panicVal.CompareAndSwap(nil, &v)
+							panicked.Store(true)
+						}
+					}()
+					return blocks[i].open()
+				}()
+				if panicked.Load() {
+					return
+				}
+				if err != nil {
+					firstErr.CompareAndSwap(nil, &err)
+					return
+				}
+				parts[len(diskParts)+i] = h
+			}
+		}()
+	}
+	wg.Wait()
+	if panicked.Load() {
+		s.discardViews()
+		panic(*panicVal.Load())
+	}
+	if errPtr := firstErr.Load(); errPtr != nil {
+		return nil, *errPtr
 	}
 	return keep(parts), nil
 }

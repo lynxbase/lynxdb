@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"runtime"
 	"slices"
 	"sync"
@@ -75,17 +76,26 @@ type StoreOptions struct {
 	TimeFields []string
 	// BlockRows is the number of rows per block; zero means 16384.
 	BlockRows int
-	// BufferBytes is the input that the buffers of Append hold together
-	// before they are written as one run; zero means eight times
-	// FlushBytes. While runs are written Append takes as much again, theirs
-	// and the buffers' together, before it waits, and a second run is
-	// written beside the first once the buffers fill again. The buffers
-	// and the runs being written take about twice this input in memory,
-	// and sorting and encoding the runs on many cores about as much again.
+	// BufferBytes caps buffered input bytes per store before Append applies
+	// room backpressure; zero means eight times FlushBytes (1 GiB at the
+	// default FlushBytes = 128 MiB), always clamped to IngestBudget headroom.
+	// While runs are written Append takes up to flushSlots times this ceiling
+	// (clamped to IngestBudget.Limit() / ingestMemoryFactor) across buffered
+	// and in-flight runs together.
 	BufferBytes int
-	// FlushBytes sets BufferBytes when that is zero, to eight times it;
-	// zero means 128 MiB.
+	// FlushBytes sets the buffered input byte threshold that triggers an
+	// asynchronous flush (clamped to effective BufferBytes) and sets
+	// shred.Options.TargetBytes. Zero follows effective BufferBytes while
+	// keeping defaultFlushBytes (128 MiB) as the default shred target and
+	// BufferBytes derivation base.
 	FlushBytes int
+	// FlushPartMinRows sets the minimum rows per Tier-0 part cut from a
+	// flushed partition run; zero uses runPartBlocks * BlockRows (65,536 at
+	// default BlockRows).
+	FlushPartMinRows int
+	// FlushMaxParts caps the maximum Tier-0 parts cut from one flushed
+	// partition run; zero uses 4 * GOMAXPROCS.
+	FlushMaxParts int
 	// MergeFanIn is the number of runs of one tier that are merged into a
 	// run of the next tier; zero means 16, a negative value never merges.
 	MergeFanIn int
@@ -207,6 +217,28 @@ const (
 	defaultMergeBacklog = DefaultMergeBacklog
 )
 
+// FlushPolicy configures live-reloadable ingest flush thresholds, per-store
+// buffer ceilings, and Tier-0 part-cutting bounds for a Store.
+type FlushPolicy struct {
+	// FlushInterval is the longest buffered rows wait before a timed flush.
+	// Zero selects defaultFlushInterval (1s); negative disables timed flushes.
+	FlushInterval time.Duration
+	// FlushBytes triggers an asynchronous flush once buffered input reaches
+	// this threshold (clamped to effective BufferBytes). Zero follows effective
+	// BufferBytes while keeping defaultFlushBytes (128 MiB) as shred TargetBytes.
+	FlushBytes int64
+	// BufferBytes caps buffered input bytes per store before Append applies
+	// room backpressure (always clamped to IngestBudget headroom). Zero derives
+	// 8 * FlushBytes (1 GiB at default FlushBytes = 128 MiB).
+	BufferBytes int64
+	// FlushPartMinRows sets the minimum rows per Tier-0 part in cutRun.
+	// Zero uses runPartBlocks * BlockRows (65,536 at default BlockRows).
+	FlushPartMinRows int
+	// FlushMaxParts caps the maximum Tier-0 parts cut from one flushed
+	// partition run in cutRun. Zero uses 4 * GOMAXPROCS.
+	FlushMaxParts int
+}
+
 // Store keeps a table in a directory, takes documents into buffers that
 // flushes turn into sorted runs, and merges runs in the background so that
 // queries meet few of them.
@@ -255,11 +287,19 @@ type Store struct {
 	// waiting for room when buffers are taken, a flush ends, or the store
 	// closes; flushErr is the error of the first flush whose rows are not
 	// durable.
-	full          chan struct{}
-	pressureFlush atomic.Bool
-	roomMu        sync.Mutex
-	roomCh        chan struct{}
-	flushErr      error
+	full             chan struct{}
+	flushCfgCh       chan struct{}
+	pressureFlush    atomic.Bool
+	flushInterval    atomic.Int64 // nanoseconds; < 0 disables timed flushes
+	rawFlushBytes    atomic.Int64 // 0 tracks effective buffer; > 0 explicit flush trigger
+	rawBufferBytes   atomic.Int64 // resolved positive buffer cap before IngestBudget clamp
+	rawTotalBytes    atomic.Int64 // resolved flushSlots * rawBufferBytes before IngestBudget clamp
+	rawFlushTrigger  atomic.Int64 // resolved positive flush trigger (<= rawBufferBytes) before IngestBudget clamp
+	flushPartMinRows atomic.Int64 // 0 uses runPartBlocks * BlockRows
+	flushMaxParts    atomic.Int64 // 0 uses 4 * GOMAXPROCS
+	roomMu           sync.Mutex
+	roomCh           chan struct{}
+	flushErr         error
 	// A panic in the in-place sort can leave different columns in
 	// different row orders. Never read or retry that batch as intact.
 	sortErr atomic.Pointer[error]
@@ -392,6 +432,8 @@ func reportWritePanic(v any) *panicerr.Error {
 
 // OpenStore opens the table stored in path and starts its merger.
 func OpenStore(path string, opts StoreOptions) (*Store, error) {
+	origFlushBytes := int64(opts.FlushBytes)
+	origBufferBytes := int64(opts.BufferBytes)
 	if opts.BlockRows <= 0 || opts.BlockRows > shred.MaxRows {
 		opts.BlockRows = defaultStoreBlockRows
 	}
@@ -513,6 +555,14 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 	s.flushSlots = defaultFlushSlots()
 	s.slots = make(chan struct{}, s.flushSlots)
 	s.full = make(chan struct{}, 1)
+	s.flushCfgCh = make(chan struct{}, 1)
+	s.applyFlushPolicy(FlushPolicy{
+		FlushInterval:    opts.FlushInterval,
+		FlushBytes:       origFlushBytes,
+		BufferBytes:      origBufferBytes,
+		FlushPartMinRows: opts.FlushPartMinRows,
+		FlushMaxParts:    opts.FlushMaxParts,
+	})
 	s.flushing = make(chan struct{})
 	go s.mergeLoop()
 	go s.flushLoop()
@@ -1175,6 +1225,9 @@ func (s *Store) AppendBatchWithSeq(ctx context.Context, src *shred.Batch, since 
 		done.Rows += taken.Rows
 		done.Expired += taken.Expired
 		pos = end
+		if pos < rows && s.flushDue() {
+			s.askFlush()
+		}
 	}
 	if done.Rows > 0 {
 		if spilled := src.TakeRestSpilled(); spilled > 0 {
@@ -1377,6 +1430,9 @@ func (s *Store) AppendRowsWithSeq(ctx context.Context, lines []byte, at int64, i
 		done.Rejected += taken.Rejected
 		done.Expired += taken.Expired
 		lines = lines[len(piece):]
+		if len(lines) > 0 && s.flushDue() {
+			s.askFlush()
+		}
 	}
 	// Full buffers are written by the flusher; the caller does not wait.
 	if s.flushDue() {
@@ -1489,32 +1545,136 @@ func (s *Store) broadcastRoom() {
 	s.roomMu.Unlock()
 }
 
-func (s *Store) effectiveBufferBytes() int64 {
-	budget := int64(s.opts.BufferBytes)
-	if b := s.opts.IngestBudget; b != nil {
-		if limit := b.Limit(); limit > 0 {
-			if capInput := max(int64(1), limit/(int64(s.flushSlots)*ingestMemoryFactor)); capInput < budget {
-				budget = capInput
-			}
+func (s *Store) applyFlushPolicy(p FlushPolicy) {
+	interval := p.FlushInterval
+	if interval == 0 {
+		interval = defaultFlushInterval
+	}
+	var rawFlush int64
+	if p.FlushBytes > 0 {
+		rawFlush = p.FlushBytes
+	}
+	rawBuf := p.BufferBytes
+	if rawBuf <= 0 {
+		base := rawFlush
+		if base <= 0 {
+			base = defaultFlushBytes
+		}
+		if base > math.MaxInt64/8 {
+			rawBuf = math.MaxInt64
+		} else {
+			rawBuf = 8 * base
 		}
 	}
-	return budget
+	rawBuf = max(int64(1), rawBuf)
+	slots := int64(s.flushSlots)
+	rawTotal := int64(math.MaxInt64)
+	if slots > 0 && rawBuf <= math.MaxInt64/slots {
+		rawTotal = slots * rawBuf
+	}
+	rawTrigger := rawBuf
+	if rawFlush > 0 && rawFlush < rawBuf {
+		rawTrigger = rawFlush
+	}
+	minRows := max(0, p.FlushPartMinRows)
+	maxParts := max(0, p.FlushMaxParts)
+
+	s.flushInterval.Store(int64(interval))
+	s.rawFlushBytes.Store(rawFlush)
+	s.rawBufferBytes.Store(rawBuf)
+	s.rawTotalBytes.Store(rawTotal)
+	s.rawFlushTrigger.Store(rawTrigger)
+	s.flushPartMinRows.Store(int64(minRows))
+	s.flushMaxParts.Store(int64(maxParts))
+}
+
+// SetFlushPolicy updates flush interval, byte thresholds, and Tier-0 part
+// cutting bounds at runtime, waking flushLoop and room waiters immediately.
+func (s *Store) SetFlushPolicy(p FlushPolicy) {
+	s.applyFlushPolicy(p)
+	select {
+	case s.flushCfgCh <- struct{}{}:
+	default:
+	}
+	s.RefreshFlush()
+}
+
+// FlushPolicy returns the active flush sizing and part-cutting policy.
+func (s *Store) FlushPolicy() FlushPolicy {
+	return FlushPolicy{
+		FlushInterval:    time.Duration(s.flushInterval.Load()),
+		FlushBytes:       s.rawFlushBytes.Load(),
+		BufferBytes:      s.rawBufferBytes.Load(),
+		FlushPartMinRows: int(s.flushPartMinRows.Load()),
+		FlushMaxParts:    int(s.flushMaxParts.Load()),
+	}
+}
+
+// RefreshFlush wakes blocked room waiters and triggers an asynchronous flush
+// if buffered input now meets the active flush threshold (for example after
+// hot-reloading FlushPolicy or ingest.max_buffer_bytes).
+func (s *Store) RefreshFlush() {
+	s.broadcastRoom()
+	if s.flushDue() {
+		s.askFlush()
+	}
+}
+
+// effectiveBufferLimits computes the deadlock-free per-store byte bounds:
+//   - bufCap:   max buffered input bytes before room() reaches 0
+//   - flushAt:  buffered input bytes that trigger a flush (1 <= flushAt <= bufCap)
+//   - totalCap: max buffered + inflight input bytes (bufCap <= totalCap)
+//
+// Under a shared IngestBudget, bufCap leaves at least 2x headroom for an active
+// buffer plus concurrent in-flight flush under ingestMemoryFactor, and totalCap
+// never exceeds IngestBudget.Limit() / ingestMemoryFactor.
+func (s *Store) effectiveBufferLimits() (bufCap, flushAt, totalCap int64) {
+	bufCap = s.rawBufferBytes.Load()
+	flushAt = s.rawFlushTrigger.Load()
+	totalCap = s.rawTotalBytes.Load()
+	if b := s.opts.IngestBudget; b != nil {
+		if limit := b.Limit(); limit > 0 {
+			bufCap = min(bufCap, max(int64(1), limit/(2*ingestMemoryFactor)))
+			totalCap = max(bufCap, min(totalCap, max(int64(1), limit/ingestMemoryFactor)))
+			flushAt = min(flushAt, bufCap)
+		}
+	}
+	return bufCap, flushAt, totalCap
+}
+
+func (s *Store) effectiveBufferBytes() int64 {
+	bufCap, _, _ := s.effectiveBufferLimits()
+	return bufCap
+}
+
+func (s *Store) effectiveFlushBytes() int64 {
+	_, flushAt, _ := s.effectiveBufferLimits()
+	return flushAt
 }
 
 // room returns the input the buffers take before Append waits: up to their
-// budget, and up to flushSlots times that together with the runs being written.
+// per-store buffer ceiling, and up to totalCap together with in-flight flushes.
 func (s *Store) room() int64 {
-	budget, buffered := s.effectiveBufferBytes(), s.buffered.Load()
+	bufCap, _, totalCap := s.effectiveBufferLimits()
+	buffered := s.buffered.Load()
 
-	return min(budget-buffered, int64(s.flushSlots)*budget-buffered-s.inflight.Load())
+	return min(bufCap-buffered, totalCap-buffered-s.inflight.Load())
 }
 
-// flushDue reports whether the buffers are full: they hold their budget,
-// or half of it while the runs being written leave them no more room.
+// flushDue reports whether buffered input should be flushed: it reached the
+// active flush threshold, or in-flight flushes left no room while at least half
+// the buffer (or flushAt) is already accumulated.
 func (s *Store) flushDue() bool {
-	budget, buffered := s.effectiveBufferBytes(), s.buffered.Load()
-
-	return buffered >= budget || buffered >= budget/2 && s.room() <= 0
+	bufCap, flushAt, totalCap := s.effectiveBufferLimits()
+	buffered := s.buffered.Load()
+	if buffered >= flushAt {
+		return true
+	}
+	if buffered <= 0 {
+		return false
+	}
+	room := min(bufCap-buffered, totalCap-buffered-s.inflight.Load())
+	return room <= 0 && buffered >= min(flushAt, bufCap/2)
 }
 
 // makeRoom waits until the flusher has taken the full buffers, which it
@@ -1774,8 +1934,17 @@ func (s *Store) dropSpare() {
 }
 
 func (s *Store) shredOptions() shred.Options {
+	bufCap, _, _ := s.effectiveBufferLimits()
+	target := s.rawFlushBytes.Load()
+	if target <= 0 {
+		target = defaultFlushBytes
+	}
+	target = min(target, bufCap)
+	if target > math.MaxInt {
+		target = math.MaxInt
+	}
 	return shred.Options{
-		TargetBytes:           min(s.opts.FlushBytes, s.opts.BufferBytes),
+		TargetBytes:           int(target),
 		TimeField:             s.opts.TimeField,
 		TimeFields:            s.opts.TimeFields,
 		MaxColumns:            s.opts.MaxColumns,
@@ -2166,18 +2335,47 @@ func (s *Store) awaitFlushes(rec *flushRecord) error {
 	}
 }
 
+func flushTickPeriod(interval time.Duration) time.Duration {
+	period := max(interval/4, time.Millisecond)
+	if period > closedLook {
+		period = closedLook
+	}
+	return period
+}
+
 // flushLoop writes the buffers that are full, and those whose rows have
 // waited for the flush interval, in flushes that it starts flushSlots at a
 // time at most.
 func (s *Store) flushLoop() {
 	defer close(s.flushing)
 	defer s.loopFlushes.Wait()
-	interval := s.opts.FlushInterval
+	interval := time.Duration(s.flushInterval.Load())
+	var ticker *time.Ticker
 	var tick <-chan time.Time
 	if interval >= 0 {
-		ticker := time.NewTicker(max(interval/4, time.Millisecond))
-		defer ticker.Stop()
+		ticker = time.NewTicker(flushTickPeriod(interval))
 		tick = ticker.C
+	}
+	defer func() {
+		if ticker != nil {
+			ticker.Stop()
+		}
+	}()
+	launchTimed := func(age time.Duration) {
+		s.launch(func() {
+			if err := s.flush(age); err != nil {
+				// The outstanding flush tracks this error until retry.
+				if s.opts.OnDiskFull != nil && IsDiskFull(err) {
+					return
+				}
+				s.mu.Lock()
+				if s.err == nil {
+					s.err = err
+				}
+				s.idle.Broadcast()
+				s.mu.Unlock()
+			}
+		})
 	}
 	looked := time.Now()
 	rechecked := looked
@@ -2185,6 +2383,33 @@ func (s *Store) flushLoop() {
 		select {
 		case <-s.done:
 			return
+		case <-s.flushCfgCh:
+			next := time.Duration(s.flushInterval.Load())
+			if next != interval {
+				prev := interval
+				interval = next
+				if interval < 0 {
+					if ticker != nil {
+						ticker.Stop()
+						ticker = nil
+						tick = nil
+					}
+				} else {
+					period := flushTickPeriod(interval)
+					if ticker == nil {
+						ticker = time.NewTicker(period)
+						tick = ticker.C
+					} else {
+						ticker.Reset(period)
+					}
+					if prev < 0 || interval < prev {
+						launchTimed(interval)
+					}
+				}
+			}
+			if s.flushDue() {
+				s.launch(func() { _ = s.flushFull() })
+			}
 		case <-s.full:
 			// Whoever waits for room learns of a failure from the buffers.
 			s.launch(func() { _ = s.flushFull() })
@@ -2200,20 +2425,7 @@ func (s *Store) flushLoop() {
 				s.countRuns()
 				s.kick()
 			}
-			s.launch(func() {
-				if err := s.flush(interval); err != nil {
-					// The outstanding flush tracks this error until retry.
-					if s.opts.OnDiskFull != nil && IsDiskFull(err) {
-						return
-					}
-					s.mu.Lock()
-					if s.err == nil {
-						s.err = err
-					}
-					s.idle.Broadcast()
-					s.mu.Unlock()
-				}
-			})
+			launchTimed(interval)
 		}
 	}
 }

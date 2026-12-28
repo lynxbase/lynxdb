@@ -91,12 +91,22 @@ func (s *Store) writeRuns(batches []*shred.Batch, sorted chan struct{}, cores co
 	for _, id := range partitions {
 		parts = s.cutRun(parts, id, segments[id])
 	}
+	var partCores coreGate
+	if cores != nil {
+		partCores = cores
+	} else if workers > 1 {
+		partCores = make(coreGate, workers)
+	}
+	var acquireCore func() (func(), bool)
+	if partCores != nil {
+		acquireCore = partCores.acquirer(nil)
+	}
 	files := make([]*PartFile, len(parts))
 	err = sideBySide(len(parts), workers, func(i int) error {
-		cores.enter()
-		defer cores.leave()
+		partCores.enter()
+		defer partCores.leave()
 		var e error
-		files[i], e = s.writeRunPart(&parts[i], staged)
+		files[i], e = s.writeRunPart(&parts[i], staged, acquireCore)
 		return e
 	})
 	if err != nil {
@@ -116,7 +126,15 @@ func (s *Store) cutRun(parts []runPart, partition int64, segs []segment) []runPa
 		rows += sg.to - sg.from
 	}
 	run := s.dir.NewRun()
-	n := min(4*runtime.GOMAXPROCS(0), rows/(runPartBlocks*s.opts.BlockRows))
+	minRows := int(s.flushPartMinRows.Load())
+	if minRows <= 0 {
+		minRows = runPartBlocks * s.opts.BlockRows
+	}
+	maxParts := int(s.flushMaxParts.Load())
+	if maxParts <= 0 {
+		maxParts = 4 * runtime.GOMAXPROCS(0)
+	}
+	n := min(maxParts, rows/minRows)
 	if n <= 1 {
 		return append(parts, runPart{partition, run, segs, rows})
 	}
@@ -212,7 +230,7 @@ var flushWriters = sync.Pool{New: func() any { return bufio.NewWriterSize(nil, f
 // writeRunPart writes one part of a run and returns its file: the rows of
 // its segments in the order of their keys and times, and those equal in
 // both in the order of the segments.
-func (s *Store) writeRunPart(p *runPart, staged bool) (out *PartFile, err error) {
+func (s *Store) writeRunPart(p *runPart, staged bool, acquireCore func() (func(), bool)) (out *PartFile, err error) {
 	var pf *PartFile
 	if staged {
 		pf, err = s.dir.createStaged()
@@ -231,7 +249,7 @@ func (s *Store) writeRunPart(p *runPart, staged bool) (out *PartFile, err error)
 	// A flushed run is merged before long, and its first merge encodes its
 	// blocks again: the lists of their words are built there, once.
 	flushed := s.partOptions()
-	flushed.Level, flushed.NoWordIndex = s.opts.FlushLevel, true
+	flushed.Level, flushed.NoWordIndex, flushed.AcquireCore = s.opts.FlushLevel, true, acquireCore
 	// At the merge backlog watermark, coalesce small flush writes so the
 	// competing writers spend less time in the kernel. A flush must never
 	// wait for extra memory to release its ingest reservation.
