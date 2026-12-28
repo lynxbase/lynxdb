@@ -264,13 +264,14 @@ func TestIcebergCatalogSchemaEvolutionAndDeletes(t *testing.T) {
 	manifestListSchema := `{
 		"type":"record","name":"manifest_file","fields":[
 			{"name":"manifest_path","type":"string"},
+			{"name":"partition_spec_id","type":"int"},
 			{"name":"content","type":"int"},
 			{"name":"sequence_number","type":"long"}
 		]
 	}`
 	mlBytes, err := encodeAvroOCF(manifestListSchema, "null", []map[string]any{
-		{"manifest_path": "s3://lake/tbl/metadata/m-data.avro", "content": int32(0), "sequence_number": int64(3)},
-		{"manifest_path": "s3://lake/tbl/metadata/m-del.avro", "content": int32(1), "sequence_number": int64(3)},
+		{"manifest_path": "s3://lake/tbl/metadata/m-data.avro", "partition_spec_id": int32(0), "content": int32(0), "sequence_number": int64(3)},
+		{"manifest_path": "s3://lake/tbl/metadata/m-del.avro", "partition_spec_id": int32(0), "content": int32(1), "sequence_number": int64(3)},
 	})
 	if err != nil {
 		t.Fatalf("encode manifest list: %v", err)
@@ -284,6 +285,7 @@ func TestIcebergCatalogSchemaEvolutionAndDeletes(t *testing.T) {
 		"location":            "s3://lake/tbl",
 		"current-schema-id":   1,
 		"current-snapshot-id": 100,
+		"partition-specs":     []map[string]any{{"spec-id": 0, "fields": []any{}}},
 		"schemas": []map[string]any{
 			{
 				"schema-id": 1,

@@ -60,19 +60,23 @@ const (
 )
 
 type avroField struct {
-	Name   string
-	Schema *avroSchema
+	Name       string
+	Schema     *avroSchema
+	FieldID    int32
+	HasFieldID bool
 }
 
 type avroSchema struct {
-	Kind      avroTypeKind
-	Name      string
-	Fields    []avroField
-	Items     *avroSchema
-	Values    *avroSchema
-	Branches  []*avroSchema
-	Symbols   []string
-	FixedSize int
+	Kind         avroTypeKind
+	Name         string
+	Fields       []avroField
+	Items        *avroSchema
+	Values       *avroSchema
+	Branches     []*avroSchema
+	Symbols      []string
+	FixedSize    int
+	Decimal      bool
+	DecimalScale int32
 }
 
 func parseAvroSchema(raw any, named map[string]*avroSchema) (*avroSchema, error) {
@@ -130,6 +134,10 @@ func parseAvroSchemaNS(raw any, named map[string]*avroSchema, parentNS string) (
 					return nil, fmt.Errorf("avro: field %q: %w", fn, err)
 				}
 				rec.Fields[i] = avroField{Name: fn, Schema: fs}
+				if id, ok := fm["field-id"].(float64); ok && id >= 0 && id <= math.MaxInt32 && math.Trunc(id) == id {
+					rec.Fields[i].FieldID = int32(id)
+					rec.Fields[i].HasFieldID = true
+				}
 			}
 
 			return rec, nil
@@ -183,6 +191,7 @@ func parseAvroSchemaNS(raw any, named map[string]*avroSchema, parentNS string) (
 			}
 			szF, _ := v["size"].(float64)
 			fs := &avroSchema{Kind: avroFixed, Name: fullName, FixedSize: int(szF)}
+			setAvroDecimal(fs, v)
 			if fullName != "" {
 				named[fullName] = fs
 			}
@@ -193,13 +202,37 @@ func parseAvroSchemaNS(raw any, named map[string]*avroSchema, parentNS string) (
 			return fs, nil
 		default:
 			if t != "" {
-				return parseAvroPrimitiveOrRef(t, named, parentNS)
+				schema, err := parseAvroPrimitiveOrRef(t, named, parentNS)
+				if err == nil && v["logicalType"] == "decimal" {
+					copySchema := *schema
+					setAvroDecimal(&copySchema, v)
+					schema = &copySchema
+				}
+				return schema, err
 			}
 			// Nested schema object with non-string "type" (e.g. union/record).
 			return parseAvroSchemaNS(v["type"], named, parentNS)
 		}
 	default:
 		return nil, fmt.Errorf("avro: unsupported schema node %T", raw)
+	}
+}
+
+// Keep logical decimal annotations while decoding the Avro physical values
+// unchanged. Decimal matching needs the scale and the fact that fixed/bytes
+// is a signed integer representation, not an arbitrary binary value.
+func setAvroDecimal(schema *avroSchema, raw map[string]any) {
+	if raw["logicalType"] != "decimal" {
+		return
+	}
+	schema.Decimal = true
+	if value, exists := raw["scale"]; exists {
+		scale, ok := value.(float64)
+		if !ok || scale < 0 || scale > math.MaxInt32 || math.Trunc(scale) != scale {
+			schema.DecimalScale = -1
+			return
+		}
+		schema.DecimalScale = int32(scale)
 	}
 }
 
@@ -446,6 +479,12 @@ func (r *avroReader) readValue(s *avroSchema) (any, error) {
 
 // decodeAvroOCF decodes all records from an Avro Object Container File.
 func decodeAvroOCF(data []byte) (meta map[string][]byte, records []map[string]any, err error) {
+	return decodeAvroOCFWithSchema(data, nil)
+}
+
+// Read partition logical-type and field-ID information from the same parsed
+// schema used for the Avro records, without parsing the manifest twice.
+func decodeAvroOCFWithSchema(data []byte, schemaOut **avroSchema) (meta map[string][]byte, records []map[string]any, err error) {
 	if len(data) < 4+16 || !bytes.Equal(data[:4], avroOCFMagic[:]) {
 		return nil, nil, errors.New("avro: invalid OCF magic")
 	}
@@ -500,6 +539,9 @@ func decodeAvroOCF(data []byte) (meta map[string][]byte, records []map[string]an
 	schema, err := parseAvroSchema(schemaJSON, make(map[string]*avroSchema))
 	if err != nil {
 		return nil, nil, err
+	}
+	if schemaOut != nil {
+		*schemaOut = schema
 	}
 
 	codec := string(meta["avro.codec"])

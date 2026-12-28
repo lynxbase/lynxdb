@@ -26,6 +26,7 @@ type manifestListRecord struct {
 }
 
 type manifestDataEntry struct {
+	equalityPartition  map[string]any
 	content            int32
 	filePath           string
 	fileFormat         string
@@ -306,11 +307,17 @@ func PlanScan(
 			}
 			ref := makeDeleteFileRef(del)
 			matched := false
+			spec, known := snap.PartitionSpecs[del.partitionSpecID]
+			scope := equalitySpecFromParsed(spec)
 			for i := range tasks {
 				if del.sequenceNumber <= tasks[i].SequenceNumber {
 					continue
 				}
-				if !deletePartitionsCompatible(del, survivingData[i]) {
+				matches, err := equalityDeletePartitionMatches(del.partitionSpecID, del.equalityPartition, survivingData[i].partitionSpecID, survivingData[i].equalityPartition, scope.fields, known && spec.Fields != nil, scope.unpartitioned)
+				if err != nil {
+					return nil, stats, fmt.Errorf("catalog: equality delete %q: %w", del.filePath, err)
+				}
+				if !matches {
 					continue
 				}
 				tasks[i].EqDeleteFiles = append(tasks[i].EqDeleteFiles, ref)
@@ -424,7 +431,7 @@ func loadManifestList(
 		mlr := manifestListRecord{
 			ManifestPath:    canonicalIcebergURI(mp, bucket),
 			ManifestLength:  toInt64(r["manifest_length"]),
-			PartitionSpecID: int32(toInt64(r["partition_spec_id"])),
+			PartitionSpecID: manifestPartitionSpecID(r),
 			Content:         int32(toInt64(r["content"])),
 			SequenceNumber:  toInt64(r["sequence_number"]),
 			MinSeqNumber:    toInt64(r["min_sequence_number"]),
@@ -484,12 +491,15 @@ func loadManifestFile(
 		return nil, false, fmt.Errorf("catalog: read manifest %q: %w", ml.ManifestPath, err)
 	}
 	defer opts.Budget.Release(int64(len(raw)))
-	_, entries, err := decodeAvroOCF(raw)
+	var manifestSchema *avroSchema
+	_, entries, err := decodeAvroOCFWithSchema(raw, &manifestSchema)
 	if err != nil {
 		return nil, false, fmt.Errorf("catalog: decode manifest %q: %w", ml.ManifestPath, err)
 	}
 
 	spec := snap.PartitionSpecs[ml.PartitionSpecID]
+	scope := equalitySpecFromParsed(spec)
+	avroFields := manifestPartitionFields(manifestSchema)
 	fieldIDByPartName := make(map[string]int, len(spec.Fields))
 	for _, pf := range spec.Fields {
 		fieldIDByPartName[pf.Name] = int(pf.FieldID)
@@ -553,6 +563,7 @@ func loadManifestFile(
 			partitionSpecID:    ml.PartitionSpecID,
 			partitionByID:      partByID,
 			partitionByName:    partByName,
+			equalityPartition:  scope.resolveTuple(partByName, avroFields),
 			valueCounts:        decodeIcebergIntLongMap(df["value_counts"]),
 			nullValueCounts:    decodeIcebergIntLongMap(df["null_value_counts"]),
 			nanValueCounts:     decodeIcebergIntLongMap(df["nan_value_counts"]),

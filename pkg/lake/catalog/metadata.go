@@ -114,6 +114,9 @@ func buildTableSnapshot(doc *icebergTableMetadataFull, metaLocation string, snap
 
 	partSpecs := make(map[int32]PartitionSpec, max(len(doc.PartitionSpecs), 1))
 	for _, rawSpec := range doc.PartitionSpecs {
+		if rawSpec.Fields == nil {
+			continue
+		}
 		ps := PartitionSpec{
 			SpecID: rawSpec.SpecID,
 			Fields: make([]PartitionField, len(rawSpec.Fields)),
