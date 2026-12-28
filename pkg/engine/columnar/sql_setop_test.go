@@ -117,3 +117,67 @@ func TestSQLSetOpNullsAndMultiset(t *testing.T) {
 		})
 	}
 }
+
+func TestSQLSelectAliasDoesNotOverwriteQualifiedInput(t *testing.T) {
+	t.Parallel()
+	db, err := Open(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	if _, _, err := db.Create("main", Settings{TimeFields: []string{"_time"}}); err != nil {
+		t.Fatal(err)
+	}
+	docs := []string{
+		`{"_time":"2026-01-01T00:00:00Z","i":1,"k":2,"a":10,"b":20}`,
+		`{"_time":"2026-01-01T00:00:01Z","i":2,"k":1,"a":30,"b":40}`,
+	}
+	if rejected, err := appendTo(db, "main", []byte(strings.Join(docs, "\n")+"\n")); err != nil || rejected != 0 {
+		t.Fatalf("append: %d rejected, %v", rejected, err)
+	}
+	if err := db.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "alias_and_qualified_ref",
+			src:  `SELECT 1 AS k, m.k AS x FROM main m ORDER BY m.i`,
+			want: "k=int:1 x=int:2\nk=int:1 x=int:1",
+		},
+		{
+			name: "alias_and_order_by_qualified_limit",
+			src:  `SELECT 1 AS k, i FROM main m ORDER BY m.k, i LIMIT 1`,
+			want: "i=int:2 k=int:1",
+		},
+		{
+			name: "column_swap_qualified",
+			src:  `SELECT m.b AS a, m.a AS b FROM main m ORDER BY m.i`,
+			want: "a=int:20 b=int:10\na=int:40 b=int:30",
+		},
+		{
+			name: "lateral_alias_still_works",
+			src:  `SELECT 1 AS k, k + 5 AS y FROM main m ORDER BY m.i LIMIT 1`,
+			want: "k=int:1 y=int:6",
+		},
+		{
+			name: "group_by_pos_order_by_qualified",
+			src:  `SELECT m.k AS x, count(*) AS c FROM main m GROUP BY 1 ORDER BY m.k`,
+			want: "c=int:1 x=int:1\nc=int:1 x=int:2",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runSQLBoth(t, db, tc.src)
+			if got != tc.want {
+				t.Fatalf("got:\n%s\nwant:\n%s", got, tc.want)
+			}
+		})
+	}
+}

@@ -1873,6 +1873,7 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 	// Expand targets (including qualified stars t.* on closed schemas or single tables).
 	type boundTarget struct {
 		name      string
+		slot      string
 		expr      ir.Expr
 		astExpr   ast.Expr
 		alias     string
@@ -1934,10 +1935,16 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 					}
 					name := usedNames.unique(col.Name)
 					fr, isRef := expr.(*ir.FieldRef)
+					isDirect := isRef && fr.Name == name
+					slot := name
+					if !isDirect {
+						slot = c.nextTemp("sel")
+					}
 					targets = append(targets, boundTarget{
 						name:      name,
+						slot:      slot,
 						expr:      expr,
-						isDirect:  isRef && fr.Name == name,
+						isDirect:  isDirect,
 						sourceCol: col.Name,
 					})
 				}
@@ -1981,10 +1988,16 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 				}
 				name := usedNames.unique(col.Name)
 				fr, isRef := expr.(*ir.FieldRef)
+				isDirect := isRef && fr.Name == name
+				slot := name
+				if !isDirect {
+					slot = c.nextTemp("sel")
+				}
 				targets = append(targets, boundTarget{
 					name:      name,
+					slot:      slot,
 					expr:      expr,
-					isDirect:  isRef && fr.Name == name,
+					isDirect:  isDirect,
 					sourceCol: col.Name,
 				})
 			}
@@ -2013,12 +2026,18 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 		}
 		name = usedNames.unique(name)
 		fr, isRef := irExpr.(*ir.FieldRef)
+		isDirect := isRef && fr.Name == name
+		slot := name
+		if !isDirect {
+			slot = c.nextTemp("sel")
+		}
 		targets = append(targets, boundTarget{
 			name:     name,
+			slot:     slot,
 			expr:     irExpr,
 			astExpr:  item.Expr,
 			alias:    item.Alias,
-			isDirect: isRef && fr.Name == name,
+			isDirect: isDirect,
 		})
 		// Register explicit aliases as lateral column aliases so subsequent
 		// SELECT targets can build eval-style expression chains.
@@ -2033,25 +2052,60 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 				// ir.Compute, so inline the bound expression directly.
 				projBinder.lateralAliases[item.Alias] = irExpr
 			} else {
-				projBinder.lateralAliases[item.Alias] = &ir.FieldRef{Name: name, T: irExpr.Type()}
+				projBinder.lateralAliases[item.Alias] = &ir.FieldRef{Name: slot, T: irExpr.Type()}
 			}
 		}
 	}
 
 	// Open star mixed with extra expressions: Compute extra expressions & drop exclusions.
 	if hasOpenStar {
+		rewriteOpen := map[string]string{}
+		var conflicting []boundTarget
+		for j := range targets {
+			if targets[j].isDirect {
+				continue
+			}
+			conflict := false
+			for i := j + 1; i < len(targets); i++ {
+				if (targets[i].isDirect && targets[i].name == targets[j].name) || slices.Contains(ir.ColumnsRead(targets[i].expr), targets[j].name) {
+					conflict = true
+					break
+				}
+			}
+			if !conflict {
+				rewriteOpen[targets[j].slot] = targets[j].name
+			} else {
+				conflicting = append(conflicting, targets[j])
+			}
+		}
 		var assigns []ir.Assign
-		assigns = append(assigns, replaceAssigns...)
+		for _, a := range replaceAssigns {
+			assigns = append(assigns, ir.Assign{Name: a.Name, Expr: rewriteFieldRefs(a.Expr, rewriteOpen)})
+		}
 		for _, t := range targets {
 			if !t.isDirect {
-				assigns = append(assigns, ir.Assign{Name: t.name, Expr: t.expr})
+				outCol := t.slot
+				if mapped, ok := rewriteOpen[outCol]; ok {
+					outCol = mapped
+				}
+				assigns = append(assigns, ir.Assign{Name: outCol, Expr: rewriteFieldRefs(t.expr, rewriteOpen)})
 			}
+		}
+		for _, t := range conflicting {
+			assigns = append(assigns, ir.Assign{Name: t.name, Expr: &ir.FieldRef{Name: t.slot, T: t.expr.Type()}})
+			excludeCols = append(excludeCols, t.slot)
+			rewriteOpen[t.slot] = t.name
 		}
 		if len(assigns) > 0 {
 			node = &ir.Compute{Input: node, Assigns: assigns}
 		}
 		if len(excludeCols) > 0 {
 			node = &ir.Project{Input: node, Names: excludeCols, Drop: true}
+		}
+		if len(rewriteOpen) > 0 {
+			for k, v := range projBinder.lateralAliases {
+				projBinder.lateralAliases[k] = rewriteFieldRefs(v, rewriteOpen)
+			}
 		}
 		if outer != nil {
 			return c.applyOuterModifiers(node, outer, &projBinder)
@@ -2072,10 +2126,12 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 		return node, nil
 	}
 
-	// Build output column names.
+	// Build output column names and tentative slot names.
 	outNames := make([]string, len(targets))
+	outSlots := make([]string, len(targets))
 	for i, t := range targets {
 		outNames[i] = t.name
+		outSlots[i] = t.slot
 	}
 
 	// Check if node's schema ALREADY matches targets 1:1 (common for Aggregate).
@@ -2095,18 +2151,99 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 	var sortKeys []ir.SortKey
 	var err error
 	if outer != nil && (outer.OrderAll || len(outer.OrderBy) > 0) {
-		sortKeys, err = c.bindOrderBy(outer, outNames, &projBinder)
+		sortKeys, err = c.bindOrderBy(outer, outNames, outSlots, &projBinder)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	// Determine if any non-direct target writes to a column name that sortKeys read
-	// from the pre-projection input.
+	var dedupKeys []ir.Expr
+	if len(sel.DistinctOn) > 0 {
+		dedupKeys = make([]ir.Expr, len(sel.DistinctOn))
+		for i, dk := range sel.DistinctOn {
+			dedupKeys[i], err = projBinder.expr(dk)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	var limitByKeys []ir.Expr
+	if outer != nil && len(outer.LimitBy) > 0 {
+		limitByKeys = make([]ir.Expr, len(outer.LimitBy))
+		for i, lk := range outer.LimitBy {
+			limitByKeys[i], err = projBinder.expr(lk)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	// Detect targets whose output name collides with a pre-projection input
+	// column read by a later target, ORDER BY, DISTINCT ON, or LIMIT BY.
+	// Only conflicting targets keep their temporary slot (renamed back after
+	// Project/Limit); non-conflicting targets collapse to their final name so
+	// normal queries keep identical IR and columnar sort pushdown.
+	outerReads := map[string]bool{}
+	for _, sk := range sortKeys {
+		for _, col := range ir.ColumnsRead(sk.Expr) {
+			outerReads[col] = true
+		}
+	}
+	for _, dk := range dedupKeys {
+		for _, col := range ir.ColumnsRead(dk) {
+			outerReads[col] = true
+		}
+	}
+	for _, lk := range limitByKeys {
+		for _, col := range ir.ColumnsRead(lk) {
+			outerReads[col] = true
+		}
+	}
+
+	slotToName := map[string]string{}
+	var renames []ir.Rename
+	for j := range targets {
+		if targets[j].isDirect {
+			continue
+		}
+		conflict := outerReads[targets[j].name]
+		if !conflict {
+			for i := j + 1; i < len(targets); i++ {
+				if (targets[i].isDirect && targets[i].name == targets[j].name) || slices.Contains(ir.ColumnsRead(targets[i].expr), targets[j].name) {
+					conflict = true
+					break
+				}
+			}
+		}
+		if conflict {
+			renames = append(renames, ir.Rename{From: targets[j].slot, To: targets[j].name})
+		} else {
+			slotToName[targets[j].slot] = targets[j].name
+			targets[j].slot = targets[j].name
+			outSlots[j] = targets[j].name
+		}
+	}
+
+	if len(slotToName) > 0 {
+		for i := range targets {
+			targets[i].expr = rewriteFieldRefs(targets[i].expr, slotToName)
+		}
+		for i := range sortKeys {
+			sortKeys[i].Expr = rewriteFieldRefs(sortKeys[i].Expr, slotToName)
+		}
+		for i := range dedupKeys {
+			dedupKeys[i] = rewriteFieldRefs(dedupKeys[i], slotToName)
+		}
+		for i := range limitByKeys {
+			limitByKeys[i] = rewriteFieldRefs(limitByKeys[i], slotToName)
+		}
+	}
+
 	var assigns []ir.Assign
 	for _, t := range targets {
 		if !t.isDirect {
-			assigns = append(assigns, ir.Assign{Name: t.name, Expr: t.expr})
+			assigns = append(assigns, ir.Assign{Name: t.slot, Expr: t.expr})
 		}
 	}
 
@@ -2118,24 +2255,24 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 		if len(sortKeys) > 0 {
 			node = &ir.Sort{Input: node, Keys: sortKeys}
 		}
-		dedupKeys := make([]ir.Expr, len(sel.DistinctOn))
-		for i, dk := range sel.DistinctOn {
-			dedupKeys[i], err = projBinder.expr(dk)
-			if err != nil {
-				return nil, err
-			}
-		}
 		node = &ir.Dedup{Input: node, Keys: dedupKeys, Count: 1, Nulls: ir.DedupNullGroups}
-		if outer != nil && len(outer.LimitBy) > 0 {
-			node, err = c.applyLimitBy(node, outer, sortKeys, &projBinder)
+		if len(limitByKeys) > 0 {
+			node, err = c.applyLimitByKeys(node, outer, sortKeys, limitByKeys)
 			if err != nil {
 				return nil, err
 			}
 		}
 		if !alreadyExact {
-			node = &ir.Project{Input: node, Names: outNames}
+			node = &ir.Project{Input: node, Names: outSlots}
 		}
-		return c.applyLimitOffset(node, outer)
+		node, err = c.applyLimitOffset(node, outer)
+		if err != nil {
+			return nil, err
+		}
+		if len(renames) > 0 {
+			node = &ir.RenameColumns{Input: node, Renames: renames}
+		}
+		return node, nil
 	}
 
 	if len(assigns) > 0 {
@@ -2149,18 +2286,39 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 		node = &ir.Sort{Input: node, Keys: sortKeys}
 	}
 
-	if outer != nil && len(outer.LimitBy) > 0 {
-		node, err = c.applyLimitBy(node, outer, sortKeys, &projBinder)
+	if len(limitByKeys) > 0 {
+		node, err = c.applyLimitByKeys(node, outer, sortKeys, limitByKeys)
 		if err != nil {
 			return nil, err
 		}
 	}
 
 	if !alreadyExact {
-		node = &ir.Project{Input: node, Names: outNames}
+		node = &ir.Project{Input: node, Names: outSlots}
 	}
 
-	return c.applyLimitOffset(node, outer)
+	node, err = c.applyLimitOffset(node, outer)
+	if err != nil {
+		return nil, err
+	}
+	if len(renames) > 0 {
+		node = &ir.RenameColumns{Input: node, Renames: renames}
+	}
+	return node, nil
+}
+
+func rewriteFieldRefs(e ir.Expr, renames map[string]string) ir.Expr {
+	if e == nil || len(renames) == 0 {
+		return e
+	}
+	return ir.RewriteExpr(e, func(cur ir.Expr) ir.Expr {
+		if fr, ok := cur.(*ir.FieldRef); ok {
+			if to, found := renames[fr.Name]; found {
+				return &ir.FieldRef{Name: to, T: fr.T}
+			}
+		}
+		return cur
+	})
 }
 
 func (c *compiler) applyStarSpec(node ir.Node, item ast.SelectItem, scope *fromScope, binder *exprBinder) (ir.Node, error) {
@@ -2224,10 +2382,13 @@ func (c *compiler) applyDistinctOn(node ir.Node, keys []ast.Expr, outer *ast.Que
 	return &ir.Dedup{Input: node, Keys: irKeys, Count: 1, Nulls: ir.DedupNullGroups}, nil
 }
 
-func (c *compiler) bindOrderBy(outer *ast.QueryStmt, outNames []string, binder *exprBinder) ([]ir.SortKey, error) {
+func (c *compiler) bindOrderBy(outer *ast.QueryStmt, outNames, outSlots []string, binder *exprBinder) ([]ir.SortKey, error) {
+	if outSlots == nil {
+		outSlots = outNames
+	}
 	if outer.OrderAll {
-		keys := make([]ir.SortKey, len(outNames))
-		for i, name := range outNames {
+		keys := make([]ir.SortKey, len(outSlots))
+		for i, name := range outSlots {
 			keys[i] = makeSortKey(&ir.FieldRef{Name: name, T: ir.Any}, outer.OrderAllDesc, outer.OrderAllNullsFirst)
 		}
 		return keys, nil
@@ -2236,33 +2397,25 @@ func (c *compiler) bindOrderBy(outer *ast.QueryStmt, outNames []string, binder *
 		return nil, nil
 	}
 
-	var outColMap map[string]bool
-	if len(outNames) > 12 {
-		outColMap = make(map[string]bool, len(outNames))
-		for _, n := range outNames {
-			outColMap[n] = true
+	outColIdx := make(map[string]int, len(outNames))
+	for i, n := range outNames {
+		if _, exists := outColIdx[n]; !exists {
+			outColIdx[n] = i
 		}
-	}
-	hasOutCol := func(name string) bool {
-		if outColMap != nil {
-			return outColMap[name]
-		}
-		return slices.Contains(outNames, name)
 	}
 
 	keys := make([]ir.SortKey, len(outer.OrderBy))
 	for i, item := range outer.OrderBy {
 		// 1. Positional integer 1..len(outNames).
-		if il, ok := item.Expr.(*ast.IntLit); ok && !il.Overflow && il.Value >= 1 && int(il.Value) <= len(outNames) {
-			name := outNames[il.Value-1]
+		if il, ok := item.Expr.(*ast.IntLit); ok && !il.Overflow && il.Value >= 1 && int(il.Value) <= len(outSlots) {
+			name := outSlots[il.Value-1]
 			keys[i] = makeSortKey(&ir.FieldRef{Name: name, T: ir.Any}, item.Desc, item.NullsFirst)
 			continue
 		}
 		// 2. Single unquoted identifier matching an output column alias.
 		if id, ok := item.Expr.(*ast.IdentRef); ok && len(id.Parts) == 1 && !id.Parts[0].Quoted {
-			name := id.Parts[0].Name
-			if hasOutCol(name) {
-				keys[i] = makeSortKey(&ir.FieldRef{Name: name, T: ir.Any}, item.Desc, item.NullsFirst)
+			if idx, found := outColIdx[id.Parts[0].Name]; found {
+				keys[i] = makeSortKey(&ir.FieldRef{Name: outSlots[idx], T: ir.Any}, item.Desc, item.NullsFirst)
 				continue
 			}
 		}
@@ -2355,6 +2508,18 @@ func (c *compiler) applyOuterModifiers(node ir.Node, outer *ast.QueryStmt, binde
 // the columnar executor handles top-N per group natively. When offset > 0 it
 // filters on row_number() over the BY partition.
 func (c *compiler) applyLimitBy(node ir.Node, outer *ast.QueryStmt, sortKeys []ir.SortKey, binder *exprBinder) (ir.Node, error) {
+	keys := make([]ir.Expr, len(outer.LimitBy))
+	for i, k := range outer.LimitBy {
+		e, err := binder.expr(k)
+		if err != nil {
+			return nil, err
+		}
+		keys[i] = e
+	}
+	return c.applyLimitByKeys(node, outer, sortKeys, keys)
+}
+
+func (c *compiler) applyLimitByKeys(node ir.Node, outer *ast.QueryStmt, sortKeys []ir.SortKey, keys []ir.Expr) (ir.Node, error) {
 	cb := &exprBinder{c: c}
 	count, err := cb.constIntExpr(outer.LimitByCount)
 	if err != nil || count < 0 {
@@ -2371,14 +2536,6 @@ func (c *compiler) applyLimitBy(node ir.Node, outer *ast.QueryStmt, sortKeys []i
 		return &ir.Limit{Input: node, Count: 0}, nil
 	}
 
-	keys := make([]ir.Expr, len(outer.LimitBy))
-	for i, k := range outer.LimitBy {
-		e, err := binder.expr(k)
-		if err != nil {
-			return nil, err
-		}
-		keys[i] = e
-	}
 	if offset == 0 {
 		return &ir.Dedup{
 			Input: node,

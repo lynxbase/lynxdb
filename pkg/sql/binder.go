@@ -359,6 +359,9 @@ func (b *exprBinder) resolveIdent(n *ast.IdentRef) (ir.Expr, error) {
 				if t, ok := b.postSchema.Resolve(rest); ok {
 					return &ir.FieldRef{Name: rest, T: t}, nil
 				}
+				if ref, ok := b.groupByCanon[rest]; ok {
+					return ref, nil
+				}
 			}
 		}
 		if t, ok := b.postSchema.Resolve(full); ok {
