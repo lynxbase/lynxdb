@@ -3,7 +3,9 @@ package colstore
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -456,6 +458,371 @@ func TestPartPoolMultipleDirsShareServerWideCap(t *testing.T) {
 	}
 	if got := pool.MappedParts(); got != 0 || pool.OpenFDs() != 0 {
 		t.Fatalf("leaked resources after closing all dirs: mapped=%d fds=%d", got, pool.OpenFDs())
+	}
+}
+
+func TestPartPoolActivePeakDuringBroadScanAndTimeOrder(t *testing.T) {
+	t.Parallel()
+	const (
+		capMapped   = 8
+		numParts    = 64
+		rowsPerPart = 16
+	)
+	pool := NewPartPool(capMapped, capMapped)
+	d, err := OpenDirWithOptions(filepath.Join(t.TempDir(), "active-peak"), DirOptions{PartPool: pool})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("d.Close: %v", err)
+		}
+		st := pool.Stats()
+		if st.MappedParts != 0 || st.PinnedParts != 0 || st.OpenFDs != 0 {
+			t.Errorf("leaked resources after close: %+v", st)
+		}
+	}()
+
+	files := make([]*PartFile, numParts)
+	for i := range numParts {
+		files[i] = writePartFile(t, d, i*rowsPerPart, rowsPerPart, fmt.Sprintf("p%03d", i))
+		if err := files[i].park(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := d.Commit(files, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := pool.MappedParts(); got > capMapped {
+		t.Fatalf("idle mapped parts = %d, want <= %d", got, capMapped)
+	}
+
+	snap := d.Table().Snapshot()
+	defer snap.Release()
+
+	// Broad PrepareTimeRange(0, 0) must not pin any local pooled parts.
+	evictBefore := pool.Stats().Evictions
+	prep, owned, err := snap.PrepareTimeRange(context.Background(), 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if owned {
+		defer prep.Release()
+	}
+	if st := pool.Stats(); st.PinnedParts != 0 || st.MappedParts > capMapped || st.Evictions != evictBefore {
+		t.Fatalf("broad PrepareTimeRange pinned or remapped parts: %+v (evictBefore=%d)", st, evictBefore)
+	}
+
+	wantRows := int64(numParts * rowsPerPart)
+	wantSum := wantRows * (wantRows - 1) / 2
+
+	runAndCheckPeak := func(name string, opts ScanOptions, cancelAfter int64) {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var peakMapped atomic.Int64
+			var peakPinned atomic.Int64
+			recordPeak := func() {
+				if m := pool.MappedParts(); m > peakMapped.Load() {
+					peakMapped.Store(m)
+				}
+				if p := pool.PinnedParts(); p > peakPinned.Load() {
+					peakPinned.Store(p)
+				}
+			}
+
+			sampleStop := make(chan struct{})
+			var sampleWG sync.WaitGroup
+			sampleWG.Add(1)
+			go func() {
+				defer sampleWG.Done()
+				for {
+					recordPeak()
+					select {
+					case <-sampleStop:
+						return
+					case <-time.After(200 * time.Microsecond):
+					}
+				}
+			}()
+
+			var rows, sum atomic.Int64
+			_, err := prep.Scan(ctx, opts, func(_ int, p *part.Part, b *part.Block) error {
+				recordPeak()
+				id, ok := p.PathID("_time")
+				if !ok {
+					return errors.New("missing _time")
+				}
+				ref, ok := b.Column(id, vec.KindInt)
+				if !ok {
+					return errors.New("missing _time col")
+				}
+				var col vec.Column
+				if err := b.Decode(ref, &col); err != nil {
+					return err
+				}
+				var localSum int64
+				for _, v := range col.Ints {
+					localSum += v
+				}
+				sum.Add(localSum)
+				got := rows.Add(int64(len(col.Ints)))
+				// Brief delay so multiple workers overlap while active.
+				time.Sleep(100 * time.Microsecond)
+				if cancelAfter > 0 && got >= cancelAfter {
+					cancel()
+					return context.Canceled
+				}
+				return nil
+			})
+			close(sampleStop)
+			sampleWG.Wait()
+
+			if cancelAfter > 0 {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("expected context.Canceled, got %v", err)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("Scan failed: %v", err)
+				}
+				if rows.Load() != wantRows || sum.Load() != wantSum {
+					t.Fatalf("got (rows=%d, sum=%d), want (%d, %d)", rows.Load(), sum.Load(), wantRows, wantSum)
+				}
+			}
+			if pm := peakMapped.Load(); pm > capMapped {
+				t.Fatalf("active peak MappedParts = %d, want <= %d", pm, capMapped)
+			}
+			if pp := peakPinned.Load(); pp > capMapped {
+				t.Fatalf("active peak PinnedParts = %d, want <= %d", pp, capMapped)
+			}
+			st := pool.Stats()
+			if st.PinnedParts != 0 {
+				t.Fatalf("leaked pinned parts after scan = %d, want 0", st.PinnedParts)
+			}
+			if st.MappedParts > capMapped {
+				t.Fatalf("post-scan MappedParts = %d, want <= %d", st.MappedParts, capMapped)
+			}
+		})
+	}
+
+	runAndCheckPeak("unordered_full", ScanOptions{Workers: 8}, 0)
+	runAndCheckPeak("newest_first", ScanOptions{Workers: 8, NewestFirst: true}, 0)
+	var descBound atomic.Int64
+	descBound.Store(math.MinInt64)
+	runAndCheckPeak("by_time_desc", ScanOptions{Workers: 8, ByTime: -1, Bound: &descBound}, 0)
+	var ascBound atomic.Int64
+	ascBound.Store(math.MaxInt64)
+	runAndCheckPeak("by_time_asc", ScanOptions{Workers: 8, ByTime: 1, Bound: &ascBound}, 0)
+	runAndCheckPeak("slow_stream_cancel", ScanOptions{Workers: 8, MaxPinnedParts: 4}, 128)
+}
+
+func TestPartPoolConcurrentBroadScansAndMergeSoftLimit(t *testing.T) {
+	t.Parallel()
+	const (
+		capMapped   = 8
+		numParts    = 64
+		rowsPerPart = 10
+	)
+	pool := NewPartPool(capMapped, capMapped)
+	d, err := OpenDirWithOptions(filepath.Join(t.TempDir(), "concurrent-soft"), DirOptions{PartPool: pool})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("d.Close: %v", err)
+		}
+		st := pool.Stats()
+		if st.MappedParts != 0 || st.PinnedParts != 0 || st.OpenFDs != 0 {
+			t.Errorf("leaked resources after close: %+v", st)
+		}
+	}()
+
+	files := make([]*PartFile, numParts)
+	for i := range numParts {
+		files[i] = writePartFile(t, d, i*rowsPerPart, rowsPerPart, fmt.Sprintf("p%03d", i))
+		if err := files[i].park(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := d.Commit(files, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Four concurrent broad scans sharing capMapped=8 must never exceed capMapped.
+	var peakMapped atomic.Int64
+	var peakPinned atomic.Int64
+	sampleStop := make(chan struct{})
+	var sampleWG sync.WaitGroup
+	sampleWG.Add(1)
+	go func() {
+		defer sampleWG.Done()
+		for {
+			if m := pool.MappedParts(); m > peakMapped.Load() {
+				peakMapped.Store(m)
+			}
+			if p := pool.PinnedParts(); p > peakPinned.Load() {
+				peakPinned.Store(p)
+			}
+			select {
+			case <-sampleStop:
+				return
+			case <-time.After(100 * time.Microsecond):
+			}
+		}
+	}()
+
+	wantRows := int64(numParts * rowsPerPart)
+	wantSum := wantRows * (wantRows - 1) / 2
+	var wg sync.WaitGroup
+	errCh := make(chan error, 4)
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			snap := d.Table().Snapshot()
+			defer snap.Release()
+			var rows, sum atomic.Int64
+			_, err := snap.Scan(context.Background(), ScanOptions{Workers: 4, MaxPinnedParts: 4}, func(_ int, p *part.Part, b *part.Block) error {
+				id, _ := p.PathID("_time")
+				ref, _ := b.Column(id, vec.KindInt)
+				var col vec.Column
+				if err := b.Decode(ref, &col); err != nil {
+					return err
+				}
+				var ls int64
+				for _, v := range col.Ints {
+					ls += v
+				}
+				sum.Add(ls)
+				rows.Add(int64(len(col.Ints)))
+				return nil
+			})
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if rows.Load() != wantRows || sum.Load() != wantSum {
+				errCh <- fmt.Errorf("concurrent scan got (%d, %d), want (%d, %d)", rows.Load(), sum.Load(), wantRows, wantSum)
+			}
+		}()
+	}
+	wg.Wait()
+	close(sampleStop)
+	sampleWG.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	if pm := peakMapped.Load(); pm > capMapped {
+		t.Fatalf("concurrent broad scans peak MappedParts = %d, want <= %d", pm, capMapped)
+	}
+	if pp := peakPinned.Load(); pp > capMapped {
+		t.Fatalf("concurrent broad scans peak PinnedParts = %d, want <= %d", pp, capMapped)
+	}
+
+	// 2. Multi-part merge (12 simultaneous inputs > capMapped=8) exercises the
+	// observable soft-limit contract without deadlocking, then evicts back to <= capMapped.
+	snap := d.Table().Snapshot()
+	defer snap.Release()
+	overshootBefore := pool.Stats().SoftLimitOvershoots
+	srcs, leases, err := openHandlesForMerge(context.Background(), snap.Parts()[:12])
+	if err != nil {
+		t.Fatalf("openHandlesForMerge: %v", err)
+	}
+	if len(srcs) != 12 {
+		releaseLeases(leases)
+		t.Fatalf("merge srcs = %d, want 12", len(srcs))
+	}
+	activeSt := pool.Stats()
+	if activeSt.PinnedParts != 12 {
+		releaseLeases(leases)
+		t.Fatalf("active merge PinnedParts = %d, want 12", activeSt.PinnedParts)
+	}
+	if activeSt.SoftLimitOvershoots <= overshootBefore {
+		releaseLeases(leases)
+		t.Fatalf("expected SoftLimitOvershoots to increment for 12-input merge under cap=8, got %+v", activeSt)
+	}
+	// A concurrent bounded scan started while merge holds 12 > 8 slots waits cleanly
+	// and completes as soon as the merge releases its leases.
+	scanDone := make(chan error, 1)
+	go func() {
+		s2 := d.Table().Snapshot()
+		defer s2.Release()
+		var rows atomic.Int64
+		_, serr := s2.Scan(context.Background(), ScanOptions{Workers: 2}, func(_ int, _ *part.Part, b *part.Block) error {
+			rows.Add(int64(b.Rows))
+			return nil
+		})
+		if serr == nil && rows.Load() != wantRows {
+			serr = fmt.Errorf("rows = %d, want %d", rows.Load(), wantRows)
+		}
+		scanDone <- serr
+	}()
+	time.Sleep(15 * time.Millisecond)
+	releaseLeases(leases)
+	if serr := <-scanDone; serr != nil {
+		t.Fatalf("post-merge scan failed: %v", serr)
+	}
+	postSt := pool.Stats()
+	if postSt.PinnedParts != 0 || postSt.MappedParts > capMapped {
+		t.Fatalf("post-merge pool state not bounded: %+v", postSt)
+	}
+}
+
+func TestPartPoolUnboundedBoundedReloadDuringActiveScans(t *testing.T) {
+	t.Parallel()
+	const (
+		numParts    = 48
+		rowsPerPart = 10
+	)
+	pool := NewPartPool(8, 8)
+	d, err := OpenDirWithOptions(filepath.Join(t.TempDir(), "reload"), DirOptions{PartPool: pool})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("d.Close: %v", err)
+		}
+		if st := pool.Stats(); st.MappedParts != 0 || st.PinnedParts != 0 || st.OpenFDs != 0 {
+			t.Errorf("leaked resources after close: %+v", st)
+		}
+	}()
+
+	files := make([]*PartFile, numParts)
+	for i := range numParts {
+		files[i] = writePartFile(t, d, i*rowsPerPart, rowsPerPart, fmt.Sprintf("r%03d", i))
+		if err := files[i].park(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := d.Commit(files, nil); err != nil {
+		t.Fatal(err)
+	}
+	wantRows := int64(numParts * rowsPerPart)
+	wantSum := wantRows * (wantRows - 1) / 2
+
+	// Bounded (40 parts evicted) -> Unbounded: an unbounded snapshot must
+	// transparently remap evicted parts on demand with zero nil dereferences.
+	pool.SetLimits(0, 0)
+	if rows, sum := rowsAndSum(t, d); rows != wantRows || sum != wantSum {
+		t.Fatalf("bounded->unbounded scan got (%d, %d), want (%d, %d)", rows, sum, wantRows, wantSum)
+	}
+
+	// Single-goroutine unbounded snapshot open -> reload to bounded -> bounded
+	// snapshot scan -> release unbounded must not deadlock and must evict after release.
+	unboundedSnap := d.Table().Snapshot()
+	pool.SetLimits(6, 6)
+	if rows, sum := rowsAndSum(t, d); rows != wantRows || sum != wantSum {
+		unboundedSnap.Release()
+		t.Fatalf("bounded scan while unbounded active got (%d, %d), want (%d, %d)", rows, sum, wantRows, wantSum)
+	}
+	unboundedSnap.Release()
+	if got := pool.MappedParts(); got > 6 {
+		t.Fatalf("mapped parts after unbounded release = %d, want <= 6", got)
 	}
 }
 
