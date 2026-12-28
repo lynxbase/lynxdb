@@ -466,6 +466,7 @@ func OpenDirWithOptions(path string, opts DirOptions) (*Dir, error) {
 			if pe.Run >= d.nextRun.Load() {
 				d.nextRun.Store(pe.Run + 1)
 			}
+			d.skipEntryID(pe)
 			if pe.Location == manifest.LocationLocalCold {
 				d.missingCold = append(d.missingCold, *pe)
 				continue
@@ -474,9 +475,11 @@ func OpenDirWithOptions(path string, opts DirOptions) (*Dir, error) {
 		}
 	} else {
 		for i := range snap.Parts {
-			if run := snap.Parts[i].Run; run >= d.nextRun.Load() {
-				d.nextRun.Store(run + 1)
+			pe := &snap.Parts[i]
+			if pe.Run >= d.nextRun.Load() {
+				d.nextRun.Store(pe.Run + 1)
 			}
+			d.skipEntryID(pe)
 		}
 	}
 	handles, refs, missingEntries, badIdx, err := d.openManyEntries(openParts, opts.ColdOnMissing == ColdOnMissingSetAside)
@@ -606,9 +609,7 @@ func (d *Dir) openS3Primary(stagingMaxBytes int64) (*Dir, error) {
 		if pe.Run >= d.nextRun.Load() {
 			d.nextRun.Store(pe.Run + 1)
 		}
-		if pe.PartID >= d.nextID.Load() {
-			d.nextID.Store(pe.PartID + 1)
-		}
+		d.skipEntryID(&pe)
 		h, ref := d.newRemoteHandle(pe)
 		d.live[h] = ref
 		handles = append(handles, h)
@@ -1064,6 +1065,15 @@ func (d *Dir) Lost() []string { return d.lost }
 // by the loss of exactly that record goes unseen.
 func (d *Dir) mark(slot int, m manifest.EndMark) {
 	_, _ = d.end.WriteAt(m.Bytes(), int64(slot)*16)
+}
+
+// skipEntryID reserves a manifest part's ID even when its file is absent from
+// local directory scans (unmounted cold volumes under set_aside or S3 parts).
+func (d *Dir) skipEntryID(pe *manifest.PartEntry) {
+	if pe.PartID >= d.nextID.Load() {
+		d.nextID.Store(pe.PartID + 1)
+	}
+	d.skipID(pe.Key)
 }
 
 func (d *Dir) skipID(name string) {
