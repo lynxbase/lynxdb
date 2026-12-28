@@ -1393,7 +1393,10 @@ func extractTimeNanos(col *vec.Column, row int, timeNode *parquetpage.Node) int6
 			}
 		}
 		// Plain epoch integer fallback matching pkg/lake/parquetpage/stream.go.
-		return v * epochNanosScale(v)
+		if ns, ok := parquetpage.ScaledNanos(v, epochNanosScale(v)); ok {
+			return ns
+		}
+		return 0
 	case vec.KindString:
 		if v, err := strconv.ParseInt(string(col.Bytes(row)), 10, 64); err == nil {
 			return v

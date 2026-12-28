@@ -73,10 +73,10 @@ func LogsToEvents(resourceLogs []*logspb.ResourceLogs) []*event.Event {
 				if level := severityText(rec.GetSeverityNumber(), rec.GetSeverityText()); level != "" {
 					ev.SetField("level", event.StringValue(level))
 				}
-				if tid := rec.GetTraceId(); len(tid) > 0 {
+				if tid := rec.GetTraceId(); len(tid) == 16 {
 					ev.SetField("trace_id", event.StringValue(hex.EncodeToString(tid)))
 				}
-				if sid := rec.GetSpanId(); len(sid) > 0 {
+				if sid := rec.GetSpanId(); len(sid) == 8 {
 					ev.SetField("span_id", event.StringValue(hex.EncodeToString(sid)))
 				}
 				if kv, isKv := kvlistOf(rec.GetBody()); isKv {

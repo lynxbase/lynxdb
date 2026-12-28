@@ -678,18 +678,24 @@ func normalizeEpochNanos(v int64, conv *Conversion) int64 {
 		if ns, ok := ScaledNanos(v, conv.Unit); ok {
 			return ns
 		}
+		return 0
 	}
 	// Heuristic for plain integer epoch columns named as a TimeField.
+	var scale int64
 	switch {
 	case v >= 1e17 || v <= -1e17:
 		return v
 	case v >= 1e14 || v <= -1e14:
-		return v * 1e3
+		scale = 1e3
 	case v >= 1e11 || v <= -1e11:
-		return v * 1e6
+		scale = 1e6
 	default:
-		return v * 1e9
+		scale = 1e9
 	}
+	if ns, ok := ScaledNanos(v, scale); ok {
+		return ns
+	}
+	return 0
 }
 
 func decodeStreamDataPage(

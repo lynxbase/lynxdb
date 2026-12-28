@@ -984,8 +984,8 @@ func isNonVacuous(rec *logspb.LogRecord) bool {
 	return hasBodyValue(rec.GetBody()) ||
 		len(rec.GetAttributes()) > 0 ||
 		rec.GetEventName() != "" ||
-		len(rec.GetTraceId()) > 0 ||
-		len(rec.GetSpanId()) > 0 ||
+		len(rec.GetTraceId()) == 16 ||
+		len(rec.GetSpanId()) == 8 ||
 		rec.GetSeverityNumber() != 0 ||
 		rec.GetSeverityText() != ""
 }

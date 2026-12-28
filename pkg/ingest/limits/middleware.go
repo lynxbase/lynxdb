@@ -27,6 +27,9 @@ type Config struct {
 	// the limits, for the error that a rejected body gets.
 	CompressedSetting   string
 	DecompressedSetting string
+	// WriteError optionally overrides the default JSON error envelope (used by
+	// OTLP/HTTP to return serialized google.rpc.Status responses).
+	WriteError func(w http.ResponseWriter, r *http.Request, status int, msg string)
 }
 
 type Hook interface {
@@ -64,10 +67,18 @@ func DualLimitMiddleware(cfg Config, hook Hook) func(http.Handler) http.Handler 
 				return
 			}
 
+			writeErr := func(dst http.ResponseWriter, status int, msg string) {
+				if cfg.WriteError != nil {
+					cfg.WriteError(dst, r, status, msg)
+					return
+				}
+				writeError(dst, status, msg)
+			}
+
 			encoding := normalizeEncoding(r.Header.Get("Content-Encoding"))
 			if cfg.MaxCompressedBytes > 0 && r.ContentLength > cfg.MaxCompressedBytes {
 				recordReject(hook, StageCompressed, encoding)
-				writeError(w, http.StatusRequestEntityTooLarge, (&TooLargeError{
+				writeErr(w, http.StatusRequestEntityTooLarge, (&TooLargeError{
 					Stage:    StageCompressed,
 					Encoding: encoding,
 					Limit:    cfg.MaxCompressedBytes,
@@ -83,7 +94,7 @@ func DualLimitMiddleware(cfg Config, hook Hook) func(http.Handler) http.Handler 
 				if IsTooLarge(err) {
 					status = http.StatusRequestEntityTooLarge
 				}
-				writeError(w, status, err.Error())
+				writeErr(w, status, err.Error())
 				return
 			}
 
@@ -106,7 +117,10 @@ func DualLimitMiddleware(cfg Config, hook Hook) func(http.Handler) http.Handler 
 				rw.code != http.StatusRequestEntityTooLarge &&
 				rw.code != http.StatusTooManyRequests &&
 				rw.code != http.StatusServiceUnavailable {
-				writeError(w, http.StatusRequestEntityTooLarge, tooLarge.Error())
+				if conn := rw.header.Get("Connection"); conn != "" {
+					w.Header().Set("Connection", conn)
+				}
+				writeErr(w, http.StatusRequestEntityTooLarge, tooLarge.Error())
 				return
 			}
 			rw.flush()

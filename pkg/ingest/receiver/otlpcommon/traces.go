@@ -597,21 +597,21 @@ func (m *batchMapper) appendScopeSpans(
 		}
 
 		// 3. Emit canonical span envelope columns (without clobbering explicit attributes).
-		if tid := span.GetTraceId(); len(tid) > 0 {
+		if tid := span.GetTraceId(); len(tid) == 16 {
 			if fTraceID != nil && !batch.Holds(fTraceID, row) {
 				hexBytes := m.encodeIDHex(tid, &idBuf)
 				batch.PutString(fTraceID, row, hexBytes)
 				rowBytes += len("trace_id") + len(hexBytes)
 			}
 		}
-		if sid := span.GetSpanId(); len(sid) > 0 {
+		if sid := span.GetSpanId(); len(sid) == 8 {
 			if fSpanID != nil && !batch.Holds(fSpanID, row) {
 				hexBytes := m.encodeIDHex(sid, &idBuf)
 				batch.PutString(fSpanID, row, hexBytes)
 				rowBytes += len("span_id") + len(hexBytes)
 			}
 		}
-		if pid := span.GetParentSpanId(); len(pid) > 0 {
+		if pid := span.GetParentSpanId(); len(pid) == 8 {
 			if fParentSpanID == nil {
 				fParentSpanID = lookupFieldCold(batch, "parent_span_id")
 			}
@@ -1088,11 +1088,11 @@ func (m *batchMapper) appendVariantSpanLinks(dst []byte, links []*tracepb.Span_L
 		}
 		var objMark int
 		dst, objMark = variant.BeginObject(dst)
-		if len(lk.TraceId) > 0 {
+		if len(lk.TraceId) == 16 {
 			dst = variant.AppendKeyStr(dst, "trace_id")
 			dst = variant.AppendString(dst, m.encodeIDHex(lk.TraceId, idBuf))
 		}
-		if len(lk.SpanId) > 0 {
+		if len(lk.SpanId) == 8 {
 			dst = variant.AppendKeyStr(dst, "span_id")
 			dst = variant.AppendString(dst, m.encodeIDHex(lk.SpanId, idBuf))
 		}
@@ -1130,8 +1130,8 @@ func isNonVacuousSpan(sp *tracepb.Span) bool {
 	if sp == nil {
 		return false
 	}
-	return len(sp.TraceId) > 0 ||
-		len(sp.SpanId) > 0 ||
+	return len(sp.TraceId) == 16 ||
+		len(sp.SpanId) == 8 ||
 		sp.Name != "" ||
 		len(sp.Attributes) > 0 ||
 		len(sp.Events) > 0 ||

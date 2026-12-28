@@ -113,10 +113,38 @@ func New(cfg Config, submit otlpcommon.SubmitBatchFunc, logger *slog.Logger, met
 	}
 	r.router.Store(router)
 	mux := http.NewServeMux()
-	// Logs and traces are served; metrics still returns 404.
-	mux.HandleFunc("POST /v1/logs", r.handleLogs)
-	mux.HandleFunc("POST /v1/traces", r.handleTraces)
-	handler := limits.DualLimitMiddleware(cfg.Limits, metrics)(mux)
+	// Logs and traces are served; unsupported signals and methods return
+	// google.rpc.Status errors matching the request Content-Type.
+	mux.HandleFunc("/v1/logs", func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			WriteStatusError(w, RequestEncodingForHeader(req.Header.Get("Content-Type")), http.StatusMethodNotAllowed, codes.Unimplemented, "method not allowed", 0)
+			return
+		}
+		r.handleLogs(w, req)
+	})
+	mux.HandleFunc("/v1/traces", func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			WriteStatusError(w, RequestEncodingForHeader(req.Header.Get("Content-Type")), http.StatusMethodNotAllowed, codes.Unimplemented, "method not allowed", 0)
+			return
+		}
+		r.handleTraces(w, req)
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, req *http.Request) {
+		WriteStatusError(w, RequestEncodingForHeader(req.Header.Get("Content-Type")), http.StatusNotFound, codes.Unimplemented, "not found", 0)
+	})
+	limitsCfg := cfg.Limits
+	if limitsCfg.WriteError == nil {
+		limitsCfg.WriteError = func(w http.ResponseWriter, req *http.Request, status int, msg string) {
+			grpcCode := codes.InvalidArgument
+			if status == http.StatusRequestEntityTooLarge {
+				grpcCode = codes.ResourceExhausted
+			}
+			WriteStatusError(w, RequestEncodingForHeader(req.Header.Get("Content-Type")), status, grpcCode, msg, 0)
+		}
+	}
+	handler := limits.DualLimitMiddleware(limitsCfg, metrics)(mux)
 	if cfg.Middleware != nil {
 		handler = cfg.Middleware(handler)
 	}

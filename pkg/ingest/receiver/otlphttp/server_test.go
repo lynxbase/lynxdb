@@ -12,6 +12,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
+	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 	logscollector "go.opentelemetry.io/proto/otlp/collector/logs/v1"
@@ -419,5 +420,86 @@ func TestHandler_PreservesScopeAttributesOnLogsAndTraces(t *testing.T) {
 		if name != "testscope" || ver != "1.2" || !ok || attr != "scopeval" {
 			t.Fatalf("batch %d: name=%q ver=%q attr=%q(%v), want testscope/1.2/scopeval", i, name, ver, attr, ok)
 		}
+	}
+}
+
+func TestHandler_LimitEncodingAndRouteErrorsReturnGoogleRPCStatus(t *testing.T) {
+	r, err := New(Config{
+		Listen: "127.0.0.1:0",
+		Limits: limits.Config{
+			MaxCompressedBytes:   32,
+			MaxDecompressedBytes: 64,
+		},
+	}, func(_ context.Context, _ string, b *shred.Batch) (otlpcommon.SubmitBatchResult, error) {
+		return otlpcommon.SubmitBatchResult{Accepted: b.Rows}, nil
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertStatus := func(t *testing.T, rr *httptest.ResponseRecorder, wantHTTP int, ct string, wantCode codes.Code) {
+		t.Helper()
+		if rr.Code != wantHTTP {
+			t.Fatalf("status = %d, want %d; body=%q", rr.Code, wantHTTP, rr.Body.String())
+		}
+		if gotCT := rr.Header().Get("Content-Type"); gotCT != ct {
+			t.Fatalf("Content-Type = %q, want %q", gotCT, ct)
+		}
+		var st statuspb.Status
+		if ct == "application/x-protobuf" {
+			if err := proto.Unmarshal(rr.Body.Bytes(), &st); err != nil {
+				t.Fatalf("unmarshal protobuf Status: %v", err)
+			}
+		} else {
+			if err := protojson.Unmarshal(rr.Body.Bytes(), &st); err != nil {
+				t.Fatalf("unmarshal JSON Status: %v (body=%q)", err, rr.Body.String())
+			}
+		}
+		if codes.Code(st.GetCode()) != wantCode || st.GetMessage() == "" {
+			t.Fatalf("Status = {code:%d msg:%q}, want code=%d non-empty msg", st.GetCode(), st.GetMessage(), wantCode)
+		}
+	}
+
+	for _, ct := range []string{"application/json", "application/x-protobuf"} {
+		t.Run("413_compressed_"+ct, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/v1/logs", bytes.NewReader(bytes.Repeat([]byte("a"), 100)))
+			req.Header.Set("Content-Type", ct)
+			rr := httptest.NewRecorder()
+			r.server.Handler.ServeHTTP(rr, req)
+			assertStatus(t, rr, http.StatusRequestEntityTooLarge, ct, codes.ResourceExhausted)
+		})
+		t.Run("400_bad_encoding_"+ct, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/v1/logs", strings.NewReader("{}"))
+			req.Header.Set("Content-Type", ct)
+			req.Header.Set("Content-Encoding", "deflate")
+			rr := httptest.NewRecorder()
+			r.server.Handler.ServeHTTP(rr, req)
+			assertStatus(t, rr, http.StatusBadRequest, ct, codes.InvalidArgument)
+		})
+		t.Run("400_corrupt_gzip_"+ct, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/v1/logs", strings.NewReader("not-gzip"))
+			req.Header.Set("Content-Type", ct)
+			req.Header.Set("Content-Encoding", "gzip")
+			rr := httptest.NewRecorder()
+			r.server.Handler.ServeHTTP(rr, req)
+			assertStatus(t, rr, http.StatusBadRequest, ct, codes.InvalidArgument)
+		})
+		t.Run("404_metrics_"+ct, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/v1/metrics", strings.NewReader("{}"))
+			req.Header.Set("Content-Type", ct)
+			rr := httptest.NewRecorder()
+			r.server.Handler.ServeHTTP(rr, req)
+			assertStatus(t, rr, http.StatusNotFound, ct, codes.Unimplemented)
+		})
+		t.Run("405_get_logs_"+ct, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/v1/logs", nil)
+			req.Header.Set("Content-Type", ct)
+			rr := httptest.NewRecorder()
+			r.server.Handler.ServeHTTP(rr, req)
+			assertStatus(t, rr, http.StatusMethodNotAllowed, ct, codes.Unimplemented)
+			if rr.Header().Get("Allow") != http.MethodPost {
+				t.Fatalf("Allow = %q, want POST", rr.Header().Get("Allow"))
+			}
+		})
 	}
 }

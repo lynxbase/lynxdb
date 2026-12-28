@@ -118,3 +118,25 @@ func TestTimeFoldPreservesSpelling(t *testing.T) {
 		}
 	}
 }
+
+func TestParseTimeAndEpochFloat_OverflowBoundaries(t *testing.T) {
+	for _, s := range []string{
+		"18446744073709551615.5",
+		"-18446744073709551615.5",
+		"9223372036854776.0",
+		"-9223372036854776.0",
+		"9.223372036854776e15",
+		"-9.223372036854776e15",
+		"-9223372036854775809",
+		"9223372036854775808",
+	} {
+		if ns, ok := ParseTime([]byte(s)); ok {
+			t.Errorf("ParseTime(%q) = (%d, true), want false", s, ns)
+		}
+	}
+	for _, v := range []float64{9223372036854776.0, -9223372036854776.0} {
+		if ns, ok := EpochFloat(v); ok {
+			t.Errorf("EpochFloat(%g) = (%d, true), want false", v, ns)
+		}
+	}
+}

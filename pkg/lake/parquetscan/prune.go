@@ -698,7 +698,7 @@ func decodeRawAsTimeNanos(raw []byte, leaf *parquetpage.Leaf) (int64, bool) {
 		}
 		days := int64(int32(binary.LittleEndian.Uint32(raw)))
 
-		return days * 86_400_000_000_000, true
+		return parquetpage.ScaledNanos(days, 86_400_000_000_000)
 	case parquetpage.OpInt64:
 		if len(raw) != 8 {
 			return 0, false
