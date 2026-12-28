@@ -2530,11 +2530,16 @@ func pickMerges(parts []*Handle, fanIn int, compact bool) [][]sortedRun {
 }
 
 func pickMergesWith(parts []*Handle, fanIn int, compact bool, rewriteLone func(sortedRun) bool) [][]sortedRun {
+	sets, _ := pickMergesAndRuns(parts, fanIn, compact, rewriteLone)
+	return sets
+}
+
+func pickMergesAndRuns(parts []*Handle, fanIn int, compact bool, rewriteLone func(sortedRun) bool) ([][]sortedRun, []sortedRun) {
 	if !compact && (fanIn < 2 || len(parts) < fanIn) {
-		return nil
+		return nil, nil
 	}
 	if len(parts) == 0 {
-		return nil
+		return nil, nil
 	}
 	// Preserve each run's part order in a single contiguous backing slice,
 	// avoiding per-run map and slice allocations across thousands of parts.
@@ -2585,7 +2590,7 @@ func pickMergesWith(parts []*Handle, fanIn int, compact bool, rewriteLone func(s
 		first = end
 	}
 
-	return sets
+	return sets, runs
 }
 
 func deferredRun(run sortedRun) bool {
@@ -2767,7 +2772,12 @@ func wholeRuns(parts []*Handle) (map[partRun]bool, map[int64]bool) {
 }
 
 func (s *Store) closedTieredThreshold() int {
-	return max(s.mergePolicy().FanIn, min(maxClosedTieredRuns, s.opts.MergeBlocks/runtime.GOMAXPROCS(0)))
+	if b := s.opts.MergeBudget; b != nil {
+		if fan := b.Policy().FanIn; fan >= 2 {
+			return fan
+		}
+	}
+	return max(s.opts.MergeFanIn, min(maxClosedTieredRuns, s.opts.MergeBlocks/runtime.GOMAXPROCS(0)))
 }
 
 // leaveToWhole drops tiered merges in closed partitions that still have fewer
@@ -2775,37 +2785,126 @@ func (s *Store) closedTieredThreshold() int {
 // wait for quiet and write their rows once. Once a closed or historical
 // partition reaches or exceeds the threshold, multiple disjoint tiered sets
 // are kept in parallel until projected runs drop below the threshold.
-func (s *Store) leaveToWhole(sets [][]sortedRun, allParts, freeParts []*Handle, runningByPart map[int64]int, coldBase map[int64]uint64) [][]sortedRun {
-	if len(sets) == 0 {
+// freeRuns is the deduplicated run list produced by pickMergesAndRuns.
+func (s *Store) leaveToWhole(sets [][]sortedRun, allParts []*Handle, freeRuns []sortedRun, runningByPart map[int64]int, coldBase map[int64]uint64) [][]sortedRun {
+	width := int64(s.opts.Partition)
+	if len(sets) == 0 || width <= 0 || s.mergePolicy().FanIn < 2 {
 		return sets
 	}
-	dueAll, wholeSet, settled := s.wholeDue(allParts)
-	if len(dueAll) == 0 {
-		return sets
-	}
-	// Count free runs due in each closed partition plus one projected output
-	// run per already-running job in that partition.
-	freeDue := make(map[int64]int, len(dueAll))
-	seen := make(map[uint64]bool, len(freeParts))
-	for _, h := range freeParts {
-		if seen[h.Run] {
+	cutoff := timeNow().UnixNano() - min(width, int64(time.Hour))
+
+	// Fast path: check only the partitions present in candidate sets.
+	var singlePart int64
+	singleClosed := false
+	var closedParts map[int64]bool
+	for _, set := range sets {
+		p := set[0].partition
+		if coldBase[p] != 0 || !s.endsBy(p, cutoff) {
 			continue
 		}
-		seen[h.Run] = true
-		if wholeSet[partRun{h.Partition, h.Run}] {
-			freeDue[h.Partition]++
+		if closedParts == nil {
+			if !singleClosed {
+				singlePart, singleClosed = p, true
+				continue
+			}
+			if p == singlePart {
+				continue
+			}
+			closedParts = map[int64]bool{singlePart: true, p: true}
+		} else {
+			closedParts[p] = true
 		}
 	}
+	if !singleClosed {
+		return sets
+	}
+
+	// Only Tier > 0 runs can settle a partition (>= 7/8 of its rows), so
+	// Tier-0 runs never allocate map entries during large backlogs.
 	most := s.closedTieredThreshold()
+	if closedParts == nil {
+		// Common single-closed-partition fast path (zero map allocations).
+		var totalRows uint64
+		var tierHeld map[uint64]uint64
+		for _, h := range allParts {
+			if h.Partition != singlePart {
+				continue
+			}
+			r := h.MetaRows()
+			totalRows += r
+			if h.Tier > 0 {
+				if tierHeld == nil {
+					tierHeld = make(map[uint64]uint64, 4)
+				}
+				tierHeld[h.Run] += r
+			}
+		}
+		settled := false
+		for _, held := range tierHeld {
+			if held*8 >= totalRows*7 {
+				settled = true
+				break
+			}
+		}
+		if settled {
+			return sets
+		}
+		freeDue := 0
+		for i := range freeRuns {
+			if freeRuns[i].partition == singlePart {
+				freeDue++
+			}
+		}
+		out := sets[:0]
+		for _, set := range sets {
+			if set[0].partition != singlePart {
+				out = append(out, set)
+				continue
+			}
+			if freeDue+runningByPart[singlePart] >= most {
+				out = append(out, set)
+				freeDue -= len(set) - 1
+			}
+		}
+		return out
+	}
+
+	rows := make(map[int64]uint64, len(closedParts))
+	var tierHeld map[partRun]uint64
+	for _, h := range allParts {
+		if !closedParts[h.Partition] {
+			continue
+		}
+		r := h.MetaRows()
+		rows[h.Partition] += r
+		if h.Tier > 0 {
+			if tierHeld == nil {
+				tierHeld = make(map[partRun]uint64, len(closedParts)*2)
+			}
+			tierHeld[partRun{h.Partition, h.Run}] += r
+		}
+	}
+	settled := make(map[int64]bool, len(closedParts))
+	for k, held := range tierHeld {
+		if held*8 >= rows[k.partition]*7 {
+			settled[k.partition] = true
+		}
+	}
+	freeDue := make(map[int64]int, len(closedParts))
+	for i := range freeRuns {
+		p := freeRuns[i].partition
+		if closedParts[p] && !settled[p] {
+			freeDue[p]++
+		}
+	}
 	out := sets[:0]
 	for _, set := range sets {
 		p := set[0].partition
-		if _, closed := dueAll[p]; !closed || settled[p] || coldBase[p] != 0 {
+		if !closedParts[p] || settled[p] {
 			out = append(out, set)
 			continue
 		}
-		projected := freeDue[p] + runningByPart[p]
-		if projected >= most {
+		if freeDue[p]+runningByPart[p] >= most {
 			out = append(out, set)
 			freeDue[p] -= len(set) - 1
 		}
@@ -3117,8 +3216,8 @@ func (s *Store) startMerges(compact bool) (started, deferred bool) {
 				}
 			}
 		}
-		sets := pickMerges(nonColdBase, policy.FanIn, false)
-		sets = s.leaveToWhole(sets, snap.Parts(), free, s.runningByPart, coldBase)
+		sets, freeRuns := pickMergesAndRuns(nonColdBase, policy.FanIn, false, nil)
+		sets = s.leaveToWhole(sets, snap.Parts(), freeRuns, s.runningByPart, coldBase)
 		sets = s.orderTieredSets(sets)
 
 		// Compute ready closed/cold passes up front so a bounded per-index
@@ -3708,7 +3807,7 @@ func (rm *rangeMerges) merge(r *mergeRange) error {
 	rm.filesMu.Unlock()
 	opts := rm.opts
 	opts.MergeBytes = r.bytes
-	if !rm.lone {
+	if !rm.lone && !(rm.opts.Intermediate && rm.s.activeJobs.Load() > 1) {
 		opts.AcquireCore = rm.acquireCore
 	}
 	opts.RecentRows = len(opts.SortKey) > 0
