@@ -13,6 +13,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec/irplan"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/database"
+	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/lake/catalog"
 	lakeexec "github.com/lynxbase/lynxdb/pkg/lake/exec"
 	"github.com/lynxbase/lynxdb/pkg/lake/indexer"
@@ -323,23 +324,35 @@ func applyTimeRangeToExecPlan(plan exec.Node, from, to time.Time) {
 		return
 	}
 	var bounds []*exec.Expr
+	var tr ir.TimeRange
 	if !from.IsZero() {
-		bounds = append(bounds, &exec.Expr{
-			Op: exec.OpGe,
-			Args: []*exec.Expr{
-				exec.ColumnExpr(part.TimePath, vec.KindInt),
-				{Op: exec.OpLiteral, Value: exec.Value{Kind: vec.KindInt, Int: from.UnixNano()}},
-			},
-		})
+		tr.Earliest = ir.AbsoluteBound(from)
 	}
 	if !to.IsZero() {
-		bounds = append(bounds, &exec.Expr{
-			Op: exec.OpLt,
-			Args: []*exec.Expr{
-				exec.ColumnExpr(part.TimePath, vec.KindInt),
-				{Op: exec.OpLiteral, Value: exec.Value{Kind: vec.KindInt, Int: to.UnixNano()}},
-			},
-		})
+		tr.Latest = ir.AbsoluteBound(to)
+	}
+	hasLo, lo, hasHi, hi, empty := tr.ResolveNanos(time.Time{})
+	if empty {
+		bounds = append(bounds, exec.Bool(false))
+	} else {
+		if hasLo {
+			bounds = append(bounds, &exec.Expr{
+				Op: exec.OpGe,
+				Args: []*exec.Expr{
+					exec.ColumnExpr(part.TimePath, vec.KindInt),
+					{Op: exec.OpLiteral, Value: exec.Value{Kind: vec.KindInt, Int: lo}},
+				},
+			})
+		}
+		if hasHi {
+			bounds = append(bounds, &exec.Expr{
+				Op: exec.OpLt,
+				Args: []*exec.Expr{
+					exec.ColumnExpr(part.TimePath, vec.KindInt),
+					{Op: exec.OpLiteral, Value: exec.Value{Kind: vec.KindInt, Int: hi}},
+				},
+			})
+		}
 	}
 	if scan.Filter != nil {
 		bounds = append(bounds, scan.Filter)

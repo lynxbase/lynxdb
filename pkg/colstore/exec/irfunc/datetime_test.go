@@ -109,4 +109,32 @@ func TestDatetimeFixesS03toS06(t *testing.T) {
 	if ts.Kind != vec.KindInt || ts.Int != 63390556800 {
 		t.Fatalf("to_seconds('2008-10-07') = %+v, want 63390556800", ts)
 	}
+
+	// S05 symmetry: mixed clock string + datetime string returns null in both orders.
+	tdMix1 := callIRFunc(t, "timediff",
+		[]ir.Expr{ir.StringLit("2024-01-01 10:00:00"), ir.StringLit("08:00:00")},
+		[]exec.Value{
+			{Kind: vec.KindString, Bytes: []byte("2024-01-01 10:00:00")},
+			{Kind: vec.KindString, Bytes: []byte("08:00:00")},
+		},
+	)
+	tdMix2 := callIRFunc(t, "timediff",
+		[]ir.Expr{ir.StringLit("08:00:00"), ir.StringLit("2024-01-01 10:00:00")},
+		[]exec.Value{
+			{Kind: vec.KindString, Bytes: []byte("08:00:00")},
+			{Kind: vec.KindString, Bytes: []byte("2024-01-01 10:00:00")},
+		},
+	)
+	if tdMix1.Kind != vec.KindNull || tdMix2.Kind != vec.KindNull {
+		t.Fatalf("mixed timediff = (%+v, %+v), want (null, null)", tdMix1, tdMix2)
+	}
+
+	// S04: huge epoch seconds near MaxInt64 must not overflow time.Time internal epoch.
+	vHugeFmt := callIRFunc(t, "from_unixtime",
+		[]ir.Expr{ir.FloatLit(9223372036854774784.0), ir.StringLit("%Y-%m-%d")},
+		[]exec.Value{{Kind: vec.KindFloat, Float: 9223372036854774784.0}, {Kind: vec.KindString, Bytes: []byte("%Y-%m-%d")}},
+	)
+	if vHugeFmt.Kind != vec.KindNull {
+		t.Fatalf("from_unixtime(huge, fmt) = %+v, want null", vHugeFmt)
+	}
 }

@@ -7,10 +7,12 @@ import (
 	"time"
 )
 
-// secondsTime is the instant f seconds after the epoch, or false for non-finite
-// or out-of-int64-second values.
+// secondsTime is the instant f seconds after the epoch, or false when f is
+// non-finite or overflows Go time.Time's internal int64 second counter.
 func secondsTime(f float64) (time.Time, bool) {
-	if math.IsNaN(f) || math.IsInf(f, 0) || f < -9223372036854775808.0 || f >= 9223372036854775808.0 {
+	// Go's time.Unix adds unixToInternal (62135596800) to sec inside an int64.
+	const maxUnixSec = float64(math.MaxInt64 - 62135596800 - 1024)
+	if math.IsNaN(f) || math.IsInf(f, 0) || f < -9223372036854775808.0 || f > maxUnixSec {
 		return time.Time{}, false
 	}
 	sec, frac := math.Modf(f)

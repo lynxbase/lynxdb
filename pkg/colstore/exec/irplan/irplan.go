@@ -1267,12 +1267,65 @@ func literal(l *ir.Literal) (*exec.Expr, error) {
 	case string:
 		return exec.Str(v), nil
 	case time.Time:
+		if v.Before(ir.MinNanoTime) || v.After(ir.MaxNanoTime) {
+			return &exec.Expr{Op: exec.OpLiteral}, nil
+		}
+
 		return exec.Int(v.UnixNano()), nil
 	case time.Duration:
 		return exec.Int(int64(v)), nil
 	}
 
 	return nil, unsupported("the literal %s", l)
+}
+
+// outOfRangeTimeBinary resolves comparisons between a timestamp expression and
+// a constant time.Time literal outside [ir.MinNanoTime, ir.MaxNanoTime] without
+// overflowing UnixNano, preserving 3VL null propagation when the operand is null.
+func (t *translator) outOfRangeTimeBinary(e *ir.Binary) (*exec.Expr, bool, error) {
+	switch e.Op {
+	case ir.OpEq, ir.OpNe, ir.OpLt, ir.OpLe, ir.OpGt, ir.OpGe:
+	default:
+		return nil, false, nil
+	}
+	var other ir.Expr
+	var tm time.Time
+	op := e.Op
+	if lit, ok := e.R.(*ir.Literal); ok {
+		if v, isTime := lit.V.(time.Time); isTime && (v.Before(ir.MinNanoTime) || v.After(ir.MaxNanoTime)) && e.L.Type().Kind == ir.KindTimestamp {
+			other, tm = e.L, v
+		}
+	}
+	if other == nil {
+		if lit, ok := e.L.(*ir.Literal); ok {
+			if v, isTime := lit.V.(time.Time); isTime && (v.Before(ir.MinNanoTime) || v.After(ir.MaxNanoTime)) && e.R.Type().Kind == ir.KindTimestamp {
+				other, tm = e.R, v
+				op = flipIRCompare(op)
+			}
+		}
+	}
+	if other == nil {
+		return nil, false, nil
+	}
+	a, err := t.expr(other)
+	if err != nil {
+		return nil, false, err
+	}
+	below := tm.Before(ir.MinNanoTime)
+	above := tm.After(ir.MaxNanoTime)
+	var holds bool
+	switch op {
+	case ir.OpEq:
+		holds = false
+	case ir.OpNe:
+		holds = true
+	case ir.OpLt, ir.OpLe:
+		holds = above
+	case ir.OpGt, ir.OpGe:
+		holds = below
+	}
+
+	return exec.Case(present(a), exec.Bool(holds)), true, nil
 }
 
 var binaryOps = map[ir.BinaryOp]exec.Op{
@@ -1361,7 +1414,12 @@ func (t *translator) operations(e ir.Expr) (*exec.Expr, error) {
 	case *ir.Index:
 		return t.native(irfunc.Index(e), "[]", []ir.Expr{e.X, e.Key}, true, exec.KindAny)
 	case *ir.RelativeTime:
-		return exec.Int(e.Bound.Resolve(t.now).UnixNano()), nil
+		tm := e.Bound.Resolve(t.now)
+		if tm.Before(ir.MinNanoTime) || tm.After(ir.MaxNanoTime) {
+			return &exec.Expr{Op: exec.OpLiteral}, nil
+		}
+
+		return exec.Int(tm.UnixNano()), nil
 	case *ir.Unary:
 		a, err := t.expr(e.X)
 		if err != nil {
@@ -1388,6 +1446,9 @@ func (t *translator) operations(e ir.Expr) (*exec.Expr, error) {
 		op, ok := binaryOps[e.Op]
 		if !ok {
 			return nil, unsupported("the operator %s", e.Op)
+		}
+		if res, handled, err := t.outOfRangeTimeBinary(e); handled || err != nil {
+			return res, err
 		}
 		a, err := t.expr(e.L)
 		if err != nil {
@@ -1627,7 +1688,7 @@ func (t *translator) operationCall(c *ir.Call) (*exec.Expr, error) {
 
 		return exec.Int(int64(u.Sub(start))), nil
 	case name == "unix_timestamp" && len(c.Args) == 0:
-		return exec.Float(float64(t.now.UnixNano()) / 1e9), nil
+		return exec.Float(float64(t.now.Unix()) + float64(t.now.Nanosecond())/1e9), nil
 	case name == "date_add" && len(c.Args) == 3 && t.fold && c.Args[0].Type().Kind == ir.KindTimestamp:
 		unit, ok := text(c.Args[2])
 		if !ok {
@@ -1644,6 +1705,10 @@ func (t *translator) operationCall(c *ir.Call) (*exec.Expr, error) {
 		if a0.Op == exec.OpLiteral && a0.Value.Kind == vec.KindInt &&
 			a1.Op == exec.OpLiteral && a1.Value.Kind == vec.KindInt {
 			if out, ok := irfunc.AddCalendar(time.Unix(0, a0.Value.Int).UTC(), a1.Value.Int, unit); ok {
+				if out.Before(ir.MinNanoTime) || out.After(ir.MaxNanoTime) {
+					return &exec.Expr{Op: exec.OpLiteral}, nil
+				}
+
 				return exec.Int(out.UnixNano()), nil
 			}
 		}
@@ -1653,6 +1718,10 @@ func (t *translator) operationCall(c *ir.Call) (*exec.Expr, error) {
 		// Other forms of a time are the native function's to read.
 		if s, ok := text(c.Args[0]); ok {
 			if at, err := time.Parse(time.RFC3339Nano, s); err == nil {
+				if at.Before(ir.MinNanoTime) || at.After(ir.MaxNanoTime) {
+					return &exec.Expr{Op: exec.OpLiteral}, nil
+				}
+
 				return exec.Int(at.UnixNano()), nil
 			}
 		}

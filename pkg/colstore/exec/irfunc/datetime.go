@@ -240,9 +240,15 @@ func timeBucketer(count int64, unit string) (func(time.Time) time.Time, bool) {
 	if d, ok := fixed[unit]; ok {
 		w := int64(time.Duration(count) * d)
 		return func(t time.Time) time.Time {
+			if t.Before(minNanoTime) || t.After(maxNanoTime) {
+				return t
+			}
 			ns := t.UnixNano()
 			q := ns / w
 			if ns%w != 0 && ns < 0 {
+				if q == math.MinInt64/w {
+					return minNanoTime.Add(-1)
+				}
 				q--
 			}
 			return time.Unix(0, q*w).UTC()
@@ -477,7 +483,7 @@ func init() {
 			}
 			return durVal(d)
 		}
-		if a[1].k == kTime {
+		if _, isTime := timeOf(a[1]); isTime {
 			return null
 		}
 		x, ok := timeOfDay(a[0])
@@ -485,7 +491,11 @@ func init() {
 		if !ok || !ok2 {
 			return null
 		}
-		return durVal(x - y)
+		xi, yi := int64(x), int64(y)
+		if (yi > 0 && xi < math.MinInt64+yi) || (yi < 0 && xi > math.MaxInt64+yi) {
+			return null
+		}
+		return durVal(time.Duration(xi - yi))
 	}))
 	fixed("timestampadd", strict(func(c *ctx, a []val) val {
 		unit, _ := c.str(a[0])

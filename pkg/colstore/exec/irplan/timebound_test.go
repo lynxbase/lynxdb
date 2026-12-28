@@ -392,6 +392,41 @@ func TestMaxNanoTimeRangePushdown(t *testing.T) {
 			t.Fatalf("%q: filter rejected MaxInt64 timestamp", q)
 		}
 	}
+
+	// Out-of-range RFC3339 timestamp() must evaluate to null, not wrap to 1715.
+	tsCall := &ir.Call{
+		Func: ir.MustFunc("timestamp"),
+		Args: []ir.Expr{ir.StringLit("2300-01-01T00:00:00Z")},
+		T:    ir.Timestamp,
+	}
+	e, err := irplan.Expr(tsCall, irplan.Options{Now: now})
+	if err != nil {
+		t.Fatalf("irplan.Expr(timestamp(2300)): %v", err)
+	}
+	if v := exec.NewRowExpr(e).Value(maxTimeRow(0)); v.Kind != vec.KindNull && v.Kind != exec.KindAny {
+		t.Fatalf("timestamp('2300-01-01T00:00:00Z') = %+v, want null", v)
+	}
+
+	// Out-of-range time literal comparisons must not wrap UnixNano.
+	cmpLow := &ir.Binary{
+		Op: ir.OpGe,
+		L:  &ir.FieldRef{Name: "_time", T: ir.Timestamp},
+		R:  ir.TimestampLit(time.Date(1600, 1, 1, 0, 0, 0, 0, time.UTC)),
+		T:  ir.Bool,
+	}
+	eLow, err := irplan.Expr(cmpLow, irplan.Options{Now: now})
+	if err != nil {
+		t.Fatalf("irplan.Expr(_time >= 1600): %v", err)
+	}
+	if !exec.NewRowExpr(eLow).True(maxTimeRow(now.UnixNano())) {
+		t.Fatalf("_time >= 1600-01-01 rejected modern timestamp")
+	}
+
+	// ScanTimeRange must report empty for _time > MaxNanoTime.
+	scan := &ir.Scan{Time: &ir.TimeRange{Earliest: ir.AbsoluteBound(ir.MaxNanoTime.Add(1))}}
+	if _, _, empty := irplan.ScanTimeRange(scan, nil, now); !empty {
+		t.Fatalf("ScanTimeRange(earliest > MaxNanoTime) expected empty=true")
+	}
 }
 
 type maxTimeRow int64

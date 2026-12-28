@@ -154,6 +154,12 @@ func ScanTimeRange(scan *ir.Scan, cond ir.Expr, now time.Time) (earliest, latest
 			}
 		}
 	}
+	if !earliest.IsZero() && earliest.After(ir.MaxNanoTime) {
+		return earliest, latest, true
+	}
+	if !latest.IsZero() && !latest.After(ir.MinNanoTime) {
+		return earliest, latest, true
+	}
 	if !earliest.IsZero() && !latest.IsZero() && !latest.After(earliest) {
 		return earliest, latest, true
 	}
@@ -362,27 +368,35 @@ func evalTimeExpr(tp **translator, e ir.Expr, now time.Time) (int64, bool) {
 	return x.Value.Int, true
 }
 
+func timeToNanoChecked(tm time.Time) (int64, bool) {
+	if tm.Before(ir.MinNanoTime) || tm.After(ir.MaxNanoTime) {
+		return 0, false
+	}
+
+	return tm.UnixNano(), true
+}
+
 func evalSimpleTimeExpr(e ir.Expr, now time.Time) (int64, bool) {
 	switch x := e.(type) {
 	case *ir.Literal:
 		if tm, ok := x.V.(time.Time); ok {
-			return tm.UnixNano(), true
+			return timeToNanoChecked(tm)
 		}
 	case *ir.RelativeTime:
 		if x.Bound != nil {
-			return x.Bound.Resolve(now).UnixNano(), true
+			return timeToNanoChecked(x.Bound.Resolve(now))
 		}
 	case *ir.Call:
 		if x.Func != nil {
 			if len(x.Args) == 0 {
 				switch x.Func.Name {
 				case "now":
-					return now.UnixNano(), true
+					return timeToNanoChecked(now)
 				case "curdate":
 					u := now.UTC()
 					y, m, d := u.Date()
 
-					return time.Date(y, m, d, 0, 0, 0, 0, time.UTC).UnixNano(), true
+					return timeToNanoChecked(time.Date(y, m, d, 0, 0, 0, 0, time.UTC))
 				}
 			}
 			if x.Func.Name == "date_add" && len(x.Args) == 3 {
@@ -390,7 +404,7 @@ func evalSimpleTimeExpr(e ir.Expr, now time.Time) (int64, bool) {
 					if n, ok := intLit(x.Args[1]); ok {
 						if unit, ok := text(x.Args[2]); ok {
 							if out, ok := irfunc.AddCalendar(time.Unix(0, base).UTC(), n, unit); ok {
-								return out.UnixNano(), true
+								return timeToNanoChecked(out)
 							}
 						}
 					}
@@ -403,17 +417,30 @@ func evalSimpleTimeExpr(e ir.Expr, now time.Time) (int64, bool) {
 		}
 		if d, ok := durationLit(x.R); ok {
 			if base, ok := evalSimpleTimeExpr(x.L, now); ok {
+				di := int64(d)
 				if x.Op == ir.OpAdd {
-					return base + int64(d), true
+					if (di > 0 && base > math.MaxInt64-di) || (di < 0 && base < math.MinInt64-di) {
+						return 0, false
+					}
+
+					return base + di, true
+				}
+				if (di > 0 && base < math.MinInt64+di) || (di < 0 && base > math.MaxInt64+di) {
+					return 0, false
 				}
 
-				return base - int64(d), true
+				return base - di, true
 			}
 		}
 		if x.Op == ir.OpAdd {
 			if d, ok := durationLit(x.L); ok {
 				if base, ok := evalSimpleTimeExpr(x.R, now); ok {
-					return base + int64(d), true
+					di := int64(d)
+					if (di > 0 && base > math.MaxInt64-di) || (di < 0 && base < math.MinInt64-di) {
+						return 0, false
+					}
+
+					return base + di, true
 				}
 			}
 		}
