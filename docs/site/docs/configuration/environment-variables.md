@@ -56,6 +56,10 @@ lynxdb query 'source=main level=ERROR | stats count() by host'
 | `LYNXDB_STORAGE_MAX_SPILL_BYTES` | `storage.max_spill_bytes` | `0` (automatic) |
 | `LYNXDB_STORAGE_PARTITION` | `storage.partition` | `24h` |
 | `LYNXDB_STORAGE_FLUSH_INTERVAL` | `storage.flush_interval` | `0s` (one second) |
+| `LYNXDB_STORAGE_FLUSH_BYTES` | `storage.flush_bytes` | `0` (follow `buffer_bytes`) |
+| `LYNXDB_STORAGE_BUFFER_BYTES` | `storage.buffer_bytes` | `0` (`8 * flush_bytes`, `1gb` default) |
+| `LYNXDB_STORAGE_FLUSH_PART_MIN_ROWS` | `storage.flush_part_min_rows` | `0` (`65536`) |
+| `LYNXDB_STORAGE_FLUSH_MAX_PARTS` | `storage.flush_max_parts` | `0` (`4 * GOMAXPROCS`) |
 | `LYNXDB_STORAGE_TIME_FIELDS` | `storage.time_fields` | `_time,timestamp,@timestamp,time,ts` |
 | `LYNXDB_STORAGE_SORT_KEY` | `storage.sort_key` | empty |
 | `LYNXDB_STORAGE_PART_DICTIONARY` | `storage.part_dictionary` | `false` |
