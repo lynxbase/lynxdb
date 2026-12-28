@@ -458,7 +458,11 @@ func (l *lexer) quotedSlow(tok *Token, q byte, kind Kind, start Pos) {
 			case '\\', '\'', '"', '`':
 				b = append(b, next)
 			default:
-				b = append(b, '\\', next)
+				r, size := utf8.DecodeRuneInString(l.src[l.off+1:])
+				b = append(b, '\\')
+				b = utf8.AppendRune(b, r)
+				l.advance(1 + size)
+				continue
 			}
 			l.advance(2)
 			continue

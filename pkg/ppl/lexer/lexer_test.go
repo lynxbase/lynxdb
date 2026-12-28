@@ -145,6 +145,28 @@ func TestTokenPositions(t *testing.T) {
 	}
 }
 
+func TestQuotedBackslashMultibyteUTF8(t *testing.T) {
+	cases := []struct {
+		src  string
+		want string
+	}{
+		{`'\π'`, `\π`},
+		{`"\π"`, `\π`},
+		{`'a\é'`, `a\é`},
+		{`'\😀'`, `\😀`},
+		{`'\\π'`, `\π`},
+	}
+	for _, tc := range cases {
+		toks, errs := Tokenize(tc.src)
+		if len(errs) != 0 {
+			t.Fatalf("Tokenize(%q) errors: %v", tc.src, errs)
+		}
+		if len(toks) < 1 || toks[0].Value != tc.want {
+			t.Fatalf("Tokenize(%q) value = %q (%x), want %q (%x)", tc.src, toks[0].Value, toks[0].Value, tc.want, tc.want)
+		}
+	}
+}
+
 func FuzzTokenize(f *testing.F) {
 	for _, src := range append(corpus(f), lexerSeeds...) {
 		f.Add(src)

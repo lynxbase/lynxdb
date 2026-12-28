@@ -779,3 +779,40 @@ func TestConstGroupKeys(t *testing.T) {
 		}
 	})
 }
+
+func TestILikeUnicodeCaseFoldParity(t *testing.T) {
+	likeFn := ir.MustFunc("like")
+	cases := []struct {
+		input   string
+		pattern string
+		want    bool
+	}{
+		{"K", "%K%", true},
+		{"K", "%%K%%", true},
+		{"K", "%k%", true},
+		{"k", "%K%", true},
+		{"ſ", "%s%", true},
+		{"ſ", "%ſ%", true},
+		{"ς", "%Σ%", true},
+		{"ς", "%σ%", true},
+		{"İ", "%İ%", true},
+		{"İ", "%i%", false},
+		{"hello LOVE world", "%love%", true},
+	}
+	for _, tc := range cases {
+		call := &ir.Call{
+			Func: likeFn,
+			Args: []ir.Expr{ir.Field("s"), ir.StringLit(tc.pattern), ir.BoolLit(false)},
+			T:    ir.Bool,
+		}
+		e, err := Expr(call, Options{Now: testNow})
+		if err != nil {
+			t.Fatalf("Expr(%q ILIKE %q): %v", tc.input, tc.pattern, err)
+		}
+		row := values{"s": {Kind: vec.KindString, Bytes: []byte(tc.input)}}
+		got := exec.NewRowExpr(e).Value(row)
+		if got.Kind != vec.KindBool || got.Bool != tc.want {
+			t.Fatalf("%q ILIKE %q = %+v, want %v", tc.input, tc.pattern, got, tc.want)
+		}
+	}
+}

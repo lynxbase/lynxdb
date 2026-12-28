@@ -2005,7 +2005,7 @@ func pattern(c *ir.Call) (tokenfilter.Pattern, error) {
 			exact = b
 		}
 	}
-	if inner, ok := likeSubstring(term); ok {
+	if inner, ok := likeSubstring(term); ok && (exact || isSafeASCIIFold(inner)) {
 		p := tokenfilter.Substring(inner)
 		if !exact {
 			p = p.IgnoreCase()
@@ -2023,6 +2023,21 @@ func pattern(c *ir.Call) (tokenfilter.Pattern, error) {
 	}
 
 	return p, nil
+}
+
+// isSafeASCIIFold reports whether ASCII case-folding (c|0x20) matches RE2's
+// Unicode SimpleFold (?i) for every character in s. Non-ASCII bytes, 'k'/'K'
+// (Kelvin sign U+212A), and 's'/'S' (long s U+017F) fold with non-ASCII runes
+// and must use the Regexp path.
+func isSafeASCIIFold(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 || c|0x20 == 'k' || c|0x20 == 's' {
+			return false
+		}
+	}
+
+	return true
 }
 
 // likeSubstring returns the text between the two percent signs of a LIKE

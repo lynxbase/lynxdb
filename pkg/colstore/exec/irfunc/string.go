@@ -434,8 +434,9 @@ func likeToRegex(p string, caseSensitive bool) string {
 			b.WriteString(".")
 		case '\\':
 			if i+1 < len(p) {
-				i++
-				b.WriteString(regexp.QuoteMeta(string(p[i])))
+				r, size := utf8.DecodeRuneInString(p[i+1:])
+				b.WriteString(regexp.QuoteMeta(string(r)))
+				i += size
 			} else {
 				b.WriteString(`\\`)
 			}
