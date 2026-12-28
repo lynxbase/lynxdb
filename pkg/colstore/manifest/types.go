@@ -90,22 +90,22 @@ func ImpactKey(partKey string) string { return strings.TrimSuffix(partKey, ".par
 // Group pointer-bearing fields at the start to minimize the GC scan prefix.
 type PartEntry struct {
 	// TimeFolds is the binary column summary for unopened S3 parts.
-	TimeFolds   string
-	Key         string
-	ETag        string
-	KeyBounds   *PartKeyBounds
-	BlobSidecar *BlobSidecarRef
-	Impacts     *ImpactRef
-	PartID      uint64
-	SHA256      [32]byte
-	Size        uint64
-	Run         uint64
-	Tier        int
-	Partition   int64
-	Rows        uint64
-	RawBytes    uint64
-	MinTime     int64
-	MaxTime     int64
+	TimeFolds       string
+	Key             string
+	ETag            string
+	KeyBounds       *PartKeyBounds
+	BlobSidecar     *BlobSidecarRef
+	Impacts         *ImpactRef
+	PartID          uint64
+	SHA256          [32]byte
+	Size            uint64
+	Run             uint64
+	Tier            int
+	Partition       int64
+	Rows            uint64
+	RawBytes        uint64
+	MinTime         int64
+	MaxTime         int64
 	Tail            TailHint
 	Location        Location
 	DeferredIndexes bool
