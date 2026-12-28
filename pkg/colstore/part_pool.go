@@ -58,9 +58,10 @@ type PartPool struct {
 
 	// mu guards the intrusive circular CLOCK LRU list of resident handles.
 	// Lock order: Handle.lazyMu -> PartPool.mu (never the reverse).
-	mu     sync.Mutex
-	head   *Handle
-	lruLen int
+	mu       sync.Mutex
+	head     *Handle
+	lruLen   int
+	evicting int64
 }
 
 // NewPartPool creates a server-wide PartPool with the given caps.
@@ -344,6 +345,18 @@ func (p *PartPool) pickEvictCandidateLocked() *Handle {
 	return nil
 }
 
+func (p *PartPool) overCapLocked() bool {
+	if maxM := p.maxMapped.Load(); maxM > 0 && p.mapped.Load()-p.evicting > maxM {
+		return true
+	}
+	if keepFileOpenAfterMmap {
+		if maxFD := p.maxOpenFDs.Load(); maxFD > 0 && p.openFDs.Load()-p.evicting > maxFD {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *PartPool) evictOne() bool {
 	if p == nil {
 		return false
@@ -354,12 +367,23 @@ func (p *PartPool) evictOne() bool {
 		return false
 	}
 	p.mu.Lock()
+	if !p.overCapLocked() {
+		p.mu.Unlock()
+		return false
+	}
 	cand := p.pickEvictCandidateLocked()
+	if cand != nil {
+		p.evicting++
+	}
 	p.mu.Unlock()
 	if cand == nil {
 		return false
 	}
-	return cand.evictMapped()
+	evicted := cand.evictMapped()
+	p.mu.Lock()
+	p.evicting--
+	p.mu.Unlock()
+	return evicted
 }
 
 func (p *PartPool) evictIfOverCap() {
@@ -377,13 +401,24 @@ func (p *PartPool) evictIfOverCap() {
 			return
 		}
 		p.mu.Lock()
+		if !p.overCapLocked() {
+			p.mu.Unlock()
+			return
+		}
 		cand := p.pickEvictCandidateLocked()
 		limit := max(p.lruLen, 1)
+		if cand != nil {
+			p.evicting++
+		}
 		p.mu.Unlock()
 		if cand == nil {
 			return
 		}
-		if cand.evictMapped() {
+		evicted := cand.evictMapped()
+		p.mu.Lock()
+		p.evicting--
+		p.mu.Unlock()
+		if evicted {
 			misses = 0
 		} else {
 			misses++
