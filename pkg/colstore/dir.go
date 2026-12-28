@@ -2047,6 +2047,27 @@ func (d *Dir) commitWithWAL(add []*PartFile, remove []*Handle, walFn walWatermar
 	return d.commitWithWALAndLedger(add, remove, walFn, nil, publish)
 }
 
+// duplicateMergeInputs keeps duplicate retirement checks linear for large
+// merges under the manifest lock while avoiding map allocations on small sets.
+func duplicateMergeInputs(parts []*Handle) bool {
+	if len(parts) <= 32 {
+		for i, h := range parts {
+			if slices.Contains(parts[:i], h) {
+				return true
+			}
+		}
+		return false
+	}
+	seen := make(map[*Handle]bool, len(parts))
+	for _, h := range parts {
+		if seen[h] {
+			return true
+		}
+		seen[h] = true
+	}
+	return false
+}
+
 func (d *Dir) commitWithWALAndLedger(add []*PartFile, remove []*Handle, walFn walWatermarkFunc, ledger []manifest.LoadLedgerEntry, publish func(add, remove []*Handle) error) (handles []*Handle, err error) {
 	if d.mode == StorageModeS3Primary || slices.ContainsFunc(add, func(pf *PartFile) bool { return pf.loc == manifest.LocationS3 }) {
 		return d.commitS3WithWALAndLedger(add, remove, walFn, ledger, publish)
@@ -2117,9 +2138,12 @@ func (d *Dir) commitWithWALAndLedger(add []*PartFile, remove []*Handle, walFn wa
 		addEntries[i] = h.Entry
 	}
 	gone := make([]manifest.RetiredEntry, 0, len(remove))
-	for i, h := range remove {
+	if duplicateMergeInputs(remove) {
+		return handles, ErrUnknownPart
+	}
+	for _, h := range remove {
 		ref := d.live[h]
-		if ref == nil || slices.Contains(remove[:i], h) {
+		if ref == nil {
 			return handles, ErrUnknownPart
 		}
 		gone = append(gone, manifest.RetiredEntry{

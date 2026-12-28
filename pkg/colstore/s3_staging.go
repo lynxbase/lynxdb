@@ -753,9 +753,13 @@ func (d *Dir) commitS3WithWALAndLedger(add []*PartFile, remove []*Handle, walFn 
 	nextSeq := d.seq + 1
 	allGone := make([]manifest.RetiredEntry, 0, len(remove))
 	s3Gone := make([]manifest.RetiredEntry, 0, len(remove))
-	for i, h := range remove {
+	if duplicateMergeInputs(remove) {
+		d.mu.Unlock()
+		return nil, ErrUnknownPart
+	}
+	for _, h := range remove {
 		ref := d.live[h]
-		if ref == nil || slices.Contains(remove[:i], h) {
+		if ref == nil {
 			d.mu.Unlock()
 			return nil, ErrUnknownPart
 		}
