@@ -587,7 +587,7 @@ func (db *DB) AppendWithDurability(
 			var done colstore.Appended
 			var aerr error
 			if b.Rows > 0 {
-				done, aerr = db.core.AppendBatchWithSeq(ctx, index, b, 0, seq)
+				done, aerr = db.core.AppendBatchWithSeq(ctx, index, b, since, seq)
 			}
 			shred.Put(b)
 			db.walTracker.Complete(index, seq)

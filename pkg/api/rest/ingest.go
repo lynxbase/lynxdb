@@ -220,15 +220,11 @@ func readLines(w http.ResponseWriter, r io.Reader, fn func(lines []byte) error) 
 	}
 	<-readerDone
 	if deadlineSet {
-		if reachedEOF.Load() {
-			// Clear the deadline if the reader reached EOF before it took effect
-			// so keep-alive reuse does not inherit an expired read deadline.
-			_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
-		} else {
-			// Unread body bytes remain after aborting the reader; close the
-			// connection cleanly rather than draining into an expired deadline.
-			w.Header().Set("Connection", "close")
-		}
+		// Once the connection read deadline has been expired, net/http's
+		// background reader may have observed the timeout and canceled the
+		// connection context; always close the connection cleanly rather than
+		// risking a poisoned keep-alive socket.
+		w.Header().Set("Connection", "close")
 	}
 	close(free)
 	for held := range free {

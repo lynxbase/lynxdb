@@ -15,6 +15,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/colstore/wal"
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/database"
@@ -328,6 +329,9 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if !scanner.Scan() {
+			if scanner.Err() != nil {
+				break
+			}
 			reject(actionName, targetIndex, meta.ID, http.StatusBadRequest,
 				"mapper_parsing_exception", "missing data line after action")
 			continue
@@ -405,11 +409,37 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	esAppendItemError := func(err error) (int, string, string) {
+		switch {
+		case colstore.IngestRetryAfter(err) > 0 || errors.Is(err, columnar.ErrMaxIndexes):
+			return http.StatusTooManyRequests, "es_rejected_execution_exception", err.Error()
+		case errors.Is(err, columnar.ErrIndexUnavailable),
+			errors.Is(err, database.ErrLowSpace),
+			errors.Is(err, manifest.ErrFenced),
+			errors.Is(err, wal.ErrFenced),
+			errors.Is(err, wal.ErrUnavailable),
+			errors.Is(err, colstore.ErrStagingFull),
+			errors.Is(err, colstore.ErrS3Unavailable),
+			errors.Is(err, columnar.ErrClosed),
+			errors.Is(err, colstore.ErrClosed):
+			return http.StatusServiceUnavailable, "service_unavailable", err.Error()
+		case errors.Is(err, columnar.ErrIndexName):
+			return http.StatusBadRequest, "invalid_index_name_exception", err.Error()
+		default:
+			return http.StatusInternalServerError, "ingest_exception", err.Error()
+		}
+	}
+
 	var acceptedCount int64
-	applyIndexOutcome := func(index string, d *esIndexDocs, done colstore.Appended) {
-		allExpired := done.Expired >= int64(len(d.items)) && done.Rows == 0
+	applyIndexOutcome := func(index string, d *esIndexDocs, done colstore.Appended, failErr error) {
+		processed := len(d.items)
+		if failErr != nil || done.Unprocessed > 0 {
+			processed = min(len(d.items), int(done.Rows+done.Expired+done.Rejected))
+		}
+		allExpired := processed > 0 && done.Expired >= int64(processed) && done.Rows == 0
 		expPos := 0
-		for idx, p := range d.items {
+		for idx := 0; idx < processed; idx++ {
+			p := d.items[idx]
 			expired := allExpired
 			if !expired && expPos < len(done.ExpiredLines) && done.ExpiredLines[expPos] == idx {
 				expired = true
@@ -425,6 +455,18 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 			items[p.itemIdx] = makeSuccessItem(p.action, index, p.docID)
 			s.recordESBulkItem(p.action, "ok")
 			acceptedCount++
+		}
+		if processed < len(d.items) {
+			itemStatus, itemType, itemReason := http.StatusInternalServerError, "ingest_exception", "document not processed"
+			if failErr != nil {
+				itemStatus, itemType, itemReason = esAppendItemError(failErr)
+			}
+			for _, p := range d.items[processed:] {
+				items[p.itemIdx] = makeErrorItem(p.action, index, p.docID,
+					itemStatus, itemType, itemReason)
+				s.recordESBulkItem(p.action, "rejected")
+			}
+			hasErrors = true
 		}
 	}
 
@@ -471,41 +513,29 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
-			itemStatus, itemType := http.StatusInternalServerError, "ingest_exception"
-			if wait := colstore.IngestRetryAfter(err); wait > 0 || errors.Is(err, columnar.ErrMaxIndexes) {
-				itemStatus, itemType = http.StatusTooManyRequests, "es_rejected_execution_exception"
-			} else if errors.Is(err, columnar.ErrIndexUnavailable) {
-				itemStatus, itemType = http.StatusServiceUnavailable, "service_unavailable"
-			}
 			for i, index := range order {
 				d := byIndex[index]
 				var done colstore.Appended
 				if i < len(results) {
 					done = results[i]
 				}
-				if done.Rows == 0 && done.Expired == 0 {
-					for _, p := range d.items {
-						items[p.itemIdx] = makeErrorItem(p.action, index, p.docID,
-							itemStatus, itemType, err.Error())
-						s.recordESBulkItem(p.action, "rejected")
-					}
-					hasErrors = true
-					continue
+				if done.Rows > 0 {
+					s.promMetrics.RecordIngest(int(done.Rows), len(d.docs))
 				}
-				s.promMetrics.RecordIngest(int(done.Rows), len(d.docs))
-				applyIndexOutcome(index, d, done)
+				applyIndexOutcome(index, d, done, err)
 			}
 		} else {
 			for i, index := range order {
 				d := byIndex[index]
 				done := results[i]
 				s.promMetrics.RecordIngest(int(done.Rows), len(d.docs))
-				applyIndexOutcome(index, d, done)
+				applyIndexOutcome(index, d, done, nil)
 			}
 		}
 	} else {
 		appended := 0
 		doneByIndex := make(map[string]colstore.Appended, len(order))
+		errByIndex := make(map[string]error)
 		for i, index := range order {
 			d := byIndex[index]
 			idxStart := time.Now()
@@ -515,46 +545,27 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 			})
 			s.promMetrics.recordProtocol("bulk", done.IngestTotals(len(d.docs)))
 			s.recordIngestOutcome(r.Context(), "bulk", index, done.Rows, int64(len(d.docs)), done.Rejected+done.Expired, time.Since(idxStart), err)
-			if err == nil {
-				doneByIndex[index] = done
+			if done.Rows > 0 {
 				appended += int(done.Rows)
 				s.promMetrics.RecordIngest(int(done.Rows), len(d.docs))
+			}
+			if err == nil {
+				doneByIndex[index] = done
 				continue
 			}
 			s.promMetrics.RecordIngestError()
-			if wait := colstore.IngestRetryAfter(err); wait > 0 || errors.Is(err, columnar.ErrMaxIndexes) {
-				if appended == 0 {
-					for _, pending := range order[i+1:] {
-						refused[pending] += len(byIndex[pending].items)
-					}
+			if appended == 0 {
+				for _, pending := range order[i+1:] {
+					refused[pending] += len(byIndex[pending].items)
+				}
+				if wait := colstore.IngestRetryAfter(err); wait > 0 || errors.Is(err, columnar.ErrMaxIndexes) {
 					if wait > 0 {
 						w.Header().Set("Retry-After", ingestRetryAfterHeader(wait))
 					}
 					respondESError(w, http.StatusTooManyRequests, "es_rejected_execution_exception", err.Error())
-					for _, p := range d.items {
-						s.recordESBulkItem(p.action, "rejected")
-					}
-					for _, pending := range order[i+1:] {
-						for _, p := range byIndex[pending].items {
-							s.recordESBulkItem(p.action, "rejected")
-						}
-					}
-					return
+				} else {
+					respondIngestError(w, err)
 				}
-				for _, p := range d.items {
-					items[p.itemIdx] = makeErrorItem(p.action, index, p.docID,
-						http.StatusTooManyRequests, "es_rejected_execution_exception", err.Error())
-					s.recordESBulkItem(p.action, "rejected")
-				}
-				d.items = nil
-				hasErrors = true
-				continue
-			}
-			if appended == 0 || errors.Is(err, database.ErrLowSpace) {
-				for _, pending := range order[i+1:] {
-					refused[pending] += len(byIndex[pending].items)
-				}
-				respondIngestError(w, err)
 				for _, p := range d.items {
 					s.recordESBulkItem(p.action, "rejected")
 				}
@@ -565,28 +576,35 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
-			itemStatus, itemType := http.StatusInternalServerError, "ingest_exception"
-			if errors.Is(err, columnar.ErrIndexUnavailable) {
-				itemStatus, itemType = http.StatusServiceUnavailable, "service_unavailable"
+			doneByIndex[index] = done
+			errByIndex[index] = err
+			if errors.Is(err, database.ErrLowSpace) {
+				for _, pending := range order[i+1:] {
+					refused[pending] += len(byIndex[pending].items)
+					errByIndex[pending] = err
+				}
+				break
 			}
-			for _, p := range d.items {
-				items[p.itemIdx] = makeErrorItem(p.action, index, p.docID,
-					itemStatus, itemType, err.Error())
-				s.recordESBulkItem(p.action, "rejected")
-			}
-			d.items = nil
-			hasErrors = true
 		}
 		// Shippers count a 200 as stored, so the documents are durable first.
+		var syncedAny bool
 		for _, index := range order {
-			if len(byIndex[index].items) > 0 && doneByIndex[index].Rows > 0 && respondIngestError(w, s.db.SyncIndex(index)) {
-				return
+			if doneByIndex[index].Rows == 0 {
+				continue
 			}
+			if syncErr := s.db.SyncIndex(index); syncErr != nil {
+				if !syncedAny {
+					respondIngestError(w, syncErr)
+					return
+				}
+				doneByIndex[index] = colstore.Appended{Unprocessed: int64(len(byIndex[index].items))}
+				errByIndex[index] = syncErr
+				continue
+			}
+			syncedAny = true
 		}
 		for _, index := range order {
-			if len(byIndex[index].items) > 0 {
-				applyIndexOutcome(index, byIndex[index], doneByIndex[index])
-			}
+			applyIndexOutcome(index, byIndex[index], doneByIndex[index], errByIndex[index])
 		}
 	}
 

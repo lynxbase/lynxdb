@@ -324,6 +324,7 @@ func TestNativeIngestKeepAliveAfterBackpressure429(t *testing.T) {
 	}
 
 	rawPayload := []byte("{\"id\":1}\n")
+	largePayload := bytes.Repeat([]byte("{\"id\":1,\"pad\":\""+strings.Repeat("x", 1000)+"\"}\n"), 1200)
 	var gzBuf, zstdBuf bytes.Buffer
 	gw := gzip.NewWriter(&gzBuf)
 	_, _ = gw.Write(rawPayload)
@@ -341,6 +342,7 @@ func TestNativeIngestKeepAliveAfterBackpressure429(t *testing.T) {
 		payload  []byte
 	}{
 		{"identity", "", rawPayload},
+		{"large_multi_piece_identity", "", largePayload},
 		{"gzip", "gzip", gzBuf.Bytes()},
 		{"zstd", "zstd", zstdBuf.Bytes()},
 	} {

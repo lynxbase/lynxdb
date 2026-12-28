@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/config"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 )
 
 func postESBulk(t *testing.T, addr, body string) *http.Response {
@@ -1611,5 +1612,64 @@ func TestESBulk_FramingPreservesActionTargetAndRequiresFinalLF(t *testing.T) {
 	noLFResp.Body.Close()
 	if noLFResp.StatusCode != http.StatusBadRequest || !strings.Contains(string(noLFRaw), "illegal_argument_exception") {
 		t.Fatalf("missing LF: %d %s, want 400 illegal_argument_exception", noLFResp.StatusCode, noLFRaw)
+	}
+}
+
+func TestESBulk_SingleIndexPartialPieceReportsExactPerItemOutcome(t *testing.T) {
+	t.Parallel()
+	for _, durability := range []string{"memory", "local_wal"} {
+		t.Run(durability, func(t *testing.T) {
+			t.Parallel()
+			const capBytes int64 = 2048
+			root := mem.NewRootPool(16 << 20)
+			root.ConfigureIngestLimit(capBytes)
+
+			cfg := Config{
+				DataDir:  t.TempDir(),
+				RootPool: root,
+				Ingest:   config.DefaultConfig().Ingest,
+				Storage: config.StorageConfig{
+					FlushInterval: config.Duration(time.Hour),
+					BufferBytes:   config.ByteSize(128 << 10),
+					FlushBytes:    config.ByteSize(64 << 10),
+				},
+			}
+			cfg.Ingest.MaxBufferBytes = config.ByteSize(capBytes)
+			cfg.Ingest.BufferWaitTimeout = config.Duration(5 * time.Millisecond)
+			cfg.Ingest.Durability = durability
+			srv, cleanup := startTestServerWithConfig(t, cfg)
+			defer cleanup()
+
+			// doc0 (600B) exceeds maxPiece (512B) so piece 1 cuts after doc0 and fits
+			// in capBytes (cost 1200 <= 2048). doc1 (1500B, cost 3000 > 2048) cannot
+			// fit and deterministically times out with 429 on piece 2.
+			doc0 := `{"id":1,"pad":"` + strings.Repeat("a", 580) + `"}`
+			doc1 := `{"id":2,"pad":"` + strings.Repeat("b", 1480) + `"}`
+			body := "{\"index\":{\"_index\":\"partidx\"}}\n" + doc0 + "\n" +
+				"{\"index\":{\"_index\":\"partidx\"}}\n" + doc1 + "\n"
+
+			resp := postESBulk(t, srv.Addr(), body)
+			if resp.StatusCode != http.StatusOK {
+				raw, _ := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				t.Fatalf("status = %d (%s), want 200 with per-item partial outcome", resp.StatusCode, raw)
+			}
+			result := decodeESBulkResponse(t, resp)
+			if !result.Errors || len(result.Items) != 2 {
+				t.Fatalf("result = %+v, want errors=true and 2 items", result)
+			}
+			if result.Items[0].Index == nil || result.Items[0].Index.Status != http.StatusCreated {
+				t.Fatalf("item 0 = %+v, want 201 created", result.Items[0])
+			}
+			if result.Items[1].Index == nil || result.Items[1].Index.Status != http.StatusTooManyRequests {
+				t.Fatalf("item 1 = %+v, want 429 rejected", result.Items[1])
+			}
+			if result.Items[1].Index.Error == nil || result.Items[1].Index.Error.Type != "es_rejected_execution_exception" {
+				t.Fatalf("item 1 error = %+v, want es_rejected_execution_exception", result.Items[1].Index.Error)
+			}
+			if got := queryEventCount(t, srv.Addr(), `{"q":"source=partidx"}`); got != 1 {
+				t.Fatalf("partidx count = %d, want 1", got)
+			}
+		})
 	}
 }
