@@ -988,3 +988,110 @@ func TestBM25SQLPPLScores(t *testing.T) {
 		})
 	}
 }
+
+func TestSQLRangeExactBoundaries(t *testing.T) {
+	base := time.Unix(1, 0)
+	for _, tc := range []struct {
+		name, order, bounds string
+		keys                []string
+		want                []int64
+	}{
+		{"asc_preceding", "ASC", "1 PRECEDING AND CURRENT ROW", []string{"-9223372036854775808", "-9223372036854775807", "-9223372036854775805", "9007199254740992", "9007199254740993", "9007199254740994", "9223372036854775806", "9223372036854775807"}, []int64{1, 2, 1, 1, 2, 2, 1, 2}},
+		{"desc_following", "DESC", "CURRENT ROW AND 1 FOLLOWING", []string{"9007199254740992", "9007199254740993", "9007199254740994"}, []int64{1, 2, 2}},
+		{"asc_following", "ASC", "1 FOLLOWING AND 1 FOLLOWING", []string{"9007199254740992", "9007199254740993", "9007199254740994"}, []int64{1, 1, 0}},
+		{"desc_preceding", "DESC", "1 PRECEDING AND 1 PRECEDING", []string{"9007199254740992", "9007199254740993", "9007199254740994"}, []int64{1, 1, 0}},
+		{"max_offset", "ASC", "9223372036854775807 PRECEDING AND CURRENT ROW", []string{"-9223372036854775808", "-1", "0", "9223372036854775807"}, []int64{1, 2, 2, 2}},
+		{"zero_following", "ASC", "0 FOLLOWING AND 0 FOLLOWING", []string{"1", "1", "2", "null", "null", "4"}, []int64{2, 2, 1, 2, 2, 1}},
+		{"zero_preceding", "DESC", "0 PRECEDING AND 0 PRECEDING", []string{"1", "1", "2", "null", "null", "4"}, []int64{2, 2, 1, 2, 2, 1}},
+		{"mixed", "ASC", "1 PRECEDING AND CURRENT ROW", []string{"9007199254740992.0", "9007199254740993", "9007199254740994.0", "9007199254740996.0"}, []int64{1, 2, 2, 1}},
+		{"fractional_keys", "ASC", "1 PRECEDING AND CURRENT ROW", []string{"-0.0000000000000001", "0", "1.0", "1.5"}, []int64{1, 2, 2, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			docs := make([]string, len(tc.keys))
+			times := make([]time.Time, len(docs))
+			for i, k := range tc.keys {
+				docs[i] = fmt.Sprintf(`{"id":%d,"k":%s}`, i, k)
+				times[i] = base.Add(time.Duration(i) * time.Second)
+			}
+			tables := &memTables{tables: map[string]*colstore.Table{"w": buildTableFromJSON(t, docs, times)}}
+			defer tables.Close()
+			q := fmt.Sprintf("SELECT id, COUNT(*) OVER (ORDER BY k %s RANGE BETWEEN %s) AS n FROM w ORDER BY id", tc.order, tc.bounds)
+			c, err := query.CompileWith(q, query.Options{Dialect: query.DialectSQL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := []int64{}
+			for _, r := range runCompiled(t, c, tables, base).Maps() {
+				got = append(got, r["n"].AsInt())
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSQLRangeNullableBoundaries(t *testing.T) {
+	base := time.Unix(1, 0)
+	docs := []string{`{"id":0,"k":1}`, `{"id":1,"k":1}`, `{"id":2,"k":2.0}`, `{"id":3,"k":null}`, `{"id":4,"k":null}`, `{"id":5,"k":4}`}
+	times := make([]time.Time, len(docs))
+	for i := range times {
+		times[i] = base.Add(time.Duration(i) * time.Second)
+	}
+	tables := &memTables{tables: map[string]*colstore.Table{"w": buildTableFromJSON(t, docs, times)}}
+	defer tables.Close()
+	for _, tc := range []struct {
+		order                string
+		following, preceding []int64
+	}{
+		{"ASC NULLS FIRST", []int64{2, 2, 1, 6, 6, 0}, []int64{2, 2, 4, 2, 2, 5}},
+		{"ASC NULLS LAST", []int64{4, 4, 3, 2, 2, 2}, []int64{0, 0, 2, 6, 6, 3}},
+		{"DESC NULLS FIRST", []int64{0, 0, 2, 6, 6, 3}, []int64{4, 4, 3, 2, 2, 2}},
+		{"DESC NULLS LAST", []int64{2, 2, 4, 2, 2, 5}, []int64{2, 2, 1, 6, 6, 0}},
+	} {
+		for _, bound := range []struct {
+			frame string
+			want  []int64
+		}{
+			{"1 FOLLOWING AND UNBOUNDED FOLLOWING", tc.following},
+			{"UNBOUNDED PRECEDING AND 1 PRECEDING", tc.preceding},
+		} {
+			t.Run(tc.order+"/"+bound.frame, func(t *testing.T) {
+				q := fmt.Sprintf("SELECT id, COUNT(*) OVER (ORDER BY k %s RANGE BETWEEN %s) AS n FROM w ORDER BY id", tc.order, bound.frame)
+				c, err := query.CompileWith(q, query.Options{Dialect: query.DialectSQL})
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := []int64{}
+				for _, r := range runCompiled(t, c, tables, base).Maps() {
+					got = append(got, r["n"].AsInt())
+				}
+				if !slices.Equal(got, bound.want) {
+					t.Fatalf("got %v, want %v", got, bound.want)
+				}
+			})
+		}
+	}
+	for _, order := range []string{"ASC NULLS FIRST", "ASC NULLS LAST", "DESC NULLS FIRST", "DESC NULLS LAST"} {
+		for _, side := range []string{"PRECEDING", "FOLLOWING"} {
+			t.Run(order+"/"+side, func(t *testing.T) {
+				q := fmt.Sprintf("SELECT id, COUNT(*) OVER (ORDER BY k %s RANGE BETWEEN 1 %s AND 1 %s) AS n FROM w ORDER BY id", order, side, side)
+				want := []int64{0, 0, 2, 2, 2, 0}
+				if strings.HasPrefix(order, "DESC") == (side == "PRECEDING") {
+					want = []int64{1, 1, 0, 2, 2, 0}
+				}
+				c, err := query.CompileWith(q, query.Options{Dialect: query.DialectSQL})
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := []int64{}
+				for _, r := range runCompiled(t, c, tables, base).Maps() {
+					got = append(got, r["n"].AsInt())
+				}
+				if !slices.Equal(got, want) {
+					t.Fatalf("got %v, want %v", got, want)
+				}
+			})
+		}
+	}
+}

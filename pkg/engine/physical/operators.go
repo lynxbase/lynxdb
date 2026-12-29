@@ -1,10 +1,12 @@
 package physical
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
 	"math"
+	"math/big"
 	"regexp"
 	"sync"
 	"unsafe"
@@ -1244,6 +1246,10 @@ func evalPartitionWindow(
 }
 
 func rangeBoundStart(i int, bound ir.FrameBound, P, nOrder int, orderBy []ir.SortKey, keys []exec.Value, peerStart, peerEnd []int) int {
+	// Both spellings of a zero offset mean CURRENT ROW, including all peers.
+	if bound.Offset == 0 && (bound.Kind == ir.BoundFollowing || bound.Kind == ir.BoundPreceding) {
+		return peerStart[i]
+	}
 	switch bound.Kind {
 	case ir.BoundUnboundedPreceding:
 		return 0
@@ -1253,22 +1259,18 @@ func rangeBoundStart(i int, bound ir.FrameBound, P, nOrder int, orderBy []ir.Sor
 		if nOrder != 1 || len(keys) == 0 {
 			return peerStart[i]
 		}
-		cur, ok := execNumVal(keys[i])
-		if !ok {
+		cur := keys[i]
+		if !rangeNumeric(cur) {
 			return peerStart[i]
 		}
 		desc := orderBy[0].Desc
 		lo := i
 		for lo > 0 {
-			v, vok := execNumVal(keys[lo-1])
-			if !vok {
+			v := keys[lo-1]
+			if !rangeNumeric(v) {
 				break
 			}
-			diff := cur - v
-			if desc {
-				diff = v - cur
-			}
-			if diff > float64(bound.Offset) {
+			if compareRangeDistance(cur, v, desc, bound.Offset) > 0 {
 				break
 			}
 			lo--
@@ -1278,22 +1280,25 @@ func rangeBoundStart(i int, bound ir.FrameBound, P, nOrder int, orderBy []ir.Sor
 		if nOrder != 1 || len(keys) == 0 {
 			return peerEnd[i] + 1
 		}
-		cur, ok := execNumVal(keys[i])
-		if !ok {
+		cur := keys[i]
+		// A NULL current key has a NULL offset boundary, regardless of offset.
+		if cur.Kind == vec.KindNull {
+			return peerStart[i]
+		}
+		if !rangeNumeric(cur) {
 			return peerEnd[i] + 1
 		}
 		desc := orderBy[0].Desc
 		lo := i
 		for lo < P {
-			v, vok := execNumVal(keys[lo])
-			if !vok {
+			v := keys[lo]
+			if v.Kind == vec.KindNull {
+				return lo
+			}
+			if !rangeNumeric(v) {
 				break
 			}
-			diff := v - cur
-			if desc {
-				diff = cur - v
-			}
-			if diff >= float64(bound.Offset) {
+			if compareRangeDistance(v, cur, desc, bound.Offset) >= 0 {
 				return lo
 			}
 			lo++
@@ -1305,6 +1310,10 @@ func rangeBoundStart(i int, bound ir.FrameBound, P, nOrder int, orderBy []ir.Sor
 }
 
 func rangeBoundEnd(i int, bound ir.FrameBound, P, nOrder int, orderBy []ir.SortKey, keys []exec.Value, peerStart, peerEnd []int) int {
+	// Both spellings of a zero offset mean CURRENT ROW, including all peers.
+	if bound.Offset == 0 && (bound.Kind == ir.BoundFollowing || bound.Kind == ir.BoundPreceding) {
+		return peerEnd[i]
+	}
 	switch bound.Kind {
 	case ir.BoundUnboundedFollowing:
 		return P - 1
@@ -1314,22 +1323,18 @@ func rangeBoundEnd(i int, bound ir.FrameBound, P, nOrder int, orderBy []ir.SortK
 		if nOrder != 1 || len(keys) == 0 {
 			return peerEnd[i]
 		}
-		cur, ok := execNumVal(keys[i])
-		if !ok {
+		cur := keys[i]
+		if !rangeNumeric(cur) {
 			return peerEnd[i]
 		}
 		desc := orderBy[0].Desc
 		hi := i
 		for hi+1 < P {
-			v, vok := execNumVal(keys[hi+1])
-			if !vok {
+			v := keys[hi+1]
+			if !rangeNumeric(v) {
 				break
 			}
-			diff := v - cur
-			if desc {
-				diff = cur - v
-			}
-			if diff > float64(bound.Offset) {
+			if compareRangeDistance(v, cur, desc, bound.Offset) > 0 {
 				break
 			}
 			hi++
@@ -1339,22 +1344,25 @@ func rangeBoundEnd(i int, bound ir.FrameBound, P, nOrder int, orderBy []ir.SortK
 		if nOrder != 1 || len(keys) == 0 {
 			return peerStart[i] - 1
 		}
-		cur, ok := execNumVal(keys[i])
-		if !ok {
+		cur := keys[i]
+		// A NULL current key has a NULL offset boundary, regardless of offset.
+		if cur.Kind == vec.KindNull {
+			return peerEnd[i]
+		}
+		if !rangeNumeric(cur) {
 			return peerStart[i] - 1
 		}
 		desc := orderBy[0].Desc
 		hi := i
 		for hi >= 0 {
-			v, vok := execNumVal(keys[hi])
-			if !vok {
+			v := keys[hi]
+			if v.Kind == vec.KindNull {
+				return hi
+			}
+			if !rangeNumeric(v) {
 				break
 			}
-			diff := cur - v
-			if desc {
-				diff = v - cur
-			}
-			if diff >= float64(bound.Offset) {
+			if compareRangeDistance(cur, v, desc, bound.Offset) >= 0 {
 				return hi
 			}
 			hi--
@@ -1365,14 +1373,77 @@ func rangeBoundEnd(i int, bound ir.FrameBound, P, nOrder int, orderBy []ir.SortK
 	}
 }
 
-func execNumVal(v exec.Value) (float64, bool) {
-	switch v.Kind {
-	case vec.KindInt:
-		return float64(v.Int), true
-	case vec.KindFloat:
+func rangeNumeric(v exec.Value) bool { return v.Kind == vec.KindInt || v.Kind == vec.KindFloat }
+
+// compareRangeDistance compares (high-low) with a nonnegative integral offset.
+// In descending order high and low are reversed. Do not form an int64
+// difference: the distance from MinInt64 to MaxInt64 is MaxUint64.
+func compareRangeDistance(high, low exec.Value, desc bool, offset int64) int {
+	if desc {
+		high, low = low, high
+	}
+	if h, ok := rangeIntegral(high); ok {
+		if l, ok := rangeIntegral(low); ok {
+			if h < l {
+				return -1
+			}
+			return cmp.Compare(uint64(h)-uint64(l), uint64(offset))
+		}
+	}
+	h, hExact := rangeFloat(high)
+	l, lExact := rangeFloat(low)
+	d := h - l
+	if math.IsNaN(d) {
+		return -1
+	} // Preserve unordered comparisons for non-finite keys.
+	if math.IsInf(d, 1) {
+		return 1
+	}
+	if math.IsInf(d, -1) {
+		return -1
+	}
+	// Rounding is monotone: distinct rounded values establish a strict
+	// comparison provided neither key was rounded before subtraction.
+	if hExact && lExact {
+		if c := cmp.Compare(d, float64(offset)); c != 0 {
+			return c
+		}
+	}
+	// A rounded tie may hide a difference, e.g. 1 - (-1e-16) vs 1.
+	// Use exact dyadic values also for mixed-type keys outside float64's
+	// consecutive-integer range. Integer-only windows never take this path.
+	var a, b, c big.Rat
+	setRangeRat(&a, high)
+	setRangeRat(&b, low)
+	return a.Sub(&a, &b).Cmp(c.SetInt64(offset))
+}
+
+// A float key with an exactly integral value can use the same path as an
+// int key. This is common after ingesting mixed numeric JSON.
+func rangeIntegral(v exec.Value) (int64, bool) {
+	if v.Kind == vec.KindInt {
+		return v.Int, true
+	}
+	f := v.Float
+	if f >= -0x1p63 && f < 0x1p63 {
+		i := int64(f)
+		return i, float64(i) == f
+	}
+	return 0, false
+}
+
+func rangeFloat(v exec.Value) (float64, bool) {
+	if v.Kind == vec.KindFloat {
 		return v.Float, true
-	default:
-		return 0, false
+	}
+	return float64(v.Int), v.Int >= -(1<<53) && v.Int <= 1<<53
+}
+
+func setRangeRat(r *big.Rat, v exec.Value) {
+	if v.Kind == vec.KindInt {
+		r.SetInt64(v.Int)
+	} else {
+		r.SetFloat64(v.Float)
 	}
 }
 
