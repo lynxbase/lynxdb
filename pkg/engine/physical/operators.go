@@ -793,7 +793,7 @@ func peersEqual(keys []exec.Value, i, j, nOrder int, orderBy []ir.SortKey) bool 
 // nthFrameIndex converts a one-based ordinal into a partition index. Check the
 // distance before narrowing it to int or adding it to the frame start.
 func nthFrameIndex(lo, hi int, n int64) (int, bool) {
-	if n <= 0 || lo > hi || n-1 > int64(hi-lo) {
+	if n <= 0 || lo < 0 || lo > hi || n-1 > int64(hi-lo) {
 		return 0, false
 	}
 	return lo + int(n-1), true
