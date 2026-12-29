@@ -792,6 +792,15 @@ func peersEqual(keys []exec.Value, i, j, nOrder int, orderBy []ir.SortKey) bool 
 	return true
 }
 
+// nthFrameIndex converts a one-based ordinal into a partition index. Check the
+// distance before narrowing it to int or adding it to the frame start.
+func nthFrameIndex(lo, hi int, n int64) (int, bool) {
+	if n <= 0 || lo < 0 || lo > hi || n-1 > int64(hi-lo) {
+		return 0, false
+	}
+	return lo + int(n-1), true
+}
+
 // rowsFrameBound returns an inclusive endpoint, using -1 and size to
 // distinguish a frame wholly outside the partition from a one-row frame.
 func rowsFrameBound(i, size int, bound ir.FrameBound) int {
@@ -1012,12 +1021,12 @@ func evalPartitionWindow(
 					continue
 				}
 				n, ok := intArg(nv)
-				if !ok || n <= 0 {
+				if !ok {
 					out[i] = event.NullValue()
 					continue
 				}
-				idx := lo + int(n) - 1
-				if idx > hi {
+				idx, inFrame := nthFrameIndex(lo, hi, n)
+				if !inFrame {
 					out[i] = event.NullValue()
 					continue
 				}
