@@ -1004,6 +1004,8 @@ func TestSQLRangeExactBoundaries(t *testing.T) {
 		{"zero_following", "ASC", "0 FOLLOWING AND 0 FOLLOWING", []string{"1", "1", "2", "null", "null", "4"}, []int64{2, 2, 1, 2, 2, 1}},
 		{"zero_preceding", "DESC", "0 PRECEDING AND 0 PRECEDING", []string{"1", "1", "2", "null", "null", "4"}, []int64{2, 2, 1, 2, 2, 1}},
 		{"mixed", "ASC", "1 PRECEDING AND CURRENT ROW", []string{"9007199254740992.0", "9007199254740993", "9007199254740994.0", "9007199254740996.0"}, []int64{1, 2, 2, 1}},
+		{"mixed_large_int_frac", "ASC", "9007199254740993 PRECEDING AND CURRENT ROW", []string{"-0.75", "0.5", "9007199254740993"}, []int64{1, 2, 2}},
+		{"mixed_2p63_boundary", "ASC", "1 PRECEDING AND CURRENT ROW", []string{"9223372036854775806", "9223372036854775807", "9223372036854775808.0"}, []int64{1, 2, 2}},
 		{"fractional_keys", "ASC", "1 PRECEDING AND CURRENT ROW", []string{"-0.0000000000000001", "0", "1.0", "1.5"}, []int64{1, 2, 2, 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1033,7 +1035,9 @@ func TestSQLRangeExactBoundaries(t *testing.T) {
 
 func TestSQLRangeNullableBoundaries(t *testing.T) {
 	base := time.Unix(1, 0)
-	docs := []string{`{"id":0,"k":1}`, `{"id":1,"k":1}`, `{"id":2,"k":2.0}`, `{"id":3,"k":null}`, `{"id":4,"k":null}`, `{"id":5,"k":4}`}
+	// Combine an omitted field (exec.KindAny) and an explicit JSON null (vec.KindNull)
+	// in the same NULL peer group.
+	docs := []string{`{"id":0,"k":1}`, `{"id":1,"k":1}`, `{"id":2,"k":2.0}`, `{"id":3}`, `{"id":4,"k":null}`, `{"id":5,"k":4}`}
 	times := make([]time.Time, len(docs))
 	for i := range times {
 		times[i] = base.Add(time.Duration(i) * time.Second)
@@ -1093,5 +1097,57 @@ func TestSQLRangeNullableBoundaries(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestSQLRangeNonFiniteBoundaries(t *testing.T) {
+	base := time.Unix(1, 0)
+	// Row values after CAST(k AS DOUBLE):
+	// id 0: -Inf, id 1: 1.0, id 2: 2.0, id 3: +Inf, id 4: +Inf, id 5: NaN, id 6: NaN, id 7: NULL (omitted)
+	docs := []string{
+		`{"id":0,"k":"-Inf"}`,
+		`{"id":1,"k":"1.0"}`,
+		`{"id":2,"k":"2.0"}`,
+		`{"id":3,"k":"Inf"}`,
+		`{"id":4,"k":"Inf"}`,
+		`{"id":5,"k":"NaN"}`,
+		`{"id":6,"k":"NaN"}`,
+		`{"id":7}`,
+	}
+	times := make([]time.Time, len(docs))
+	for i := range times {
+		times[i] = base.Add(time.Duration(i) * time.Second)
+	}
+	tables := &memTables{tables: map[string]*colstore.Table{"w": buildTableFromJSON(t, docs, times)}}
+	defer tables.Close()
+	for _, tc := range []struct {
+		name, order, frame string
+		want               []int64
+	}{
+		{"asc_prec_cur", "ASC NULLS LAST", "1 PRECEDING AND CURRENT ROW", []int64{1, 1, 2, 2, 2, 2, 2, 1}},
+		{"asc_cur_foll", "ASC NULLS LAST", "CURRENT ROW AND 1 FOLLOWING", []int64{1, 2, 1, 2, 2, 2, 2, 1}},
+		{"asc_foll_unb", "ASC NULLS LAST", "1 FOLLOWING AND UNBOUNDED FOLLOWING", []int64{8, 6, 5, 5, 5, 3, 3, 1}},
+		{"asc_unb_prec", "ASC NULLS LAST", "UNBOUNDED PRECEDING AND 1 PRECEDING", []int64{1, 1, 2, 5, 5, 7, 7, 8}},
+		{"asc_prec_prec", "ASC NULLS LAST", "1 PRECEDING AND 1 PRECEDING", []int64{1, 0, 1, 2, 2, 2, 2, 1}},
+		{"asc_foll_foll", "ASC NULLS LAST", "1 FOLLOWING AND 1 FOLLOWING", []int64{1, 1, 0, 2, 2, 2, 2, 1}},
+		{"desc_nf_prec_cur", "DESC NULLS FIRST", "1 PRECEDING AND CURRENT ROW", []int64{1, 2, 1, 2, 2, 2, 2, 1}},
+		{"desc_nf_cur_foll", "DESC NULLS FIRST", "CURRENT ROW AND 1 FOLLOWING", []int64{1, 1, 2, 2, 2, 2, 2, 1}},
+		{"desc_nf_foll_unb", "DESC NULLS FIRST", "1 FOLLOWING AND UNBOUNDED FOLLOWING", []int64{1, 1, 2, 5, 5, 7, 7, 8}},
+		{"desc_nf_unb_prec", "DESC NULLS FIRST", "UNBOUNDED PRECEDING AND 1 PRECEDING", []int64{8, 6, 5, 5, 5, 3, 3, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := fmt.Sprintf("SELECT id, COUNT(*) OVER (ORDER BY CAST(k AS DOUBLE) %s RANGE BETWEEN %s) AS n FROM w ORDER BY id", tc.order, tc.frame)
+			c, err := query.CompileWith(q, query.Options{Dialect: query.DialectSQL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := []int64{}
+			for _, r := range runCompiled(t, c, tables, base).Maps() {
+				got = append(got, r["n"].AsInt())
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

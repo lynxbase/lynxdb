@@ -1260,11 +1260,11 @@ func rangeBoundStart(i int, bound ir.FrameBound, P, nOrder int, orderBy []ir.Sor
 			return peerStart[i]
 		}
 		cur := keys[i]
-		if !rangeNumeric(cur) {
+		if rangeFixedPeer(cur) || !rangeNumeric(cur) {
 			return peerStart[i]
 		}
 		desc := orderBy[0].Desc
-		lo := i
+		lo := peerStart[i]
 		for lo > 0 {
 			v := keys[lo-1]
 			if !rangeNumeric(v) {
@@ -1281,18 +1281,18 @@ func rangeBoundStart(i int, bound ir.FrameBound, P, nOrder int, orderBy []ir.Sor
 			return peerEnd[i] + 1
 		}
 		cur := keys[i]
-		// A NULL current key has a NULL offset boundary, regardless of offset.
-		if cur.Kind == vec.KindNull {
+		// NULL and non-finite float keys are unchanged by finite offsets.
+		if rangeFixedPeer(cur) {
 			return peerStart[i]
 		}
 		if !rangeNumeric(cur) {
 			return peerEnd[i] + 1
 		}
 		desc := orderBy[0].Desc
-		lo := i
+		lo := peerEnd[i] + 1
 		for lo < P {
 			v := keys[lo]
-			if v.Kind == vec.KindNull {
+			if v.IsNull() {
 				return lo
 			}
 			if !rangeNumeric(v) {
@@ -1324,11 +1324,11 @@ func rangeBoundEnd(i int, bound ir.FrameBound, P, nOrder int, orderBy []ir.SortK
 			return peerEnd[i]
 		}
 		cur := keys[i]
-		if !rangeNumeric(cur) {
+		if rangeFixedPeer(cur) || !rangeNumeric(cur) {
 			return peerEnd[i]
 		}
 		desc := orderBy[0].Desc
-		hi := i
+		hi := peerEnd[i]
 		for hi+1 < P {
 			v := keys[hi+1]
 			if !rangeNumeric(v) {
@@ -1345,18 +1345,18 @@ func rangeBoundEnd(i int, bound ir.FrameBound, P, nOrder int, orderBy []ir.SortK
 			return peerStart[i] - 1
 		}
 		cur := keys[i]
-		// A NULL current key has a NULL offset boundary, regardless of offset.
-		if cur.Kind == vec.KindNull {
+		// NULL and non-finite float keys are unchanged by finite offsets.
+		if rangeFixedPeer(cur) {
 			return peerEnd[i]
 		}
 		if !rangeNumeric(cur) {
 			return peerStart[i] - 1
 		}
 		desc := orderBy[0].Desc
-		hi := i
+		hi := peerStart[i] - 1
 		for hi >= 0 {
 			v := keys[hi]
-			if v.Kind == vec.KindNull {
+			if v.IsNull() {
 				return hi
 			}
 			if !rangeNumeric(v) {
@@ -1375,6 +1375,10 @@ func rangeBoundEnd(i int, bound ir.FrameBound, P, nOrder int, orderBy []ir.SortK
 
 func rangeNumeric(v exec.Value) bool { return v.Kind == vec.KindInt || v.Kind == vec.KindFloat }
 
+func rangeFixedPeer(v exec.Value) bool {
+	return v.IsNull() || (v.Kind == vec.KindFloat && (math.IsNaN(v.Float) || math.IsInf(v.Float, 0)))
+}
+
 // compareRangeDistance compares (high-low) with a nonnegative integral offset.
 // In descending order high and low are reversed. Do not form an int64
 // difference: the distance from MinInt64 to MaxInt64 is MaxUint64.
@@ -1390,12 +1394,23 @@ func compareRangeDistance(high, low exec.Value, desc bool, offset int64) int {
 			return cmp.Compare(uint64(h)-uint64(l), uint64(offset))
 		}
 	}
+	hNaN := high.Kind == vec.KindFloat && math.IsNaN(high.Float)
+	lNaN := low.Kind == vec.KindFloat && math.IsNaN(low.Float)
+	if hNaN || lNaN {
+		if hNaN && lNaN {
+			return cmp.Compare(int64(0), offset)
+		}
+		if hNaN {
+			return 1
+		}
+		return -1
+	}
 	h, hExact := rangeFloat(high)
 	l, lExact := rangeFloat(low)
 	d := h - l
 	if math.IsNaN(d) {
-		return -1
-	} // Preserve unordered comparisons for non-finite keys.
+		return cmp.Compare(int64(0), offset)
+	}
 	if math.IsInf(d, 1) {
 		return 1
 	}
