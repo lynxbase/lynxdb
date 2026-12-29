@@ -50,8 +50,40 @@ func TestTailTransferBudget(t *testing.T) {
 		}
 	}
 	resp := &http.Response{ContentLength: 10, Body: io.NopCloser(bytes.NewReader([]byte("12345678")))}
-	if _, _, err := readResponseTail(resp, 3, 10); !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("truncated suffix: %v", err)
+	if got, fetched, err := readResponseTail(resp, 3, 10); !errors.Is(err, io.ErrUnexpectedEOF) || got != nil || fetched != 0 {
+		t.Fatalf("truncated suffix: got=%v fetched=%d err=%v", got, fetched, err)
+	}
+	for _, tc := range []struct {
+		name    string
+		hdr     string
+		length  int64
+		body    string
+		window  int64
+		wantErr error
+	}{
+		{"missing_content_range", "", 3, "abc", 7, objstore.ErrInvalidRange},
+		{"malformed_content_range", "bytes 0-2/*", 3, "abc", 7, objstore.ErrInvalidRange},
+		{"oversized_window", "bytes 0-7/10", 8, "12345678", 7, objstore.ErrInvalidRange},
+		{"content_length_mismatch", "bytes 7-9/10", 4, "abcd", 7, objstore.ErrInvalidRange},
+		{"chunked_trailing_bytes", "bytes 7-9/10", -1, "abcd", 7, objstore.ErrInvalidRange},
+		{"exceeds_buffer_limit", "bytes 0-" + strconv.FormatInt(bufferedRequestLimit, 10) + "/" + strconv.FormatInt(bufferedRequestLimit+1, 10), bufferedRequestLimit + 1, "", bufferedRequestLimit + 1, objstore.ErrObjectTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hdr := make(http.Header)
+			if tc.hdr != "" {
+				hdr.Set("Content-Range", tc.hdr)
+			}
+			r := &http.Response{
+				StatusCode:    http.StatusPartialContent,
+				Header:        hdr,
+				ContentLength: tc.length,
+				Body:          io.NopCloser(bytes.NewReader([]byte(tc.body))),
+			}
+			got, fetched, total, err := readSuffixResponse(r, tc.window)
+			if !errors.Is(err, tc.wantErr) || got != nil || fetched != 0 || total != 0 {
+				t.Fatalf("got=(%v,%d,%d) err=%v, want %v", got, fetched, total, err, tc.wantErr)
+			}
+		})
 	}
 }
 

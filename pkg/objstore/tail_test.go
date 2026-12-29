@@ -98,7 +98,7 @@ func TestMemStoreAndS3GetTail(t *testing.T) {
 
 func TestS3RangeIgnoringGatewayTail(t *testing.T) {
 	for _, chunked := range []bool{false, true} {
-		for _, n := range []int{0, 7, 65561, 131101} {
+		for _, n := range []int{0, 7, 8192, 20000, 32769, 65561, 131101} {
 			const window = 32769
 			data := make([]byte, n)
 			for i := range data {
@@ -147,6 +147,7 @@ func TestS3RangeIgnoringGatewayTail(t *testing.T) {
 func TestTailPinnedAndShortPartial(t *testing.T) {
 	for _, chunk := range []bool{false, true} {
 		t.Run(strconv.FormatBool(chunk), func(t *testing.T) {
+			var prefixCalls, extraCalls atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodHead {
 					return
@@ -156,22 +157,28 @@ func TestTailPinnedAndShortPartial(t *testing.T) {
 					return
 				}
 				w.Header().Set("ETag", `"v1"`)
+				body := "abc"
 				switch r.URL.Path {
 				case "/test/capped":
 					w.Header().Set("Content-Range", "bytes 7-9/10")
 				case "/test/prefix":
+					prefixCalls.Add(1)
 					w.Header().Set("Content-Range", "bytes 0-2/10")
+				case "/test/extra":
+					extraCalls.Add(1)
+					w.Header().Set("Content-Range", "bytes 7-9/10")
+					body = "abcd"
 				default:
 					w.Header().Set("Content-Range", "bytes 0-2/3")
 				}
 				if !chunk {
-					w.Header().Set("Content-Length", "3")
+					w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 				}
 				w.WriteHeader(http.StatusPartialContent)
 				if chunk {
 					w.(http.Flusher).Flush()
 				}
-				_, _ = w.Write([]byte("abc"))
+				_, _ = w.Write([]byte(body))
 			}))
 			defer srv.Close()
 			client, err := s3.New(t.Context(), s3.Config{Bucket: "test", Endpoint: srv.URL, ForcePathStyle: true, Anonymous: true})
@@ -187,8 +194,11 @@ func TestTailPinnedAndShortPartial(t *testing.T) {
 			if err != nil || string(b) != "abc" || m.Size != 10 {
 				t.Fatalf("short suffix: %q %+v %v", b, m, err)
 			}
-			if _, _, err := client.GetTail(t.Context(), "prefix", 7, objstore.GetOptions{IfMatchETag: "v1"}); !errors.Is(err, objstore.ErrInvalidRange) {
-				t.Fatalf("prefix is not a suffix: %v", err)
+			if _, _, err := client.GetTail(t.Context(), "prefix", 7, objstore.GetOptions{IfMatchETag: "v1"}); !errors.Is(err, objstore.ErrInvalidRange) || prefixCalls.Load() != 1 {
+				t.Fatalf("prefix is not a suffix: calls=%d err=%v", prefixCalls.Load(), err)
+			}
+			if _, _, err := client.GetTail(t.Context(), "extra", 7, objstore.GetOptions{IfMatchETag: "v1"}); !errors.Is(err, objstore.ErrInvalidRange) || extraCalls.Load() != 1 {
+				t.Fatalf("extra bytes past suffix: calls=%d err=%v", extraCalls.Load(), err)
 			}
 			if _, _, err := client.GetTail(t.Context(), "obj", 7, objstore.GetOptions{IfMatchETag: "v0"}); !errors.Is(err, objstore.ErrPreconditionFailed) {
 				t.Fatalf("stale ETag: %v", err)

@@ -61,8 +61,10 @@ func readResponseTail(resp *http.Response, window, limit int64) ([]byte, int64, 
 			}
 		}
 		out := make([]byte, keep)
-		_, err := io.ReadFull(resp.Body, out)
-		return out, n, err
+		if _, err := io.ReadFull(resp.Body, out); err != nil {
+			return nil, 0, err
+		}
+		return out, n, nil
 	}
 	// Unknown response length: use fixed transfer scratch and at most one
 	// retained window. Short objects need not allocate the requested window.
