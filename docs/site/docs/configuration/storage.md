@@ -13,6 +13,8 @@ The `storage` section sets defaults for new indexes and the flush interval for a
 | `retention` | `LYNXDB_RETENTION` | `7d` | Default age limit. `0` disables age retention for indexes that inherit it. |
 | `storage.min_free_space` | `LYNXDB_STORAGE_MIN_FREE_SPACE` | `0` | Pause ingest below this much free space on the index volume, for example `2gb`. Zero disables the threshold. A full disk still pauses ingest. |
 | `storage.max_bytes` | `LYNXDB_STORAGE_MAX_BYTES` | `0` | Remove the oldest partitions above this combined size of all indexes. Zero disables the limit. |
+| `storage.max_open_fds` | `LYNXDB_STORAGE_MAX_OPEN_FDS` | `0` | [Local part and sidecar file descriptors](#local-part-mappings-and-file-descriptors) across all indexes. Zero means unlimited. Hot-reloadable. |
+| `storage.max_mapped_parts` | `LYNXDB_STORAGE_MAX_MAPPED_PARTS` | `0` | [Admission target for local part and sidecar mappings](#local-part-mappings-and-file-descriptors) across all indexes. Zero means unlimited. Hot-reloadable. |
 | `storage.merge_memory` | `LYNXDB_STORAGE_MERGE_MEMORY` | `0` | [Memory for merges](#merge-memory) across all indexes, for example `16gb`. Zero auto-sizes to 20% of effective host or cgroup memory (`RootPool.Merge`). Hot-reloadable. |
 | `storage.merge_workers` | `LYNXDB_STORAGE_MERGE_WORKERS` | `0` | Server-wide cap on concurrent background merge workers across all indexes. Zero enables automatic adaptive pacing (`max(2, GOMAXPROCS/4)` under contention, ramping to `storage.merge_boost_workers` under backlog, and using all `GOMAXPROCS` when idle). Hot-reloadable. |
 | `storage.merge_fan_in` | `LYNXDB_STORAGE_MERGE_FAN_IN` | `0` | Number of runs per tier combined in one tiered merge (`0` means `16`; otherwise `2` to `64`). Hot-reloadable. |
@@ -35,7 +37,30 @@ The `storage` section sets defaults for new indexes and the flush interval for a
 | `storage.word_index` | `LYNXDB_STORAGE_WORD_INDEX` | `true` | Whether new indexes keep lists of the frequent words of their large text columns. See [Word index](#word-index). |
 | `storage.ngram_filter` | `LYNXDB_STORAGE_NGRAM_FILTER` | `true` | Whether new indexes keep per-block 4-gram filters for substring, wildcard and regex pruning. See [N-gram filter](#n-gram-filter). |
 
-Changes to the merge concurrency, memory, fan-in, backlog, boost, lone-rewrite, deferred-index, and flush sizing settings take effect immediately via `PATCH /config` or `SIGHUP`. Changes to the other server storage settings take effect on restart. Existing indexes reopen with their saved sort key, time fields, partition width, part dictionary, word index and n-gram filter settings.
+Changes to the local part-pool limits, merge concurrency, memory, fan-in, backlog, boost, lone-rewrite, deferred-index, and flush sizing settings take effect immediately via `PATCH /config` or `SIGHUP`. Changes to the other server storage settings take effect on restart. Existing indexes reopen with their saved sort key, time fields, partition width, part dictionary, word index and n-gram filter settings.
+
+## Local part mappings and file descriptors
+
+The local part pool is shared across indexes. Both limits are disabled by default.
+
+- `storage.max_open_fds` controls opens of local part and sidecar files. On Unix, LynxDB closes the file descriptor after a successful memory mapping; the mapping remains valid. Where the platform requires the file to remain open, pinned mappings may temporarily exceed this limit. Other process descriptors (sockets, WAL files and other files) are not counted by this setting.
+- `storage.max_mapped_parts` limits admission to the local part pool. Queries read parts in bounded windows, evicting unused mappings as needed. Operations that need several parts at once, such as multi-part merges or reads with dependent `.lxblob` sidecars, may temporarily exceed the target. The pool evicts unused entries as leases are released.
+
+Neither setting is a byte limit, a process RSS limit, or an operating-system VMA limit. One part can require more than one mapping. Leave headroom for the rest of the process and account for the operating system's file descriptor and mapping limits when choosing values.
+
+Both settings can be changed via `PATCH /api/v1/config` or `SIGHUP`. With authentication enabled, the PATCH requires a root key. A reduction in the target cannot evict mappings still in use.
+
+Scrape [`/metrics`](../api/server.md#get-metrics) to observe the pool:
+
+| Metric | What it measures |
+| --- | --- |
+| `lynxdb_storage_part_pool_max_mapped_parts` | Configured mapping admission target; zero means unlimited. |
+| `lynxdb_storage_part_pool_mapped_parts` | Resident local parts and sidecars tracked by the pool, not individual VMAs. |
+| `lynxdb_storage_part_pool_pinned_parts` | Local parts currently pinned for readers or merges. |
+| `lynxdb_storage_part_pool_evictions_total` | Cumulative mapping evictions. |
+| `lynxdb_storage_part_pool_soft_limit_overshoots_total` | Cumulative temporary admissions above the target for merges or sidecars, not the number of excess mappings currently resident. |
+
+Compare the mapped and pinned gauges with the configured target during ingestion and concurrent queries, and use `increase(lynxdb_storage_part_pool_soft_limit_overshoots_total[5m])` to see whether temporary over-target admissions occurred. The counter alone does not measure their size, duration or memory use.
 
 ## Merge memory
 
