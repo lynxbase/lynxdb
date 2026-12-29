@@ -1966,7 +1966,12 @@ func (c *Client) GetTail(ctx context.Context, key string, maxBytes int64, opts o
 	waitStart := c.now()
 	c.metrics.BeginOp(objstore.StoreOpGetRange)
 
-	body, respHdr, err := c.doBufferedRequest(ctx, http.MethodGet, fullKey, "", hdrs, nil, c.emptyPayloadHash())
+	var fetched, totalSize int64
+	body, respHdr, err := c.doBufferedRequestWithReader(ctx, http.MethodGet, fullKey, "", hdrs, nil, c.emptyPayloadHash(), func(resp *http.Response) ([]byte, error) {
+		out, n, size, err := readSuffixResponse(resp, maxBytes)
+		fetched, totalSize = n, size
+		return out, err
+	})
 	if err != nil {
 		c.endOp(objstore.StoreOpGetRange, objstore.SizeClassForBytes(maxBytes), waitStart)
 		c.metrics.RecordGet(opts.Class, getStatusForErr(err), 0)
@@ -1974,16 +1979,9 @@ func (c *Client) GetTail(ctx context.Context, key string, maxBytes int64, opts o
 		return nil, objstore.ObjectMeta{}, fmt.Errorf("s3 get tail %s: %w", key, err)
 	}
 
-	totalSize := int64(len(body))
-	if cr := respHdr.Get("Content-Range"); cr != "" {
-		if _, _, total, ok := objstore.ParseContentRange(cr); ok {
-			totalSize = total
-		}
-	}
-
-	c.endOp(objstore.StoreOpGetRange, objstore.SizeClassForBytes(int64(len(body))), waitStart)
-	c.metrics.RecordGet(opts.Class, objstore.GetStatusOK, int64(len(body)))
-	objstore.IOStatsFrom(ctx).RecordGet(int64(len(body)), c.now().Sub(waitStart).Nanoseconds())
+	c.endOp(objstore.StoreOpGetRange, objstore.SizeClassForBytes(fetched), waitStart)
+	c.metrics.RecordGet(opts.Class, objstore.GetStatusOK, fetched)
+	objstore.IOStatsFrom(ctx).RecordGet(fetched, c.now().Sub(waitStart).Nanoseconds())
 
 	meta := objstore.ObjectMeta{
 		Key:          key,
@@ -2189,7 +2187,7 @@ func (c *Client) doBufferedRequest(
 	bodyBytes []byte,
 	payloadHash string,
 ) (respBody []byte, respHeader http.Header, err error) {
-	return c.doBufferedRequestWithLimit(ctx, method, fullKey, rawQuery, extraHeaders, bodyBytes, payloadHash, 32<<20)
+	return c.doBufferedRequestWithLimit(ctx, method, fullKey, rawQuery, extraHeaders, bodyBytes, payloadHash, bufferedRequestLimit)
 }
 
 // doBufferedRequestWithLimit retains the response cap for control requests.
@@ -2204,6 +2202,21 @@ func (c *Client) doBufferedRequestWithLimit(
 	bodyBytes []byte,
 	payloadHash string,
 	responseLimit int64,
+) (respBody []byte, respHeader http.Header, err error) {
+	return c.doBufferedRequestWithReader(ctx, method, fullKey, rawQuery, extraHeaders, bodyBytes, payloadHash, func(resp *http.Response) ([]byte, error) {
+		return readBufferedResponse(resp, responseLimit)
+	})
+}
+
+func (c *Client) doBufferedRequestWithReader(
+	ctx context.Context,
+	method string,
+	fullKey string,
+	rawQuery string,
+	extraHeaders http.Header,
+	bodyBytes []byte,
+	payloadHash string,
+	readBody func(*http.Response) ([]byte, error),
 ) (respBody []byte, respHeader http.Header, err error) {
 	waitStart := c.now()
 	ql, err := c.sched.acquire(ctx)
@@ -2302,11 +2315,10 @@ func (c *Client) doBufferedRequestWithLimit(
 			var out []byte
 			var rerr error
 			if method != http.MethodHead && resp.Body != nil {
-				out, rerr = readBufferedResponse(resp, responseLimit)
+				out, rerr = readBody(resp)
 			}
-			if errors.Is(rerr, objstore.ErrObjectTooLarge) {
-				// Do not drain an oversized response: the caller explicitly
-				// requested a bound on this read.
+			if errors.Is(rerr, objstore.ErrObjectTooLarge) || errors.Is(rerr, objstore.ErrInvalidRange) {
+				// Do not drain a response outside the requested bounds.
 				_ = resp.Body.Close()
 			} else {
 				drainAndClose(resp.Body)
