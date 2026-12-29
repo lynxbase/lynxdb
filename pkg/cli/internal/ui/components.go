@@ -146,6 +146,15 @@ func (t *Theme) PrintWarning(quiet bool, format string, args ...interface{}) {
 	t.printf("  %s  %s\n", t.StatusWarn.Render("\u26a0"), msg)
 }
 
+// PrintError prints a red error message to the theme's writer.
+func (t *Theme) PrintError(quiet bool, format string, args ...interface{}) {
+	if quiet {
+		return
+	}
+	msg := fmt.Sprintf(format, args...)
+	t.printf("  %s  %s\n", t.StatusErr.Render("\u2716"), msg)
+}
+
 // PrintHint prints a dim hint to the theme's writer (TTY-only).
 func (t *Theme) PrintHint(quiet bool, format string, args ...interface{}) {
 	if quiet {

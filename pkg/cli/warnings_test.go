@@ -84,6 +84,76 @@ func TestIngestWarnsOfFailedAndExpiredEvents(t *testing.T) {
 	}
 }
 
+func TestIngestAllExpiredFails(t *testing.T) {
+	path := writeTemp(t, "old.log", "one\ntwo\nthree\nfour\n")
+	// The ingest answers all expired; the indexes and status answers give
+	// the retention the error must name.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/indexes"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{"indexes": []map[string]any{
+					{"name": "web", "retention": "7d", "retention_override": "7d"},
+				}},
+			})
+		case strings.HasSuffix(r.URL.Path, "/status"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{"retention": map[string]any{"policy": "168h0m0s"}},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{"accepted": 0, "failed": 0, "expired": 4},
+			})
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	_, stderr, err := runCmd(t, "--server", srv.URL, "ingest", path, "--index", "web")
+	if err == nil {
+		t.Fatal("ingest of all-expired events succeeded, want an error")
+	}
+	for _, want := range []string{
+		"none of the 4 events was stored",
+		"all are older than the web index retention of 7d",
+		"LYNXDB_RETENTION=0",
+		"restart",
+	} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr lacks %q:\n%s", want, stderr)
+		}
+	}
+	if strings.Contains(stderr, "Ingested 0 events") {
+		t.Errorf("stderr reports success for an all-expired load:\n%s", stderr)
+	}
+
+	// --quiet must still fail, and still say why.
+	_, stderr, err = runCmd(t, "--server", srv.URL, "--quiet", "ingest", path, "--index", "web")
+	if err == nil {
+		t.Fatal("--quiet ingest of all-expired events succeeded, want an error")
+	}
+	if !strings.Contains(stderr, "none of the 4 events was stored") {
+		t.Errorf("--quiet stderr lacks the error:\n%s", stderr)
+	}
+}
+
+func TestIngestPartialExpiryStaysSuccess(t *testing.T) {
+	path := writeTemp(t, "mixed.log", "one\ntwo\nthree\nfour\n")
+	url := respondJSON(t, map[string]any{
+		"data": map[string]any{"accepted": 2, "failed": 0, "expired": 2},
+	})
+
+	_, stderr, err := runCmd(t, "--server", url, "ingest", path)
+	if err != nil {
+		t.Fatalf("partial expiry failed: %v", err)
+	}
+	if !strings.Contains(stderr, "2 of 4 events were not stored: 0 failed, 2 expired") {
+		t.Errorf("stderr lacks the warning:\n%s", stderr)
+	}
+	if strings.Contains(stderr, "none of the") {
+		t.Errorf("partial expiry reported as an error:\n%s", stderr)
+	}
+}
+
 func TestServerQueryWritesOutputFile(t *testing.T) {
 	url := respondJSON(t, map[string]any{
 		"data": map[string]any{"type": "aggregate", "columns": []string{"n"}, "rows": [][]any{{3}}},
