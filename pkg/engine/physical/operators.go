@@ -790,6 +790,29 @@ func peersEqual(keys []exec.Value, i, j, nOrder int, orderBy []ir.SortKey) bool 
 	return true
 }
 
+// rowsFrameBound returns an inclusive endpoint, using -1 and size to
+// distinguish a frame wholly outside the partition from a one-row frame.
+func rowsFrameBound(i, size int, bound ir.FrameBound) int {
+	switch bound.Kind {
+	case ir.BoundUnboundedPreceding:
+		return 0
+	case ir.BoundUnboundedFollowing:
+		return size - 1
+	case ir.BoundPreceding:
+		if bound.Offset > int64(i) {
+			return -1
+		}
+		return i - int(bound.Offset)
+	case ir.BoundFollowing:
+		if bound.Offset >= int64(size-i) {
+			return size
+		}
+		return i + int(bound.Offset)
+	default: // CURRENT ROW
+		return i
+	}
+}
+
 func evalPartitionWindow(
 	ctx context.Context,
 	budget *mem.Budget,
@@ -834,35 +857,9 @@ func evalPartitionWindow(
 			return 0, P - 1
 		}
 		if frame.Unit == ir.FrameUnitRows {
-			lo := 0
-			switch frame.Start.Kind {
-			case ir.BoundUnboundedPreceding:
-				lo = 0
-			case ir.BoundPreceding:
-				lo = i - int(frame.Start.Offset)
-			case ir.BoundCurrentRow:
-				lo = i
-			case ir.BoundFollowing:
-				lo = i + int(frame.Start.Offset)
-			}
-			hi := P - 1
-			switch frame.End.Kind {
-			case ir.BoundPreceding:
-				hi = i - int(frame.End.Offset)
-			case ir.BoundCurrentRow:
-				hi = i
-			case ir.BoundFollowing:
-				hi = i + int(frame.End.Offset)
-			case ir.BoundUnboundedFollowing:
-				hi = P - 1
-			}
-			if lo < 0 {
-				lo = 0
-			}
-			if hi >= P {
-				hi = P - 1
-			}
-			return lo, hi
+			lo := rowsFrameBound(i, P, frame.Start)
+			hi := rowsFrameBound(i, P, frame.End)
+			return max(0, lo), min(P-1, hi)
 		}
 		// FrameUnitRange
 		lo := rangeBoundStart(i, frame.Start, P, nOrder, orderBy, sortKeys, peerStart, peerEnd)
