@@ -8,7 +8,7 @@ import (
 	"math/bits"
 	"time"
 
-	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/lynxbase/goaring/goaring64"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
@@ -137,23 +137,23 @@ func isTimeBounded(minT, maxT int64) bool {
 	return minT != math.MinInt64 || maxT != math.MaxInt64
 }
 
-func hasPositionalDeletes(bm *roaring64.Bitmap) bool {
-	return bm != nil && bm.GetCardinality() > 0
+func hasPositionalDeletes(bm *goaring64.Bitmap) bool {
+	return bm != nil && !bm.IsEmpty()
 }
 
 // countDeletesInRange returns how many deleted row positions in bm fall inside
 // the half-open file row interval [start, start+count).
-func countDeletesInRange(bm *roaring64.Bitmap, start uint64, count uint32) uint64 {
-	if bm == nil || count == 0 || bm.GetCardinality() == 0 {
+func countDeletesInRange(bm *goaring64.Bitmap, start uint64, count uint32) uint64 {
+	if bm == nil || count == 0 || bm.IsEmpty() {
 		return 0
 	}
 	end := start + uint64(count)
-	it := bm.Iterator()
-	it.AdvanceIfNeeded(start)
+	c := bm.Cursor()
+	c.Seek(start)
 	var n uint64
-	for it.HasNext() {
-		pos := it.Next()
-		if pos >= end {
+	for {
+		pos, ok := c.Next()
+		if !ok || pos >= end {
 			break
 		}
 		n++
@@ -162,17 +162,15 @@ func countDeletesInRange(bm *roaring64.Bitmap, start uint64, count uint32) uint6
 	return n
 }
 
-func hasDeletesInRange(bm *roaring64.Bitmap, start uint64, count uint32) bool {
-	if bm == nil || count == 0 || bm.GetCardinality() == 0 {
+func hasDeletesInRange(bm *goaring64.Bitmap, start uint64, count uint32) bool {
+	if bm == nil || count == 0 || bm.IsEmpty() {
 		return false
 	}
-	it := bm.Iterator()
-	it.AdvanceIfNeeded(start)
-	if !it.HasNext() {
-		return false
-	}
+	c := bm.Cursor()
+	c.Seek(start)
+	pos, ok := c.Next()
 
-	return it.Next() < start+uint64(count)
+	return ok && pos < start+uint64(count)
 }
 
 // resolveLxIdxColumnID maps a logical query column name to its .lxidx column ID,

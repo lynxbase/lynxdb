@@ -8,7 +8,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/lynxbase/goaring/goaring64"
 	"github.com/lynxbase/parquet-go/format"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
@@ -417,7 +417,7 @@ func scanRowGroup(
 	tree *predNode,
 	req exec.ExternalScanReq,
 	deletes lake.DeleteBitmap,
-	posDeletes *roaring64.Bitmap,
+	posDeletes *goaring64.Bitmap,
 	eqDeletes []*catalog.EqualityDeleteFilter,
 	reader *parquetpage.Reader,
 	st *rgWorkerState,
@@ -441,9 +441,9 @@ func scanRowGroup(
 	if posDeletes != nil && !posDeletes.IsEmpty() {
 		lo := uint64(rgBase)
 		hi := uint64(rgBase + int64(numRows))
-		it := posDeletes.Iterator()
-		it.AdvanceIfNeeded(lo)
-		if it.HasNext() && it.PeekNext() < hi {
+		c := posDeletes.Cursor()
+		c.Seek(lo)
+		if pos, ok := c.Next(); ok && pos < hi {
 			words := vec.BitmapWords(numRows)
 			if cap(st.delBitsBuf) < words {
 				st.delBitsBuf = make(vec.Bitmap, words)
@@ -452,11 +452,7 @@ func scanRowGroup(
 				clear(st.delBitsBuf)
 			}
 			delCount := 0
-			for it.HasNext() {
-				pos := it.Next()
-				if pos >= hi {
-					break
-				}
+			for ; ok && pos < hi; pos, ok = c.Next() {
 				st.delBitsBuf.Set(int(pos - lo))
 				delCount++
 			}

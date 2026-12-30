@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"math"
 	"math/big"
@@ -16,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/lynxbase/goaring/goaring64"
 	"github.com/lynxbase/parquet-go"
 
 	"github.com/lynxbase/lynxdb/pkg/ir"
@@ -402,10 +403,8 @@ func TestPuffinMultiDVPackedRangedGETAndCache(t *testing.T) {
 	rawStore := objstore.NewMemStore()
 	store := &countingStore{Store: rawStore}
 
-	bm1 := roaring64.New()
-	bm1.AddMany([]uint64{1, 10, 100})
-	bm2 := roaring64.New()
-	bm2.AddMany([]uint64{2, 20, 200, 2000})
+	bm1 := goaring64.Of(1, 10, 100)
+	bm2 := goaring64.Of(2, 20, 200, 2000)
 
 	puffinBytes, offs, err := EncodePuffinDeletionVectors([]PuffinDeletionVectorEntry{
 		{ReferencedDataFile: "s3://lake/d1.parquet", SnapshotID: 1, SequenceNumber: 2, Bitmap: bm1},
@@ -432,8 +431,8 @@ func TestPuffinMultiDVPackedRangedGETAndCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadDeletionVector: %v", err)
 	}
-	if !got.Equals(bm2) {
-		t.Fatalf("DV2 bitmap mismatch: got %v want %v", got.ToArray(), bm2.ToArray())
+	if !got.Equal(bm2) {
+		t.Fatalf("DV2 bitmap mismatch: got %v want %v", got, bm2)
 	}
 	if store.getRanges.Load() != 1 || store.gets.Load() != 0 {
 		t.Fatalf("expected exactly 1 ranged GET and 0 full GETs, got ranges=%d gets=%d", store.getRanges.Load(), store.gets.Load())
@@ -441,7 +440,7 @@ func TestPuffinMultiDVPackedRangedGETAndCache(t *testing.T) {
 
 	// Second load hits cache -> 0 S3 calls.
 	got2, err := LoadDeletionVector(context.Background(), store, "lake", "", mc, dv2, nil)
-	if err != nil || !got2.Equals(bm2) {
+	if err != nil || !got2.Equal(bm2) {
 		t.Fatalf("cached LoadDeletionVector failed: err=%v", err)
 	}
 	if store.getRanges.Load() != 1 {
@@ -1117,9 +1116,8 @@ func TestDeletionVectorMetadataMismatch(t *testing.T) {
 	store := objstore.NewMemStore()
 	defer store.Close()
 
-	a, b := roaring64.New(), roaring64.New()
-	a.AddMany([]uint64{0, 1, 599, 600, 1199})
-	b.AddMany([]uint64{0, 2, 600, 701, 1199})
+	a := goaring64.Of(0, 1, 599, 600, 1199)
+	b := goaring64.Of(0, 2, 600, 701, 1199)
 	raw, off, err := EncodePuffinDeletionVectors([]PuffinDeletionVectorEntry{
 		{ReferencedDataFile: "s3://lake/a.parquet", SnapshotID: -1, SequenceNumber: -1, Bitmap: a},
 		{ReferencedDataFile: "s3://lake/b.parquet", SnapshotID: -1, SequenceNumber: -1, Bitmap: b},
@@ -1142,7 +1140,7 @@ func TestDeletionVectorMetadataMismatch(t *testing.T) {
 		DataFileRecordCount:    1200,
 		HasDataFileRecordCount: true,
 	}, nil)
-	if err != nil || !validB.Equals(b) {
+	if err != nil || !validB.Equal(b) {
 		t.Fatalf("valid load failed: err=%v bm=%v", err, validB)
 	}
 
@@ -1285,8 +1283,7 @@ func TestIcebergV3DVValidationSemanticsAndFormatVersions(t *testing.T) {
 		putMemBytes(t, store, "tbl/data/a.parquet", aBytes)
 		putMemBytes(t, store, "tbl/data/b.parquet", bBytes)
 
-		dvA := roaring64.New()
-		dvA.AddMany([]uint64{0, 2})
+		dvA := goaring64.Of(0, 2)
 		puffinBytes, offs, err := EncodePuffinDeletionVectors([]PuffinDeletionVectorEntry{
 			{ReferencedDataFile: "s3://v3-lake/tbl/data/a.parquet", SnapshotID: 10, SequenceNumber: 3, Bitmap: dvA},
 		})
@@ -1428,10 +1425,10 @@ func TestIcebergV3DVValidationSemanticsAndFormatVersions(t *testing.T) {
 		if len(files) != 2 {
 			t.Fatalf("got %d files, want 2", len(files))
 		}
-		if !files[0].PositionalDeletes.Equals(dvA) || !files[0].HasEqualityDeletes {
+		if !files[0].PositionalDeletes.Equal(dvA) || !files[0].HasEqualityDeletes {
 			t.Fatalf("file A unexpected deletes: pos=%v eq=%v", files[0].PositionalDeletes, files[0].HasEqualityDeletes)
 		}
-		if files[1].PositionalDeletes == nil || files[1].PositionalDeletes.GetCardinality() != 1 || !files[1].PositionalDeletes.Contains(1) || !files[1].HasEqualityDeletes {
+		if files[1].PositionalDeletes == nil || files[1].PositionalDeletes.Count() != 1 || !files[1].PositionalDeletes.Contains(1) || !files[1].HasEqualityDeletes {
 			t.Fatalf("file B unexpected deletes: pos=%v eq=%v", files[1].PositionalDeletes, files[1].HasEqualityDeletes)
 		}
 	})
@@ -1439,8 +1436,7 @@ func TestIcebergV3DVValidationSemanticsAndFormatVersions(t *testing.T) {
 	// 3. Reject duplicate applicable DVs and incomplete DV manifest entries.
 	t.Run("reject_duplicate_and_incomplete_dv_entries", func(t *testing.T) {
 		t.Parallel()
-		bm := roaring64.New()
-		bm.Add(0)
+		bm := goaring64.Of(0)
 		puffinBytes, offs, err := EncodePuffinDeletionVectors([]PuffinDeletionVectorEntry{
 			{ReferencedDataFile: "s3://dup-lake/tbl/data/a.parquet", SnapshotID: 1, SequenceNumber: 2, Bitmap: bm},
 		})
@@ -1592,8 +1588,7 @@ func TestIcebergV3DVValidationSemanticsAndFormatVersions(t *testing.T) {
 	// 4. Reject DV whose partition_spec_id or partition tuple disagrees with referenced_data_file.
 	t.Run("reject_dv_partition_spec_or_tuple_mismatch", func(t *testing.T) {
 		t.Parallel()
-		bm := roaring64.New()
-		bm.Add(0)
+		bm := goaring64.Of(0)
 		puffinBytes, offs, err := EncodePuffinDeletionVectors([]PuffinDeletionVectorEntry{
 			{ReferencedDataFile: "s3://spec-lake/tbl/data/a.parquet", SnapshotID: 1, SequenceNumber: 2, Bitmap: bm},
 		})
@@ -1713,13 +1708,13 @@ func TestPuffinLargeMultiBlobFooterAmortizationAndCache(t *testing.T) {
 
 	// Create 3 large DVs so total Puffin file exceeds puffinSpeculativeTailBytes (64 KiB)
 	// and blob 0 lies outside the 64 KiB tail window.
-	makeBM := func(start uint64) *roaring64.Bitmap {
-		bm := roaring64.New()
+	makeBM := func(start uint64) *goaring64.Bitmap {
+		var bd goaring64.Builder
 		for i := range uint64(30000) {
-			bm.Add(start + i*19)
+			bd.Add(start + i*19)
 		}
 
-		return bm
+		return bd.Bitmap(nil)
 	}
 	bm0, bm1, bm2 := makeBM(0), makeBM(1), makeBM(2)
 	puffinBytes, offs, err := EncodePuffinDeletionVectors([]PuffinDeletionVectorEntry{
@@ -1767,7 +1762,7 @@ func TestPuffinLargeMultiBlobFooterAmortizationAndCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadPositionDeletes cold: %v", err)
 	}
-	if !got["s3://lake/f0.parquet"].Equals(bm0) || !got["s3://lake/f1.parquet"].Equals(bm1) || !got["s3://lake/f2.parquet"].Equals(bm2) {
+	if !got["s3://lake/f0.parquet"].Equal(bm0) || !got["s3://lake/f1.parquet"].Equal(bm1) || !got["s3://lake/f2.parquet"].Equal(bm2) {
 		t.Fatal("decoded bitmaps mismatch")
 	}
 	// With FileSizeBytes known: 0 HEADs, 0 full GETs, and at most 1 tail GET + 1 GET per blob outside tail (<= 4).
@@ -1784,7 +1779,7 @@ func TestPuffinLargeMultiBlobFooterAmortizationAndCache(t *testing.T) {
 	if store.getRanges.Load() != rangesBefore || store.heads.Load() != 0 || store.gets.Load() != 0 {
 		t.Fatalf("expected 0 warm S3 calls, got delta ranges=%d", store.getRanges.Load()-rangesBefore)
 	}
-	if !gotWarm["s3://lake/f0.parquet"].Equals(bm0) {
+	if !gotWarm["s3://lake/f0.parquet"].Equal(bm0) {
 		t.Fatal("warm bitmap mismatch")
 	}
 }
@@ -2069,4 +2064,357 @@ func TestEqualityDeletePartitionTupleEdgeCases(t *testing.T) {
 			}
 		})
 	}
+}
+
+func wrapRawRoaring64InDV1(roaringBytes []byte) []byte {
+	payload := make([]byte, 0, 4+len(roaringBytes))
+	payload = append(payload, dvMagicBytes[:]...)
+	payload = append(payload, roaringBytes...)
+
+	out := make([]byte, 0, 4+len(payload)+4)
+	out = binary.BigEndian.AppendUint32(out, uint32(len(payload)))
+	out = append(out, payload...)
+	out = binary.BigEndian.AppendUint32(out, crc32.ChecksumIEEE(payload))
+
+	return out
+}
+
+func wrapDV1InPuffinContainer(t *testing.T, refURI string, dvBlob []byte, cardinality int64) ([]byte, int64, int64) {
+	t.Helper()
+	var buf bytes.Buffer
+	buf.WriteString("PFA1")
+	off := int64(buf.Len())
+	buf.Write(dvBlob)
+	length := int64(len(dvBlob))
+
+	footerJSON, err := json.Marshal(map[string]any{
+		"blobs": []map[string]any{{
+			"type":              PuffinDeletionVectorBlobType,
+			"snapshot-id":       1,
+			"sequence-number":   2,
+			"fields":            []int32{-1},
+			"offset":            off,
+			"length":            length,
+			"compression-codec": "none",
+			"properties": map[string]string{
+				"referenced-data-file": refURI,
+				"cardinality":          fmt.Sprintf("%d", cardinality),
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf.WriteString("PFA1")
+	buf.Write(footerJSON)
+	var tail [12]byte
+	binary.LittleEndian.PutUint32(tail[0:4], uint32(len(footerJSON)))
+	binary.LittleEndian.PutUint32(tail[4:8], 0)
+	copy(tail[8:12], "PFA1")
+	buf.Write(tail[:])
+
+	return buf.Bytes(), off, length
+}
+
+func craftRoaring32Empty() []byte {
+	var b []byte
+	b = binary.LittleEndian.AppendUint32(b, 12346) // cookiePlain
+	b = binary.LittleEndian.AppendUint32(b, 0)     // 0 containers
+
+	return b
+}
+
+func craftRoaring32Array(containerKey uint16, vals []uint16) []byte {
+	var b []byte
+	b = binary.LittleEndian.AppendUint32(b, 12346) // cookiePlain
+	b = binary.LittleEndian.AppendUint32(b, 1)     // 1 container
+	b = binary.LittleEndian.AppendUint16(b, containerKey)
+	b = binary.LittleEndian.AppendUint16(b, uint16(len(vals)-1))
+	b = binary.LittleEndian.AppendUint32(b, 16) // data offset
+	for _, v := range vals {
+		b = binary.LittleEndian.AppendUint16(b, v)
+	}
+
+	return b
+}
+
+func craftRoaring32Runs(containerKey uint16, card uint16, runs [][2]uint16) []byte {
+	var b []byte
+	b = binary.LittleEndian.AppendUint32(b, 12347) // cookieRuns with (1-1)<<16
+	b = append(b, 0x01)                            // container 0 is runs
+	b = binary.LittleEndian.AppendUint16(b, containerKey)
+	b = binary.LittleEndian.AppendUint16(b, card-1)
+	b = binary.LittleEndian.AppendUint16(b, uint16(len(runs)))
+	for _, r := range runs {
+		b = binary.LittleEndian.AppendUint16(b, r[0])
+		b = binary.LittleEndian.AppendUint16(b, r[1])
+	}
+
+	return b
+}
+
+func craftRoaring32Bitset(containerKey uint16, claimedCard uint16, setPositions []uint16) []byte {
+	var b []byte
+	b = binary.LittleEndian.AppendUint32(b, 12346) // cookiePlain
+	b = binary.LittleEndian.AppendUint32(b, 1)     // 1 container
+	b = binary.LittleEndian.AppendUint16(b, containerKey)
+	b = binary.LittleEndian.AppendUint16(b, claimedCard-1)
+	b = binary.LittleEndian.AppendUint32(b, 16) // data offset
+	bitset := make([]byte, 8192)
+	for _, p := range setPositions {
+		bitset[p/8] |= 1 << (p % 8)
+	}
+
+	return append(b, bitset...)
+}
+
+func craftRoaring64Buckets(buckets []struct {
+	key  uint32
+	part []byte
+}) []byte {
+	var b []byte
+	b = binary.LittleEndian.AppendUint64(b, uint64(len(buckets)))
+	for _, bk := range buckets {
+		b = binary.LittleEndian.AppendUint32(b, bk.key)
+		b = append(b, bk.part...)
+	}
+
+	return b
+}
+
+func TestCraftedDeletionVectorRoaringValidation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	const refURI = "s3://lake/tbl/data/a.parquet"
+
+	type bucket struct {
+		key  uint32
+		part []byte
+	}
+	pack := func(bks ...bucket) []byte {
+		raw := make([]struct {
+			key  uint32
+			part []byte
+		}, len(bks))
+		for i, bk := range bks {
+			raw[i].key = bk.key
+			raw[i].part = bk.part
+		}
+
+		return craftRoaring64Buckets(raw)
+	}
+
+	malformedCases := []struct {
+		name        string
+		roaringData []byte
+		cardinality int64
+	}{
+		{
+			name:        "unsorted_array_container_700_100_800",
+			roaringData: pack(bucket{key: 0, part: craftRoaring32Array(0, []uint16{700, 100, 800})}),
+			cardinality: 3,
+		},
+		{
+			name: "unsorted_64bit_bucket_keys_1_0",
+			roaringData: pack(
+				bucket{key: 1, part: craftRoaring32Array(0, []uint16{5})},
+				bucket{key: 0, part: craftRoaring32Array(0, []uint16{3})},
+			),
+			cardinality: 2,
+		},
+		{
+			name:        "unsorted_run_intervals",
+			roaringData: pack(bucket{key: 0, part: craftRoaring32Runs(0, 10, [][2]uint16{{20, 5}, {10, 3}})}),
+			cardinality: 10,
+		},
+		{
+			name:        "overlapping_run_intervals",
+			roaringData: pack(bucket{key: 0, part: craftRoaring32Runs(0, 10, [][2]uint16{{10, 5}, {12, 3}})}),
+			cardinality: 10,
+		},
+		{
+			name:        "mismatched_bitset_popcount",
+			roaringData: pack(bucket{key: 0, part: craftRoaring32Bitset(0, 5000, []uint16{1, 7, 64})}),
+			cardinality: 5000,
+		},
+	}
+
+	for _, tc := range malformedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dvBlob := wrapRawRoaring64InDV1(tc.roaringData)
+			if _, err := ParseDeletionVectorV1(dvBlob); !errors.Is(err, ErrInvalidDeletionVector) {
+				t.Fatalf("ParseDeletionVectorV1: got %v, want ErrInvalidDeletionVector", err)
+			}
+
+			puffinBytes, off, length := wrapDV1InPuffinContainer(t, refURI, dvBlob, tc.cardinality)
+			if _, err := ReadPuffinDeletionVectors(puffinBytes, "lake"); !errors.Is(err, ErrInvalidDeletionVector) {
+				t.Fatalf("ReadPuffinDeletionVectors: got %v, want ErrInvalidDeletionVector", err)
+			}
+
+			store := objstore.NewMemStore()
+			putMemBytes(t, store, "tbl/data/bad.puffin", puffinBytes)
+			_, err := LoadDeletionVector(ctx, store, "lake", "", nil, &DeletionVectorRef{
+				FilePath:               "s3://lake/tbl/data/bad.puffin",
+				FileSizeBytes:          int64(len(puffinBytes)),
+				ContentOffset:          off,
+				ContentSizeInBytes:     length,
+				Cardinality:            tc.cardinality,
+				HasCardinality:         true,
+				ReferencedDataFile:     refURI,
+				DataFileRecordCount:    100_000,
+				HasDataFileRecordCount: true,
+			}, nil)
+			if !errors.Is(err, ErrInvalidDeletionVector) {
+				t.Fatalf("LoadDeletionVector: got %v, want ErrInvalidDeletionVector", err)
+			}
+		})
+	}
+
+	t.Run("empty_32bit_bucket_all_empty_card_0", func(t *testing.T) {
+		dvBlob := wrapRawRoaring64InDV1(pack(bucket{key: 0, part: craftRoaring32Empty()}))
+		bm, err := ParseDeletionVectorV1(dvBlob)
+		if err != nil {
+			t.Fatalf("ParseDeletionVectorV1 empty bucket: %v", err)
+		}
+		if !bm.IsEmpty() || bm.Count() != 0 {
+			t.Fatalf("expected empty bitmap, got %v (count=%d)", bm, bm.Count())
+		}
+
+		puffinBytes, off, length := wrapDV1InPuffinContainer(t, refURI, dvBlob, 0)
+		dvs, err := ReadPuffinDeletionVectors(puffinBytes, "lake")
+		if err != nil {
+			t.Fatalf("ReadPuffinDeletionVectors empty bucket: %v", err)
+		}
+		if got := dvs[refURI]; got == nil || !got.IsEmpty() {
+			t.Fatalf("expected empty bitmap for %s, got %v", refURI, got)
+		}
+
+		store := objstore.NewMemStore()
+		putMemBytes(t, store, "tbl/data/empty.puffin", puffinBytes)
+		for _, recs := range []int64{0, 1200} {
+			loaded, err := LoadDeletionVector(ctx, store, "lake", "", nil, &DeletionVectorRef{
+				FilePath:               "s3://lake/tbl/data/empty.puffin",
+				FileSizeBytes:          int64(len(puffinBytes)),
+				ContentOffset:          off,
+				ContentSizeInBytes:     length,
+				Cardinality:            0,
+				HasCardinality:         true,
+				ReferencedDataFile:     refURI,
+				DataFileRecordCount:    recs,
+				HasDataFileRecordCount: true,
+			}, nil)
+			if err != nil || loaded == nil || !loaded.IsEmpty() {
+				t.Fatalf("LoadDeletionVector(recs=%d): bm=%v err=%v", recs, loaded, err)
+			}
+		}
+	})
+
+	t.Run("empty_32bit_bucket_key0_before_valid_key1_java_iceberg", func(t *testing.T) {
+		const highPos = (uint64(1) << 32) | 7
+		dvBlob := wrapRawRoaring64InDV1(pack(
+			bucket{key: 0, part: craftRoaring32Empty()},
+			bucket{key: 1, part: craftRoaring32Array(0, []uint16{7})},
+		))
+		bm, err := ParseDeletionVectorV1(dvBlob)
+		if err != nil {
+			t.Fatalf("ParseDeletionVectorV1 Java empty key0 bucket: %v", err)
+		}
+		if bm.Count() != 1 || !bm.Contains(highPos) || bm.Contains(7) {
+			t.Fatalf("unexpected decoded bitmap: %v (count=%d)", bm, bm.Count())
+		}
+
+		puffinBytes, off, length := wrapDV1InPuffinContainer(t, refURI, dvBlob, 1)
+		store := objstore.NewMemStore()
+		putMemBytes(t, store, "tbl/data/java-high.puffin", puffinBytes)
+
+		// Valid when DataFileRecordCount > highPos.
+		loaded, err := LoadDeletionVector(ctx, store, "lake", "", nil, &DeletionVectorRef{
+			FilePath:               "s3://lake/tbl/data/java-high.puffin",
+			FileSizeBytes:          int64(len(puffinBytes)),
+			ContentOffset:          off,
+			ContentSizeInBytes:     length,
+			Cardinality:            1,
+			HasCardinality:         true,
+			ReferencedDataFile:     refURI,
+			DataFileRecordCount:    int64(highPos) + 1,
+			HasDataFileRecordCount: true,
+		}, nil)
+		if err != nil || !loaded.Equal(goaring64.Of(highPos)) {
+			t.Fatalf("LoadDeletionVector valid highPos: bm=%v err=%v", loaded, err)
+		}
+
+		// Rejected when DataFileRecordCount <= highPos.
+		_, err = LoadDeletionVector(ctx, store, "lake", "", nil, &DeletionVectorRef{
+			FilePath:               "s3://lake/tbl/data/java-high.puffin",
+			FileSizeBytes:          int64(len(puffinBytes)),
+			ContentOffset:          off,
+			ContentSizeInBytes:     length,
+			Cardinality:            1,
+			HasCardinality:         true,
+			ReferencedDataFile:     refURI,
+			DataFileRecordCount:    1200,
+			HasDataFileRecordCount: true,
+		}, nil)
+		if !errors.Is(err, ErrInvalidDeletionVector) {
+			t.Fatalf("LoadDeletionVector out-of-bounds highPos: got %v, want ErrInvalidDeletionVector", err)
+		}
+	})
+
+	t.Run("nil_bitmap_encoding_and_cached_pos_delete_immutability", func(t *testing.T) {
+		rawNil, offsNil, err := EncodePuffinDeletionVectors([]PuffinDeletionVectorEntry{
+			{ReferencedDataFile: refURI, SnapshotID: 1, SequenceNumber: 1, Bitmap: nil},
+		})
+		if err != nil || len(offsNil) != 1 {
+			t.Fatalf("EncodePuffinDeletionVectors nil bitmap: err=%v", err)
+		}
+		dvs, err := ReadPuffinDeletionVectors(rawNil, "lake")
+		if err != nil || dvs[refURI] == nil || !dvs[refURI].IsEmpty() {
+			t.Fatalf("ReadPuffinDeletionVectors nil bitmap: dvs=%v err=%v", dvs, err)
+		}
+
+		// Merging two v2 positional delete Parquet files must not mutate MetadataCache entries.
+		type posDelRow struct {
+			FilePath string `parquet:"file_path"`
+			Pos      int64  `parquet:"pos"`
+		}
+		posSchema := parquet.NewSchema("pos_del", parquet.Group{
+			"file_path": parquet.FieldID(parquet.String(), 2147483546),
+			"pos":       parquet.FieldID(parquet.Int(64), 2147483545),
+		})
+		store := objstore.NewMemStore()
+		putMemBytes(t, store, "tbl/data/pos1.parquet", writeTestParquetBytes(t, []posDelRow{
+			{FilePath: refURI, Pos: 1},
+		}, posSchema))
+		putMemBytes(t, store, "tbl/data/pos2.parquet", writeTestParquetBytes(t, []posDelRow{
+			{FilePath: refURI, Pos: 5},
+		}, posSchema))
+
+		mc := NewMetadataCache(DefaultIcebergMetaCacheBytes, nil, nil)
+		merged, err := LoadPositionDeletes(ctx, store, "lake", "", mc, []FileScanTask{{
+			DataFilePath:   refURI,
+			RecordCount:    10,
+			SequenceNumber: 1,
+			PosDeleteFiles: []DeleteFileRef{
+				{FilePath: "s3://lake/tbl/data/pos1.parquet", SequenceNumber: 2, Content: 1},
+				{FilePath: "s3://lake/tbl/data/pos2.parquet", SequenceNumber: 3, Content: 1},
+			},
+		}}, nil)
+		if err != nil || !merged[refURI].Equal(goaring64.Of(1, 5)) {
+			t.Fatalf("merged pos deletes = %v, err = %v", merged[refURI], err)
+		}
+
+		// Subsequent query where only pos1 applies (e.g. snapshot at seq 2 / data at seq 2)
+		// must still observe {1} from MetadataCache without {5} leaked into it!
+		single, err := LoadPositionDeletes(ctx, store, "lake", "", mc, []FileScanTask{{
+			DataFilePath:   refURI,
+			RecordCount:    10,
+			SequenceNumber: 1,
+			PosDeleteFiles: []DeleteFileRef{
+				{FilePath: "s3://lake/tbl/data/pos1.parquet", SequenceNumber: 2, Content: 1},
+			},
+		}}, nil)
+		if err != nil || !single[refURI].Equal(goaring64.Of(1)) {
+			t.Fatalf("cached pos1 bitmap was mutated: got %v, err=%v", single[refURI], err)
+		}
+	})
 }

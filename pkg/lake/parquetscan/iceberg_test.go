@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"hash/crc32"
 	"slices"
 	"testing"
 	"time"
 
-	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/lynxbase/goaring/goaring64"
 	"github.com/lynxbase/parquet-go"
 	"github.com/lynxbase/parquet-go/format"
 
@@ -288,8 +290,7 @@ func TestIcebergV2AndV3DeletesZeroStage2PayloadForDeletedRows(t *testing.T) {
 
 	// Puffin v3 deletion-vector-v1 deleting positions {0, 1, 2, 3, 5}
 	// (conforming v3 writer: incorporates legacy v2 positional delete {3}).
-	dvBM := roaring64.New()
-	dvBM.AddMany([]uint64{0, 1, 2, 3, 5})
+	dvBM := goaring64.Of(0, 1, 2, 3, 5)
 	puffinBytes, dvOffs, err := catalog.EncodePuffinDeletionVectors([]catalog.PuffinDeletionVectorEntry{
 		{ReferencedDataFile: "s3://lake/tbl/data/d1.parquet", SnapshotID: 10, SequenceNumber: 3, Bitmap: dvBM},
 	})
@@ -640,4 +641,262 @@ func putIcebergTwoSnapshotTable(t *testing.T, store *objstore.MemStore, f1, f2 [
 	})
 	putBytes(t, store, "wh/logs/metadata/v2.metadata.json", metaRaw)
 	putBytes(t, store, "wh/logs/metadata/version-hint.text", []byte("2\n"))
+}
+
+func buildCraftedDVPuffin(t *testing.T, refURI string, roaring64Bytes []byte, cardinality int64) ([]byte, int64, int64) {
+	t.Helper()
+	payload := make([]byte, 0, 4+len(roaring64Bytes))
+	payload = append(payload, 0xD1, 0xD3, 0x39, 0x64)
+	payload = append(payload, roaring64Bytes...)
+
+	dvBlob := make([]byte, 0, 4+len(payload)+4)
+	dvBlob = binary.BigEndian.AppendUint32(dvBlob, uint32(len(payload)))
+	dvBlob = append(dvBlob, payload...)
+	dvBlob = binary.BigEndian.AppendUint32(dvBlob, crc32.ChecksumIEEE(payload))
+
+	var buf bytes.Buffer
+	buf.WriteString("PFA1")
+	off := int64(buf.Len())
+	buf.Write(dvBlob)
+	length := int64(len(dvBlob))
+
+	footerJSON, err := json.Marshal(map[string]any{
+		"blobs": []map[string]any{{
+			"type":              catalog.PuffinDeletionVectorBlobType,
+			"snapshot-id":       10,
+			"sequence-number":   2,
+			"fields":            []int32{-1},
+			"offset":            off,
+			"length":            length,
+			"compression-codec": "none",
+			"properties": map[string]string{
+				"referenced-data-file": refURI,
+				"cardinality":          fmt.Sprintf("%d", cardinality),
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf.WriteString("PFA1")
+	buf.Write(footerJSON)
+	var tail [12]byte
+	binary.LittleEndian.PutUint32(tail[0:4], uint32(len(footerJSON)))
+	binary.LittleEndian.PutUint32(tail[4:8], 0)
+	copy(tail[8:12], "PFA1")
+	buf.Write(tail[:])
+
+	return buf.Bytes(), off, length
+}
+
+func TestIcebergMultiRGUnsortedAndJavaCompatDeletionVectors(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Write a 1,200-row Parquet file split across two 600-row RowGroups.
+	type row struct {
+		ID int64 `parquet:"id"`
+	}
+	pqSchema := parquet.NewSchema("root", parquet.Group{
+		"id": parquet.FieldID(parquet.Int(64), 1),
+	})
+	var pqBuf bytes.Buffer
+	pw := parquet.NewGenericWriter[row](&pqBuf, pqSchema)
+	rows := make([]row, 1200)
+	for i := range rows {
+		rows[i] = row{ID: int64(i)}
+	}
+	if _, err := pw.Write(rows[:600]); err != nil {
+		t.Fatal(err)
+	}
+	if err := pw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pw.Write(rows[600:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := pw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dataBytes := pqBuf.Bytes()
+	const dataURI = "s3://lake/tbl/data/multi-rg.parquet"
+
+	metaRaw, _ := json.Marshal(map[string]any{
+		"format-version":      3,
+		"table-uuid":          "ghsa-dv-uuid",
+		"location":            "s3://lake/tbl",
+		"current-schema-id":   0,
+		"current-snapshot-id": 10,
+		"schemas": []map[string]any{{
+			"schema-id": 0,
+			"type":      "struct",
+			"fields": []map[string]any{
+				{"id": 1, "name": "id", "required": true, "type": "long"},
+			},
+		}},
+		"snapshots": []map[string]any{{
+			"snapshot-id":     10,
+			"sequence-number": 2,
+			"schema-id":       0,
+			"manifest-list":   "s3://lake/tbl/metadata/snap-10.avro",
+		}},
+	})
+	snap, err := catalog.ParseTableMetadata(metaRaw, "s3://lake/tbl/metadata/v1.metadata.json", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeArray32 := func(vals ...uint16) []byte {
+		var b []byte
+		b = binary.LittleEndian.AppendUint32(b, 12346) // cookiePlain
+		b = binary.LittleEndian.AppendUint32(b, 1)     // 1 container
+		b = binary.LittleEndian.AppendUint16(b, 0)     // container key 0
+		b = binary.LittleEndian.AppendUint16(b, uint16(len(vals)-1))
+		b = binary.LittleEndian.AppendUint32(b, 16)
+		for _, v := range vals {
+			b = binary.LittleEndian.AppendUint16(b, v)
+		}
+
+		return b
+	}
+	makeEmpty32 := func() []byte {
+		var b []byte
+		b = binary.LittleEndian.AppendUint32(b, 12346)
+		b = binary.LittleEndian.AppendUint32(b, 0)
+
+		return b
+	}
+	makeRuns32 := func(card uint16, runs [][2]uint16) []byte {
+		var b []byte
+		b = binary.LittleEndian.AppendUint32(b, 12347)
+		b = append(b, 0x01)
+		b = binary.LittleEndian.AppendUint16(b, 0)
+		b = binary.LittleEndian.AppendUint16(b, card-1)
+		b = binary.LittleEndian.AppendUint16(b, uint16(len(runs)))
+		for _, r := range runs {
+			b = binary.LittleEndian.AppendUint16(b, r[0])
+			b = binary.LittleEndian.AppendUint16(b, r[1])
+		}
+
+		return b
+	}
+	makeBitset32 := func(claimedCard uint16) []byte {
+		var b []byte
+		b = binary.LittleEndian.AppendUint32(b, 12346)
+		b = binary.LittleEndian.AppendUint32(b, 1)
+		b = binary.LittleEndian.AppendUint16(b, 0)
+		b = binary.LittleEndian.AppendUint16(b, claimedCard-1)
+		b = binary.LittleEndian.AppendUint32(b, 16)
+		bits := make([]byte, 8192)
+		bits[0] = 1
+
+		return append(b, bits...)
+	}
+
+	type bucket struct {
+		key  uint32
+		part []byte
+	}
+	pack64 := func(bks ...bucket) []byte {
+		var b []byte
+		b = binary.LittleEndian.AppendUint64(b, uint64(len(bks)))
+		for _, bk := range bks {
+			b = binary.LittleEndian.AppendUint32(b, bk.key)
+			b = append(b, bk.part...)
+		}
+
+		return b
+	}
+
+	runCountWorkers2 := func(store *objstore.MemStore, puffinBytes []byte, off, length, card int64) (int64, error) {
+		putBytes(t, store, "tbl/data/multi-rg.parquet", dataBytes)
+		putBytes(t, store, "tbl/data/dv.puffin", puffinBytes)
+		task := catalog.FileScanTask{
+			DataFilePath:   dataURI,
+			FileSizeBytes:  int64(len(dataBytes)),
+			RecordCount:    1200,
+			SequenceNumber: 1,
+			DeletionVector: &catalog.DeletionVectorRef{
+				FilePath:               "s3://lake/tbl/data/dv.puffin",
+				FileSizeBytes:          int64(len(puffinBytes)),
+				ContentOffset:          off,
+				ContentSizeInBytes:     length,
+				Cardinality:            card,
+				HasCardinality:         true,
+				SequenceNumber:         2,
+				ReferencedDataFile:     dataURI,
+				DataFileRecordCount:    1200,
+				HasDataFileRecordCount: true,
+			},
+		}
+		src, err := parquetscan.OpenIceberg(ctx, []catalog.FileScanTask{task}, snap, parquetscan.IcebergSourceOptions{
+			Store:  store,
+			Bucket: "lake",
+		})
+		if err != nil {
+			return 0, err
+		}
+		defer func() { _ = src.Close() }()
+
+		comp, err := query.Compile(`source=t | stats count() as cnt`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := irplan.Plan(comp.Plan, irplan.Options{Now: time.Now(), Ctx: ctx})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := exec.RunExternal(ctx, src, plan, exec.Options{Workers: 2})
+		if err != nil {
+			return 0, err
+		}
+
+		return res.Value(0, 0).Int, nil
+	}
+
+	// 1. GHSA-5v4m-r9rh-pv5m reproducer: unsorted array container [700, 100, 800]
+	// across 2x600-row RowGroups queried with Workers: 2 (`stats count()`), plus
+	// unsorted 64-bit keys, unsorted/overlapping runs, and mismatched bitset popcount.
+	for _, tc := range []struct {
+		name  string
+		bytes []byte
+		card  int64
+	}{
+		{"unsorted_array_700_100_800", pack64(bucket{0, makeArray32(700, 100, 800)}), 3},
+		{"unsorted_keys_1_0", pack64(bucket{1, makeArray32(1)}, bucket{0, makeArray32(1)}), 2},
+		{"overlapping_runs", pack64(bucket{0, makeRuns32(10, [][2]uint16{{10, 5}, {12, 3}})}), 10},
+		{"mismatched_bitset_popcount", pack64(bucket{0, makeBitset32(5000)}), 5000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := objstore.NewMemStore()
+			pf, off, length := buildCraftedDVPuffin(t, dataURI, tc.bytes, tc.card)
+			_, err := runCountWorkers2(store, pf, off, length, tc.card)
+			if !errors.Is(err, catalog.ErrInvalidDeletionVector) {
+				t.Fatalf("%s: got err=%v, want ErrInvalidDeletionVector", tc.name, err)
+			}
+		})
+	}
+
+	// 2. Empty 32-bit bucket (all-empty DV with cardinality 0) queried with Workers: 2 -> 1200 rows.
+	t.Run("empty_32bit_bucket_card_0", func(t *testing.T) {
+		store := objstore.NewMemStore()
+		pf, off, length := buildCraftedDVPuffin(t, dataURI, pack64(bucket{0, makeEmpty32()}), 0)
+		cnt, err := runCountWorkers2(store, pf, off, length, 0)
+		if err != nil || cnt != 1200 {
+			t.Fatalf("empty 32-bit bucket count=%d err=%v, want 1200 nil", cnt, err)
+		}
+	})
+
+	// 3. Java Iceberg empty bucket key=0 + valid bucket key=1 validated against 1,200-row DataFileRecordCount.
+	t.Run("java_empty_key0_high_key1_bounds_check", func(t *testing.T) {
+		store := objstore.NewMemStore()
+		pf, off, length := buildCraftedDVPuffin(t, dataURI, pack64(
+			bucket{0, makeEmpty32()},
+			bucket{1, makeArray32(5)},
+		), 1)
+		_, err := runCountWorkers2(store, pf, off, length, 1)
+		if !errors.Is(err, catalog.ErrInvalidDeletionVector) {
+			t.Fatalf("expected ErrInvalidDeletionVector for key=1 position >= 1200, got %v", err)
+		}
+	})
 }

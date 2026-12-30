@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/lynxbase/goaring/goaring64"
 
 	"github.com/lynxbase/lynxdb/pkg/lake/indexer"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
@@ -53,7 +53,7 @@ type LakeFile struct {
 	ETag               string
 	PartitionValues    map[string]any
 	FieldIDByName      map[string]int32    // Iceberg schema evolution remap
-	PositionalDeletes  *roaring64.Bitmap   // nil when no positional deletes or Puffin DV apply
+	PositionalDeletes  *goaring64.Bitmap   // nil when no positional deletes or Puffin DV apply
 	HasEqualityDeletes bool                // forces Tier 0 off and adds equality-delete key cols to Stage 1
 	EqualityDeleteCols []int32             // Iceberg FieldIDs required for equality-delete verification
 	EqualityDeleteSets []EqualityDeleteSet // parsed active equality delete tuples for Tier 1/2 enforcement

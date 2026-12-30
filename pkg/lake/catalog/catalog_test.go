@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/lynxbase/goaring/goaring64"
 	"github.com/lynxbase/parquet-go"
 	"github.com/pierrec/lz4/v4"
 
@@ -57,8 +57,7 @@ func TestS3PrefixCatalogAndHivePartitions(t *testing.T) {
 
 func TestDeletionVectorV1RoundTripAndCorruptCRC(t *testing.T) {
 	t.Parallel()
-	bm := roaring64.New()
-	bm.AddMany([]uint64{0, 5, 16383, 16384, 1_000_000, 1<<33 + 7})
+	bm := goaring64.Of(0, 5, 16383, 16384, 1_000_000, 1<<33+7)
 
 	enc, err := EncodeDeletionVectorV1(bm)
 	if err != nil {
@@ -68,8 +67,8 @@ func TestDeletionVectorV1RoundTripAndCorruptCRC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseDeletionVectorV1: %v", err)
 	}
-	if !got.Equals(bm) {
-		t.Fatalf("bitmap mismatch: got card %d want %d", got.GetCardinality(), bm.GetCardinality())
+	if !got.Equal(bm) {
+		t.Fatalf("bitmap mismatch: got card %d want %d", got.Count(), bm.Count())
 	}
 
 	// Flip a byte in the Roaring64 payload -> must fail CRC32 validation.
@@ -160,8 +159,7 @@ func TestIcebergCatalogSchemaEvolutionAndDeletes(t *testing.T) {
 
 	// Iceberg v3 Puffin deletion-vector-v1 targeting f1.parquet rows {1, 2} at sequence 3
 	// (conforming v3 writer: incorporates legacy v2 positional delete row 1 plus row 2).
-	dvBM := roaring64.New()
-	dvBM.AddMany([]uint64{1, 2})
+	dvBM := goaring64.Of(1, 2)
 	puffinBytes, dvOffs, err := EncodePuffinDeletionVectors([]PuffinDeletionVectorEntry{
 		{
 			ReferencedDataFile: "s3://lake/tbl/data/f1.parquet",
@@ -330,7 +328,7 @@ func TestIcebergCatalogSchemaEvolutionAndDeletes(t *testing.T) {
 		t.Fatalf("unexpected FieldIDByName: %+v", f1.FieldIDByName)
 	}
 	// f1 must have positional delete row 1 (Parquet) + row 2 (Puffin DV).
-	if f1.PositionalDeletes == nil || !f1.PositionalDeletes.Contains(1) || !f1.PositionalDeletes.Contains(2) || f1.PositionalDeletes.GetCardinality() != 2 {
+	if f1.PositionalDeletes == nil || !f1.PositionalDeletes.Contains(1) || !f1.PositionalDeletes.Contains(2) || f1.PositionalDeletes.Count() != 2 {
 		t.Fatalf("unexpected f1 positional deletes: %v", f1.PositionalDeletes)
 	}
 	// f1 (seq=1) must have equality delete (seq=2 > 1); f2 (seq=3) must NOT (seq=2 < 3).
@@ -391,9 +389,7 @@ func TestDecodePuffinDVBlobBoundsOversizedLZ4(t *testing.T) {
 	const refURI = "s3://lake/tbl/data/f1.parquet"
 
 	// 1. Valid small LZ4-compressed deletion-vector-v1 blob must decode cleanly.
-	validBM := roaring64.New()
-	validBM.Add(3)
-	validBM.Add(17)
+	validBM := goaring64.Of(3, 17)
 	validDV, err := EncodeDeletionVectorV1(validBM)
 	if err != nil {
 		t.Fatal(err)

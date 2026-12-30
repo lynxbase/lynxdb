@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/lynxbase/goaring/goaring64"
 	"github.com/lynxbase/parquet-go/encoding/thrift"
 	"github.com/lynxbase/parquet-go/format"
 
@@ -104,7 +104,7 @@ func encodeEqualityRowKey(dst []byte, cols []*vec.Column, row int) []byte {
 
 // LoadPositionDeletes loads and merges all Iceberg v2 positional delete Parquet
 // files and Iceberg v3 Puffin deletion-vector-v1 blobs referenced by tasks into
-// a per-DataFilePath *roaring64.Bitmap. Each unique delete file is read once
+// a per-DataFilePath *goaring64.Bitmap. Each unique delete file is read once
 // and cached in metaCache / L1 / NVMe.
 func LoadPositionDeletes(
 	ctx context.Context,
@@ -114,22 +114,22 @@ func LoadPositionDeletes(
 	metaCache *MetadataCache,
 	tasks []FileScanTask,
 	budget *mem.Budget,
-) (map[string]*roaring64.Bitmap, error) {
+) (map[string]*goaring64.Bitmap, error) {
 	if len(tasks) == 0 {
 		return nil, nil
 	}
-	var out map[string]*roaring64.Bitmap
-	addBM := func(dataPath string, bm *roaring64.Bitmap) {
+	var out map[string]*goaring64.Bitmap
+	addBM := func(dataPath string, bm *goaring64.Bitmap) {
 		if bm == nil || bm.IsEmpty() {
 			return
 		}
 		if out == nil {
-			out = make(map[string]*roaring64.Bitmap)
+			out = make(map[string]*goaring64.Bitmap)
 		}
 		if existing := out[dataPath]; existing != nil {
-			existing.Or(bm)
+			out[dataPath] = goaring64.Or(nil, existing, bm)
 		} else {
-			out[dataPath] = bm.Clone()
+			out[dataPath] = bm
 		}
 	}
 
@@ -158,7 +158,7 @@ func LoadPositionDeletes(
 
 	// 2. Deduplicate legacy Iceberg v2 positional delete Parquet files across
 	// tasks that do NOT have an applicable v3 DeletionVector.
-	posCache := make(map[string]map[string]*roaring64.Bitmap)
+	posCache := make(map[string]map[string]*goaring64.Bitmap)
 	for i := range tasks {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -197,7 +197,7 @@ func loadPosDeleteParquetMap(
 	metaCache *MetadataCache,
 	delPath string,
 	budget *mem.Budget,
-) (map[string]*roaring64.Bitmap, error) {
+) (map[string]*goaring64.Bitmap, error) {
 	canonURI := canonicalIcebergURI(delPath, bucket)
 	if metaCache != nil {
 		if cached, ok := metaCache.getPosDeleteMap(canonURI); ok {
@@ -243,7 +243,7 @@ func loadPosDeleteParquetMap(
 	sc := parquetpage.NewDecodeScratch(budget)
 	defer sc.Close()
 
-	out := make(map[string]*roaring64.Bitmap)
+	builders := make(map[string]*goaring64.Builder)
 	var pathCol, posCol vec.Column
 	for rgIdx := range fileMeta.RowGroups {
 		rg := &fileMeta.RowGroups[rgIdx]
@@ -270,13 +270,18 @@ func loadPosDeleteParquetMap(
 				continue
 			}
 			targetURI := canonicalIcebergURI(string(pathCol.Bytes(i)), bucket)
-			bm := out[targetURI]
-			if bm == nil {
-				bm = roaring64.New()
-				out[targetURI] = bm
+			bd := builders[targetURI]
+			if bd == nil {
+				bd = new(goaring64.Builder)
+				builders[targetURI] = bd
 			}
-			bm.Add(uint64(pos))
+			bd.Add(uint64(pos))
 		}
+	}
+
+	out := make(map[string]*goaring64.Bitmap, len(builders))
+	for uri, bd := range builders {
+		out[uri] = bd.Bitmap(nil)
 	}
 
 	if metaCache != nil {

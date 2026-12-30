@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/lynxbase/goaring/goaring64"
 	"github.com/lynxbase/parquet-go"
 	"github.com/lynxbase/parquet-go/compress/snappy"
 	"github.com/lynxbase/parquet-go/compress/zstd"
@@ -499,10 +499,8 @@ func TestIcebergDeletesAndSchemaEvolution(t *testing.T) {
 
 	// Build a direct catalog returning f1 & f2 with FieldID evolution ("body" -> 4),
 	// positional deletes (Parquet + Puffin DV), and equality deletes on f1 only.
-	dvF1 := roaring64.New()
-	dvF1.AddMany([]uint64{1, 2}) // pos delete + puffin DV
-	dvF2 := roaring64.New()
-	dvF2.Add(0) // puffin DV only on f2
+	dvF1 := goaring64.Of(1, 2) // pos delete + puffin DV
+	dvF2 := goaring64.Of(0)    // puffin DV only on f2
 
 	evolvedFields := map[string]int32{
 		"id":            1,
