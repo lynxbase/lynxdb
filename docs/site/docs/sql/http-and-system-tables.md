@@ -25,7 +25,7 @@ parameters on `GET /api/v1/sql` and raw-body `POST /api/v1/sql`:
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `q` / `query` | string | SQL query text (for raw `text/plain` or `application/sql` POST, send SQL in the request body) |
-| `format` | string | Output format: `json` (default, standard LynxDB envelope), `ndjson`, `csv`, or `tsv` (streamed directly) |
+| `format` | string | Output format: `json` (default, standard LynxDB envelope), `ndjson`, `csv`, or `tsv` (row-oriented export after query execution) |
 | `from`, `to` | string | Inclusive start and exclusive end time bounds (aliases: `earliest`, `latest`) |
 | `limit`, `offset` | integer | Pagination controls (default `limit` from `query.default_result_limit`) |
 | `exact_total` | boolean | Count all rows before paging (default `false`) |
@@ -41,7 +41,7 @@ curl -s http://localhost:3100/api/v1/sql \
   -H 'Content-Type: application/json' \
   -d '{"q": "SELECT service, count(*) AS n FROM main GROUP BY ALL ORDER BY n DESC", "from": "-1h"}'
 
-# Raw SQL body streamed as NDJSON
+# Export a SQL result page as NDJSON
 curl -s 'http://localhost:3100/api/v1/sql?format=ndjson&from=-1h' \
   -H 'Content-Type: application/sql' \
   --data-binary "SELECT service, count(*) AS n FROM main GROUP BY ALL"
@@ -51,6 +51,35 @@ curl -s 'http://localhost:3100/api/v1/sql/explain?analyze=true' \
   -H 'Content-Type: text/plain' \
   --data-binary "SELECT count(*) FROM main WHERE status >= 500"
 ```
+
+### Incremental results versus row-oriented exports
+
+`/api/v1/sql?format=ndjson` (or `csv` / `tsv`) executes the query, then
+writes the requested result page directly from the columnar result. The
+request pagination parameters `limit` and `offset` still apply. NDJSON on
+this endpoint contains data rows only, without a final metadata record.
+
+To receive rows as the query produces batches, use `POST /api/v1/query/stream`
+with `lang: "sql"` instead. For example, on a server with access logs in
+`main`:
+
+```bash
+curl -fsSN http://localhost:3100/api/v1/query/stream \
+  -H 'Content-Type: application/json' \
+  -d '{"lang":"sql","q":"SELECT host, status FROM main WHERE status >= 500 LIMIT 100","format":"ndjson"}'
+```
+
+A scan with a filter and projection can deliver rows before the scan finishes.
+The stream does not send provisional aggregate values: a query with `GROUP BY`
+or a blocking sort or join emits rows only when the corresponding blocking
+stage finishes. Use SQL `LIMIT` to bound the output rather than the HTTP
+`limit` parameter; the stream route rejects pagination parameters.
+
+Read NDJSON one line at a time (an HTTP chunk is not necessarily a row).
+A successful stream ends with a `__meta` object; the terminal record is not a
+data row. Check it for errors before treating the received data as complete.
+See [query streaming](../api/query.md#post-querystream) for the full completion,
+error and cancellation contract.
 
 ## ClickHouse HTTP protocol (`/ch`)
 
