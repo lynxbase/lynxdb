@@ -34,6 +34,9 @@ const (
 	// Minimum deletion-vector-v1 frame size: 4-byte length + 4-byte magic + 4-byte CRC32.
 	minDVFrameBytes = 4 + 4 + 4
 
+	// Maximum decompressed size of an LZ4-compressed deletion-vector-v1 Puffin blob.
+	maxDecompressedDVBytes = 64 << 20
+
 	// Puffin container constants matching the Puffin v1 spec.
 	puffinMagicBytesLen        = 4
 	puffinMinContainerBytes    = 4 + 4 + 12
@@ -238,9 +241,12 @@ func decodePuffinDVBlob(raw []byte, codec string) (*roaring64.Bitmap, error) {
 	case "", "none":
 	case "lz4":
 		zr := lz4.NewReader(bytes.NewReader(raw))
-		dec, err := io.ReadAll(io.LimitReader(zr, 64<<20))
+		dec, err := io.ReadAll(io.LimitReader(zr, maxDecompressedDVBytes+1))
 		if err != nil {
 			return nil, fmt.Errorf("%w: lz4 decompress: %v", ErrInvalidDeletionVector, err)
+		}
+		if len(dec) > maxDecompressedDVBytes {
+			return nil, fmt.Errorf("%w: lz4 payload exceeds %d bytes", ErrInvalidDeletionVector, maxDecompressedDVBytes)
 		}
 		raw = dec
 	default:

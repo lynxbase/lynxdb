@@ -3,13 +3,17 @@ package catalog
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/lynxbase/parquet-go"
+	"github.com/pierrec/lz4/v4"
 
+	"github.com/lynxbase/lynxdb/pkg/lake/lxidx"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
 )
 
@@ -338,5 +342,126 @@ func TestIcebergCatalogSchemaEvolutionAndDeletes(t *testing.T) {
 	}
 	if f2.HasEqualityDeletes || f2.PositionalDeletes != nil {
 		t.Fatalf("expected no deletes on f2 (seq=3), got eq=%v pos=%v", f2.HasEqualityDeletes, f2.PositionalDeletes)
+	}
+}
+
+func buildTestLZ4Puffin(t *testing.T, refURI string, compressedBlob []byte, cardinality string) ([]byte, int64, int64) {
+	t.Helper()
+	var buf bytes.Buffer
+	buf.WriteString(lxidx.PuffinMagic)
+	off := int64(buf.Len())
+	buf.Write(compressedBlob)
+	length := int64(len(compressedBlob))
+
+	props := map[string]string{
+		"referenced-data-file": refURI,
+	}
+	if cardinality != "" {
+		props["cardinality"] = cardinality
+	}
+	footerJSON, err := json.Marshal(lxidx.PuffinFileMetadata{
+		Blobs: []lxidx.PuffinBlobMetadata{{
+			Type:             PuffinDeletionVectorBlobType,
+			SnapshotID:       1,
+			SequenceNumber:   1,
+			Fields:           []int32{-1},
+			Offset:           off,
+			Length:           length,
+			CompressionCodec: "lz4",
+			Properties:       props,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf.WriteString(lxidx.PuffinMagic)
+	buf.Write(footerJSON)
+	var tail [12]byte
+	binary.LittleEndian.PutUint32(tail[0:4], uint32(len(footerJSON)))
+	binary.LittleEndian.PutUint32(tail[4:8], 0)
+	copy(tail[8:12], lxidx.PuffinMagic)
+	buf.Write(tail[:])
+
+	return buf.Bytes(), off, length
+}
+
+func TestDecodePuffinDVBlobBoundsOversizedLZ4(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	const refURI = "s3://lake/tbl/data/f1.parquet"
+
+	// 1. Valid small LZ4-compressed deletion-vector-v1 blob must decode cleanly.
+	validBM := roaring64.New()
+	validBM.Add(3)
+	validBM.Add(17)
+	validDV, err := EncodeDeletionVectorV1(validBM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var validLZ4 bytes.Buffer
+	zw := lz4.NewWriter(&validLZ4)
+	if _, err := zw.Write(validDV); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	validPuffin, validOff, validLen := buildTestLZ4Puffin(t, refURI, validLZ4.Bytes(), "2")
+	dvs, err := ReadPuffinDeletionVectors(validPuffin, "lake")
+	if err != nil {
+		t.Fatalf("ReadPuffinDeletionVectors valid lz4: %v", err)
+	}
+	if got := dvs[refURI]; got == nil || !got.Contains(3) || !got.Contains(17) {
+		t.Fatalf("unexpected decoded lz4 bitmap: %v", got)
+	}
+	store := objstore.NewMemStore()
+	putMemBytes(t, store, "tbl/data/valid-lz4.puffin", validPuffin)
+	loaded, err := LoadDeletionVector(ctx, store, "lake", "", NewMetadataCache(1<<20, nil, nil), &DeletionVectorRef{
+		FilePath:           "s3://lake/tbl/data/valid-lz4.puffin",
+		FileSizeBytes:      int64(len(validPuffin)),
+		ReferencedDataFile: refURI,
+		ContentOffset:      validOff,
+		ContentSizeInBytes: validLen,
+		Cardinality:        2,
+		HasCardinality:     true,
+	}, nil)
+	if err != nil || loaded == nil || !loaded.Contains(3) || !loaded.Contains(17) {
+		t.Fatalf("LoadDeletionVector valid lz4 failed: bm=%v err=%v", loaded, err)
+	}
+
+	// 2. Oversized LZ4 payload (64 MiB + 1 zero bytes -> ~256 KiB compressed) must fail with ErrInvalidDeletionVector.
+	var bombLZ4 bytes.Buffer
+	bzw := lz4.NewWriter(&bombLZ4)
+	zeros := make([]byte, 1<<20)
+	for range maxDecompressedDVBytes >> 20 {
+		if _, err := bzw.Write(zeros); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := bzw.Write([]byte{0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := bzw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	bombPuffin, bombOff, bombLen := buildTestLZ4Puffin(t, refURI, bombLZ4.Bytes(), "0")
+
+	_, err = ReadPuffinDeletionVectors(bombPuffin, "lake")
+	if !errors.Is(err, ErrInvalidDeletionVector) || !strings.Contains(err.Error(), "lz4 payload exceeds") {
+		t.Fatalf("ReadPuffinDeletionVectors oversized lz4: got %v, want ErrInvalidDeletionVector", err)
+	}
+
+	putMemBytes(t, store, "tbl/data/bomb-lz4.puffin", bombPuffin)
+	_, err = LoadDeletionVector(ctx, store, "lake", "", NewMetadataCache(1<<20, nil, nil), &DeletionVectorRef{
+		FilePath:           "s3://lake/tbl/data/bomb-lz4.puffin",
+		FileSizeBytes:      int64(len(bombPuffin)),
+		ReferencedDataFile: refURI,
+		ContentOffset:      bombOff,
+		ContentSizeInBytes: bombLen,
+		Cardinality:        0,
+		HasCardinality:     true,
+	}, nil)
+	if !errors.Is(err, ErrInvalidDeletionVector) || !strings.Contains(err.Error(), "lz4 payload exceeds") {
+		t.Fatalf("LoadDeletionVector oversized lz4: got %v, want ErrInvalidDeletionVector", err)
 	}
 }
