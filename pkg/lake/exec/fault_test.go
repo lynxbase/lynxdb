@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -27,6 +28,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/lake/lxidx"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
 	"github.com/lynxbase/lynxdb/pkg/objstore/cache"
+	"github.com/lynxbase/lynxdb/pkg/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/query"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -999,4 +1001,168 @@ func (s staticRegistry) Lookup(_ context.Context, _ []indexer.Task) (map[string]
 }
 func (s staticRegistry) Publish(_ context.Context, _ indexer.Task, _ indexer.SidecarRef) error {
 	return nil
+}
+
+func TestLakeSourceRecoversWorkerPanic(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	const baseTime = int64(1_700_000_000_000_000_000)
+
+	srcStore := objstore.NewMemStore()
+	idxStore := objstore.NewMemStore()
+	reg, err := indexer.NewShadowPrefixRegistry(indexer.ShadowRegistryOptions{
+		Store:              idxStore,
+		IndexBucket:        "idx",
+		IndexPrefix:        "p/",
+		KeyPrefix:          "p/",
+		DeferManifestFlush: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for f := range 4 {
+		rows := makeOtelRows(f, 200, baseTime, "")
+		pqBytes := writeMixedParquetFile(t, rows, f)
+		key := fmt.Sprintf("lake/f%d.parquet", f)
+		meta := putBytes(t, srcStore, key, pqBytes)
+		task := indexer.Task{
+			SourceURI:  "s3://src/" + key,
+			SourceSize: meta.Size,
+			SourceETag: meta.ETag,
+		}
+		res, berr := indexer.BuildSidecar(ctx, srcStore, idxStore, task, indexer.BuildOptions{
+			IndexBucket:      "idx",
+			IndexPrefix:      "p/",
+			IndexKeyPrefix:   "p/",
+			Registry:         reg,
+			VBlockRows:       4096,
+			MaxOverheadRatio: 10.0,
+		})
+		if berr != nil {
+			t.Fatal(berr)
+		}
+		if err := reg.Publish(ctx, task, res.Ref); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reg.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	plan := compilePPL(t, "where match(body, 'timeout') | fields _time, body")
+
+	for _, workers := range []int{1, 4} {
+		t.Run(fmt.Sprintf("planning_workers_%d", workers), func(t *testing.T) {
+			faultIdx := objstore.NewFaultStore(idxStore)
+			var sidecarReads atomic.Int32
+			faultIdx.SetHook(func(op objstore.Op, key string, _ int64) objstore.FaultAction {
+				if op == objstore.OpGetRange && strings.HasSuffix(key, ".lxidx") && sidecarReads.Add(1) == 2 {
+					panic("synthetic planning panic")
+				}
+
+				return objstore.FaultAction{}
+			})
+			src := &lakeexec.LakeSource{
+				Catalog:     &catalog.S3PrefixCatalog{Store: srcStore, Bucket: "src"},
+				Registry:    reg,
+				SourceStore: srcStore,
+				IndexStore:  faultIdx,
+				TableURI:    "s3://src/lake/",
+				Metrics:     lakeexec.NewMetrics(nil),
+			}
+			_, err := exec.RunLake(ctx, src, plan, exec.Options{Workers: workers})
+			pe, ok := errors.AsType[*panicerr.Error](err)
+			if !ok {
+				t.Fatalf("workers=%d: got err=%T (%v), want *panicerr.Error", workers, err, err)
+			}
+			if pe.Value != "synthetic planning panic" {
+				t.Fatalf("workers=%d: got panic value=%v, want synthetic planning panic", workers, pe.Value)
+			}
+		})
+
+		t.Run(fmt.Sprintf("scanning_tier1_workers_%d", workers), func(t *testing.T) {
+			faultSrc := objstore.NewFaultStore(srcStore)
+			var pqReads atomic.Int32
+			faultSrc.SetHook(func(op objstore.Op, _ string, _ int64) objstore.FaultAction {
+				if op == objstore.OpGetRange && pqReads.Add(1) == 2 {
+					panic("synthetic tier1 scan panic")
+				}
+
+				return objstore.FaultAction{}
+			})
+			src := &lakeexec.LakeSource{
+				Catalog:     &catalog.S3PrefixCatalog{Store: srcStore, Bucket: "src"},
+				Registry:    reg,
+				SourceStore: faultSrc,
+				IndexStore:  idxStore,
+				TableURI:    "s3://src/lake/",
+				Metrics:     lakeexec.NewMetrics(nil),
+			}
+			_, err := exec.RunLake(ctx, src, plan, exec.Options{Workers: workers})
+			pe, ok := errors.AsType[*panicerr.Error](err)
+			if !ok {
+				t.Fatalf("workers=%d: got err=%T (%v), want *panicerr.Error", workers, err, err)
+			}
+			if pe.Value != "synthetic tier1 scan panic" {
+				t.Fatalf("workers=%d: got panic value=%v, want synthetic tier1 scan panic", workers, pe.Value)
+			}
+		})
+
+		t.Run(fmt.Sprintf("scanning_tier2_workers_%d", workers), func(t *testing.T) {
+			faultSrc := objstore.NewFaultStore(srcStore)
+			var pqReads atomic.Int32
+			faultSrc.SetHook(func(op objstore.Op, _ string, _ int64) objstore.FaultAction {
+				if op == objstore.OpGetRange && pqReads.Add(1) == 3 {
+					panic("synthetic tier2 scan panic")
+				}
+
+				return objstore.FaultAction{}
+			})
+			src := &lakeexec.LakeSource{
+				Catalog:         &catalog.S3PrefixCatalog{Store: srcStore, Bucket: "src"},
+				SourceStore:     faultSrc,
+				TableURI:        "s3://src/lake/",
+				DisableSidecars: true,
+				Metrics:         lakeexec.NewMetrics(nil),
+			}
+			_, err := exec.RunLake(ctx, src, plan, exec.Options{Workers: workers})
+			pe, ok := errors.AsType[*panicerr.Error](err)
+			if !ok {
+				t.Fatalf("workers=%d: got err=%T (%v), want *panicerr.Error", workers, err, err)
+			}
+			if pe.Value != "synthetic tier2 scan panic" {
+				t.Fatalf("workers=%d: got panic value=%v, want synthetic tier2 scan panic", workers, pe.Value)
+			}
+		})
+
+		t.Run(fmt.Sprintf("run_parallel_callback_workers_%d", workers), func(t *testing.T) {
+			src := &lakeexec.LakeSource{
+				Catalog:     &catalog.S3PrefixCatalog{Store: srcStore, Bucket: "src"},
+				Registry:    reg,
+				SourceStore: srcStore,
+				IndexStore:  idxStore,
+				TableURI:    "s3://src/lake/",
+				Metrics:     lakeexec.NewMetrics(nil),
+			}
+			var batches atomic.Int32
+			_, err := src.RunParallel(ctx, exec.LakePlan{
+				MinTime:     math.MinInt64,
+				MaxTime:     math.MaxInt64,
+				ProjectCols: []string{"body"},
+			}, exec.Options{Workers: workers}, workers, func(_ int, _ *exec.LakeBatch) error {
+				if batches.Add(1) == 2 {
+					panic("synthetic parallel callback panic")
+				}
+
+				return nil
+			})
+			pe, ok := errors.AsType[*panicerr.Error](err)
+			if !ok {
+				t.Fatalf("workers=%d: got err=%T (%v), want *panicerr.Error", workers, err, err)
+			}
+			if pe.Value != "synthetic parallel callback panic" {
+				t.Fatalf("workers=%d: got panic value=%v, want synthetic parallel callback panic", workers, pe.Value)
+			}
+		})
+	}
 }

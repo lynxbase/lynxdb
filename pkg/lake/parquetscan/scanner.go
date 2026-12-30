@@ -25,6 +25,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/objstore"
 	"github.com/lynxbase/lynxdb/pkg/objstore/cache"
 	"github.com/lynxbase/lynxdb/pkg/objstore/s3"
+	"github.com/lynxbase/lynxdb/pkg/panicerr"
 )
 
 // SourceOptions configures a Parquet external Source.
@@ -246,7 +247,8 @@ func (s *Source) Close() error {
 
 // Scan implements exec.ExternalSource, running 4-level pruning and two-stage
 // late materialization across parallel workers.
-func (s *Source) Scan(ctx context.Context, req exec.ExternalScanReq, fn func(workerID int, batch *exec.ExternalBatch) error) error {
+func (s *Source) Scan(ctx context.Context, req exec.ExternalScanReq, fn func(workerID int, batch *exec.ExternalBatch) error) (err error) {
+	defer panicerr.Recover(&err)
 	if s == nil || len(s.files) == 0 {
 		return nil
 	}
@@ -462,11 +464,13 @@ func (s *Source) Scan(ctx context.Context, req exec.ExternalScanReq, fn func(wor
 		}
 	}
 
+	var panics panicerr.Group
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for wid := 0; wid < workers; wid++ {
 		go func(workerID int) {
 			defer wg.Done()
+			defer panics.Recover(setErr)
 			st := newRGWorkerState(req)
 			defer st.Close()
 			for {
@@ -493,6 +497,9 @@ func (s *Source) Scan(ctx context.Context, req exec.ExternalScanReq, fn func(wor
 	}
 	wg.Wait()
 
+	if err := panics.Err(); err != nil {
+		return err
+	}
 	if p := firstErr.Load(); p != nil {
 		return budget.Check(*p)
 	}

@@ -20,6 +20,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/lake/parquetpage"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
+	"github.com/lynxbase/lynxdb/pkg/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -645,7 +646,8 @@ func (s *LakeSource) planSplits(
 	plan exec.LakePlan,
 	opts exec.Options,
 	workers int,
-) ([]*splitAssignment, *exec.LakeTier0Outcome, error) {
+) (_ []*splitAssignment, _ *exec.LakeTier0Outcome, err error) {
+	defer panicerr.Recover(&err)
 	files, err := s.resolveFiles(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -693,13 +695,17 @@ func (s *LakeSource) planSplits(
 	if workers <= 1 || len(files) <= 1 {
 		tier0 := &exec.LakeTier0Outcome{}
 		assignments := make([]*splitAssignment, 0, len(files))
+		commit := false
+		defer func() {
+			if !commit {
+				for _, a := range assignments {
+					a.closeSidecar()
+				}
+			}
+		}()
 		for _, f := range files {
 			a, t0, perr := s.planOneFile(ctx, hotCtx, f, refs, plan, opts, budget)
 			if perr != nil {
-				for _, prev := range assignments {
-					prev.closeSidecar()
-				}
-
 				return nil, nil, perr
 			}
 			if t0.handled {
@@ -713,6 +719,7 @@ func (s *LakeSource) planSplits(
 		if !tier0.Handled {
 			tier0 = nil
 		}
+		commit = true
 
 		return assignments, tier0, nil
 	}
@@ -725,12 +732,22 @@ func (s *LakeSource) planSplits(
 		stop    atomic.Bool
 		errMu   sync.Mutex
 		first   error
+		panics  panicerr.Group
 		wg      sync.WaitGroup
 	)
+	setErr := func(e error) {
+		errMu.Lock()
+		if first == nil {
+			first = e
+		}
+		errMu.Unlock()
+		stop.Store(true)
+	}
 	wg.Add(nWorkers)
 	for w := range nWorkers {
 		go func(slot int) {
 			defer wg.Done()
+			defer panics.Recover(setErr)
 			localT0 := &tier0Parts[slot]
 			for !stop.Load() {
 				i := int(nextIdx.Add(1)) - 1
@@ -739,12 +756,7 @@ func (s *LakeSource) planSplits(
 				}
 				a, t0, perr := s.planOneFile(ctx, hotCtx, files[i], refs, plan, opts, budget)
 				if perr != nil {
-					errMu.Lock()
-					if first == nil {
-						first = perr
-					}
-					errMu.Unlock()
-					stop.Store(true)
+					setErr(perr)
 
 					return
 				}
@@ -758,6 +770,15 @@ func (s *LakeSource) planSplits(
 	}
 	wg.Wait()
 
+	if perr := panics.Err(); perr != nil {
+		for _, a := range slots {
+			if a != nil {
+				a.closeSidecar()
+			}
+		}
+
+		return nil, nil, perr
+	}
 	if first != nil {
 		for _, a := range slots {
 			if a != nil {
@@ -840,20 +861,29 @@ func (s *LakeSource) planOneFile(
 
 		return &splitAssignment{file: f, useRaw: true}, tier0FileResult{}, nil
 	}
+	keepSidecar := false
+	defer func() {
+		if !keepSidecar {
+			if ix != nil {
+				_ = ix.Close()
+			}
+			if ixSrc != nil {
+				_ = ixSrc.Close()
+			}
+		}
+	}()
 
 	// Attempt Tier 0 metadata-only execution (0 Parquet GETs).
 	t0Res, t0Err := tryTier0File(ctx, ix, f, plan, opts)
 	if t0Err != nil {
 		if ctx.Err() != nil {
-			_ = ix.Close()
-			_ = ixSrc.Close()
-
 			return nil, tier0FileResult{}, ctx.Err()
 		}
 		// Runtime .lxidx corruption during Tier 0 WORD_DIRS/WORD_LISTS -> evict and fallback to Tier 2.
 		evictSidecarCache(ixSrc)
 		_ = ix.Close()
 		_ = ixSrc.Close()
+		ix, ixSrc = nil, nil
 		s.recordFallback(fallbackReasonCorrupt)
 		if s.OnCorruptSidecar != nil {
 			s.OnCorruptSidecar(f, ref, t0Err)
@@ -863,11 +893,10 @@ func (s *LakeSource) planOneFile(
 	}
 
 	if t0Res.handled && t0Res.allSettled {
-		_ = ix.Close()
-		_ = ixSrc.Close()
-
 		return nil, t0Res, nil
 	}
+
+	keepSidecar = true
 
 	return &splitAssignment{
 		file:             f,
@@ -968,7 +997,13 @@ func (h *hybridStream) Close() error {
 	return nil
 }
 
-func (h *hybridStream) Next(ctx context.Context, dst *exec.LakeBatch) (bool, error) {
+func (h *hybridStream) Next(ctx context.Context, dst *exec.LakeBatch) (_ bool, err error) {
+	defer func() {
+		if err != nil {
+			_ = h.Close()
+		}
+	}()
+	defer panicerr.Recover(&err)
 	for {
 		if err := ctx.Err(); err != nil {
 			return false, err
@@ -1090,7 +1125,7 @@ func (s *LakeSource) RunParallel(
 	opts exec.Options,
 	workers int,
 	fn func(slot int, batch *exec.LakeBatch) error,
-) (*exec.LakeTier0Outcome, error) {
+) (_ *exec.LakeTier0Outcome, err error) {
 	budget := opts.Budget
 	if budget == nil {
 		budget = s.Budget
@@ -1115,11 +1150,31 @@ func (s *LakeSource) RunParallel(
 	}()
 
 	workers = max(1, min(workers, len(assignments)))
+	if workers == 1 {
+		defer panicerr.Recover(&err)
+		var blk BlockBatch
+		var lb exec.LakeBatch
+		for i, a := range assignments {
+			if cerr := ctx.Err(); cerr != nil {
+				return tier0, cerr
+			}
+			assignments[i] = nil
+			if rerr := s.runOneAssignment(ctx, a, plan, opts, budget, &blk, &lb, func(b *exec.LakeBatch) error {
+				return fn(0, b)
+			}); rerr != nil {
+				return tier0, rerr
+			}
+		}
+
+		return tier0, nil
+	}
+
 	var (
 		nextIdx atomic.Int64
 		stop    atomic.Bool
 		errMu   sync.Mutex
 		first   error
+		panics  panicerr.Group
 		wg      sync.WaitGroup
 	)
 
@@ -1136,6 +1191,7 @@ func (s *LakeSource) RunParallel(
 	for slot := range workers {
 		go func(slot int) {
 			defer wg.Done()
+			defer panics.Recover(setErr)
 			var blk BlockBatch
 			var lb exec.LakeBatch
 			for !stop.Load() {
@@ -1163,6 +1219,10 @@ func (s *LakeSource) RunParallel(
 	}
 	wg.Wait()
 
+	if perr := panics.Err(); perr != nil {
+		return nil, perr
+	}
+
 	return tier0, first
 }
 
@@ -1176,6 +1236,7 @@ func (s *LakeSource) runOneAssignment(
 	lb *exec.LakeBatch,
 	emit func(*exec.LakeBatch) error,
 ) error {
+	defer a.closeSidecar()
 	var resumeRawAt uint64
 	needRaw := a.useRaw || !a.hasSidecar
 
@@ -1184,6 +1245,7 @@ func (s *LakeSource) runOneAssignment(
 		sp.ref = a.ref
 		a.ix = nil
 		a.ixSrc = nil
+		defer func() { _ = sp.Close() }()
 
 		for {
 			ok, err := sp.Next(ctx, blk)
