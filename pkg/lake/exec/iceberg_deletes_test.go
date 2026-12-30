@@ -992,3 +992,205 @@ func TestIcebergEqualityDeleteSignedZeroDecimalWidenAndAvroAlias(t *testing.T) {
 		})
 	}
 }
+
+type staticDeleteCatalog struct {
+	files []catalog.LakeFile
+}
+
+func (c staticDeleteCatalog) ListFiles(_ context.Context, _ string, _ int64) ([]catalog.LakeFile, error) {
+	return c.files, nil
+}
+
+func TestTier0Tier1Tier2PositionalDeleteFiltering(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srcStore := objstore.NewMemStore()
+	idxStore := objstore.NewMemStore()
+
+	type logRow struct {
+		Timestamp int64  `parquet:"_time,timestamp(nanosecond)"`
+		ID        int64  `parquet:"id"`
+		Body      string `parquet:"body"`
+		Val       int64  `parquet:"val"`
+	}
+
+	const rowsPerFile = 8192 // 2 VBlocks of 4096 rows per file
+	baseTS := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).UnixNano()
+
+	reg, err := indexer.NewShadowPrefixRegistry(indexer.ShadowRegistryOptions{
+		Store:              idxStore,
+		IndexBucket:        "idx",
+		IndexPrefix:        "del/",
+		KeyPrefix:          "del/",
+		DeferManifestFlush: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build two files with distinct delete patterns:
+	// - File 0: scattered & consecutive deletes across both 4096-row VBlocks (including boundaries 0, 4095, 4096, 8191).
+	// - File 1: scattered deletes in VBlock 0 and 100%-deleted VBlock 1 [4096..8191].
+	var bd0 goaring64.Builder
+	for _, p := range []uint64{0, 1, 2, 34, 68, 102, 4095, 4096, 4097, 8191} {
+		bd0.Add(p)
+	}
+	for p := uint64(5); p < rowsPerFile; p += 19 {
+		bd0.Add(p)
+	}
+	bm0 := bd0.Bitmap(nil)
+
+	var bd1 goaring64.Builder
+	for p := uint64(0); p < 4096; p += 23 {
+		bd1.Add(p)
+	}
+	bd1.AddSpan(4096, rowsPerFile-1)
+	bm1 := bd1.Bitmap(nil)
+
+	bms := []*goaring64.Bitmap{bm0, bm1}
+	var lakeFiles []catalog.LakeFile
+
+	var (
+		wantAllCount     int64
+		wantAllSum       int64
+		wantCommonCount  int64
+		wantCommonSum    int64
+		wantRareCount    int64
+		wantRareSum      int64
+		wantValGe10Count int64
+		wantValGe10Sum   int64
+	)
+
+	for f := range 2 {
+		rows := make([]logRow, rowsPerFile)
+		for i := range rowsPerFile {
+			id := int64(f*100_000 + i)
+			body := fmt.Sprintf("ordinary event seq=%d", i)
+			isCommon := i%34 == 0 // ~121 candidates per 4096-row VBlock (> 16 candidates!)
+			isRare := i%900 == 7  // 5 candidates per 4096-row VBlock (<= 16 candidates!)
+			switch {
+			case isCommon && isRare:
+				body = "commontok raretok event"
+			case isCommon:
+				body = "commontok batch event"
+			case isRare:
+				body = "raretok needle event"
+			}
+			val := int64(i % 25)
+			rows[i] = logRow{
+				Timestamp: baseTS + int64(f*rowsPerFile+i)*int64(time.Millisecond),
+				ID:        id,
+				Body:      body,
+				Val:       val,
+			}
+
+			if !bms[f].Contains(uint64(i)) {
+				wantAllCount++
+				wantAllSum += id
+				if isCommon {
+					wantCommonCount++
+					wantCommonSum += id
+				}
+				if isRare {
+					wantRareCount++
+					wantRareSum += id
+				}
+				if val >= 10 {
+					wantValGe10Count++
+					wantValGe10Sum += id
+				}
+			}
+		}
+
+		var buf bytes.Buffer
+		w := parquet.NewGenericWriter[logRow](&buf, parquet.MaxRowsPerRowGroup(4096))
+		if _, err := w.Write(rows); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		key := fmt.Sprintf("tbl/f%d.parquet", f)
+		meta := putBytes(t, srcStore, key, buf.Bytes())
+		uri := "s3://del-lake/" + key
+		task := indexer.Task{SourceURI: uri, SourceSize: meta.Size, SourceETag: meta.ETag}
+		res, err := indexer.BuildSidecar(ctx, srcStore, idxStore, task, indexer.BuildOptions{
+			IndexBucket:      "idx",
+			IndexPrefix:      "del/",
+			IndexKeyPrefix:   "del/",
+			Registry:         reg,
+			VBlockRows:       4096,
+			MaxOverheadRatio: 10.0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.Publish(ctx, task, res.Ref); err != nil {
+			t.Fatal(err)
+		}
+		lakeFiles = append(lakeFiles, catalog.LakeFile{
+			URI:               uri,
+			Size:              meta.Size,
+			ETag:              meta.ETag,
+			PositionalDeletes: bms[f],
+		})
+	}
+	if err := reg.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	cat := staticDeleteCatalog{files: lakeFiles}
+
+	cases := []struct {
+		name      string
+		ppl       string
+		wantCount int64
+		wantSum   int64
+		hasSum    bool
+	}{
+		// Tier 0 Rank count fast paths:
+		{"tier0_total_count", "source=main | stats count() as cnt", wantAllCount, 0, false},
+		{"tier0_word_count", "source=main | where match(body, 'commontok') | stats count() as cnt", wantCommonCount, 0, false},
+		// Tier 1 hasCandidates && len(candA) > 16 (~121 candidates per VBlock) + deletes:
+		{"tier1_gt16_candidates_sum", "source=main | where match(body, 'commontok') | stats count() as cnt, sum(id) as s", wantCommonCount, wantCommonSum, true},
+		// Tier 1 hasCandidates && len(candA) <= 16 (5 candidates per VBlock) + deletes:
+		{"tier1_le16_candidates_sum", "source=main | where match(body, 'raretok') | stats count() as cnt, sum(id) as s", wantRareCount, wantRareSum, true},
+		// Tier 1 !hasCandidates (numeric predicate, no word narrowing) + ordered Cursor delete subtraction:
+		{"tier1_no_candidates_numeric_filter", "source=main | where val >= 10 | stats count() as cnt, sum(id) as s", wantValGe10Count, wantValGe10Sum, true},
+		{"tier1_no_candidates_unfiltered_sum", "source=main | stats count() as cnt, sum(id) as s", wantAllCount, wantAllSum, true},
+	}
+
+	for _, disableSidecars := range []bool{false, true} {
+		mode := "tier0_tier1_sidecar"
+		if disableSidecars {
+			mode = "tier2_raw_fallback"
+		}
+		for _, workers := range []int{1, 2} {
+			for _, tc := range cases {
+				t.Run(fmt.Sprintf("%s/w%d/%s", mode, workers, tc.name), func(t *testing.T) {
+					src := &lakeexec.LakeSource{
+						Catalog:         cat,
+						Registry:        reg,
+						SourceStore:     srcStore,
+						IndexStore:      idxStore,
+						TableURI:        "s3://del-lake/tbl/",
+						DisableSidecars: disableSidecars,
+						Metrics:         lakeexec.NewMetrics(nil),
+					}
+					res, err := exec.RunLake(ctx, src, compileLakeQuery(t, tc.ppl, query.DialectPPL), exec.Options{Workers: workers})
+					if err != nil {
+						t.Fatalf("RunLake: %v", err)
+					}
+					if gotCnt := res.Value(0, 0).Int; gotCnt != tc.wantCount {
+						t.Fatalf("count=%d, want %d", gotCnt, tc.wantCount)
+					}
+					if tc.hasSum {
+						if gotSum := res.Value(0, 1).Int; gotSum != tc.wantSum {
+							t.Fatalf("sum=%d, want %d", gotSum, tc.wantSum)
+						}
+					}
+				})
+			}
+		}
+	}
+}

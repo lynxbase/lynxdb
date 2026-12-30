@@ -147,19 +147,8 @@ func countDeletesInRange(bm *goaring64.Bitmap, start uint64, count uint32) uint6
 	if bm == nil || count == 0 || bm.IsEmpty() {
 		return 0
 	}
-	end := start + uint64(count)
-	c := bm.Cursor()
-	c.Seek(start)
-	var n uint64
-	for {
-		pos, ok := c.Next()
-		if !ok || pos >= end {
-			break
-		}
-		n++
-	}
 
-	return n
+	return bm.Rank(start+uint64(count)) - bm.Rank(start)
 }
 
 func hasDeletesInRange(bm *goaring64.Bitmap, start uint64, count uint32) bool {

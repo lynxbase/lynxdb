@@ -299,13 +299,31 @@ func (sp *RawParquetSplit) Next(ctx context.Context, dst *BlockBatch) (bool, err
 
 		// Build surviving row IDs after Iceberg positional / Puffin DV subtraction.
 		sp.rgRowsBuf = sp.rgRowsBuf[:0]
+		if cap(sp.rgRowsBuf) < int(chunkRows) {
+			sp.rgRowsBuf = make([]uint32, 0, chunkRows)
+		}
 		bm := sp.file.PositionalDeletes
-		hasDels := hasDeletesInRange(bm, vbFileRowBase, chunkRows)
-		for i := range chunkRows {
-			if hasDels && bm.Contains(vbFileRowBase+uint64(i)) {
-				continue
+		if hasDeletesInRange(bm, vbFileRowBase, chunkRows) {
+			end := vbFileRowBase + uint64(chunkRows)
+			c := bm.Cursor()
+			c.Seek(vbFileRowBase)
+			next, ok := c.Next()
+			var i uint32
+			for ok && next < end {
+				delOff := uint32(next - vbFileRowBase)
+				for ; i < delOff; i++ {
+					sp.rgRowsBuf = append(sp.rgRowsBuf, vbStartInRG+i)
+				}
+				i = delOff + 1
+				next, ok = c.Next()
 			}
-			sp.rgRowsBuf = append(sp.rgRowsBuf, vbStartInRG+i)
+			for ; i < chunkRows; i++ {
+				sp.rgRowsBuf = append(sp.rgRowsBuf, vbStartInRG+i)
+			}
+		} else {
+			for i := range chunkRows {
+				sp.rgRowsBuf = append(sp.rgRowsBuf, vbStartInRG+i)
+			}
 		}
 		if len(sp.rgRowsBuf) == 0 {
 			continue

@@ -615,8 +615,28 @@ func (sp *IndexedSplit) processVBlock(ctx context.Context, vbIdx int, dst *Block
 		bm := sp.file.PositionalDeletes
 		if hasCandidates {
 			w := 0
-			for _, lr := range sp.candA {
-				if !bm.Contains(vb.FileRowOffset + uint64(lr)) {
+			if len(sp.candA) <= 16 {
+				for _, lr := range sp.candA {
+					if !bm.Contains(vb.FileRowOffset + uint64(lr)) {
+						sp.candA[w] = lr
+						w++
+					}
+				}
+			} else {
+				c := bm.Cursor()
+				c.Seek(vb.FileRowOffset + uint64(sp.candA[0]))
+				pos, ok := c.Next()
+				for _, lr := range sp.candA {
+					target := vb.FileRowOffset + uint64(lr)
+					if ok && pos < target {
+						c.Seek(target)
+						pos, ok = c.Next()
+					}
+					if ok && pos == target {
+						pos, ok = c.Next()
+
+						continue
+					}
 					sp.candA[w] = lr
 					w++
 				}
@@ -625,10 +645,25 @@ func (sp *IndexedSplit) processVBlock(ctx context.Context, vbIdx int, dst *Block
 		} else {
 			hasCandidates = true
 			sp.candA = sp.candA[:0]
-			for r := range vb.Rows {
-				if !bm.Contains(vb.FileRowOffset + uint64(r)) {
+			if cap(sp.candA) < int(vb.Rows) {
+				sp.candA = make([]uint16, 0, vb.Rows)
+			}
+			base := vb.FileRowOffset
+			end := base + uint64(vb.Rows)
+			c := bm.Cursor()
+			c.Seek(base)
+			next, ok := c.Next()
+			var r uint32
+			for ok && next < end {
+				delLocal := uint32(next - base)
+				for ; r < delLocal; r++ {
 					sp.candA = append(sp.candA, uint16(r))
 				}
+				r = delLocal + 1
+				next, ok = c.Next()
+			}
+			for ; r < vb.Rows; r++ {
+				sp.candA = append(sp.candA, uint16(r))
 			}
 		}
 		if len(sp.candA) == 0 {
