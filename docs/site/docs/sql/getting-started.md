@@ -138,13 +138,16 @@ curl -s http://localhost:3100/api/v1/sql \
   --data-binary "SELECT status, count(*) AS n FROM main GROUP BY ALL ORDER BY n DESC"
 ```
 
-Stream CSV, TSV, or NDJSON directly by setting `format`:
+Export a result page as CSV, TSV, or NDJSON by setting `format`:
 
 ```bash
 curl -sG 'http://localhost:3100/api/v1/sql' \
   --data-urlencode 'q=SELECT host, count(*) AS n FROM main GROUP BY host' \
   --data-urlencode 'format=csv'
 ```
+
+For incremental SQL query results instead of an export of an already computed
+page, use [`/api/v1/query/stream` with `lang: "sql"`](./http-and-system-tables.md#incremental-results-versus-row-oriented-exports).
 
 ### Query via ClickHouse HTTP (`/ch`)
 
