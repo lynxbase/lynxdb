@@ -24,6 +24,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
 	"github.com/lynxbase/lynxdb/pkg/objstore/cache"
+	"github.com/lynxbase/lynxdb/pkg/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/query"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -917,6 +918,101 @@ func TestWideParquetColumnPruningAcrossJoinUnionWindowCTE(t *testing.T) {
 			if ratio > tc.maxRatio {
 				t.Fatalf("%s: dataBytes=%d vs baseline=%d (ratio=%.3f, reduction=%.1f%% < %.1f%%)",
 					tc.name, gotBytes, base, ratio, reduction, (1-tc.maxRatio)*100)
+			}
+		})
+	}
+}
+
+func TestSourceScanRecoversWorkerPanic(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	type row struct {
+		ID   int64  `parquet:"id"`
+		Name string `parquet:"name"`
+	}
+	memStore := objstore.NewMemStore()
+	var objects []objstore.ObjectMeta
+	for f := range 4 {
+		rows := make([]row, 200)
+		for i := range rows {
+			rows[i] = row{ID: int64(f*1000 + i), Name: fmt.Sprintf("item-%d", i)}
+		}
+		var buf bytes.Buffer
+		w := parquet.NewGenericWriter[row](&buf, parquet.MaxRowsPerRowGroup(50))
+		if _, err := w.Write(rows); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		key := fmt.Sprintf("panic/part-%02d.parquet", f)
+		meta, err := memStore.Put(ctx, key, bytes.NewReader(buf.Bytes()), objstore.PutOptions{
+			ContentLength: int64(buf.Len()),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		objects = append(objects, meta)
+	}
+
+	for _, workers := range []int{1, 4} {
+		t.Run(fmt.Sprintf("callback_workers_%d", workers), func(t *testing.T) {
+			src, err := parquetscan.OpenStore(ctx, memStore, "bkt", objects, parquetscan.SourceOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = src.Close() }()
+
+			var calls atomic.Int32
+			err = src.Scan(ctx, exec.ExternalScanReq{
+				Paths:   []string{"id", "name"},
+				Workers: workers,
+			}, func(_ int, _ *exec.ExternalBatch) error {
+				if calls.Add(1) == 2 {
+					panic("synthetic callback panic")
+				}
+
+				return nil
+			})
+			pe, ok := errors.AsType[*panicerr.Error](err)
+			if !ok {
+				t.Fatalf("workers=%d: got err=%T (%v), want *panicerr.Error", workers, err, err)
+			}
+			if pe.Value != "synthetic callback panic" {
+				t.Fatalf("workers=%d: got panic value=%v, want synthetic callback panic", workers, pe.Value)
+			}
+		})
+
+		t.Run(fmt.Sprintf("store_read_workers_%d", workers), func(t *testing.T) {
+			fs := objstore.NewFaultStore(memStore)
+			src, err := parquetscan.OpenStore(ctx, fs, "bkt", objects, parquetscan.SourceOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = src.Close() }()
+
+			fs.SetHook(func(op objstore.Op, _ string, seq int64) objstore.FaultAction {
+				// Let footers open, then panic during data page range reads.
+				if op == objstore.OpGetRange && seq >= 4 {
+					panic("synthetic store panic")
+				}
+
+				return objstore.FaultAction{}
+			})
+
+			err = src.Scan(ctx, exec.ExternalScanReq{
+				Paths:   []string{"id", "name"},
+				Workers: workers,
+			}, func(_ int, _ *exec.ExternalBatch) error {
+				return nil
+			})
+			pe, ok := errors.AsType[*panicerr.Error](err)
+			if !ok {
+				t.Fatalf("workers=%d: got err=%T (%v), want *panicerr.Error", workers, err, err)
+			}
+			if pe.Value != "synthetic store panic" {
+				t.Fatalf("workers=%d: got panic value=%v, want synthetic store panic", workers, pe.Value)
 			}
 		})
 	}

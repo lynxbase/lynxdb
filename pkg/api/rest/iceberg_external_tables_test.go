@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/lynxbase/goaring/goaring64"
 	"github.com/lynxbase/parquet-go"
 
 	"github.com/lynxbase/lynxdb/pkg/config"
@@ -607,9 +607,8 @@ func TestIcebergV3DeletionVectorsAndFormatVersionRESTAndDirect(t *testing.T) {
 	aBytes := writeIDs(0, 1200)
 	bBytes := writeIDs(1200, 1200)
 
-	bmA, bmB := roaring64.New(), roaring64.New()
-	bmA.AddMany([]uint64{0, 1, 599, 600, 1199})
-	bmB.AddMany([]uint64{0, 2, 600, 701, 1199})
+	bmA := goaring64.Of(0, 1, 599, 600, 1199)
+	bmB := goaring64.Of(0, 2, 600, 701, 1199)
 	puffinBytes, offs, err := lakecatalog.EncodePuffinDeletionVectors([]lakecatalog.PuffinDeletionVectorEntry{
 		{ReferencedDataFile: "s3://dv-lake/tbl/data/a.parquet", SnapshotID: 200, SequenceNumber: 2, Bitmap: bmA},
 		{ReferencedDataFile: "s3://dv-lake/tbl/data/b.parquet", SnapshotID: 200, SequenceNumber: 2, Bitmap: bmB},

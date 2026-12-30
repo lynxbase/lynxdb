@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/lynxbase/goaring/goaring64"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/ir"
@@ -189,10 +189,11 @@ func BenchmarkPlanScan100ManifestsWarmCache(b *testing.B) {
 }
 
 func BenchmarkParseDeletionVectorV1_5PctOf1M(b *testing.B) {
-	bm := roaring64.New()
+	var bd goaring64.Builder
 	for i := uint64(0); i < 1_000_000; i += 20 {
-		bm.Add(i)
+		bd.Add(i)
 	}
+	bm := bd.Bitmap(nil)
 	blob, err := EncodeDeletionVectorV1(bm)
 	if err != nil {
 		b.Fatalf("EncodeDeletionVectorV1: %v", err)
@@ -202,7 +203,7 @@ func BenchmarkParseDeletionVectorV1_5PctOf1M(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		got, err := ParseDeletionVectorV1(blob)
-		if err != nil || got.GetCardinality() != 50_000 {
+		if err != nil || got.Count() != 50_000 {
 			b.Fatalf("ParseDeletionVectorV1: err=%v", err)
 		}
 	}
@@ -256,9 +257,8 @@ func BenchmarkEqualityDeleteMatchesRow(b *testing.B) {
 func BenchmarkLoadDeletionVector_SmallPackedCold(b *testing.B) {
 	ctx := context.Background()
 	store := objstore.NewMemStore()
-	bm1, bm2 := roaring64.New(), roaring64.New()
-	bm1.AddMany([]uint64{0, 1, 599, 600, 1199})
-	bm2.AddMany([]uint64{0, 2, 600, 701, 1199})
+	bm1 := goaring64.Of(0, 1, 599, 600, 1199)
+	bm2 := goaring64.Of(0, 2, 600, 701, 1199)
 	raw, offs, err := EncodePuffinDeletionVectors([]PuffinDeletionVectorEntry{
 		{ReferencedDataFile: "s3://lake/a.parquet", SnapshotID: 1, SequenceNumber: 2, Bitmap: bm1},
 		{ReferencedDataFile: "s3://lake/b.parquet", SnapshotID: 1, SequenceNumber: 2, Bitmap: bm2},
@@ -282,7 +282,7 @@ func BenchmarkLoadDeletionVector_SmallPackedCold(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		got, err := LoadDeletionVector(ctx, store, "lake", "", nil, dv, nil)
-		if err != nil || got.GetCardinality() != 5 {
+		if err != nil || got.Count() != 5 {
 			b.Fatalf("LoadDeletionVector: err=%v", err)
 		}
 	}
@@ -291,10 +291,11 @@ func BenchmarkLoadDeletionVector_SmallPackedCold(b *testing.B) {
 func BenchmarkLoadDeletionVector_WarmCache(b *testing.B) {
 	ctx := context.Background()
 	store := objstore.NewMemStore()
-	bm := roaring64.New()
+	var bd goaring64.Builder
 	for i := uint64(0); i < 100_000; i += 20 {
-		bm.Add(i)
+		bd.Add(i)
 	}
+	bm := bd.Bitmap(nil)
 	raw, offs, err := EncodePuffinDeletionVectors([]PuffinDeletionVectorEntry{
 		{ReferencedDataFile: "s3://lake/a.parquet", SnapshotID: 1, SequenceNumber: 2, Bitmap: bm},
 	})
@@ -321,7 +322,7 @@ func BenchmarkLoadDeletionVector_WarmCache(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		got, err := LoadDeletionVector(ctx, store, "lake", "", mc, dv, nil)
-		if err != nil || got.GetCardinality() != 5000 {
+		if err != nil || got.Count() != 5000 {
 			b.Fatalf("LoadDeletionVector warm: err=%v", err)
 		}
 	}

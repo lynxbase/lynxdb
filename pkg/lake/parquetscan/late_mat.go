@@ -4,11 +4,12 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math/bits"
 	"slices"
 	"strings"
 	"sync"
 
-	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/lynxbase/goaring/goaring64"
 	"github.com/lynxbase/parquet-go/format"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
@@ -417,7 +418,7 @@ func scanRowGroup(
 	tree *predNode,
 	req exec.ExternalScanReq,
 	deletes lake.DeleteBitmap,
-	posDeletes *roaring64.Bitmap,
+	posDeletes *goaring64.Bitmap,
 	eqDeletes []*catalog.EqualityDeleteFilter,
 	reader *parquetpage.Reader,
 	st *rgWorkerState,
@@ -433,37 +434,58 @@ func scanRowGroup(
 		return nil
 	}
 
-	// Fast check: advance the Roaring64 iterator directly to rgBase in
-	// O(log containers). If no deleted rows fall in [rgBase, rgBase+numRows),
-	// zero bitmap memory is touched. If all numRows are deleted, skip the row
-	// group before touching any dictionary, page index, Stage 1, or Stage 2 bytes.
+	// Fast check: for metadata-only COUNT(*) without external DeleteBitmap, use
+	// O(containers) Rank without materializing delBitsBuf. Otherwise advance a
+	// goaring64.Cursor to rgBase and batch-fill deleted positions via Fill.
+	metaOnlyCount := len(bindings) == 0 && req.Filter == nil && !hasTimeSlot && len(eqDeletes) == 0 && deletes == nil
 	var delBits vec.Bitmap
+	var rgPosDeletes *goaring64.Bitmap
 	if posDeletes != nil && !posDeletes.IsEmpty() {
 		lo := uint64(rgBase)
 		hi := uint64(rgBase + int64(numRows))
-		it := posDeletes.Iterator()
-		it.AdvanceIfNeeded(lo)
-		if it.HasNext() && it.PeekNext() < hi {
-			words := vec.BitmapWords(numRows)
-			if cap(st.delBitsBuf) < words {
-				st.delBitsBuf = make(vec.Bitmap, words)
-			} else {
-				st.delBitsBuf = st.delBitsBuf[:words]
-				clear(st.delBitsBuf)
-			}
-			delCount := 0
-			for it.HasNext() {
-				pos := it.Next()
-				if pos >= hi {
-					break
-				}
-				st.delBitsBuf.Set(int(pos - lo))
-				delCount++
-			}
-			if delCount >= numRows {
+		if metaOnlyCount {
+			rgDeleted := posDeletes.Rank(hi) - posDeletes.Rank(lo)
+			if rgDeleted >= uint64(numRows) {
 				return nil
 			}
-			delBits = st.delBitsBuf
+			if rgDeleted > 0 {
+				rgPosDeletes = posDeletes
+			}
+		} else {
+			c := posDeletes.Cursor()
+			c.Seek(lo)
+			var buf [256]uint64
+			n := c.Fill(buf[:])
+			if n > 0 && buf[0] < hi {
+				words := vec.BitmapWords(numRows)
+				if cap(st.delBitsBuf) < words {
+					st.delBitsBuf = make(vec.Bitmap, words)
+				} else {
+					st.delBitsBuf = st.delBitsBuf[:words]
+					clear(st.delBitsBuf)
+				}
+				delCount := 0
+				for {
+					done := false
+					for _, pos := range buf[:n] {
+						if pos >= hi {
+							done = true
+
+							break
+						}
+						st.delBitsBuf.Set(int(pos - lo))
+						delCount++
+					}
+					if done || n < len(buf) {
+						break
+					}
+					n = c.Fill(buf[:])
+				}
+				if delCount >= numRows {
+					return nil
+				}
+				delBits = st.delBitsBuf
+			}
 		}
 	}
 	if deletes != nil {
@@ -509,7 +531,7 @@ func scanRowGroup(
 	// Fast path: COUNT(*) with no filter columns, no payload columns, and no
 	// active equality deletes (0 data bytes read!).
 	if len(bindings) == 0 && req.Filter == nil && !hasTimeSlot && len(eqDeletes) == 0 {
-		return emitMetadataOnlyRowGroup(ctx, workerID, fh, uint32(rgIdx), intervals, delBits, st, emit)
+		return emitMetadataOnlyRowGroup(ctx, workerID, fh, uint32(rgIdx), rgBase, intervals, delBits, rgPosDeletes, st, emit)
 	}
 
 	// Order Stage 1 filter columns by smallest compressed byte size first.
@@ -1126,27 +1148,31 @@ func emitMetadataOnlyRowGroup(
 	workerID int,
 	fh *openFileHandle,
 	rgIdx uint32,
+	rgBase int64,
 	intervals []rowInterval,
 	delBits vec.Bitmap,
+	rgPosDeletes *goaring64.Bitmap,
 	st *rgWorkerState,
 	emit func(workerID int, batch *exec.ExternalBatch) error,
 ) error {
 	rgID := makeRowGroupID(fh.meta.FileID, rgIdx)
 	for _, iv := range intervals {
+		var rankStart uint64
+		if rgPosDeletes != nil {
+			rankStart = rgPosDeletes.Rank(uint64(rgBase) + uint64(iv.start))
+		}
 		for start := iv.start; start < iv.end; start += MaxBatchRows {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			end := min(start+MaxBatchRows, iv.end)
 			rows := int(end - start)
-			if delBits != nil {
-				alive := 0
-				for r := start; r < end; r++ {
-					if !delBits.Get(int(r)) {
-						alive++
-					}
-				}
-				rows = alive
+			if rgPosDeletes != nil {
+				rankEnd := rgPosDeletes.Rank(uint64(rgBase) + uint64(end))
+				rows -= int(rankEnd - rankStart)
+				rankStart = rankEnd
+			} else if delBits != nil {
+				rows -= countBitmapRange(delBits, start, end)
 			}
 			if rows == 0 {
 				continue
@@ -1170,6 +1196,41 @@ func emitMetadataOnlyRowGroup(
 	}
 
 	return nil
+}
+
+// countBitmapRange returns how many bits are set in b within [start, end) using
+// word-level popcounts and clean head/tail bit masks.
+func countBitmapRange(b vec.Bitmap, start, end uint32) int {
+	if start >= end {
+		return 0
+	}
+	limit := uint64(len(b)) << 6
+	if uint64(start) >= limit {
+		return 0
+	}
+	if uint64(end) > limit {
+		end = uint32(limit)
+	}
+	w0, b0 := start>>6, start&63
+	w1, b1 := end>>6, end&63
+	if w0 == w1 {
+		mask := ((uint64(1) << b1) - 1) &^ ((uint64(1) << b0) - 1)
+
+		return bits.OnesCount64(b[w0] & mask)
+	}
+	n := 0
+	if b0 != 0 {
+		n += bits.OnesCount64(b[w0] & (^uint64(0) << b0))
+		w0++
+	}
+	for _, w := range b[w0:w1] {
+		n += bits.OnesCount64(w)
+	}
+	if b1 != 0 {
+		n += bits.OnesCount64(b[w1] & ((uint64(1) << b1) - 1))
+	}
+
+	return n
 }
 
 func bindingCompressedSize(rg *format.RowGroup, b colBinding) int64 {

@@ -15,7 +15,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/lynxbase/goaring/goaring64"
 
 	"github.com/lynxbase/lynxdb/pkg/lake/parquetpage"
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -683,30 +683,33 @@ func (c *MetadataCache) putPuffinFooter(uri string, footer *parsedPuffinFooter, 
 	c.put(metaCacheKey{kind: entryPuffinFooter, uri: uri}, footer, max(estBytes, 1024))
 }
 
-func (c *MetadataCache) getPuffinDV(uri string, off, length int64) (*roaring64.Bitmap, bool) {
+func (c *MetadataCache) getPuffinDV(uri string, off, length int64) (*goaring64.Bitmap, bool) {
 	v, ok := c.get(metaCacheKey{kind: entryPuffinDV, uri: uri, offset: off, length: length})
 	if !ok {
 		return nil, false
 	}
 
-	return v.(*roaring64.Bitmap), true
+	return v.(*goaring64.Bitmap), true
 }
 
-func (c *MetadataCache) putPuffinDV(uri string, off, length int64, bm *roaring64.Bitmap) {
-	est := int64(bm.GetSizeInBytes()) + 256
+func (c *MetadataCache) putPuffinDV(uri string, off, length int64, bm *goaring64.Bitmap) {
+	est := int64(256)
+	if bm != nil {
+		est += int64(bm.MemSize())
+	}
 	c.put(metaCacheKey{kind: entryPuffinDV, uri: uri, offset: off, length: length}, bm, est)
 }
 
-func (c *MetadataCache) getPosDeleteMap(uri string) (map[string]*roaring64.Bitmap, bool) {
+func (c *MetadataCache) getPosDeleteMap(uri string) (map[string]*goaring64.Bitmap, bool) {
 	v, ok := c.get(metaCacheKey{kind: entryPosDeleteMap, uri: uri})
 	if !ok {
 		return nil, false
 	}
 
-	return v.(map[string]*roaring64.Bitmap), true
+	return v.(map[string]*goaring64.Bitmap), true
 }
 
-func (c *MetadataCache) putPosDeleteMap(uri string, m map[string]*roaring64.Bitmap, rawBytes int64) {
+func (c *MetadataCache) putPosDeleteMap(uri string, m map[string]*goaring64.Bitmap, rawBytes int64) {
 	c.put(metaCacheKey{kind: entryPosDeleteMap, uri: uri}, m, max(rawBytes, 4096))
 }
 

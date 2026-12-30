@@ -10,12 +10,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lynxbase/goaring/goaring64"
 	"github.com/lynxbase/parquet-go"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/lake/catalog"
 	"github.com/lynxbase/lynxdb/pkg/lake/parquetscan"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
 	"github.com/lynxbase/lynxdb/pkg/query"
@@ -240,4 +242,95 @@ func BenchmarkParquetDirectVsEphemeralIngest(b *testing.B) {
 			_ = db.Close()
 		}
 	})
+}
+
+// BenchmarkIcebergMetadataOnlyCountWithDV measures metadata-only COUNT(*) over
+// a 200K-row multi-RowGroup Iceberg data file with 5% Puffin deletion-vector-v1
+// rows using the zero-materialization goaring64.Rank fast path.
+func BenchmarkIcebergMetadataOnlyCountWithDV(b *testing.B) {
+	ctx := context.Background()
+	raw, _ := buildBenchParquet(b, 4, 50_000) // 200K rows across 4 row groups
+	store := objstore.NewMemStore()
+	if _, err := store.Put(ctx, "tbl/data/d.parquet", bytes.NewReader(raw), objstore.PutOptions{ContentLength: int64(len(raw))}); err != nil {
+		b.Fatal(err)
+	}
+
+	var bd goaring64.Builder
+	for p := uint64(0); p < 200_000; p += 20 {
+		bd.Add(p)
+	}
+	bm := bd.Bitmap(nil)
+	pf, offs, err := catalog.EncodePuffinDeletionVectors([]catalog.PuffinDeletionVectorEntry{
+		{ReferencedDataFile: "s3://bench/tbl/data/d.parquet", SnapshotID: 1, SequenceNumber: 2, Bitmap: bm},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	if _, err := store.Put(ctx, "tbl/data/dv.puffin", bytes.NewReader(pf), objstore.PutOptions{ContentLength: int64(len(pf))}); err != nil {
+		b.Fatal(err)
+	}
+
+	snap, err := catalog.ParseTableMetadata([]byte(`{
+		"format-version": 3,
+		"table-uuid": "bench-dv",
+		"location": "s3://bench/tbl",
+		"current-schema-id": 0,
+		"current-snapshot-id": 1,
+		"schemas": [{"schema-id": 0, "type": "struct", "fields": [
+			{"id": 1, "name": "status", "required": true, "type": "int"}
+		]}],
+		"snapshots": [{"snapshot-id": 1, "sequence-number": 2, "schema-id": 0, "manifest-list": "s3://bench/tbl/metadata/s1.avro"}]
+	}`), "s3://bench/tbl/metadata/v1.metadata.json", 1)
+	if err != nil {
+		b.Fatal(err)
+	}
+	tasks := []catalog.FileScanTask{{
+		DataFilePath:   "s3://bench/tbl/data/d.parquet",
+		FileSizeBytes:  int64(len(raw)),
+		RecordCount:    200_000,
+		SequenceNumber: 1,
+		DeletionVector: &catalog.DeletionVectorRef{
+			FilePath:               "s3://bench/tbl/data/dv.puffin",
+			FileSizeBytes:          int64(len(pf)),
+			ContentOffset:          offs[0][0],
+			ContentSizeInBytes:     offs[0][1],
+			Cardinality:            10_000,
+			HasCardinality:         true,
+			SequenceNumber:         2,
+			ReferencedDataFile:     "s3://bench/tbl/data/d.parquet",
+			DataFileRecordCount:    200_000,
+			HasDataFileRecordCount: true,
+		},
+	}}
+
+	mc := parquetscan.NewMetadataCache(32 << 20)
+	ic := catalog.NewMetadataCache(catalog.DefaultIcebergMetaCacheBytes, nil, nil)
+	src, err := parquetscan.OpenIceberg(ctx, tasks, snap, parquetscan.IcebergSourceOptions{
+		Store:        store,
+		Bucket:       "bench",
+		MetaCache:    mc,
+		IcebergCache: ic,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = src.Close() }()
+
+	c, err := query.CompileWith(`stats count() as cnt`, query.Options{DefaultSource: "main"})
+	if err != nil {
+		b.Fatal(err)
+	}
+	tables := singleExtTables{
+		open: func(_ context.Context, _ *ir.Scan, _ time.Time) (exec.ExternalSource, error) {
+			return src, nil
+		},
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		res, err := columnar.Run(ctx, c.Plan, tables, columnar.Options{DefaultSource: "main", Workers: 4})
+		if err != nil || res.Len() != 1 {
+			b.Fatalf("Run: err=%v len=%d", err, res.Len())
+		}
+	}
 }

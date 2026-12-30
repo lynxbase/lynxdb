@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lynxbase/goaring/goaring64"
 	"github.com/lynxbase/parquet-go"
 	"github.com/lynxbase/parquet-go/compress/snappy"
 	"github.com/lynxbase/parquet-go/compress/zstd"
@@ -330,6 +331,64 @@ func BenchmarkLakeLocalFSMmapVsMemStore(b *testing.B) {
 			if iters > 0 {
 				b.ReportMetric(float64(sidecarGets)/float64(iters), "sidecar_gets/op")
 				b.ReportMetric(float64(pqGets)/float64(iters), "pq_gets/op")
+			}
+		})
+	}
+}
+
+type benchDeleteCatalog struct {
+	files []catalog.LakeFile
+}
+
+func (c benchDeleteCatalog) ListFiles(_ context.Context, _ string, _ int64) ([]catalog.LakeFile, error) {
+	return c.files, nil
+}
+
+func BenchmarkLakePositionalDeletes(b *testing.B) {
+	ctx := context.Background()
+	fix := setupLakeBenchFixture(b, 8, 16384) // 131K rows across 8 files
+
+	rawFiles, err := fix.cat.ListFiles(ctx, "s3://bench-lake/otel/", 0)
+	if err != nil {
+		b.Fatal(err)
+	}
+	var bd goaring64.Builder
+	for p := uint64(0); p < 16384; p += 20 {
+		bd.Add(p)
+	}
+	delBM := bd.Bitmap(nil)
+	for i := range rawFiles {
+		rawFiles[i].PositionalDeletes = delBM
+	}
+	delCat := benchDeleteCatalog{files: rawFiles}
+	metrics := lakeexec.NewMetrics(nil)
+
+	for _, tc := range []struct {
+		name            string
+		ppl             string
+		disableSidecars bool
+	}{
+		{"Tier0_WordCount_Rank", "where match(body, 'timeout') | stats count()", false},
+		{"Tier1_CandGT16_CursorSeek", "where match(body, 'timeout') | stats sum(latency_ms)", false},
+		{"Tier1_NoCand_OrderedCursor", "where status_code >= 500 | stats sum(latency_ms)", false},
+		{"Tier2_Raw_OrderedCursor", "where status_code >= 500 | stats sum(latency_ms)", true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			plan := compilePPLBench(b, tc.ppl)
+			b.ReportAllocs()
+			for b.Loop() {
+				src := &lakeexec.LakeSource{
+					Catalog:         delCat,
+					Registry:        fix.reg,
+					SourceStore:     fix.srcStore,
+					IndexStore:      fix.idxStore,
+					TableURI:        "s3://bench-lake/otel/",
+					DisableSidecars: tc.disableSidecars,
+					Metrics:         metrics,
+				}
+				if _, err := exec.RunLake(ctx, src, plan, exec.Options{Workers: 4}); err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}
