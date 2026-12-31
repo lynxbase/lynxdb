@@ -1,0 +1,320 @@
+package exec_test
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
+	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
+	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
+	"github.com/lynxbase/lynxdb/pkg/vec"
+)
+
+func buildPagedFilterBodyPart(t *testing.T) ([]byte, *part.Part) {
+	t.Helper()
+	rng := rand.New(rand.NewPCG(42, 99))
+	const rows = 8192
+	common := strings.Fields("alpha beta gamma delta epsilon zeta eta theta iota kappa common shared token")
+	vocab := make([]string, 3000)
+	for i := range vocab {
+		vocab[i] = fmt.Sprintf("rare%04d", i)
+	}
+	batch := shred.NewBatch(shred.Options{TimeField: "ts"})
+	for r := range rows {
+		var sb strings.Builder
+		for k := range 12 {
+			if k > 0 {
+				sb.WriteByte(' ')
+			}
+			sb.WriteString(common[rng.IntN(len(common))])
+		}
+		for range 3 {
+			sb.WriteByte(' ')
+			sb.WriteString(vocab[rng.IntN(len(vocab))])
+		}
+		if r == 150 || r == 155 {
+			sb.WriteString(" rareneedle")
+		}
+		doc := fmt.Appendf(nil, `{"ts":%d,"scope":"s%d","body":%q}`, 1_700_000_000_000_000+int64(r)*1000, r%4, sb.String())
+		if err := batch.AddJSON(doc, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var buf bytes.Buffer
+	pw := part.NewWriter(&buf, part.Options{})
+	if err := pw.WriteBatch(batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := pw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw := bytes.Clone(buf.Bytes())
+	p, err := part.Open(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return raw, p
+}
+
+func TestAheadUseListsOnPageFilterSkipsBodyPages(t *testing.T) {
+	t.Parallel()
+	raw, p := buildPagedFilterBodyPart(t)
+	bodyID, ok := p.PathID("body")
+	if !ok {
+		t.Fatal("missing body path")
+	}
+	var b part.Block
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	ref, ok := b.Column(bodyID, vec.KindString)
+	if !ok {
+		t.Fatal("missing body string column")
+	}
+	if !ref.Paged() || !ref.HasPageFilter() {
+		t.Fatalf("expected paged column with page filter, got indexed=%v paged=%v pf=%v",
+			ref.Indexed(), ref.Paged(), ref.HasPageFilter())
+	}
+
+	// Local mmap read-ahead: Ahead(UseLists) + ScanFilteredPages must advise far
+	// less than the full column chunk and advise zero duplicate bytes on re-scan.
+	var localBytes, localCalls atomic.Int64
+	p.SetReadAhead(func(_, n int) {
+		localBytes.Add(int64(n))
+		localCalls.Add(1)
+	})
+	p.ForgetReadAhead()
+	b.Ahead([]part.Want{{ID: bodyID, Use: part.UseLists}})
+	afterFrontBytes := localBytes.Load()
+	if afterFrontBytes == 0 || afterFrontBytes >= int64(ref.DataSize())/2 {
+		t.Fatalf("Ahead(UseLists) advised %d bytes, want >0 and < %d", afterFrontBytes, ref.DataSize()/2)
+	}
+
+	hashes := tokenfilter.AppendHashes(nil, []byte("rareneedle"))
+	hits := 0
+	read, pages, _, err := b.ScanFilteredPages(ref, hashes, func(_ int, offsets []uint32, data []byte) {
+		for i := 0; i+1 < len(offsets); i++ {
+			if bytes.Contains(data[offsets[i]:offsets[i+1]], []byte("rareneedle")) {
+				hits++
+			}
+		}
+	})
+	if err != nil {
+		t.Fatalf("ScanFilteredPages: %v", err)
+	}
+	if hits != 2 || pages < 2 || read >= pages {
+		t.Fatalf("unexpected filtered scan: hits=%d read=%d pages=%d", hits, read, pages)
+	}
+	totalAdvised := localBytes.Load()
+	if totalAdvised >= int64(ref.DataSize())*3/4 {
+		t.Fatalf("total advised bytes %d too close to full chunk %d", totalAdvised, ref.DataSize())
+	}
+	callsBeforeRescan := localCalls.Load()
+	if _, _, _, err := b.ScanFilteredPages(ref, hashes, func(int, []uint32, []byte) {}); err != nil {
+		t.Fatal(err)
+	}
+	if localCalls.Load() != callsBeforeRescan {
+		t.Fatalf("re-scanning already-advised pages issued extra readAhead calls: %d -> %d",
+			callsBeforeRescan, localCalls.Load())
+	}
+
+	// Remote PartSource: Ahead(UseLists) + ScanFilteredPages must pin only the
+	// front probe + matching page (2 GETs after dir open, < 3/4 of chunk bytes).
+	src := &mockExecRemoteSource{
+		data: raw,
+		policy: part.IOPolicy{
+			CoalesceGap:     32 << 10,
+			MinReadSize:     4 << 10,
+			MaxReadSize:     4 << 20,
+			SkipHeaderCheck: true,
+		},
+	}
+	rp, err := part.OpenSource(context.Background(), src, p.TailHint())
+	if err != nil {
+		t.Fatal(err)
+	}
+	src.reset()
+	var rb part.Block
+	if err := rp.OpenBlock(0, &rb); err != nil {
+		t.Fatal(err)
+	}
+	rref, ok := rb.Column(bodyID, vec.KindString)
+	if !ok {
+		t.Fatal("remote missing body column")
+	}
+	rb.Ahead([]part.Want{{ID: bodyID, Use: part.UseLists}})
+	rHits := 0
+	rRead, rPages, _, err := rb.ScanFilteredPages(rref, hashes, func(_ int, offsets []uint32, data []byte) {
+		for i := 0; i+1 < len(offsets); i++ {
+			if bytes.Contains(data[offsets[i]:offsets[i+1]], []byte("rareneedle")) {
+				rHits++
+			}
+		}
+	})
+	rb.Release()
+	_ = rp.Close()
+	if err != nil || rHits != 2 || rRead != read || rPages != pages {
+		t.Fatalf("remote ScanFilteredPages: hits=%d read=%d/%d err=%v", rHits, rRead, rPages, err)
+	}
+	gets, fetched, pins := src.stats()
+	if pins != 0 {
+		t.Fatalf("leaked remote pins = %d", pins)
+	}
+	if fetched >= int64(rref.DataSize())*3/4 {
+		t.Fatalf("remote fetched %d bytes (%d gets), expected selective page fetch < %d",
+			fetched, gets, rref.DataSize()*3/4)
+	}
+}
+
+func TestPrefetchBatchCoalescesWordListsAndSkipsEmptyBlocks(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(77, 123))
+	vocab := make([]string, 700)
+	for i := range vocab {
+		vocab[i] = fmt.Sprintf("w%03d_%06x", i, rng.Uint32()&0xffffff)
+	}
+
+	const (
+		numBlocks = 20
+		blockRows = 4096
+	)
+	var buf bytes.Buffer
+	pw := part.NewWriter(&buf, part.Options{
+		SortKey: []string{"service"},
+		Ordered: true,
+	})
+	batch := shred.NewBatch(shred.Options{TimeField: "ts"})
+	rowID := 0
+	for blk := range numBlocks {
+		svc := "active"
+		hasMatch := true
+		if blk >= 12 {
+			svc = "quiet"
+			hasMatch = false
+		}
+		for r := range blockRows {
+			w1 := vocab[(r*5+blk*11)%len(vocab)]
+			w2 := vocab[(r*13+blk*7)%len(vocab)]
+			w3 := vocab[(r*29+blk*3)%len(vocab)]
+			body := fmt.Sprintf("ok %s %s %s", w1, w2, w3)
+			if hasMatch && r%17 == 0 {
+				body = fmt.Sprintf("error failed %s %s %s", w1, w2, w3)
+			}
+			// Keep scope large enough (>8 KiB) so read-ahead tracks it per block.
+			scope := fmt.Sprintf("scope-service-%s-component-%03d", svc, (r*31+blk)%128)
+			doc := fmt.Appendf(nil, `{"ts":%d,"service":%q,"body":%q,"scope":%q}`,
+				1_700_000_000_000_000+int64(rowID)*1000, svc, body, scope)
+			if err := batch.AddJSON(doc, 0); err != nil {
+				t.Fatal(err)
+			}
+			rowID++
+		}
+		if err := pw.WriteBatch(batch); err != nil {
+			t.Fatal(err)
+		}
+		batch.Reset()
+	}
+	if err := pw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p, err := part.Open(buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl := colstore.NewTable()
+	t.Cleanup(tbl.Close)
+	if err := tbl.Apply([]*colstore.Handle{colstore.NewHandle(p, nil)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	snap := tbl.Snapshot()
+	t.Cleanup(snap.Release)
+
+	scopeID, _ := p.PathID("scope")
+	var quietScopeRanges [][2]int
+	var sb part.Block
+	for blk := 12; blk < numBlocks; blk++ {
+		if err := p.OpenBlock(blk, &sb); err != nil {
+			t.Fatal(err)
+		}
+		ref, ok := sb.Column(scopeID, vec.KindString)
+		if ok && ref.DataSize() > 0 {
+			// Record each quiet block's scope byte span by advising into a local slice.
+			var tmp [][2]int
+			p.SetReadAhead(func(off, n int) { tmp = append(tmp, [2]int{off, off + n}) })
+			p.ForgetReadAhead()
+			sb.Ahead([]part.Want{{ID: scopeID, Use: part.UseValues}})
+			quietScopeRanges = append(quietScopeRanges, tmp...)
+		}
+	}
+
+	filter := exec.Or(
+		exec.Match(exec.Col("body", exec.KindAny), tokenfilter.Word("error").IgnoreCase()),
+		exec.Match(exec.Col("body", exec.KindAny), tokenfilter.Word("failed").IgnoreCase()),
+	)
+	plan := &exec.Aggregate{
+		Input: &exec.Scan{Filter: filter},
+		Keys:  []exec.Named{{Name: "scope", Expr: exec.Col("scope", exec.KindAny)}},
+		Aggs:  []exec.Agg{{Name: "cnt", Func: exec.Count}},
+	}
+
+	p.SetReadAhead(nil)
+	wantRes, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: 1, Forgetful: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRows := namedRows(wantRes)
+	slices.Sort(wantRows)
+
+	for _, workers := range []int{1, 2, 4} {
+		var spans [][2]int
+		var calls atomic.Int64
+		p.SetReadAhead(func(off, n int) {
+			calls.Add(1)
+			if workers == 1 {
+				spans = append(spans, [2]int{off, off + n})
+			}
+		})
+		p.ForgetReadAhead()
+		gotRes, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: workers, Forgetful: true})
+		if err != nil {
+			t.Fatalf("workers=%d Run: %v", workers, err)
+		}
+		gotRows := namedRows(gotRes)
+		slices.Sort(gotRows)
+		if !slices.Equal(gotRows, wantRows) {
+			t.Fatalf("workers=%d rows mismatch: got %d want %d", workers, len(gotRows), len(wantRows))
+		}
+		if workers == 1 {
+			for _, qr := range quietScopeRanges {
+				for _, adv := range spans {
+					if adv[0] <= qr[0] && qr[1] <= adv[1] {
+						t.Fatalf("quiet 0-match block scope range %v was advised in %v", qr, adv)
+					}
+				}
+			}
+			// Hot repeat without ForgetReadAhead must advise zero additional ranges.
+			beforeHot := calls.Load()
+			hotRes, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: 1, Forgetful: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			hotRows := namedRows(hotRes)
+			slices.Sort(hotRows)
+			if !slices.Equal(hotRows, wantRows) {
+				t.Fatal("hot repeat rows mismatch")
+			}
+			if calls.Load() != beforeHot {
+				t.Fatalf("hot repeat issued extra readAhead calls: %d -> %d", beforeHot, calls.Load())
+			}
+		}
+	}
+}

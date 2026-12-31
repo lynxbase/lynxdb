@@ -295,6 +295,8 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 		if w == nil {
 			w = newWorker(x)
 			x.workers[id] = w
+		}
+		if writers[id] == nil {
 			writers[id] = vs.NewWriter(ctx, opts.MaxKeys)
 		}
 		wr := writers[id]
@@ -399,9 +401,71 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 				}
 			}
 
-			// Filtered block (idx != nil): use sparse hex16 / dict paths before
-			// full-block DecodePackedHex16.
+			// Filtered block (idx != nil): use sparse paged / hex16 / dict paths before
+			// full-block DecodePackedHex16 or Decode.
 			slot := keyExpr.path*kindSlots + int(vec.KindString) - 1
+			if w.state[slot] != slotDecoded && (ref.Paged() || ref.Blob()) && !ref.Const() {
+				if ref.Dict() && len(idx) <= w.rows/8 {
+					c, err := w.entryCodes(keyExpr.path)
+					if err != nil {
+						return err
+					}
+					if c.Valid != nil {
+						before := len(idx)
+						idx = vec.IndexesAndBitmap(idx, c.Valid)
+						if !opts.DropNulls && len(idx) < before {
+							sawAny[id] = true
+							wr.AddNull()
+						}
+						if len(idx) == 0 {
+							return nil
+						}
+					}
+					cands := w.collectDictCodes(c, idx)
+					if len(cands) <= 256 {
+						if _, _, err := b.TextOf(ref, cands, &w.candText); err != nil {
+							return err
+						}
+						t := &w.candText
+						for k := range cands {
+							if err := addBytes(wr, t.Data[t.Offsets[k]:t.Offsets[k+1]], id); err != nil {
+								return err
+							}
+						}
+
+						return nil
+					}
+				} else if !ref.Dict() && len(idx) <= w.rows/8 {
+					if ref.Count < w.rows {
+						valid, err := w.presence(keyExpr.path, vec.KindString)
+						if err != nil {
+							return err
+						}
+						if valid != nil {
+							before := len(idx)
+							idx = vec.IndexesAndBitmap(idx, valid)
+							if !opts.DropNulls && len(idx) < before {
+								sawAny[id] = true
+								wr.AddNull()
+							}
+							if len(idx) == 0 {
+								return nil
+							}
+						}
+					}
+					if _, _, err := b.TextOf(ref, idx, &w.candText); err != nil {
+						return err
+					}
+					t := &w.candText
+					for k := range idx {
+						if err := addBytes(wr, t.Data[t.Offsets[k]:t.Offsets[k+1]], id); err != nil {
+							return err
+						}
+					}
+
+					return nil
+				}
+			}
 			if w.state[slot] != slotDecoded && !ref.Paged() && !ref.Blob() && !ref.Const() {
 				if ref.Dict() && len(idx) < w.rows/2 {
 					c, err := w.entryCodes(keyExpr.path)
@@ -665,6 +729,9 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 		return nil
 	}
 
+	if !snap.NeedsPin() && scan.ByTime == 0 && scan.Bound == nil && !scan.Ramp && snapHasLocalReadAhead(snap) {
+		scan.BatchFunc = x.valueSetBatch
+	}
 	if _, err := snap.Scan(ctx, scan, blockFn); err != nil {
 		return nil, budget.Check(err)
 	}
@@ -825,6 +892,8 @@ func IntersectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 		if w == nil {
 			w = newWorker(x)
 			x.workers[id] = w
+		}
+		if writers[id] == nil {
 			writers[id] = dst.NewWriter(ctx, 0)
 		}
 		wr := writers[id]
@@ -854,14 +923,41 @@ func IntersectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 				}
 			}
 		}
-		if w.filtered < len(w.wants) {
-			b.Ahead(w.wants[w.filtered:])
-		}
-
 		if keyExpr.op == OpColumn && onlyStringInBlock(w, keyExpr.path, keyExpr.kind) {
 			ref := w.ref(keyExpr.path, vec.KindString)
 			if ref == nil {
 				return nil
+			}
+			if idx != nil {
+				slot := keyExpr.path*kindSlots + int(vec.KindString) - 1
+				if w.state[slot] != slotDecoded && (ref.Paged() || ref.Blob()) && !ref.Const() && !ref.Dict() && len(idx) <= w.rows/8 {
+					if ref.Count < w.rows {
+						valid, err := w.presence(keyExpr.path, vec.KindString)
+						if err != nil {
+							return err
+						}
+						if valid != nil {
+							idx = vec.IndexesAndBitmap(idx, valid)
+							if len(idx) == 0 {
+								return nil
+							}
+						}
+					}
+					if _, _, err := b.TextOf(ref, idx, &w.candText); err != nil {
+						return err
+					}
+					t := &w.candText
+					for k := range idx {
+						if err := probeBytes(wr, t.Data[t.Offsets[k]:t.Offsets[k+1]]); err != nil {
+							return err
+						}
+					}
+
+					return nil
+				}
+			}
+			if w.filtered < len(w.wants) {
+				b.Ahead(w.wants[w.filtered:])
 			}
 			if idx == nil {
 				vals, hasEmpty, ok, err := b.DecodePackedHex16Values(ref, w.hexVals)
@@ -999,6 +1095,9 @@ func IntersectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 			return nil
 		}
 
+		if w.filtered < len(w.wants) {
+			b.Ahead(w.wants[w.filtered:])
+		}
 		o, err := w.operand(keyExpr, rows, idx)
 		if err != nil {
 			return err
@@ -1016,6 +1115,9 @@ func IntersectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 		return nil
 	}
 
+	if !snap.NeedsPin() && scan.ByTime == 0 && scan.Bound == nil && !scan.Ramp && snapHasLocalReadAhead(snap) {
+		scan.BatchFunc = x.valueSetBatch
+	}
 	if _, err := snap.Scan(ctx, scan, blockFn); err != nil && !errors.Is(err, errEnough) {
 		return budget.Check(err)
 	}
@@ -1644,6 +1746,9 @@ func CountValueSetMatches(ctx context.Context, snap *colstore.Snapshot, plan Nod
 		return nil
 	}
 
+	if !snap.NeedsPin() && scan.ByTime == 0 && scan.Bound == nil && !scan.Ramp && snapHasLocalReadAhead(snap) {
+		scan.BatchFunc = x.valueSetBatch
+	}
 	if _, err := snap.Scan(ctx, scan, blockFn); err != nil {
 		return ValueSetMatchStats{}, budget.Check(err)
 	}

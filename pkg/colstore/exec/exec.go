@@ -1086,6 +1086,9 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 					slices.ContainsFunc(snap.Parts(), func(h *colstore.Handle) bool { return h.MetaOrdered() }):
 					scan.Skip = x.skipKeyBoundary
 				}
+				if !snap.NeedsPin() && scan.ByTime == 0 && scan.Bound == nil && !scan.Ramp && snapHasLocalReadAhead(snap) {
+					scan.BatchFunc = x.execBatch
+				}
 				var scanStats colstore.ScanStats
 				scanStats, err = snap.Scan(ctx, scan, x.block)
 				addScanStats(&stats, scanStats)

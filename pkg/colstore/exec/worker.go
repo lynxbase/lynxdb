@@ -171,9 +171,10 @@ type scratch struct {
 	anyCode      vec.Column
 	hexCol       part.Hex16Column
 	hexRows      part.Hex16Rows
-	hexVals      [][2]uint64
-	fusedRows    []uint32
-	fusedGids    []uint32
+	hexVals       [][2]uint64
+	fusedRows     []uint32
+	fusedGids     []uint32
+	prefetchSpans [][2]uint64
 	idx2         []uint32
 	anyProbe     []part.SearchProbe
 	anyMayOK     []bool
@@ -376,6 +377,7 @@ func newWorker(x *execution) *worker {
 		s.entryCounts[i] = s.entryCounts[i][:0]
 	}
 	s.hexVals, s.fusedRows, s.fusedGids = s.hexVals[:0], s.fusedRows[:0], s.fusedGids[:0]
+	s.prefetchSpans = s.prefetchSpans[:0]
 	s.agg.empty()
 	if x.q.dedup != nil {
 		s.dedup = dedupScratchPool.Get()

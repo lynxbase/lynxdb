@@ -82,8 +82,10 @@ type Part struct {
 	// soundPages holds, per column, the pages of its text that TextOf
 	// checked on their own; soundListSecs holds, per column, the verified
 	// mini-sections (and optional group-codes section) of its word index.
-	soundPages    []atomic.Uint64
-	soundListSecs []atomic.Uint32
+	soundPages      []atomic.Uint64
+	soundListSecs   []atomic.Uint32
+	advisedPages    []atomic.Uint64
+	advisedListSecs []atomic.Uint32
 	dirMu         sync.Mutex
 	dirSlabs      atomic.Pointer[dirSlabTable]
 	dirCur        *dirSlab
@@ -1128,6 +1130,16 @@ func (p *Part) readSharedWords(payload []byte, nBlocks int) bool {
 	return true
 }
 
+// GroupOf returns the filter group index of block i, or -1 if the part has no
+// filter groups.
+func (p *Part) GroupOf(i int) int {
+	if len(p.groups) == 0 {
+		return -1
+	}
+
+	return p.groupOf(i)
+}
+
 // groupOf returns the number of the filter group of block i.
 func (p *Part) groupOf(i int) int {
 	return int(binary.LittleEndian.Uint32(p.index[i*indexEntrySize+32:]))
@@ -1582,10 +1594,45 @@ func (p *Part) Close() error {
 // offset and a length in its block mapping, to fn, which a part mapped from a
 // file uses to have them read in one request.
 func (p *Part) SetReadAhead(fn func(off, n int)) {
+	if fn != nil {
+		if p.advisedPages == nil && len(p.soundPages) > 0 {
+			p.advisedPages = make([]atomic.Uint64, len(p.soundPages))
+		}
+		if p.advisedListSecs == nil && len(p.soundListSecs) > 0 {
+			p.advisedListSecs = make([]atomic.Uint32, len(p.soundListSecs))
+		}
+	}
 	p.readAhead = fn
 	for _, d := range p.dicts {
 		if d != nil {
 			d.readAhead = fn
+		}
+	}
+}
+
+// HasLocalReadAhead reports whether p holds local block bytes with a read-ahead
+// callback configured.
+func (p *Part) HasLocalReadAhead() bool {
+	return p != nil && p.blocks != nil && p.readAhead != nil
+}
+
+// AdvisePartSpans sorts and coalesces part-absolute byte ranges within
+// CoalesceGap and announces them through p's read-ahead callback.
+func (p *Part) AdvisePartSpans(spans [][2]uint64) {
+	if !p.HasLocalReadAhead() || len(spans) == 0 {
+		return
+	}
+	gap := uint64(p.coalesceGap())
+	if len(spans) > 1 {
+		slices.SortFunc(spans, func(x, y [2]uint64) int { return cmp.Compare(x[0], y[0]) })
+	}
+	for i := 0; i < len(spans); {
+		from, to := spans[i][0], spans[i][1]
+		for i++; i < len(spans) && spans[i][0] <= to+gap; i++ {
+			to = max(to, spans[i][1])
+		}
+		if to > from {
+			p.readAhead(int(from), int(to-from))
 		}
 	}
 }
@@ -1964,6 +2011,9 @@ func (c *ColumnRef) Blob() bool { return !c.bad && c.extFlags&flagBlob != 0 }
 // HasPageFilter reports whether the paged column carries an unlisted-token
 // page-mask filter at the end of its front section.
 func (c *ColumnRef) HasPageFilter() bool { return !c.bad && c.flags&flagPageFilter != 0 }
+
+// Indexed reports whether the column carries a per-block WordIndex.
+func (c *ColumnRef) Indexed() bool { return !c.bad && c.index > 0 }
 
 // Dict reports whether the block stores the column as a block-local dictionary.
 func (c *ColumnRef) Dict() bool { return !c.bad && c.enc == encDict }
@@ -3635,6 +3685,12 @@ func (p *Part) ForgetReadAhead() {
 		p.advisedFront[i].Store(0)
 		p.advisedPresence[i].Store(0)
 	}
+	for i := range p.advisedPages {
+		p.advisedPages[i].Store(0)
+	}
+	for i := range p.advisedListSecs {
+		p.advisedListSecs[i].Store(0)
+	}
 	for _, d := range p.dicts {
 		if d != nil {
 			d.asked.Store(false)
@@ -3817,6 +3873,138 @@ func (b *Block) Ahead(wants []Want) {
 }
 
 func (b *Block) aheadWants(wants []Want) {
+	b.collectWantSpans(wants)
+	b.advise(b.spans)
+}
+
+// AppendLocalAheadSpans appends to dst the part-absolute byte ranges that wants
+// newly advises in b on a local part, without issuing per-block readAhead calls
+// so callers can coalesce spans across multiple blocks.
+func (b *Block) AppendLocalAheadSpans(dst [][2]uint64, wants []Want) [][2]uint64 {
+	if b.noAhead || b.data == nil || b.part == nil || b.part.readAhead == nil || len(wants) == 0 {
+		return dst
+	}
+	b.collectWantSpans(wants)
+	base := uint64(b.start)
+	for _, s := range b.spans {
+		if s[1] > s[0] {
+			dst = append(dst, [2]uint64{base + uint64(s[0]), base + uint64(s[1])})
+		}
+	}
+
+	return dst
+}
+
+// WantsNeedLocalReadAhead reports whether any column matched by wants in b still
+// has unadvised bytes on a local part with read-ahead configured.
+func (b *Block) WantsNeedLocalReadAhead(wants []Want) bool {
+	p := b.part
+	if b.noAhead || b.data == nil || p == nil || p.readAhead == nil {
+		return false
+	}
+	for _, want := range wants {
+		for i := b.seek(uint64(want.ID) << 8); i < len(b.cols) && b.dirKey(i)>>8 == uint64(want.ID); i++ {
+			ref := b.col(i)
+			if ref.bad || ((want.Use == UseLists || want.Use == UseCounts || want.Use == UseWordRows) && ref.Kind != vec.KindString) {
+				continue
+			}
+			wordIdx, bit := ref.slot>>6, uint64(1)<<(ref.slot&63)
+			if p.advised[wordIdx].Load()&bit != 0 {
+				continue
+			}
+			if want.Use == UsePresence {
+				if ref.flags&flagSparse != 0 && p.advisedPresence[wordIdx].Load()&bit == 0 {
+					return true
+				}
+
+				continue
+			}
+			if ref.length == 0 {
+				continue
+			}
+			if ref.index > 0 && want.Use != UseValues && want.Use != UsePresence && want.Use != UseLengths {
+				if p.hasGroupWordIndex() {
+					g := &p.groups[p.groupOf(b.index)]
+					if ci, col := g.findWordCol(ref.PathID, ref.Kind); col != nil {
+						gBit := uint64(1) << (uint(ci) & 63)
+						if g.wordDirsAdvised[ci>>6].Load()&gBit == 0 {
+							return true
+						}
+						if want.Use != UseCounts && g.wordListsAdvised[ci>>6].Load()&gBit == 0 {
+							if ref.wordListsLen <= aheadFullIndexListsMax {
+								return true
+							}
+							if p.advisedListSecs == nil || p.advisedListSecs[ref.slot].Load()&listSecsInspectedBit == 0 {
+								return true
+							}
+						}
+					}
+				} else if p.advisedIndex[wordIdx].Load()&bit == 0 && p.advisedIndexDir[wordIdx].Load()&bit == 0 {
+					return true
+				}
+				if (want.Use == UseLists || want.Use == UseWordRows) && ref.enc == encDict && ref.head < ref.length && p.advisedCodes[wordIdx].Load()&bit == 0 {
+					return true
+				}
+				if want.Use != UseBoth {
+					continue
+				}
+			}
+			if ref.index == 0 && (want.Use == UseLists || want.Use == UseCounts || want.Use == UseWordRows) && ref.flags&flagPageFilter != 0 {
+				if p.advisedFront[wordIdx].Load()&bit == 0 {
+					return true
+				}
+
+				continue
+			}
+
+			return true
+		}
+	}
+
+	return false
+}
+
+// HasLocalFilterAdvice reports whether any column matched by wants in b already
+// received read-ahead advice for posting lists, filtered text pages, or chunks.
+func (b *Block) HasLocalFilterAdvice(wants []Want) bool {
+	p := b.part
+	if b.data == nil || p == nil {
+		return false
+	}
+	for _, want := range wants {
+		for i := b.seek(uint64(want.ID) << 8); i < len(b.cols) && b.dirKey(i)>>8 == uint64(want.ID); i++ {
+			ref := b.col(i)
+			if ref.bad {
+				continue
+			}
+			wordIdx, bit := ref.slot>>6, uint64(1)<<(ref.slot&63)
+			if p.advised[wordIdx].Load()&bit != 0 || p.advisedCodes[wordIdx].Load()&bit != 0 {
+				return true
+			}
+			if ref.index > 0 {
+				if p.hasGroupWordIndex() {
+					g := &p.groups[p.groupOf(b.index)]
+					if ci, col := g.findWordCol(ref.PathID, ref.Kind); col != nil {
+						if g.wordListsAdvised[ci>>6].Load()&(uint64(1)<<(uint(ci)&63)) != 0 {
+							return true
+						}
+					}
+					if p.advisedListSecs != nil && p.advisedListSecs[ref.slot].Load()&^listSecsInspectedBit != 0 {
+						return true
+					}
+				} else if p.advisedIndex[wordIdx].Load()&bit != 0 {
+					return true
+				}
+			} else if ref.flags&flagPageFilter != 0 && p.advisedPages != nil && p.advisedPages[ref.slot].Load() != 0 {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+func (b *Block) collectWantSpans(wants []Want) {
 	p := b.part
 	remote := b.data == nil && p.source != nil
 	b.spans = b.spans[:0]
@@ -3904,6 +4092,14 @@ func (b *Block) aheadWants(wants []Want) {
 
 				continue
 			}
+			if ref.index == 0 && (want.Use == UseLists || want.Use == UseCounts || want.Use == UseWordRows) && ref.flags&flagPageFilter != 0 {
+				if ref.flags&flagSharedPresence != 0 {
+					b.spans = b.presenceSpans(b.spans, ref)
+				}
+				b.spans = b.pageFilterFrontSpans(b.spans, ref)
+
+				continue
+			}
 			if !remote {
 				word, bit := &p.advised[ref.slot>>6], uint64(1)<<(ref.slot&63)
 				if word.Load()&bit != 0 {
@@ -3914,7 +4110,6 @@ func (b *Block) aheadWants(wants []Want) {
 			b.spans = append(b.spans, [2]uint32{ref.off, ref.off + ref.length})
 		}
 	}
-	b.advise(b.spans)
 }
 
 // columnSpan returns the [from, to) filter-block span of (pathID, kind) inside
