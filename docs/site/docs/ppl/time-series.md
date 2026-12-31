@@ -69,8 +69,36 @@ source=main | timechart span=1h per_minute(bytes) by host
 ```
 
 `timechart` aggregates one function per time bucket and, with `by`, per
-series value. Its output has one row per bucket and series: `_time`, the
-series column and the aggregate, sorted by time.
+series value. Its output has one row per populated bucket and series:
+`_time`, the series column (when present) and the aggregate, sorted by time.
+
+Empty buckets are omitted, including those at the edges of an explicit
+query time range. With `by`, a series without events in a bucket has no row
+for that bucket. A missing row is not a zero count. `stats ... by span(...)`
+also returns only populated groups. If a dashboard requires a continuous
+time axis, fill the missing timestamps when rendering the chart, choosing
+zero or null according to the metric's meaning.
+
+For example, run this query over three local events with a five-minute span:
+
+```bash
+cat <<'EOF' | lynxdb query --file - --input-format ndjson -F ndjson --no-stats \
+  --from 2026-12-30T09:55:00Z --to 2026-12-30T10:25:00Z \
+  'timechart span=5m count() by service'
+{"_time":"2026-12-30T10:00:00Z","service":"api"}
+{"_time":"2026-12-30T10:04:59Z","service":"worker"}
+{"_time":"2026-12-30T10:15:00Z","service":"api"}
+EOF
+```
+
+```json
+{"_time":"2026-12-30T10:00:00Z","count()":1,"service":"api"}
+{"_time":"2026-12-30T10:00:00Z","count()":1,"service":"worker"}
+{"_time":"2026-12-30T10:15:00Z","count()":1,"service":"api"}
+```
+
+The 10:05 and 10:10 buckets are absent, as is the worker series at 10:15.
+The requested start and end do not add empty rows.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
