@@ -306,6 +306,28 @@ func (x *execution) prefetchLocalBatch(w *worker, scratchBlk *part.Block, p *par
 
 	var pfBlocks [16]pfBlockRef
 	nPF := 0
+	var blockRunsBuf [48][2]uint64
+	blockRuns := blockRunsBuf[:0]
+	crossBlockGap := uint64(p.IOPolicy().CoalesceGap)
+	lastSpanBlk := -2
+
+	appendBlockSpans := func(blk int, blkSpanFrom int, noBridgeLo, noBridgeHi uint64) {
+		filterEnd, outEnd := scratchBlk.SplitAndCoalesceBlockSpans(w.prefetchSpans, blkSpanFrom, localIntraBlockCoalesceGap, noBridgeLo, noBridgeHi)
+		intra := w.prefetchSpans[filterEnd:outEnd]
+		if len(intra) > 0 {
+			for j, s := range intra {
+				if j == 0 && len(blockRuns) > 0 && blk == lastSpanBlk+1 && s[0] <= blockRuns[len(blockRuns)-1][1]+crossBlockGap {
+					if s[1] > blockRuns[len(blockRuns)-1][1] {
+						blockRuns[len(blockRuns)-1][1] = s[1]
+					}
+				} else {
+					blockRuns = append(blockRuns, s)
+				}
+			}
+			lastSpanBlk = blk
+		}
+		w.prefetchSpans = w.prefetchSpans[:filterEnd]
+	}
 
 	for _, u := range units {
 		if x.ctx.Err() != nil {
@@ -335,7 +357,7 @@ func (x *execution) prefetchLocalBatch(w *worker, scratchBlk *part.Block, p *par
 		if q.filter == nil {
 			if allowEarlyPost {
 				w.prefetchSpans = scratchBlk.AppendLocalAheadSpans(w.prefetchSpans, w.wants[w.filtered:])
-				w.prefetchSpans = scratchBlk.CoalesceBlockSpans(w.prefetchSpans, blkSpanFrom, localIntraBlockCoalesceGap)
+				appendBlockSpans(u.Block, blkSpanFrom, 0, 0)
 			}
 
 			continue
@@ -356,22 +378,33 @@ func (x *execution) prefetchLocalBatch(w *worker, scratchBlk *part.Block, p *par
 		var pfCand pfBlockRef
 		pfCand.block = u.Block
 		guaranteesMatch, likelyMatch := w.appendPredWordListSpans(q.filter, singleGroup, false, &pfCand, &w.prefetchSpans)
-		if pfCand.nHashes > 0 && nPF < len(pfBlocks) {
-			pfBlocks[nPF] = pfCand
-			nPF++
+		var noBridgeLo, noBridgeHi uint64
+		if pfCand.nHashes > 0 {
+			if nPF < len(pfBlocks) {
+				pfBlocks[nPF] = pfCand
+				nPF++
+			}
+			if w.pathOK[pfCand.path] {
+				if pfRef, ok := scratchBlk.Column(w.pathID[pfCand.path], vec.KindString); ok && pfRef.HasPageFilter() {
+					noBridgeLo, noBridgeHi = scratchBlk.BlockNoBridgeSpan(pfRef)
+				}
+			}
 		}
 		if allowEarlyPost && (v == all || (!singleGroup && (guaranteesMatch || (likelyMatch && scratchBlk.LocalWantsMaxBytes(w.wants[w.filtered:]) <= localLikelyPostMaxBytes)))) {
 			w.prefetchSpans = scratchBlk.AppendLocalAheadSpans(w.prefetchSpans, w.wants[w.filtered:])
 		}
-		w.prefetchSpans = scratchBlk.CoalesceBlockSpans(w.prefetchSpans, blkSpanFrom, localIntraBlockCoalesceGap)
+		appendBlockSpans(u.Block, blkSpanFrom, noBridgeLo, noBridgeHi)
 	}
 
 	p.AdvisePartSpans(w.prefetchSpans)
+	p.AdviseExactPartSpans(blockRuns)
 	w.prefetchSpans = w.prefetchSpans[:0]
 
 	if nPF == 0 || q.filter == nil {
 		return
 	}
+	pfRuns := blockRunsBuf[:0]
+	lastPFBlk := -2
 	for i := range nPF {
 		pfu := &pfBlocks[i]
 		if err := p.OpenBlock(pfu.block, scratchBlk); err != nil {
@@ -381,10 +414,25 @@ func (x *execution) prefetchLocalBatch(w *worker, scratchBlk *part.Block, p *par
 			continue
 		}
 		if ref, ok := scratchBlk.Column(w.pathID[pfu.path], vec.KindString); ok && ref.HasPageFilter() {
+			w.prefetchSpans = w.prefetchSpans[:0]
 			w.prefetchSpans = scratchBlk.AppendFilteredPageSpans(w.prefetchSpans, ref, pfu.hashes[:pfu.nHashes], pfu.anyHash)
+			if len(w.prefetchSpans) == 0 {
+				continue
+			}
+			for j, s := range w.prefetchSpans {
+				if (j > 0 || (len(pfRuns) > 0 && pfu.block == lastPFBlk+1)) && len(pfRuns) > 0 && s[0] <= pfRuns[len(pfRuns)-1][1]+crossBlockGap {
+					if s[1] > pfRuns[len(pfRuns)-1][1] {
+						pfRuns[len(pfRuns)-1][1] = s[1]
+					}
+				} else {
+					pfRuns = append(pfRuns, s)
+				}
+			}
+			lastPFBlk = pfu.block
 		}
 	}
-	p.AdvisePartSpans(w.prefetchSpans)
+	w.prefetchSpans = w.prefetchSpans[:0]
+	p.AdviseExactPartSpans(pfRuns)
 }
 
 func (w *worker) markEarlyBatchInspected() {

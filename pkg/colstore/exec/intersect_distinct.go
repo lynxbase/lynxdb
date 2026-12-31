@@ -1189,6 +1189,8 @@ type partProber struct {
 	batch    [partProbeBatchCap]hexProbeItem
 	batchN   int
 	slotRefs []hexSlotRef
+	hitRefs  []hexSlotRef
+	hitCodes []uint32
 
 	matched  int64
 	sawEmpty bool
@@ -1203,6 +1205,8 @@ var partProberPool = mem.Pool[partProber]{Reset: func(p *partProber) bool {
 	clear(p.seenHex[:])
 	p.batchN = 0
 	p.slotRefs = p.slotRefs[:0]
+	p.hitRefs = p.hitRefs[:0]
+	p.hitCodes = p.hitCodes[:0]
 	p.matched = 0
 	p.sawEmpty = false
 
@@ -1515,12 +1519,8 @@ func (w *worker) tryCollectUnmatchedHexRows(keyPath int, havePre bool, sel *sele
 		}
 		if ok {
 			hr := &w.hexRows
-			var hitsBuf [256]hexSlotRef
-			var hitCodes []uint32
-			var hitRefs []hexSlotRef
-			if len(cands) <= len(hitsBuf) {
-				hitRefs = hitsBuf[:0]
-			}
+			hitCodes := pr.hitCodes[:0]
+			hitRefs := pr.hitRefs[:0]
 			for k, code := range cands {
 				if hr.HasEmpty && hr.Empty[k] != 0 {
 					continue
@@ -1531,6 +1531,8 @@ func (w *worker) tryCollectUnmatchedHexRows(keyPath int, havePre bool, sel *sele
 					hitRefs = append(hitRefs, sr)
 				}
 			}
+			pr.hitCodes = hitCodes
+			pr.hitRefs = hitRefs
 			if len(hitCodes) == 0 {
 				return true, nil
 			}
@@ -1643,7 +1645,7 @@ func (w *worker) tryCollectUnmatchedHexRows(keyPath int, havePre bool, sel *sele
 			maxCode := int(cands[len(cands)-1])
 			w.dictCounts = sized(w.dictCounts, maxCode+1)
 			codeMap := w.dictCounts
-			var hitRefs []hexSlotRef
+			hitRefs := pr.hitRefs[:0]
 			for _, code := range cands {
 				codeMap[code] = 0
 				if hc.HasEmpty && code == 0 {
@@ -1655,6 +1657,7 @@ func (w *worker) tryCollectUnmatchedHexRows(keyPath int, havePre bool, sel *sele
 					codeMap[code] = uint32(len(hitRefs))
 				}
 			}
+			pr.hitRefs = hitRefs
 			if len(hitRefs) == 0 {
 				return true, nil
 			}
@@ -1670,7 +1673,7 @@ func (w *worker) tryCollectUnmatchedHexRows(keyPath int, havePre bool, sel *sele
 		nCodes := len(hc.Values) + off
 		w.dictCounts = sized(w.dictCounts, nCodes)
 		codeMap := w.dictCounts
-		var hitRefs []hexSlotRef
+		hitRefs := pr.hitRefs[:0]
 		for code := 0; code < nCodes; code++ {
 			codeMap[code] = 0
 			if hc.HasEmpty && code == 0 {
@@ -1682,6 +1685,7 @@ func (w *worker) tryCollectUnmatchedHexRows(keyPath int, havePre bool, sel *sele
 				codeMap[code] = uint32(len(hitRefs))
 			}
 		}
+		pr.hitRefs = hitRefs
 		if len(hitRefs) == 0 {
 			return true, nil
 		}

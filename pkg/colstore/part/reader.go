@@ -1637,6 +1637,19 @@ func (p *Part) AdvisePartSpans(spans [][2]uint64) {
 	}
 }
 
+// AdviseExactPartSpans announces pre-coalesced part-absolute byte ranges
+// directly through p's read-ahead callback without bridging gaps between spans.
+func (p *Part) AdviseExactPartSpans(spans [][2]uint64) {
+	if !p.HasLocalReadAhead() {
+		return
+	}
+	for _, s := range spans {
+		if s[1] > s[0] {
+			p.readAhead(int(s[0]), int(s[1]-s[0]))
+		}
+	}
+}
+
 // SetDirReadAhead sets the callback used to advise 128 KiB windows of block
 // directories on the directory mapping once more than two uncached block
 // directories are opened in the part.
@@ -3915,13 +3928,13 @@ func (b *Block) LocalWantsMaxBytes(wants []Want) uint64 {
 	return total
 }
 
-// CoalesceBlockSpans merges part-absolute byte ranges in spans[from:] that lie
-// inside b's own block payload across max(p.coalesceGap(), minGap), keeping any
-// group-level spans (such as GroupWordLists in SEC_FILTERS) intact without
-// bridging across neighboring skipped blocks.
-func (b *Block) CoalesceBlockSpans(spans [][2]uint64, from int, minGap uint64) [][2]uint64 {
-	if b.part == nil || from < 0 || len(spans)-from < 2 {
-		return spans
+// SplitAndCoalesceBlockSpans partitions spans[from:] in-place into group-level
+// spans outside b's payload (spans[from:filterEnd]) followed by b's own column
+// spans coalesced across max(p.coalesceGap(), minGap) (spans[filterEnd:outEnd]),
+// without bridging across [noBridgeLo, noBridgeHi) when noBridgeHi > noBridgeLo.
+func (b *Block) SplitAndCoalesceBlockSpans(spans [][2]uint64, from int, minGap, noBridgeLo, noBridgeHi uint64) (filterEnd, outEnd int) {
+	if b.part == nil || from < 0 || from >= len(spans) {
+		return len(spans), len(spans)
 	}
 	blkStart := uint64(b.start)
 	blkEnd := blkStart + uint64(b.length)
@@ -3934,21 +3947,36 @@ func (b *Block) CoalesceBlockSpans(spans [][2]uint64, from int, minGap uint64) [
 	}
 	intra := spans[split:]
 	if len(intra) < 2 {
-		return spans
+		return split, len(spans)
 	}
 	slices.SortFunc(intra, func(x, y [2]uint64) int { return cmp.Compare(x[0], y[0]) })
 	gap := max(uint64(b.part.coalesceGap()), minGap)
+	hasBarrier := noBridgeHi > noBridgeLo
 	out := split
 	for i := 0; i < len(intra); {
 		lo, hi := intra[i][0], intra[i][1]
 		for i++; i < len(intra) && intra[i][0] <= hi+gap; i++ {
+			if hasBarrier && hi <= noBridgeLo && intra[i][0] >= noBridgeHi {
+				break
+			}
 			hi = max(hi, intra[i][1])
 		}
 		spans[out] = [2]uint64{lo, hi}
 		out++
 	}
 
-	return spans[:out]
+	return split, out
+}
+
+// BlockNoBridgeSpan returns the part-absolute [frontEnd, chunkEnd) range of ref
+// inside b so intra-block coalescing does not bridge over uninspected pages.
+func (b *Block) BlockNoBridgeSpan(ref *ColumnRef) (lo, hi uint64) {
+	if ref == nil || ref.bad || ref.front >= ref.length {
+		return 0, 0
+	}
+	base := uint64(b.start)
+
+	return base + uint64(ref.off) + uint64(ref.front), base + uint64(ref.off) + uint64(ref.length)
 }
 
 // WantsNeedLocalReadAhead reports whether any column matched by wants in b still
