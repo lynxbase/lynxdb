@@ -3968,15 +3968,24 @@ func (b *Block) SplitAndCoalesceBlockSpans(spans [][2]uint64, from int, minGap, 
 	return split, out
 }
 
-// BlockNoBridgeSpan returns the part-absolute [frontEnd, chunkEnd) range of ref
-// inside b so intra-block coalescing does not bridge over uninspected pages.
+// BlockNoBridgeSpan returns the part-absolute text-pages range of ref inside b
+// so intra-block coalescing does not bridge over uninspected pages.
 func (b *Block) BlockNoBridgeSpan(ref *ColumnRef) (lo, hi uint64) {
 	if ref == nil || ref.bad || ref.front >= ref.length {
 		return 0, 0
 	}
+	const tableProbe = 4096
+	endPages := ref.length
+	if ref.enc == encDict && ref.head > ref.front && ref.head < ref.length {
+		endPages = ref.head
+	}
+	startPages := min(endPages, ref.front+tableProbe)
+	if startPages >= endPages {
+		return 0, 0
+	}
 	base := uint64(b.start)
 
-	return base + uint64(ref.off) + uint64(ref.front), base + uint64(ref.off) + uint64(ref.length)
+	return base + uint64(ref.off) + uint64(startPages), base + uint64(ref.off) + uint64(endPages)
 }
 
 // WantsNeedLocalReadAhead reports whether any column matched by wants in b still
@@ -3994,6 +4003,10 @@ func (b *Block) WantsNeedLocalReadAhead(wants []Want) bool {
 			}
 			wordIdx, bit := ref.slot>>6, uint64(1)<<(ref.slot&63)
 			if p.advised[wordIdx].Load()&bit != 0 {
+				continue
+			}
+			if ref.enc == encDict && ref.head > 0 && p.advisedHead[wordIdx].Load()&bit != 0 &&
+				(ref.head >= ref.length || p.advisedCodes[wordIdx].Load()&bit != 0) {
 				continue
 			}
 			if want.Use == UsePresence {
@@ -4063,7 +4076,8 @@ func (b *Block) HasLocalFilterAdvice(wants []Want) bool {
 				continue
 			}
 			wordIdx, bit := ref.slot>>6, uint64(1)<<(ref.slot&63)
-			if p.advised[wordIdx].Load()&bit != 0 || p.advisedCodes[wordIdx].Load()&bit != 0 || p.advisedFront[wordIdx].Load()&bit != 0 {
+			if p.advised[wordIdx].Load()&bit != 0 || p.advisedCodes[wordIdx].Load()&bit != 0 ||
+				p.advisedFront[wordIdx].Load()&bit != 0 || p.advisedHead[wordIdx].Load()&bit != 0 {
 				return true
 			}
 			if ref.index > 0 {

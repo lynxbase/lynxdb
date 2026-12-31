@@ -620,3 +620,142 @@ func TestIntersectDistinctWithLocalReadAheadAndHalving(t *testing.T) {
 		t.Fatalf("leaked budget bytes = %d", tightBudget.Used())
 	}
 }
+
+func TestMatchSelectedPagedDictSkipsFullDecodeAndMixedEmptyBatch(t *testing.T) {
+	var buf bytes.Buffer
+	pw := part.NewWriter(&buf, part.Options{})
+	batch := shred.NewBatch(shred.Options{TimeField: "Timestamp"})
+	base := int64(1_700_000_000_000_000)
+
+	// Build 4 blocks where block 0 has Const("") TraceId and blocks 1..3 have
+	// high-repetition paged Dict+Indexed Body (~256 templates of ~160 bytes)
+	// plus Dict TraceId, exercising both mixed constEmpty batchNeedsLocalPrefetch
+	// and matchSelected's x.Entries() sparse TextOf fast path.
+	rng := rand.New(rand.NewPCG(77, 88))
+	templates := make([]string, 1024)
+	for i := range templates {
+		tail := fmt.Sprintf("%016x %016x %016x %016x%s",
+			rng.Uint64(), rng.Uint64(), rng.Uint64(), rng.Uint64(),
+			strings.Repeat(" payload_segment_data", 45+(i%19)))
+		switch i {
+		case 0:
+			templates[i] = fmt.Sprintf("checkout failed to place order for item %03d %s", i, tail)
+		case 1:
+			templates[i] = fmt.Sprintf("checkout order validation failed unable to place lock %03d %s", i, tail)
+		default:
+			templates[i] = fmt.Sprintf("background service status message %03d %s", i, tail)
+		}
+	}
+
+	wantMatched := make(map[string]struct{})
+	for blk := range 4 {
+		svc := "checkout"
+		if blk == 3 {
+			svc = "payment"
+		}
+		for r := range 4096 {
+			var trace string
+			if blk > 0 {
+				trace = fmt.Sprintf("%016x%016x", uint64(1), uint64(r/4+1))
+			}
+			tmplIdx := (r + blk) & 1023
+			if blk < 3 && r%64 == 0 {
+				tmplIdx = 0
+			} else if blk < 3 && r%64 == 1 {
+				tmplIdx = 1
+			}
+			if blk > 0 && blk < 3 && tmplIdx == 0 {
+				wantMatched[trace] = struct{}{}
+			}
+			doc := fmt.Appendf(nil,
+				`{"Timestamp":%d,"ServiceName":%q,"TraceId":%q,"Body":%q}`,
+				base+int64(blk*4096+r)*1000, svc, trace, templates[tmplIdx])
+			if err := batch.AddJSON(doc, 0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := pw.WriteBatch(batch); err != nil {
+			t.Fatal(err)
+		}
+		batch.Reset()
+	}
+	if err := pw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p, err := part.Open(buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyID, ok := p.PathID("Body")
+	if !ok {
+		t.Fatal("missing Body path")
+	}
+	var blk1 part.Block
+	if err := p.OpenBlock(1, &blk1); err != nil {
+		t.Fatal(err)
+	}
+	if ref, ok := blk1.Column(bodyID, vec.KindString); !ok || !ref.Dict() || !ref.Paged() || !ref.Indexed() {
+		t.Fatalf("expected Dict+Paged+Indexed Body on block 1, got ok=%v dict=%v paged=%v indexed=%v",
+			ok, ref != nil && ref.Dict(), ref != nil && ref.Paged(), ref != nil && ref.Indexed())
+	}
+	blk1.Release()
+	var raCalls atomic.Int64
+	p.SetReadAhead(func(_, _ int) { raCalls.Add(1) })
+
+	tbl := colstore.NewTable()
+	t.Cleanup(tbl.Close)
+	if err := tbl.Apply([]*colstore.Handle{colstore.NewHandle(p, nil)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	snap := tbl.Snapshot()
+	t.Cleanup(snap.Release)
+
+	vs, err := exec.CollectValueSet(
+		context.Background(),
+		snap,
+		&exec.Project{
+			Input: &exec.Scan{
+				Filter: exec.Eq(exec.Col("ServiceName", exec.KindAny), exec.Str("payment")),
+			},
+			Exprs: []exec.Named{{Name: "TraceId", Expr: exec.Col("TraceId", exec.KindAny)}},
+		},
+		exec.ValueSetOptions{Workers: 2, DropNulls: true, SkipEmpty: true},
+	)
+	if err != nil {
+		t.Fatalf("CollectValueSet: %v", err)
+	}
+	t.Cleanup(vs.Release)
+
+	plan := &exec.Aggregate{
+		Input: &exec.Scan{
+			Filter: exec.And(
+				exec.InSet(exec.Col("TraceId", vec.KindString), vs),
+				exec.Match(exec.Col("Body", exec.KindAny), tokenfilter.Substring("failed to place order").IgnoreCase()),
+			),
+		},
+		Aggs: []exec.Agg{{Name: "dc", Func: exec.CountDistinct, Arg: exec.Col("TraceId", exec.KindAny)}},
+	}
+
+	p.ForgetReadAhead()
+	raCalls.Store(0)
+	resFast, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: 1})
+	if err != nil {
+		t.Fatalf("exec.Run fast: %v", err)
+	}
+	resText, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: 1, ScanText: true})
+	if err != nil {
+		t.Fatalf("exec.Run ScanText: %v", err)
+	}
+	gotFast := resFast.Columns[0].Ints()[0]
+	gotText := resText.Columns[0].Ints()[0]
+	if gotFast != int64(len(wantMatched)) || gotText != gotFast {
+		t.Fatalf("dc mismatch: fast=%d scanText=%d want=%d", gotFast, gotText, len(wantMatched))
+	}
+	if resFast.Stats.TextPagesSkipped == 0 {
+		t.Fatalf("expected paged Dict matchSelected to skip non-matching text pages, got TextPagesRead=%d TextPagesSkipped=%d",
+			resFast.Stats.TextPagesRead, resFast.Stats.TextPagesSkipped)
+	}
+	if raCalls.Load() == 0 {
+		t.Fatal("expected batch local read-ahead to trigger despite block 0 having empty Const TraceId")
+	}
+}

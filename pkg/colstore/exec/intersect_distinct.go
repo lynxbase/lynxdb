@@ -1601,6 +1601,61 @@ func (w *worker) tryCollectUnmatchedHexRows(keyPath int, havePre bool, sel *sele
 		return false, nil
 	}
 
+	if !havePre && ref.Dict() {
+		vals, hasEmpty, ok, derr := w.b.DecodePackedHex16Values(ref, w.hexVals)
+		if derr != nil {
+			return false, derr
+		}
+		if ok {
+			w.hexVals = vals
+			off := 0
+			if hasEmpty {
+				off = 1
+			}
+			nCodes := len(vals) + off
+			w.dictCounts = sized(w.dictCounts, nCodes)
+			codeMap := w.dictCounts
+			if hasEmpty {
+				codeMap[0] = 0
+			}
+			hitRefs := pr.hitRefs[:0]
+			for i, v := range vals {
+				codeMap[i+off] = 0
+				if sr, hit := pr.findUnmatchedHex16(v[0], v[1]); hit {
+					hitRefs = append(hitRefs, sr)
+					codeMap[i+off] = uint32(len(hitRefs))
+				}
+			}
+			pr.hitRefs = hitRefs
+			if len(hitRefs) == 0 {
+				return true, nil
+			}
+			c, cerr := w.entryCodes(keyPath)
+			if cerr != nil {
+				return false, cerr
+			}
+			if c.Valid == nil {
+				for r := 0; r < w.rows; r++ {
+					if pos := codeMap[c.Code(r)]; pos != 0 {
+						w.fusedRows = append(w.fusedRows, uint32(r))
+						pr.slotRefs = append(pr.slotRefs, hitRefs[pos-1])
+					}
+				}
+			} else {
+				for r := 0; r < w.rows; r++ {
+					if c.IsValid(r) {
+						if pos := codeMap[c.Code(r)]; pos != 0 {
+							w.fusedRows = append(w.fusedRows, uint32(r))
+							pr.slotRefs = append(pr.slotRefs, hitRefs[pos-1])
+						}
+					}
+				}
+			}
+
+			return true, nil
+		}
+	}
+
 	if havePre && ref.Dict() && len(idx) < w.rows/2 {
 		c, cerr := w.entryCodes(keyPath)
 		if cerr != nil {

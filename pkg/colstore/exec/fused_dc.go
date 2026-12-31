@@ -1188,6 +1188,73 @@ func (w *worker) fusedCollectStringMatches(path int, vs *ValueSet, havePre bool,
 			return nil
 		}
 		if slot := path*kindSlots + int(vec.KindString) - 1; w.state[slot] != slotDecoded && !ref.Paged() && !ref.Blob() && !ref.Const() {
+			if !havePre && ref.Dict() {
+				vals, hasEmpty, ok, err := w.b.DecodePackedHex16Values(ref, w.hexVals)
+				if err != nil {
+					return err
+				}
+				if ok {
+					w.hexVals = vals
+					w.decoded = true
+					const miss = ^uint32(0)
+					off := 0
+					if hasEmpty {
+						off = 1
+					}
+					nCodes := len(vals) + off
+					w.dictCounts = sized(w.dictCounts, nCodes)
+					gids := w.dictCounts
+					anyHit := false
+					if hasEmpty {
+						if gid, hit := vs.LookupBytes(nil); hit {
+							gids[0] = gid
+							anyHit = true
+						} else {
+							gids[0] = miss
+						}
+					}
+					if vs.HasHex() {
+						for i, v := range vals {
+							if gid, hit := vs.LookupHex16(v[0], v[1]); hit {
+								gids[i+off] = gid
+								anyHit = true
+							} else {
+								gids[i+off] = miss
+							}
+						}
+					} else {
+						for i := range vals {
+							gids[i+off] = miss
+						}
+					}
+					if !anyHit {
+						return nil
+					}
+					c, err := w.entryCodes(path)
+					if err != nil {
+						return err
+					}
+					if c.Valid == nil {
+						for r := 0; r < w.rows; r++ {
+							if gid := gids[c.Code(r)]; gid != miss {
+								w.fusedRows = append(w.fusedRows, uint32(r))
+								w.fusedGids = append(w.fusedGids, gid)
+							}
+						}
+					} else {
+						for r := 0; r < w.rows; r++ {
+							if c.IsValid(r) {
+								if gid := gids[c.Code(r)]; gid != miss {
+									w.fusedRows = append(w.fusedRows, uint32(r))
+									w.fusedGids = append(w.fusedGids, gid)
+								}
+							}
+						}
+					}
+
+					return nil
+				}
+			}
 			if havePre && ref.Dict() && len(idx) < w.rows/2 {
 				c, err := w.entryCodes(path)
 				if err != nil {

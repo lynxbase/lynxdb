@@ -1440,6 +1440,28 @@ func (b *Block) AppendLocalPageFilterFrontSpans(dst [][2]uint64, ref *ColumnRef)
 	return dst
 }
 
+// AppendLocalDictHeadSpans appends to dst the part-absolute dictionary head
+// span (plus shared presence when separate) for an unpaged dictionary column
+// on a local part when only distinct dictionary entries will be inspected.
+func (b *Block) AppendLocalDictHeadSpans(dst [][2]uint64, ref *ColumnRef) [][2]uint64 {
+	if b.noAhead || b.data == nil || b.part == nil || b.part.readAhead == nil || ref == nil || ref.bad {
+		return dst
+	}
+	b.spans = b.spans[:0]
+	if ref.flags&flagSharedPresence != 0 {
+		b.spans = b.presenceSpans(b.spans, ref)
+	}
+	b.spans = b.headSpans(b.spans, ref)
+	base := uint64(b.start)
+	for _, s := range b.spans {
+		if s[1] > s[0] {
+			dst = append(dst, [2]uint64{base + uint64(s[0]), base + uint64(s[1])})
+		}
+	}
+
+	return dst
+}
+
 // AppendLocalDictHeadAndCodesSpans appends to dst the part-absolute dictionary
 // head and codes spans (plus shared presence when separate) for an unpaged
 // dictionary column on a local part.

@@ -198,21 +198,40 @@ func (x *execution) blockNeedsLocalPrefetch(w *worker, scratchBlk *part.Block, p
 	if len(w.wants) == 0 {
 		return false
 	}
-	if scratchBlk.WantsNeedLocalReadAhead(w.wants[:w.filtered]) {
-		return true
+	q := x.q
+	if q.fusedDC != nil && x.skipFusedDCKeyBlock(w) {
+		return false
+	}
+	if len(q.rowExprs) == 1 && q.agg == nil && len(q.order) == 0 && q.limit == 0 && !q.rest &&
+		skipStringKeyBlock(w, q.rowExprs[0], true, x.skipEmptyKey) {
+		return false
 	}
 	if w.early > 0 && !scratchBlk.HasLocalFilterAdvice(w.wants[:w.early]) {
+		return true
+	}
+	if q.fusedDC != nil && w.early == 0 && w.pathOK[q.fusedDC.path] {
+		var kw [1]part.Want
+		kw[0] = part.Want{ID: w.pathID[q.fusedDC.path], Use: part.UseValues}
+		if scratchBlk.HasLocalFilterAdvice(kw[:]) {
+			return false
+		}
+		if q.filter != nil && w.decide(q.filter) == none {
+			w.fault = nil
+
+			return false
+		}
+
 		return true
 	}
 	if w.filtered >= len(w.wants) || !scratchBlk.WantsNeedLocalReadAhead(w.wants[w.filtered:]) {
 		return false
 	}
-	if len(x.q.timeKeys) > 0 && w.shared == nil {
+	if len(q.timeKeys) > 0 && w.shared == nil {
 		if _, constOK, _ := w.agg.constantGroup(); constOK {
 			return false
 		}
 	}
-	if x.q.filter != nil && w.decide(x.q.filter) == none {
+	if q.filter != nil && w.decide(q.filter) == none {
 		w.fault = nil
 
 		return false
@@ -225,12 +244,14 @@ func (x *execution) batchNeedsLocalPrefetch(w *worker, scratchBlk *part.Block, p
 	if x.blockNeedsLocalPrefetch(w, scratchBlk, p, units[0].Block) {
 		return true
 	}
-	if w.filtered >= len(w.wants) || w.early == 0 {
-		return false
+	if len(units) > 2 && x.blockNeedsLocalPrefetch(w, scratchBlk, p, units[len(units)/2].Block) {
+		return true
 	}
-	mid := units[len(units)/2]
+	if len(units) > 1 && x.blockNeedsLocalPrefetch(w, scratchBlk, p, units[len(units)-1].Block) {
+		return true
+	}
 
-	return x.blockNeedsLocalPrefetch(w, scratchBlk, p, mid.Block)
+	return false
 }
 
 func (x *execution) prefetchLocalBatch(w *worker, scratchBlk *part.Block, p *part.Part, units []colstore.BatchUnit, isValueSet bool) {
@@ -286,6 +307,11 @@ func (x *execution) prefetchLocalBatch(w *worker, scratchBlk *part.Block, p *par
 
 			continue
 		}
+		if !isValueSet && q.fusedDC != nil && x.skipFusedDCKeyBlock(w) {
+			w.markEarlyBatchInspected()
+
+			continue
+		}
 		if skip, err := x.skipByTopBound(w); err != nil || skip {
 			w.markEarlyBatchInspected()
 
@@ -296,12 +322,15 @@ func (x *execution) prefetchLocalBatch(w *worker, scratchBlk *part.Block, p *par
 			_, constOK, _ = w.agg.constantGroup()
 		}
 		allowEarlyPost := w.filtered < len(w.wants) && !constOK &&
-			((isValueSet && q.filter == nil) ||
-				(!isValueSet && q.agg != nil && q.timeGranule == 0 && !x.cuts(p, scratchBlk) && q.dedup == nil && x.rowTop == nil && x.streamProject == nil && x.least == nil))
+			(isValueSet ||
+				(q.agg != nil && q.timeGranule == 0 && !x.cuts(p, scratchBlk) && q.dedup == nil && x.rowTop == nil && x.streamProject == nil && x.least == nil))
 
 		blkSpanFrom := len(w.prefetchSpans)
 		if q.filter == nil {
-			if allowEarlyPost {
+			if isValueSet && len(q.rowExprs) == 1 && q.rowExprs[0].op == OpColumn {
+				w.appendKeyColumnSpans(scratchBlk, q.rowExprs[0].path, true, &w.prefetchSpans)
+				w.appendPrefetchBlockSpans(scratchBlk, u.Block, blkSpanFrom, crossBlockGap, 0, 0, &lastSpanBlk)
+			} else if allowEarlyPost {
 				w.prefetchSpans = scratchBlk.AppendLocalAheadSpans(w.prefetchSpans, w.wants[w.filtered:])
 				w.appendPrefetchBlockSpans(scratchBlk, u.Block, blkSpanFrom, crossBlockGap, 0, 0, &lastSpanBlk)
 			}
@@ -328,11 +357,21 @@ func (x *execution) prefetchLocalBatch(w *worker, scratchBlk *part.Block, p *par
 		guaranteesMatch, likelyMatch := w.appendPredWordListSpans(q.filter, singleGroup, &pfPath, &w.prefetchSpans)
 		var noBridgeLo, noBridgeHi uint64
 		if pfPath >= 0 && w.pathOK[pfPath] {
-			if pfRef, ok := scratchBlk.Column(w.pathID[pfPath], vec.KindString); ok && pfRef.HasPageFilter() {
+			if pfRef, ok := scratchBlk.Column(w.pathID[pfPath], vec.KindString); ok && pfRef.Paged() {
 				noBridgeLo, noBridgeHi = scratchBlk.BlockNoBridgeSpan(pfRef)
 			}
 		}
-		if allowEarlyPost && (v == all || (!singleGroup && (guaranteesMatch || (likelyMatch && scratchBlk.LocalWantsMaxBytes(w.wants[w.filtered:]) <= localLikelyPostMaxBytes)))) {
+		if !isValueSet && q.fusedDC != nil {
+			headOnly := v == all || (q.fusedDC.preFilter == nil && q.fusedDC.postFilter == nil)
+			if headOnly || guaranteesMatch || likelyMatch {
+				w.appendKeyColumnSpans(scratchBlk, q.fusedDC.path, headOnly, &w.prefetchSpans)
+			}
+		} else if isValueSet && len(q.rowExprs) == 1 && q.rowExprs[0].op == OpColumn {
+			headOnly := v == all
+			if headOnly || guaranteesMatch || likelyMatch {
+				w.appendKeyColumnSpans(scratchBlk, q.rowExprs[0].path, headOnly, &w.prefetchSpans)
+			}
+		} else if allowEarlyPost && (v == all || (!singleGroup && (guaranteesMatch || (likelyMatch && scratchBlk.LocalWantsMaxBytes(w.wants[w.filtered:]) <= localLikelyPostMaxBytes)))) {
 			w.prefetchSpans = scratchBlk.AppendLocalAheadSpans(w.prefetchSpans, w.wants[w.filtered:])
 		}
 		w.appendPrefetchBlockSpans(scratchBlk, u.Block, blkSpanFrom, crossBlockGap, noBridgeLo, noBridgeHi, &lastSpanBlk)
@@ -362,6 +401,26 @@ func (w *worker) appendPrefetchBlockSpans(scratchBlk *part.Block, blk, blkSpanFr
 		*lastSpanBlk = blk
 	}
 	w.prefetchSpans = w.prefetchSpans[:filterEnd]
+}
+
+func (w *worker) appendKeyColumnSpans(scratchBlk *part.Block, keyPath int, headOnly bool, dst *[][2]uint64) {
+	if keyPath < 0 || !w.pathOK[keyPath] {
+		return
+	}
+	if onlyStringInBlock(w, keyPath, KindAny) {
+		if ref, ok := scratchBlk.Column(w.pathID[keyPath], vec.KindString); ok && !ref.Const() && !ref.Paged() && !ref.Blob() && ref.Dict() {
+			if headOnly {
+				*dst = scratchBlk.AppendLocalDictHeadSpans(*dst, ref)
+			} else {
+				*dst = scratchBlk.AppendLocalDictHeadAndCodesSpans(*dst, ref)
+			}
+
+			return
+		}
+	}
+	var kw [1]part.Want
+	kw[0] = part.Want{ID: w.pathID[keyPath], Use: part.UseValues}
+	*dst = scratchBlk.AppendLocalAheadSpans(*dst, kw[:])
 }
 
 func (w *worker) markEarlyBatchInspected() {
@@ -462,6 +521,9 @@ func (w *worker) appendPredWordListSpans(p *pred, singleGroup bool, pfPath *int,
 	}
 	switch p.kind {
 	case predStr:
+		if p.op == OpInSet && !p.not && p.vset != nil && p.vset.StringLen() > 0 {
+			return false, true
+		}
 		ref := w.ref(p.path, vec.KindString)
 		if ref == nil {
 			return false, false
@@ -513,23 +575,28 @@ func (w *worker) appendPredWordListSpans(p *pred, singleGroup bool, pfPath *int,
 				}
 			case len(p.tokenWords) > 0:
 				settled = true
-				bestID := -1
-				bestRows := int(^uint(0) >> 1)
+				var allMask uint16
+				anyFound := false
 				absent := false
 				for _, tw := range p.tokenWords {
 					if id, ok := wx.Find(tw); ok {
-						if r := wx.Rows(id); r < bestRows {
-							bestRows = r
-							bestID = id
-						}
+						anyFound = true
+						allMask |= wx.WordNeedMask(id)
 					} else if wx.CanSettlePrefix(tw) {
 						absent = true
 
 						break
 					}
 				}
-				if !absent && bestID >= 0 {
-					mask = wx.WordNeedMask(bestID)
+				if !absent && anyFound {
+					mask = allMask
+					likely = true
+					if ref.Paged() {
+						*dst = w.b.AppendLocalPageFilterFrontSpans(*dst, ref)
+						if pfPath != nil && *pfPath < 0 {
+							*pfPath = p.path
+						}
+					}
 				}
 			}
 			if !settled && p.op == OpMatch {
