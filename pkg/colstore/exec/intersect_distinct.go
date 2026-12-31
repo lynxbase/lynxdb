@@ -24,6 +24,8 @@ const (
 	partBatchCap     = 32
 	partGenPageSize  = 64 << 10
 	partGenBatchCap  = 16 << 10
+	partSeenHexSlots = 1024
+	partSeenHexMask  = partSeenHexSlots - 1
 
 	// 32-bit slot layout for partition hex16 intersection:
 	// bit 31 = matched flag, bits 24..30 = 7-bit fingerprint, bits 0..23 = idx+1.
@@ -153,11 +155,14 @@ func (b *keyBuckets) releaseAll() {
 }
 
 type bucketWriter struct {
-	b          *keyBuckets
-	ctx        context.Context
-	sharded    bool
-	shardStart int
-	shardEnd   int
+	b           *keyBuckets
+	ctx         context.Context
+	sharded     bool
+	skipEmpty   bool
+	shardStart  int
+	shardEnd    int
+	seenZeroHex bool
+	seenHex     [partSeenHexSlots][2]uint64
 
 	hexBuf   [partBucketCount][partBatchCap][2]uint64
 	hexCount [partBucketCount]uint8
@@ -173,7 +178,10 @@ var bucketWriterPool = mem.Pool[bucketWriter]{Reset: func(w *bucketWriter) bool 
 	w.b = nil
 	w.ctx = nil
 	w.sharded = false
+	w.skipEmpty = false
 	w.shardStart, w.shardEnd = 0, 0
+	w.seenZeroHex = false
+	clear(w.seenHex[:])
 	clear(w.hexCount[:])
 	clear(w.genCount[:])
 	for i := range w.genBuf {
@@ -185,10 +193,11 @@ var bucketWriterPool = mem.Pool[bucketWriter]{Reset: func(w *bucketWriter) bool 
 	return true
 }}
 
-func getBucketWriter(ctx context.Context, b *keyBuckets, shardStart, shardEnd int) *bucketWriter {
+func getBucketWriter(ctx context.Context, b *keyBuckets, shardStart, shardEnd int, skipEmpty bool) *bucketWriter {
 	w := bucketWriterPool.Get()
 	w.b = b
 	w.ctx = ctx
+	w.skipEmpty = skipEmpty
 	w.sharded = shardEnd > 0 && (shardStart > 0 || shardEnd < partBucketCount)
 	w.shardStart = shardStart
 	w.shardEnd = shardEnd
@@ -218,9 +227,22 @@ func (w *bucketWriter) checkLimits() error {
 }
 
 func (w *bucketWriter) addHex16(lo, hi uint64) error {
-	si := int(hashHex16(lo, hi) & partBucketMask)
+	h := hashHex16(lo, hi)
+	si := int(h & partBucketMask)
 	if w.sharded && (si < w.shardStart || si >= w.shardEnd) {
 		return nil
+	}
+	if lo|hi == 0 {
+		if w.seenZeroHex {
+			return nil
+		}
+		w.seenZeroHex = true
+	} else {
+		slot := (h >> 6) & partSeenHexMask
+		if w.seenHex[slot][0] == lo && w.seenHex[slot][1] == hi {
+			return nil
+		}
+		w.seenHex[slot] = [2]uint64{lo, hi}
 	}
 	n := w.hexCount[si]
 	w.hexBuf[si][n] = [2]uint64{lo, hi}
@@ -253,7 +275,9 @@ func (w *bucketWriter) addBytes(b []byte) error {
 		}
 	}
 	if len(b) == 0 {
-		w.hasEmpty = true
+		if !w.skipEmpty {
+			w.hasEmpty = true
+		}
 
 		return nil
 	}
@@ -332,7 +356,7 @@ func streamIntoBuckets(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 		op = "subquery"
 	}
 
-	x := &execution{ctx: ctx, budget: budget, op: op, q: q, workers: make([]*worker, n)}
+	x := &execution{ctx: ctx, budget: budget, op: op, q: q, workers: make([]*worker, n), deferFilterValues: true}
 	defer x.release()
 
 	writers := make([]*bucketWriter, n)
@@ -364,7 +388,7 @@ func streamIntoBuckets(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 		if w == nil {
 			w = newWorker(x)
 			x.workers[id] = w
-			writers[id] = getBucketWriter(ctx, buckets, shardStart, shardEnd)
+			writers[id] = getBucketWriter(ctx, buckets, shardStart, shardEnd, opts.SkipEmpty)
 		}
 		wr := writers[id]
 		w.open(p, b)
@@ -372,6 +396,12 @@ func streamIntoBuckets(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 		var idx []uint32
 		rows := w.rows
 		if q.filter != nil {
+			if w.early > 0 {
+				w.aheadEarly(false)
+				if err := w.faulted(nil); err != nil {
+					return err
+				}
+			}
 			v, _, err := w.evalBlock()
 			if err != nil {
 				return err
@@ -397,6 +427,9 @@ func streamIntoBuckets(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 				if ref.Const() {
 					return wr.addBytes(ref.ConstBytes())
 				}
+				if w.filtered < len(w.wants) {
+					b.Ahead(w.wants[w.filtered:])
+				}
 				if !ref.Paged() && !ref.Blob() {
 					vals, hasEmpty, ok, err := b.DecodePackedHex16Values(ref, w.hexVals)
 					if err != nil {
@@ -404,7 +437,7 @@ func streamIntoBuckets(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 					}
 					if ok {
 						w.hexVals = vals
-						if hasEmpty {
+						if hasEmpty && !opts.SkipEmpty {
 							wr.hasEmpty = true
 						}
 						var prevLo, prevHi uint64
@@ -471,7 +504,9 @@ func streamIntoBuckets(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 						hr := &w.hexRows
 						for k, v := range hr.Values {
 							if hr.HasEmpty && hr.Empty[k] != 0 {
-								wr.hasEmpty = true
+								if !opts.SkipEmpty {
+									wr.hasEmpty = true
+								}
 							} else if err := wr.addHex16(v[0], v[1]); err != nil {
 								return err
 							}
@@ -500,7 +535,9 @@ func streamIntoBuckets(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 						hasPrev := false
 						for k, v := range hr.Values {
 							if hr.HasEmpty && hr.Empty[k] != 0 {
-								wr.hasEmpty = true
+								if !opts.SkipEmpty {
+									wr.hasEmpty = true
+								}
 
 								continue
 							}
@@ -516,6 +553,9 @@ func streamIntoBuckets(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 						return nil
 					}
 				}
+				if w.filtered < len(w.wants) {
+					b.Ahead(w.wants[w.filtered:])
+				}
 				if ok, err := b.DecodePackedHex16(ref, &w.hexCol); err != nil {
 					return err
 				} else if ok {
@@ -525,7 +565,9 @@ func streamIntoBuckets(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 						for _, r := range idx {
 							if hc.IsValid(int(r)) {
 								if hc.HasEmpty {
-									wr.hasEmpty = true
+									if !opts.SkipEmpty {
+										wr.hasEmpty = true
+									}
 
 									return nil
 								}
@@ -551,7 +593,9 @@ func streamIntoBuckets(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 						}
 						for _, code := range cands {
 							if hc.HasEmpty && code == 0 {
-								wr.hasEmpty = true
+								if !opts.SkipEmpty {
+									wr.hasEmpty = true
+								}
 							} else {
 								v := hc.Values[int(code)-off]
 								if err := wr.addHex16(v[0], v[1]); err != nil {
@@ -570,7 +614,9 @@ func streamIntoBuckets(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 								continue
 							}
 							if hc.Empty != nil && hc.Empty.Get(ri) {
-								wr.hasEmpty = true
+								if !opts.SkipEmpty {
+									wr.hasEmpty = true
+								}
 
 								continue
 							}

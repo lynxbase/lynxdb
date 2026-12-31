@@ -155,10 +155,8 @@ func (r *run) computeColumnStats(names []string, col string) (opt.ColumnStats, b
 		minInt        int64
 		maxInt        int64
 		hasIntBounds  bool
-		b             part.Block
+		b             *part.Block
 	)
-	b.SetContext(r.ctx)
-	defer b.Release()
 
 	const (
 		intBit  = uint8(1) << vec.KindInt
@@ -213,9 +211,13 @@ func (r *run) computeColumnStats(names []string, col string) (opt.ColumnStats, b
 					}
 					continue
 				}
+				if b == nil {
+					b = new(part.Block)
+					b.SetContext(r.ctx)
+				}
 				numBlocks := p.NumBlocks()
 				for blk := range numBlocks {
-					if err := p.OpenBlock(blk, &b); err != nil {
+					if err := p.OpenBlock(blk, b); err != nil {
 						b.Release()
 						lease.Release()
 						return opt.ColumnStats{}, false
@@ -245,9 +247,13 @@ func (r *run) computeColumnStats(names []string, col string) (opt.ColumnStats, b
 
 			// Fallback when part-level CachedKinds is unavailable: inspect
 			// block directories directly without decoding chunks.
+			if b == nil {
+				b = new(part.Block)
+				b.SetContext(r.ctx)
+			}
 			numBlocks := p.NumBlocks()
 			for blk := range numBlocks {
-				if err := p.OpenBlock(blk, &b); err != nil {
+				if err := p.OpenBlock(blk, b); err != nil {
 					b.Release()
 					lease.Release()
 					return opt.ColumnStats{}, false

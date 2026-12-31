@@ -19,10 +19,15 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
+const (
+	defaultValueSetCardinalityThreshold = 40_000_000
+	maxAutoValueSetCardinality          = 250_000_000
+)
+
 // valueSetCardinalityThreshold is the distinct-key cap above which an IN,
 // EXISTS, or semi/anti join switches from a single in-memory ValueSet to a
 // partitioned semi-join when the outer side also exceeds the threshold.
-var valueSetCardinalityThreshold = 40_000_000
+var valueSetCardinalityThreshold = defaultValueSetCardinalityThreshold
 
 // sideSelectMinRows is the minimum candidate row count before fused semi-join
 // distinct_count samples both sides to pick the smaller build side.
@@ -443,6 +448,98 @@ func nodeHasNonEmptyFilter(n ir.Node, col string) bool {
 	return false
 }
 
+// stripNonEmptyColFilter removes direct col != "" conjuncts along the linear
+// chain of n when empty strings are already dropped by SkipEmpty.
+func stripNonEmptyColFilter(n ir.Node, col string) ir.Node {
+	switch x := n.(type) {
+	case *ir.Filter:
+		in := stripNonEmptyColFilter(x.Input, col)
+		var buf, keptBuf [8]ir.Expr
+		conjs := ir.AppendConjuncts(buf[:0], x.Cond)
+		kept := keptBuf[:0]
+		removed := false
+		for _, c := range conjs {
+			if isNonEmptyColPred(c, col) {
+				removed = true
+				continue
+			}
+			kept = append(kept, c)
+		}
+		if !removed {
+			if in == x.Input {
+				return x
+			}
+			return &ir.Filter{Input: in, Cond: x.Cond}
+		}
+		if len(kept) == 0 {
+			return in
+		}
+		if len(kept) == 1 {
+			return &ir.Filter{Input: in, Cond: kept[0]}
+		}
+		return &ir.Filter{Input: in, Cond: ir.And(slices.Clone(kept)...)}
+	case *ir.Project:
+		if !projectKeepsCol(x, col) {
+			return x
+		}
+		in := stripNonEmptyColFilter(x.Input, col)
+		if in == x.Input {
+			return x
+		}
+		return x.WithInputs([]ir.Node{in})
+	case *ir.Hide:
+		if !hideKeepsCol(x, col) {
+			return x
+		}
+		in := stripNonEmptyColFilter(x.Input, col)
+		if in == x.Input {
+			return x
+		}
+		return x.WithInputs([]ir.Node{in})
+	case *ir.Compute:
+		for _, a := range x.Assigns {
+			if overlapsColPath(a.Name, col) {
+				return x
+			}
+		}
+		in := stripNonEmptyColFilter(x.Input, col)
+		if in == x.Input {
+			return x
+		}
+		return x.WithInputs([]ir.Node{in})
+	default:
+		return n
+	}
+}
+
+func stripNonEmptyConjuncts(conjs []ir.Expr, col string) []ir.Expr {
+	if !slices.ContainsFunc(conjs, func(c ir.Expr) bool { return isNonEmptyColPred(c, col) }) {
+		return conjs
+	}
+	out := make([]ir.Expr, 0, len(conjs)-1)
+	for _, c := range conjs {
+		if !isNonEmptyColPred(c, col) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (r *run) semiJoinValueSetCap() (maxKeys int, explicit bool) {
+	threshold := valueSetCardinalityThreshold
+	if threshold != defaultValueSetCardinalityThreshold {
+		return threshold, true
+	}
+	maxKeys = maxAutoValueSetCardinality
+	if r.budget != nil && r.budget.Limit() > 0 {
+		avail := r.budget.Limit() - r.budget.Used()
+		// Reserve up to 40% of remaining budget (~32 B/key including hash slots).
+		byBudget := int(max(0, avail*2/5) / 32)
+		maxKeys = min(maxKeys, max(1_000_000, byBudget))
+	}
+	return maxKeys, false
+}
+
 // addColFilter attaches cond to the nearest Filter above Scan (or directly
 // above Scan) along a direct-column linear chain, avoiding filters above Hide.
 func addColFilter(n ir.Node, cond ir.Expr) ir.Node {
@@ -631,23 +728,37 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 		return nil, nil, false, nil
 	}
 
-	// Propagate col != "" across the equi-join key so empty-key rows and
-	// all-empty blocks are skipped before row estimation, ValueSet build,
-	// and partitioned intersection.
+	// Propagate col != "" across the equi-join key for block-bounds row
+	// estimation, then strip row-level col != "" filters from the scan/probe
+	// plans and let ValueSetOptions.SkipEmpty skip empty strings without
+	// decoding stringLengths on every block.
 	outerNonEmpty := nodeHasNonEmptyFilter(m.outerBase, m.outerCol)
 	innerNonEmpty := nodeHasNonEmptyFilter(m.innerBase, m.innerCol)
+	skipEmpty := outerNonEmpty || innerNonEmpty
+
+	estOuterBase := m.outerBase
+	estInnerBase := m.innerBase
 	if outerNonEmpty && !innerNonEmpty {
-		m.innerBase = addColFilter(m.innerBase, nonEmptyColExpr(m.innerCol))
+		estInnerBase = addColFilter(estInnerBase, nonEmptyColExpr(m.innerCol))
 	} else if innerNonEmpty && !outerNonEmpty {
-		pred := nonEmptyColExpr(m.outerCol)
-		m.outerBase = addColFilter(m.outerBase, pred)
-		m.keepConjs = append(slices.Clone(m.keepConjs), pred)
+		estOuterBase = addColFilter(estOuterBase, nonEmptyColExpr(m.outerCol))
+	}
+
+	execOuterBase := m.outerBase
+	execInnerBase := m.innerBase
+	execKeepConjs := m.keepConjs
+	if skipEmpty {
+		execOuterBase = stripNonEmptyColFilter(execOuterBase, m.outerCol)
+		execInnerBase = stripNonEmptyColFilter(execInnerBase, m.innerCol)
+		execKeepConjs = stripNonEmptyConjuncts(execKeepConjs, m.outerCol)
 	}
 
 	before := r.acct.Held()
-	outerProjIR := &ir.Project{Input: irplan.BindScanTime(m.outerBase, r.opts.Now), Names: []string{m.outerCol}}
-	innerProjIR := &ir.Project{Input: irplan.BindScanTime(m.innerBase, r.opts.Now), Names: []string{m.innerCol}}
-	outerExecPlan, err := irplan.Plan(&ir.Plan{Root: outerProjIR}, irplan.Options{Now: r.opts.Now, Ctx: r.ctx, Account: &r.acct})
+	planProj := func(base ir.Node, col string) (exec.Node, error) {
+		projIR := &ir.Project{Input: irplan.BindScanTime(base, r.opts.Now), Names: []string{col}}
+		return irplan.Plan(&ir.Plan{Root: projIR}, irplan.Options{Now: r.opts.Now, Ctx: r.ctx, Account: &r.acct})
+	}
+	estOuterPlan, err := planProj(estOuterBase, m.outerCol)
 	if err != nil {
 		_ = r.acct.Set(before)
 		var le *mem.LimitError
@@ -657,7 +768,7 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 
 		return nil, nil, false, nil
 	}
-	innerExecPlan, err := irplan.Plan(&ir.Plan{Root: innerProjIR}, irplan.Options{Now: r.opts.Now, Ctx: r.ctx, Account: &r.acct})
+	estInnerPlan, err := planProj(estInnerBase, m.innerCol)
 	if err != nil {
 		_ = r.acct.Set(before)
 		var le *mem.LimitError
@@ -667,9 +778,35 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 
 		return nil, nil, false, nil
 	}
+	outerExecPlan := estOuterPlan
+	if execOuterBase != estOuterBase {
+		outerExecPlan, err = planProj(execOuterBase, m.outerCol)
+		if err != nil {
+			_ = r.acct.Set(before)
+			var le *mem.LimitError
+			if errors.As(err, &le) || r.budget.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, nil, true, r.budget.Check(err)
+			}
+
+			return nil, nil, false, nil
+		}
+	}
+	innerExecPlan := estInnerPlan
+	if execInnerBase != estInnerBase {
+		innerExecPlan, err = planProj(execInnerBase, m.innerCol)
+		if err != nil {
+			_ = r.acct.Set(before)
+			var le *mem.LimitError
+			if errors.As(err, &le) || r.budget.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, nil, true, wrapInnerErr(err)
+			}
+
+			return nil, nil, false, nil
+		}
+	}
 
 	estOpts := exec.Options{ScanText: r.opts.scanText}
-	estOuter, err := exec.EstimateRows(r.ctx, outerSnap, outerExecPlan, estOpts)
+	estOuter, err := exec.EstimateRows(r.ctx, outerSnap, estOuterPlan, estOpts)
 	if err != nil {
 		_ = r.acct.Set(before)
 		if errors.Is(err, exec.ErrUnsupported) {
@@ -678,7 +815,7 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 
 		return nil, nil, true, r.budget.Check(err)
 	}
-	estInner, err := exec.EstimateRows(r.ctx, innerSnap, innerExecPlan, estOpts)
+	estInner, err := exec.EstimateRows(r.ctx, innerSnap, estInnerPlan, estOpts)
 	if err != nil {
 		_ = r.acct.Set(before)
 		if errors.Is(err, exec.ErrUnsupported) {
@@ -709,7 +846,7 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 		r.recordColdWarnings(m.outerBase)
 		warnings := r.absentFields(agg)
 		swappedFilter := &ir.Filter{
-			Input: m.innerBase,
+			Input: execInnerBase,
 			Cond:  &ir.InSet{X: &ir.FieldRef{Name: m.innerCol, T: ir.Any}, Set: vs, Mode: m.inSetMode},
 		}
 		swappedAggs := make([]ir.NamedAgg, len(agg.Aggs))
@@ -731,12 +868,12 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 		var outFilter ir.Node
 		if m.outerFilter != nil {
 			var cond ir.Expr = inSet
-			if len(m.keepConjs) > 0 {
-				cond = ir.And(append(slices.Clone(m.keepConjs), inSet)...)
+			if len(execKeepConjs) > 0 {
+				cond = ir.And(append(slices.Clone(execKeepConjs), inSet)...)
 			}
 			outFilter = &ir.Filter{Input: m.outerFilter.Input, Cond: cond}
 		} else {
-			outFilter = &ir.Filter{Input: m.outerBase, Cond: inSet}
+			outFilter = &ir.Filter{Input: execOuterBase, Cond: inSet}
 		}
 		cp := *agg
 		cp.Input = outFilter
@@ -744,13 +881,14 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 		return &cp, warnings, true, nil
 	}
 
-	threshold := valueSetCardinalityThreshold
+	maxKeys, explicitCap := r.semiJoinValueSetCap()
 	vsOpts := exec.ValueSetOptions{
 		ScanText:   r.opts.scanText,
 		Workers:    r.opts.Workers,
 		MaxWorkers: r.opts.MaxWorkers,
 		Budget:     r.budget,
 		DropNulls:  true,
+		SkipEmpty:  skipEmpty,
 		Op:         m.op,
 	}
 
@@ -768,13 +906,24 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 		return makeScalarNode(cnt)
 	}
 
-	// Both sides exceed threshold: run 64-partitioned hash intersection directly.
-	if threshold > 0 && estOuter > uint64(threshold) && estInner > uint64(threshold) {
+	// Row counts frequently exceed distinct-key cardinality by 10-30x (e.g.,
+	// multiple spans/logs per TraceId). Only bypass ValueSet upfront when an
+	// explicit cap is configured or both row estimates exceed 16x maxKeys.
+	rowSkipLimit := uint64(maxKeys)
+	if !explicitCap {
+		rowSkipLimit *= 16
+	}
+	if maxKeys > 0 && estOuter > rowSkipLimit && estInner > rowSkipLimit {
 		return runPartitioned()
 	}
 
 	buildOpts := vsOpts
-	buildOpts.MaxKeys = threshold
+	buildOpts.MaxKeys = maxKeys
+	buildOpts.StopOnSpill = !explicitCap && r.budget != nil && r.budget.Limit() > 0
+
+	isTooLarge := func(err error) bool {
+		return errors.Is(err, exec.ErrValueSetTooLarge) || errors.Is(err, exec.ErrSpillRequired)
+	}
 
 	if estOuter < estInner {
 		// Outer is estimated smaller: build ValueSet on outer and probe inner.
@@ -784,10 +933,33 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 			_ = r.acct.Set(before)
 
 			return nil, nil, false, nil
-		case errors.Is(cerr, exec.ErrValueSetTooLarge):
+		case isTooLarge(cerr):
+			// Outer had high distinct-key density; try inner if it may fit.
+			if !explicitCap && estInner <= rowSkipLimit {
+				innerVS, ierr := exec.CollectValueSet(r.ctx, innerSnap, innerExecPlan, buildOpts)
+				switch {
+				case ierr == nil:
+					if innerVS.IsEmpty() {
+						innerVS.Release()
+
+						return makeScalarNode(0)
+					}
+
+					return makeDirectNode(innerVS)
+				case isTooLarge(ierr):
+					return runPartitioned()
+				case errors.Is(ierr, exec.ErrUnsupported):
+					_ = r.acct.Set(before)
+
+					return nil, nil, false, nil
+				default:
+					return nil, nil, true, wrapInnerErr(ierr)
+				}
+			}
+
 			return runPartitioned()
 		case cerr != nil:
-			return nil, nil, true, wrapInnerErr(cerr)
+			return nil, nil, true, r.budget.Check(cerr)
 		}
 		if vs.IsEmpty() {
 			vs.Release()
@@ -805,7 +977,7 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 		_ = r.acct.Set(before)
 
 		return nil, nil, false, nil
-	case errors.Is(cerr, exec.ErrValueSetTooLarge):
+	case isTooLarge(cerr):
 		// Inner exceeded threshold; try building on outer if it fits, else
 		// fall back to 64-partitioned hash intersection.
 		outerVS, oerr := exec.CollectValueSet(r.ctx, outerSnap, outerExecPlan, buildOpts)
@@ -818,14 +990,14 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 			}
 
 			return makeSwappedNode(outerVS)
-		case errors.Is(oerr, exec.ErrValueSetTooLarge):
+		case isTooLarge(oerr):
 			return runPartitioned()
 		case errors.Is(oerr, exec.ErrUnsupported):
 			_ = r.acct.Set(before)
 
 			return nil, nil, false, nil
 		default:
-			return nil, nil, true, wrapInnerErr(oerr)
+			return nil, nil, true, r.budget.Check(oerr)
 		}
 	case cerr != nil:
 		return nil, nil, true, wrapInnerErr(cerr)

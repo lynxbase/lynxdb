@@ -4897,7 +4897,7 @@ func (b *Block) DecodeCodes(ref *ColumnRef, dst *vec.Column) (int, bool, error) 
 	dst.Data, dst.Offsets, dst.Codes8, dst.Codes16 = dst.Data[:0], dst.Offsets[:0], dst.Codes8[:0], dst.Codes16[:0]
 	sparse := ref.flags&flagSparse != 0
 	var size uint64
-	if ref.index > 0 && !sparse && (ref.flags&flagPaged != 0 || b.hasWords(ref)) {
+	if ref.index > 0 && !sparse && (ref.flags&flagPaged != 0 || b.hasWords(ref) || b.hasGroupWordDirsReady(ref)) {
 		x, err := b.Words(ref)
 		if err != nil {
 			return 0, true, err

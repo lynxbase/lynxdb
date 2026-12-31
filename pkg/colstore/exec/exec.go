@@ -183,7 +183,8 @@ type execution struct {
 	aggSpill     *aggSpillState
 	spilledBytes atomic.Int64
 	// scanText is Options.ScanText: no token filter rules text out.
-	scanText bool
+	scanText          bool
+	deferFilterValues bool
 	q        *query
 	workers  []*worker
 	mergers  []merger

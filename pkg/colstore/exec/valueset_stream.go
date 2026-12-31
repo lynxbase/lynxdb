@@ -32,6 +32,9 @@ type ValueSetOptions struct {
 	MaxKeys int
 	// DropNulls skips NULL and missing values instead of recording HasNull.
 	DropNulls bool
+	// SkipEmpty skips empty string ("") values without evaluating a row-level
+	// col != "" filter.
+	SkipEmpty bool
 	// StopOnSpill aborts CollectValueSet with ErrSpillRequired if Budget
 	// reaches its cooperative SoftLimit so spillable joins can fall back to
 	// disk-backed execution.
@@ -107,7 +110,7 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 		}
 	}()
 
-	x := &execution{ctx: ctx, budget: budget, op: op, q: q, workers: make([]*worker, n)}
+	x := &execution{ctx: ctx, budget: budget, op: op, q: q, workers: make([]*worker, n), deferFilterValues: true}
 	defer x.release()
 
 	writers := make([]*ValueSetWriter, n)
@@ -116,7 +119,6 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 			wr.Release()
 		}
 	}()
-	hexBufs := make([][][2]uint64, n)
 	seenCodes := make([][]uint64, n)
 	sawAny := make([]bool, n)
 	keyExpr := q.rowExprs[0]
@@ -192,6 +194,9 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 	}
 
 	addBytes := func(wr *ValueSetWriter, b []byte, id int) error {
+		if opts.SkipEmpty && len(b) == 0 {
+			return nil
+		}
 		sawAny[id] = true
 		if len(b) == 32 {
 			if lo, hi, ok := part.ParseHex32(b); ok {
@@ -298,6 +303,12 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 		var idx []uint32
 		rows := w.rows
 		if q.filter != nil {
+			if w.early > 0 {
+				w.aheadEarly(false)
+				if err := w.faulted(nil); err != nil {
+					return err
+				}
+			}
 			v, _, err := w.evalBlock()
 			if err != nil {
 				return err
@@ -326,17 +337,20 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 				return nil
 			}
 			if idx == nil {
+				if w.filtered < len(w.wants) {
+					b.Ahead(w.wants[w.filtered:])
+				}
 				if !opts.DropNulls && ref.Count < w.rows {
 					sawAny[id] = true
 					wr.AddNull()
 				}
-				vals, hasEmpty, ok, err := b.DecodePackedHex16Values(ref, hexBufs[id])
+				vals, hasEmpty, ok, err := b.DecodePackedHex16Values(ref, w.hexVals)
 				if err != nil {
 					return err
 				}
 				if ok {
-					hexBufs[id] = vals
-					if hasEmpty {
+					w.hexVals = vals
+					if hasEmpty && !opts.SkipEmpty {
 						if err := addBytes(wr, nil, id); err != nil {
 							return err
 						}
@@ -457,6 +471,9 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 						return nil
 					}
 				}
+				if w.filtered < len(w.wants) {
+					b.Ahead(w.wants[w.filtered:])
+				}
 				ok, err := b.DecodePackedHex16(ref, &w.hexCol)
 				if err != nil {
 					return err
@@ -569,6 +586,9 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 				}
 			}
 
+			if w.filtered < len(w.wants) {
+				b.Ahead(w.wants[w.filtered:])
+			}
 			c, err := w.column(keyExpr.path, vec.KindString)
 			if err != nil {
 				return err
@@ -625,6 +645,9 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 		}
 
 		// General path: computed expressions or mixed-kind columns.
+		if w.filtered < len(w.wants) {
+			b.Ahead(w.wants[w.filtered:])
+		}
 		o, err := w.operand(keyExpr, rows, idx)
 		if err != nil {
 			return err
@@ -690,7 +713,7 @@ func IntersectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 		op = "subquery"
 	}
 
-	x := &execution{ctx: ctx, budget: budget, op: op, q: q, workers: make([]*worker, n)}
+	x := &execution{ctx: ctx, budget: budget, op: op, q: q, workers: make([]*worker, n), deferFilterValues: true}
 	defer x.release()
 
 	writers := make([]*ValueSetWriter, n)
@@ -699,7 +722,6 @@ func IntersectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 			wr.Release()
 		}
 	}()
-	hexBufs := make([][][2]uint64, n)
 	keyExpr := q.rowExprs[0]
 	sharded := shardEnd > 0
 
@@ -811,6 +833,12 @@ func IntersectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 		var idx []uint32
 		rows := w.rows
 		if q.filter != nil {
+			if w.early > 0 {
+				w.aheadEarly(false)
+				if err := w.faulted(nil); err != nil {
+					return err
+				}
+			}
 			v, _, err := w.evalBlock()
 			if err != nil {
 				return err
@@ -826,6 +854,9 @@ func IntersectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 				}
 			}
 		}
+		if w.filtered < len(w.wants) {
+			b.Ahead(w.wants[w.filtered:])
+		}
 
 		if keyExpr.op == OpColumn && onlyStringInBlock(w, keyExpr.path, keyExpr.kind) {
 			ref := w.ref(keyExpr.path, vec.KindString)
@@ -833,12 +864,12 @@ func IntersectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 				return nil
 			}
 			if idx == nil {
-				vals, hasEmpty, ok, err := b.DecodePackedHex16Values(ref, hexBufs[id])
+				vals, hasEmpty, ok, err := b.DecodePackedHex16Values(ref, w.hexVals)
 				if err != nil {
 					return err
 				}
 				if ok {
-					hexBufs[id] = vals
+					w.hexVals = vals
 					if hasEmpty {
 						if err := probeBytes(wr, nil); err != nil {
 							return err
@@ -1280,10 +1311,9 @@ func CountValueSetMatches(ctx context.Context, snap *colstore.Snapshot, plan Nod
 		sharedBits = make([]atomic.Uint64, words)
 	}
 
-	x := &execution{ctx: ctx, budget: budget, op: op, q: q, workers: make([]*worker, n)}
+	x := &execution{ctx: ctx, budget: budget, op: op, q: q, workers: make([]*worker, n), deferFilterValues: true}
 	defer x.release()
 
-	hexBufs := make([][][2]uint64, n)
 	seenCodes := make([][]uint64, n)
 	sawNull := make([]bool, n)
 	sawOther := make([]bool, n)
@@ -1341,6 +1371,12 @@ func CountValueSetMatches(ctx context.Context, snap *colstore.Snapshot, plan Nod
 		var idx []uint32
 		rows := w.rows
 		if q.filter != nil {
+			if w.early > 0 {
+				w.aheadEarly(false)
+				if err := w.faulted(nil); err != nil {
+					return err
+				}
+			}
 			v, _, err := w.evalBlock()
 			if err != nil {
 				return err
@@ -1356,6 +1392,9 @@ func CountValueSetMatches(ctx context.Context, snap *colstore.Snapshot, plan Nod
 				}
 			}
 		}
+		if w.filtered < len(w.wants) {
+			b.Ahead(w.wants[w.filtered:])
+		}
 
 		if keyExpr.op == OpColumn && onlyStringInBlock(w, keyExpr.path, keyExpr.kind) {
 			ref := w.ref(keyExpr.path, vec.KindString)
@@ -1367,12 +1406,12 @@ func CountValueSetMatches(ctx context.Context, snap *colstore.Snapshot, plan Nod
 				if ref.Count < w.rows {
 					sawNull[id] = true
 				}
-				vals, hasEmpty, ok, err := b.DecodePackedHex16Values(ref, hexBufs[id])
+				vals, hasEmpty, ok, err := b.DecodePackedHex16Values(ref, w.hexVals)
 				if err != nil {
 					return err
 				}
 				if ok {
-					hexBufs[id] = vals
+					w.hexVals = vals
 					if hasEmpty {
 						if keyID, hit := probe.LookupBytes(nil); hit {
 							markID(id, keyID)

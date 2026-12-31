@@ -1015,7 +1015,9 @@ func (w *worker) aheadWordRows() bool {
 // coalesced request.
 func (w *worker) aheadEarly(constGroup bool) {
 	if !w.q.countsWords {
-		if !w.aheadWordRows() {
+		wordRows := w.aheadWordRows()
+		deferPostValues := w.x.deferFilterValues || (w.q.fusedDC != nil && w.q.fusedDC.postFilter != nil)
+		if !wordRows && !deferPostValues {
 			w.b.Ahead(w.wants[:w.early])
 
 			return
@@ -1029,8 +1031,12 @@ func (w *worker) aheadEarly(constGroup bool) {
 		}
 		copy(buf, w.wants[:w.early])
 		for i := range buf {
-			if buf[i].Use == part.UseLists || buf[i].Use == part.UseBoth {
+			if wordRows && (buf[i].Use == part.UseLists || buf[i].Use == part.UseBoth) {
 				buf[i].Use = part.UseWordRows
+			} else if deferPostValues && buf[i].Use == part.UseBoth {
+				if w.q.ahead == nil || i >= len(w.wantAt) || w.q.ahead[w.wantAt[i]]&aheadPostValues == 0 {
+					buf[i].Use = part.UseLists
+				}
 			}
 		}
 		w.b.Ahead(buf)

@@ -1315,7 +1315,7 @@ func (b *Block) codesSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
 		if ref.flags&flagSparse != 0 || ref.index == 0 {
 			spans = b.frontSpans(spans, ref)
 		}
-	} else {
+	} else if ref.flags&flagSparse != 0 || ref.index == 0 || (!b.hasWords(ref) && !b.hasGroupWordDirsReady(ref)) {
 		spans = b.headSpans(spans, ref)
 	}
 	if ref.head >= ref.length {
@@ -1576,6 +1576,32 @@ func (p *Part) AheadWordDirs(group int, pathID uint32) {
 	if remote && nRanges > 0 {
 		p.source.PrefetchRanges(context.Background(), ranges[:nRanges])
 	}
+}
+
+// hasGroupWordDirsReady reports whether ref's co-located GroupWordDirs entry is
+// already in memory or advised/pinned, so DecodeCodes can take x.Universe()
+// without reading an unpaged dictionary's head strings.
+func (b *Block) hasGroupWordDirsReady(ref *ColumnRef) bool {
+	p := b.part
+	if !p.hasGroupWordIndex() {
+		return false
+	}
+	g := &p.groups[p.groupOf(b.index)]
+	if b.data != nil {
+		ci, col := g.findWordCol(ref.PathID, ref.Kind)
+		if col == nil {
+			return false
+		}
+		if p.readAhead == nil {
+			return true
+		}
+
+		return g.wordDirsAdvised[ci>>6].Load()&(uint64(1)<<(uint(ci)&63)) != 0
+	}
+	dirOff := g.wordDirsOff + uint64(ref.wordDirOff)
+	_, ok := b.findGroupPinned(dirOff, dirOff+uint64(ref.indexDir))
+
+	return ok
 }
 
 // aheadGroupWordDirs advises (local mmap) or pins (remote PartSource) the
