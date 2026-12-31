@@ -11,10 +11,53 @@ type pfBlockRef struct {
 	path  int
 }
 
-func snapHasLocalReadAhead(snap *colstore.Snapshot) bool {
+func (x *execution) snapNeedsLocalBatchPrefetch(snap *colstore.Snapshot) bool {
+	totalBlocks := 0
+	hasAhead := false
 	for _, h := range snap.Parts() {
-		if h != nil && h.Part != nil && h.Part.HasLocalReadAhead() {
+		if h == nil || h.Part == nil {
+			continue
+		}
+		nb := h.Part.NumBlocks()
+		totalBlocks += nb
+		if nb > 0 && h.Part.HasLocalReadAhead() {
+			hasAhead = true
+		}
+		if hasAhead && totalBlocks >= 2 {
+			break
+		}
+	}
+	if !hasAhead || totalBlocks < 2 {
+		return false
+	}
+	w := x.workers[0]
+	if w == nil {
+		w = newWorker(x)
+		x.workers[0] = w
+	}
+	pb := probeBlockPool.Get()
+	pb.SetContext(x.ctx)
+	defer probeBlockPool.Put(pb)
+
+	checked := 0
+	for _, h := range snap.Parts() {
+		if h == nil || h.Part == nil || !h.Part.HasLocalReadAhead() {
+			continue
+		}
+		p := h.Part
+		nb := p.NumBlocks()
+		if nb == 0 {
+			continue
+		}
+		if x.blockNeedsLocalPrefetch(w, pb, p, 0) {
 			return true
+		}
+		if nb > 1 && x.blockNeedsLocalPrefetch(w, pb, p, nb-1) {
+			return true
+		}
+		checked++
+		if checked >= 4 {
+			break
 		}
 	}
 
@@ -64,8 +107,8 @@ func (x *execution) runBlockBatch(id int, scratchBlk *part.Block, units []colsto
 	return opened, 0, nil
 }
 
-func (x *execution) batchNeedsLocalPrefetch(w *worker, scratchBlk *part.Block, p *part.Part, units []colstore.BatchUnit) bool {
-	if err := p.OpenBlock(units[0].Block, scratchBlk); err != nil {
+func (x *execution) blockNeedsLocalPrefetch(w *worker, scratchBlk *part.Block, p *part.Part, blk int) bool {
+	if err := p.OpenBlock(blk, scratchBlk); err != nil {
 		return false
 	}
 	w.open(p, scratchBlk)
@@ -81,18 +124,21 @@ func (x *execution) batchNeedsLocalPrefetch(w *worker, scratchBlk *part.Block, p
 	if w.early == 0 {
 		return scratchBlk.WantsNeedLocalReadAhead(w.wants[w.filtered:])
 	}
-	if scratchBlk.HasLocalFilterAdvice(w.wants[:w.early]) {
-		return scratchBlk.WantsNeedLocalReadAhead(w.wants[w.filtered:])
+
+	return !scratchBlk.HasLocalFilterAdvice(w.wants[:w.early]) ||
+		scratchBlk.WantsNeedLocalReadAhead(w.wants[w.filtered:])
+}
+
+func (x *execution) batchNeedsLocalPrefetch(w *worker, scratchBlk *part.Block, p *part.Part, units []colstore.BatchUnit) bool {
+	if x.blockNeedsLocalPrefetch(w, scratchBlk, p, units[0].Block) {
+		return true
 	}
-	// If block 0 matched nothing on an earlier query, check one middle block in
-	// case post-filter columns were never advised for a different query.
-	mid := units[len(units)/2]
-	if err := p.OpenBlock(mid.Block, scratchBlk); err != nil {
+	if w.filtered >= len(w.wants) || w.early == 0 {
 		return false
 	}
+	mid := units[len(units)/2]
 
-	return scratchBlk.HasLocalFilterAdvice(w.wants[:w.early]) &&
-		scratchBlk.WantsNeedLocalReadAhead(w.wants[w.filtered:])
+	return x.blockNeedsLocalPrefetch(w, scratchBlk, p, mid.Block)
 }
 
 func (x *execution) prefetchLocalBatch(w *worker, scratchBlk *part.Block, p *part.Part, units []colstore.BatchUnit, isValueSet bool) {

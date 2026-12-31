@@ -729,7 +729,7 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 		return nil
 	}
 
-	if !snap.NeedsPin() && scan.ByTime == 0 && scan.Bound == nil && !scan.Ramp && snapHasLocalReadAhead(snap) {
+	if !snap.NeedsPin() && scan.ByTime == 0 && scan.Bound == nil && !scan.Ramp && x.snapNeedsLocalBatchPrefetch(snap) {
 		scan.BatchFunc = x.valueSetBatch
 	}
 	if _, err := snap.Scan(ctx, scan, blockFn); err != nil {
@@ -1115,7 +1115,7 @@ func IntersectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 		return nil
 	}
 
-	if !snap.NeedsPin() && scan.ByTime == 0 && scan.Bound == nil && !scan.Ramp && snapHasLocalReadAhead(snap) {
+	if !snap.NeedsPin() && scan.ByTime == 0 && scan.Bound == nil && !scan.Ramp && x.snapNeedsLocalBatchPrefetch(snap) {
 		scan.BatchFunc = x.valueSetBatch
 	}
 	if _, err := snap.Scan(ctx, scan, blockFn); err != nil && !errors.Is(err, errEnough) {
@@ -1746,7 +1746,7 @@ func CountValueSetMatches(ctx context.Context, snap *colstore.Snapshot, plan Nod
 		return nil
 	}
 
-	if !snap.NeedsPin() && scan.ByTime == 0 && scan.Bound == nil && !scan.Ramp && snapHasLocalReadAhead(snap) {
+	if !snap.NeedsPin() && scan.ByTime == 0 && scan.Bound == nil && !scan.Ramp && x.snapNeedsLocalBatchPrefetch(snap) {
 		scan.BatchFunc = x.valueSetBatch
 	}
 	if _, err := snap.Scan(ctx, scan, blockFn); err != nil {

@@ -1457,7 +1457,7 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, prePinned *pa
 			}
 		}
 		r.each(workers, at, n, one)
-	case opts.BatchFunc != nil && opts.Bound == nil && !hasS3 && (workers <= 1 || n >= 4*workers):
+	case opts.BatchFunc != nil && opts.Bound == nil && !hasS3 && n >= 2 && (workers <= 1 || n >= 4*workers):
 		r.eachBatch(workers, 0, n)
 	default:
 		r.each(workers, 0, n, one)
@@ -1758,66 +1758,69 @@ func (r *scanRun) eachBatch(g, lo, hi int) {
 		}
 	}
 	r.next.Store(0)
-	work := func(worker int) {
-		defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
-		defer func() {
-			if v := recover(); v != nil {
-				if pre, ok := recoverPartFault(v, r.parts); ok {
-					r.cancel(pre)
-
-					return
-				}
-				r.panics.Record(v, r.cancel)
-			}
-		}()
-		sw := blockPool.Get()
-		sw.block.SetContext(r.ctx)
-		defer func() {
-			r.flush(&sw.counts)
-			blockPool.Put(sw)
-		}()
-		m := 0
-		if g <= 1 {
-			if !r.admitBatchRange(0, sw, lo, hi, &m) {
-				return
-			}
-			if m > 0 && r.ctx.Err() == nil {
-				_ = r.flushBatch(0, sw, m)
-			}
-
-			return
-		}
-		for r.ctx.Err() == nil {
-			t := r.next.Add(1) - 1
-			if t >= totalTickets {
-				break
-			}
-			var start, end int
-			if t < bulkTickets {
-				start = lo + int(t)*claimStep
-				end = start + claimStep
-			} else {
-				start = lo + bulkUnits + int(t-bulkTickets)
-				end = start + 1
-			}
-			if !r.admitBatchRange(worker, sw, start, end, &m) {
-				return
-			}
-		}
-		if m > 0 && r.ctx.Err() == nil {
-			_ = r.flushBatch(worker, sw, m)
-		}
-	}
 	if g <= 1 {
-		work(0)
+		r.runBatchWorker(0, 1, lo, hi, claimStep, bulkUnits, bulkTickets, totalTickets)
 
 		return
 	}
 	var wg sync.WaitGroup
 	for w := range g {
-		wg.Go(func() { work(w) })
+		wg.Go(func() {
+			r.runBatchWorker(w, g, lo, hi, claimStep, bulkUnits, bulkTickets, totalTickets)
+		})
 	}
 	wg.Wait()
+}
+
+func (r *scanRun) runBatchWorker(worker, g, lo, hi, claimStep, bulkUnits int, bulkTickets, totalTickets int64) {
+	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
+	defer func() {
+		if v := recover(); v != nil {
+			if pre, ok := recoverPartFault(v, r.parts); ok {
+				r.cancel(pre)
+
+				return
+			}
+			r.panics.Record(v, r.cancel)
+		}
+	}()
+	sw := blockPool.Get()
+	sw.block.SetContext(r.ctx)
+	defer func() {
+		r.flush(&sw.counts)
+		blockPool.Put(sw)
+	}()
+	m := 0
+	if g <= 1 {
+		if !r.admitBatchRange(0, sw, lo, hi, &m) {
+			return
+		}
+		if m > 0 && r.ctx.Err() == nil {
+			_ = r.flushBatch(0, sw, m)
+		}
+
+		return
+	}
+	for r.ctx.Err() == nil {
+		t := r.next.Add(1) - 1
+		if t >= totalTickets {
+			break
+		}
+		var start, end int
+		if t < bulkTickets {
+			start = lo + int(t)*claimStep
+			end = start + claimStep
+		} else {
+			start = lo + bulkUnits + int(t-bulkTickets)
+			end = start + 1
+		}
+		if !r.admitBatchRange(worker, sw, start, end, &m) {
+			return
+		}
+	}
+	if m > 0 && r.ctx.Err() == nil {
+		_ = r.flushBatch(worker, sw, m)
+	}
 }
 
 // each calls do for every number from lo up to hi, in no order, from g
