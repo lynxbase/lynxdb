@@ -9,6 +9,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -200,11 +201,23 @@ func TestHistogramSelDirectMatchesToIndexes(t *testing.T) {
 			defer got.table.Release()
 
 			if !got.histogramSel(sel, domain) {
-				t.Fatalf("%s/%s: histogramSel returned false, want true", name, bmCase.name)
+				t.Fatalf("%s/%s: histogramSel(selBits) returned false, want true", name, bmCase.name)
 			}
 			for code := range domain {
 				if got.s.hist[code] != wantHist[code] {
-					t.Fatalf("%s/%s: code %d count = %d, want %d", name, bmCase.name, code, got.s.hist[code], wantHist[code])
+					t.Fatalf("%s/%s: selBits code %d count = %d, want %d", name, bmCase.name, code, got.s.hist[code], wantHist[code])
+				}
+			}
+
+			mask := make([]uint8, rows)
+			vec.MaskFromBitmap(mask, bmCase.bm)
+			maskSel := &selection{kind: selMask, mask: mask}
+			if !got.histogramSel(maskSel, domain) {
+				t.Fatalf("%s/%s: histogramSel(selMask) returned false, want true", name, bmCase.name)
+			}
+			for code := range domain {
+				if got.s.hist[code] != wantHist[code] {
+					t.Fatalf("%s/%s: selMask code %d count = %d, want %d", name, bmCase.name, code, got.s.hist[code], wantHist[code])
 				}
 			}
 		}
@@ -242,6 +255,53 @@ func TestHistogramSelDirectMatchesToIndexes(t *testing.T) {
 		{mode: partDict, kind: vec.KindString, col: c8Null, card: 13, nullable: true, absent: tagNull},
 		{mode: partDict, kind: vec.KindString, col: c8Second, card: 9, absent: tagNull},
 	}, 13*9)
+
+	var pbuf bytes.Buffer
+	pw := part.NewWriter(&pbuf, part.Options{Dictionary: true})
+	all := shred.NewBatch(shred.Options{})
+	ids := make([]string, 2500)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("did:plc:%016x", uint64(i+1)*0x9e3779b97f4a7c15)
+	}
+	for r := range 60000 {
+		_ = all.AddJSON(fmt.Appendf(nil, `{"ts":%d,"acct":%q}`, r, ids[int(rng.ExpFloat64()*400)%2500]), int64(r))
+	}
+	pw.Share([]shred.Run{{Batch: all, From: 0, To: all.Rows}})
+	for row := 0; row < all.Rows; row += 2048 {
+		b := shred.NewBatch(shred.Options{})
+		all.CopyRows(b, row, min(row+2048, all.Rows))
+		if err := pw.WriteBatch(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := pw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	realPart, err := part.Open(pbuf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	acctID, _ := realPart.PathID("acct")
+	realDict0, ok0 := realPart.Dictionary(acctID)
+	if !ok0 {
+		t.Fatal("expected part dictionary on acct")
+	}
+	realDict1 := realDict0
+	card0, card1 := 7, 11
+	shared0 := make([]uint32, rows)
+	shared1 := make([]uint32, rows)
+	for r := range rows {
+		shared0[r] = uint32(rng.Intn(card0))
+		shared1[r] = uint32(rng.Intn(card1))
+	}
+	check(t, "2key_shared", []keyPart{
+		{mode: partShared, kind: vec.KindString, dict: realDict0, codes: shared0, card: card0, absent: tagNull},
+		{mode: partShared, kind: vec.KindString, dict: realDict1, codes: shared1, card: card1, absent: tagNull},
+	}, card0*card1)
+	check(t, "2key_mixed_shared_codes16", []keyPart{
+		{mode: partShared, kind: vec.KindString, dict: realDict0, codes: shared0, card: card0, absent: tagNull},
+		{mode: partDict, kind: vec.KindString, col: c16Null, card: 301, nullable: true, absent: tagNull},
+	}, card0*301)
 }
 
 func TestHistogramSelEndToEndParity(t *testing.T) {

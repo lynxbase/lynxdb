@@ -258,6 +258,29 @@ func (q *query) planFusedDC() *fusedDCPlan {
 	}
 }
 
+// skipFusedDCKeyBlock reports whether a fusedDC block can be skipped before
+// early filter read-ahead because its key column is absent or holds only empty
+// strings absent from fd.vset.
+func (x *execution) skipFusedDCKeyBlock(w *worker) bool {
+	fd := x.q.fusedDC
+	if fd == nil || fd.numPred != nil || w.shared != nil || w.blockHasRest {
+		return false
+	}
+	if !onlyStringInBlock(w, fd.path, KindAny) {
+		return false
+	}
+	ref := w.ref(fd.path, vec.KindString)
+	if ref == nil {
+		return true
+	}
+	if fd.vset.ContainsEmpty() {
+		return false
+	}
+
+	return (ref.Const() && len(ref.ConstBytes()) == 0) ||
+		(ref.HasStringBounds() && ref.MaxStrPrefix().Tag == 0)
+}
+
 // fusedDCBlock evaluates one block for a fused ungrouped dc(X) + X IN ValueSet
 // query, marking matched dense ValueSet IDs directly in x.fusedDC.matched
 // without staging distinct keys through aggWorker.
@@ -477,6 +500,9 @@ func (w *worker) fusedMarkStrings(path int, vs *ValueSet, havePre bool, sel *sel
 				return nil
 			}
 		}
+		if w.filtered < len(w.wants) {
+			w.b.Ahead(w.wants[w.filtered:])
+		}
 		c, err := w.column(path, vec.KindString)
 		if err != nil || c == nil {
 			return err
@@ -532,6 +558,9 @@ func (w *worker) fusedMarkStrings(path int, vs *ValueSet, havePre bool, sel *sel
 
 			return nil
 		}
+	}
+	if w.filtered < len(w.wants) {
+		w.b.Ahead(w.wants[w.filtered:])
 	}
 	c, err := w.column(path, vec.KindString)
 	if err != nil || c == nil {
@@ -978,11 +1007,134 @@ func (w *worker) fusedMarkDecoded(c *vec.Column, havePre bool, sel *selection, v
 	}
 }
 
-// fusedCollectAndPost probes X against vs first (recording matching (row, gid)
-// pairs in w.fusedRows/w.fusedGids), narrows sel to those rows, evaluates
-// fd.postFilter via evalAnd (so match_phrase uses matchSelected on the sparse
-// rows), and marks matched bits for surviving rows without re-probing vs.
+// preNarrowFusedPost intersects multi-word WordIndex posting lists for
+// fd.postFilter conjuncts before decoding or probing fd.path against vs,
+// pruning blocks where no single row holds all required phrase tokens.
+func (w *worker) preNarrowFusedPost(post *pred, havePre bool, sel *selection) (narrowHavePre, empty bool, err error) {
+	if post == nil || w.shared != nil || w.x.scanText {
+		return havePre, false, nil
+	}
+	args := post.args
+	if post.kind != predAnd {
+		args = []*pred{post}
+	}
+	for _, p := range args {
+		if p.kind != predStr || p.op != OpMatch || len(p.tokenWords) < 2 {
+			continue
+		}
+		if p.lowerFallback != nil && (!p.lowerASCIISafe || (p.lowerAnyKind && w.ref(p.path, vec.KindVariant) != nil)) {
+			continue
+		}
+		if d, _ := w.dictionary(p.path); d != nil {
+			continue
+		}
+		x, ref, cerr := w.columnWords(p)
+		if cerr != nil {
+			return havePre, false, cerr
+		}
+		if x == nil {
+			continue
+		}
+		ok, cerr := w.candidates(p, ref, x, 4)
+		if cerr != nil {
+			return havePre, false, cerr
+		}
+		if !ok {
+			continue
+		}
+		if len(w.cands) == 0 {
+			return false, true, nil
+		}
+		if !x.Entries() {
+			if 2*len(w.cands) > ref.Count {
+				continue
+			}
+			if !havePre {
+				sel.list = append(sel.list[:0], w.cands...)
+				sel.kind = selList
+				havePre = true
+			} else {
+				idx := intersectLists(w.toIndexes(sel), w.cands)
+				if len(idx) == 0 {
+					return false, true, nil
+				}
+				sel.list = append(sel.list[:0], idx...)
+				sel.kind = selList
+			}
+
+			continue
+		}
+		if 2*len(w.cands) > x.Universe() {
+			continue
+		}
+		c, cerr := w.entryCodes(p.path)
+		if cerr != nil {
+			return havePre, false, cerr
+		}
+		v := w.entryRows(c, x.Universe(), w.cands, 1)
+		switch v {
+		case none:
+			return false, true, nil
+		case some:
+			sub := &w.sels[1]
+			if !havePre {
+				if w.count(sub)*2 <= w.rows {
+					sel.list = append(sel.list[:0], w.toIndexes(sub)...)
+					sel.kind = selList
+					havePre = true
+				}
+			} else {
+				idx := intersectLists(w.toIndexes(sel), w.toIndexes(sub))
+				if len(idx) == 0 {
+					return false, true, nil
+				}
+				sel.list = append(sel.list[:0], idx...)
+				sel.kind = selList
+			}
+		}
+	}
+
+	return havePre, false, nil
+}
+
+// canSkipSparsePostAhead reports whether every leaf of post will be evaluated
+// sparsely by matchSelected (via TextOf / PackedTextOf) without needing a
+// full-chunk Ahead advise on large paged text columns.
+func (w *worker) canSkipSparsePostAhead(post *pred, sparseRows int) bool {
+	if post == nil || w.shared != nil || w.x.scanText || sparseRows*8 > w.rows {
+		return false
+	}
+	args := post.args
+	if post.kind != predAnd {
+		args = []*pred{post}
+	}
+	for _, p := range args {
+		if p.kind != predStr || p.op != OpMatch {
+			return false
+		}
+		if d, _ := w.dictionary(p.path); d != nil {
+			return false
+		}
+		ref := w.ref(p.path, vec.KindString)
+		if ref == nil || (!ref.Paged() && !ref.Blob()) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// fusedCollectAndPost narrows candidate rows via multi-word WordIndex posting
+// lists when available, probes X against vs (recording matching (row, gid)
+// pairs in w.fusedRows/w.fusedGids), evaluates fd.postFilter via evalAnd on
+// the surviving sparse rows, and marks matched bits without re-probing vs.
 func (w *worker) fusedCollectAndPost(fd *fusedDCPlan, havePre bool, sel *selection, matched []atomic.Uint64) error {
+	var empty bool
+	var err error
+	havePre, empty, err = w.preNarrowFusedPost(fd.postFilter, havePre, sel)
+	if err != nil || empty {
+		return err
+	}
 	w.fusedRows = w.fusedRows[:0]
 	w.fusedGids = w.fusedGids[:0]
 	if err := w.fusedCollectStringMatches(fd.path, fd.vset, havePre, sel); err != nil {
@@ -993,7 +1145,9 @@ func (w *worker) fusedCollectAndPost(fd *fusedDCPlan, havePre bool, sel *selecti
 	}
 	sel.list = append(sel.list[:0], w.fusedRows...)
 	sel.kind = selList
-	w.aheadOpen(fd.postFilter)
+	if !w.canSkipSparsePostAhead(fd.postFilter, len(w.fusedRows)) {
+		w.aheadOpen(fd.postFilter)
+	}
 	v, err := w.evalAnd(fd.postFilter, 0, true)
 	if err = w.faulted(err); err != nil || v == none {
 		return err
@@ -1034,6 +1188,132 @@ func (w *worker) fusedCollectStringMatches(path int, vs *ValueSet, havePre bool,
 			return nil
 		}
 		if slot := path*kindSlots + int(vec.KindString) - 1; w.state[slot] != slotDecoded && !ref.Paged() && !ref.Blob() && !ref.Const() {
+			if !havePre && ref.Dict() {
+				vals, hasEmpty, ok, err := w.b.DecodePackedHex16Values(ref, w.hexVals)
+				if err != nil {
+					return err
+				}
+				if ok {
+					w.hexVals = vals
+					w.decoded = true
+					const miss = ^uint32(0)
+					off := 0
+					if hasEmpty {
+						off = 1
+					}
+					nCodes := len(vals) + off
+					w.dictCounts = sized(w.dictCounts, nCodes)
+					gids := w.dictCounts
+					anyHit := false
+					if hasEmpty {
+						if gid, hit := vs.LookupBytes(nil); hit {
+							gids[0] = gid
+							anyHit = true
+						} else {
+							gids[0] = miss
+						}
+					}
+					if vs.HasHex() {
+						for i, v := range vals {
+							if gid, hit := vs.LookupHex16(v[0], v[1]); hit {
+								gids[i+off] = gid
+								anyHit = true
+							} else {
+								gids[i+off] = miss
+							}
+						}
+					} else {
+						for i := range vals {
+							gids[i+off] = miss
+						}
+					}
+					if !anyHit {
+						return nil
+					}
+					c, err := w.entryCodes(path)
+					if err != nil {
+						return err
+					}
+					if c.Valid == nil {
+						for r := 0; r < w.rows; r++ {
+							if gid := gids[c.Code(r)]; gid != miss {
+								w.fusedRows = append(w.fusedRows, uint32(r))
+								w.fusedGids = append(w.fusedGids, gid)
+							}
+						}
+					} else {
+						for r := 0; r < w.rows; r++ {
+							if c.IsValid(r) {
+								if gid := gids[c.Code(r)]; gid != miss {
+									w.fusedRows = append(w.fusedRows, uint32(r))
+									w.fusedGids = append(w.fusedGids, gid)
+								}
+							}
+						}
+					}
+
+					return nil
+				}
+			}
+			if havePre && ref.Dict() && len(idx) < w.rows/2 {
+				c, err := w.entryCodes(path)
+				if err != nil {
+					return err
+				}
+				candIdx := idx
+				if c.Valid != nil {
+					candIdx = vec.IndexesAndBitmap(append(w.idx2[:0], idx...), c.Valid)
+					w.idx2 = candIdx
+					if len(candIdx) == 0 {
+						return nil
+					}
+				}
+				cands := w.collectDictCodes(c, candIdx)
+				if ok, err := w.b.DecodePackedHex16Rows(ref, cands, &w.hexRows); err != nil {
+					return err
+				} else if ok {
+					w.decoded = true
+					hr := &w.hexRows
+					vals := hr.Values
+					const miss = ^uint32(0)
+					maxCode := int(cands[len(cands)-1])
+					w.dictCounts = sized(w.dictCounts, maxCode+1)
+					gids := w.dictCounts
+					anyHit := false
+					hasHex := vs.HasHex()
+					emptyGid, hasEmptyGid := uint32(0), false
+					if hr.HasEmpty {
+						emptyGid, hasEmptyGid = vs.LookupBytes(nil)
+					}
+					for k, code := range cands {
+						gid := miss
+						if hr.HasEmpty && hr.Empty[k] != 0 {
+							if hasEmptyGid {
+								gid = emptyGid
+								anyHit = true
+							}
+						} else if hasHex {
+							v := vals[k]
+							if id, hit := vs.LookupHex16(v[0], v[1]); hit {
+								gid = id
+								anyHit = true
+							}
+						}
+						gids[code] = gid
+					}
+					if !anyHit {
+						return nil
+					}
+					for _, r := range candIdx {
+						if gid := gids[c.Code(int(r))]; gid != miss {
+							w.fusedRows = append(w.fusedRows, r)
+							w.fusedGids = append(w.fusedGids, gid)
+						}
+					}
+
+					return nil
+				}
+			}
 			if havePre && !ref.Dict() && len(idx) <= w.rows/4 {
 				if ref.Count < w.rows {
 					valid, err := w.presence(path, vec.KindString)
@@ -1087,6 +1367,9 @@ func (w *worker) fusedCollectStringMatches(path int, vs *ValueSet, havePre bool,
 					return nil
 				}
 			}
+			if w.filtered < len(w.wants) {
+				w.b.Ahead(w.wants[w.filtered:])
+			}
 			if ok, err := w.b.DecodePackedHex16(ref, &w.hexCol); err != nil {
 				return err
 			} else if ok {
@@ -1098,6 +1381,9 @@ func (w *worker) fusedCollectStringMatches(path int, vs *ValueSet, havePre bool,
 		}
 	}
 
+	if w.filtered < len(w.wants) {
+		w.b.Ahead(w.wants[w.filtered:])
+	}
 	c, err := w.column(path, vec.KindString)
 	if err != nil || c == nil {
 		return err

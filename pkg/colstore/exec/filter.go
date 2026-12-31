@@ -1798,6 +1798,9 @@ func (w *worker) matchSelected(p *pred, s *selection, share int) (bool, error) {
 	if !w.toSparseList(s, w.rows/share) {
 		return false, nil
 	}
+	if len(s.list) == 0 {
+		return true, nil
+	}
 	if d, _ := w.dictionary(p.path); d != nil {
 		return false, nil
 	}
@@ -1848,6 +1851,51 @@ func (w *worker) matchSelected(p *pred, s *selection, share int) (bool, error) {
 
 			return true, nil
 		}
+	} else if x != nil && x.Entries() {
+		if slot := p.path*kindSlots + int(vec.KindString) - 1; w.state[slot] != slotDecoded {
+			if ruled, err := w.wordEntriesRuleOut(p, x); err != nil || ruled {
+				if ruled {
+					s.list = s.list[:0]
+				}
+
+				return ruled, err
+			}
+			c, err := w.entryCodes(p.path)
+			if err != nil {
+				return false, err
+			}
+			if c.Valid != nil {
+				s.list = vec.IndexesAndBitmap(s.list, c.Valid)
+				if len(s.list) == 0 {
+					return true, nil
+				}
+			}
+			cands, settled, err := w.narrowRows(p, x, w.collectDictCodes(c, s.list))
+			if err != nil {
+				return false, err
+			}
+			if len(cands) == 0 {
+				s.list = s.list[:0]
+
+				return true, nil
+			}
+			w.cands = append(w.cands[:0], cands...)
+			if !settled {
+				w.decoded = true
+				w.wordsByText++
+				if err := w.testCandidates(p, ref, true); err != nil {
+					return false, err
+				}
+				if len(w.cands) == 0 {
+					s.list = s.list[:0]
+
+					return true, nil
+				}
+			}
+			w.keepRowsWithDictCodes(c, s, w.cands)
+
+			return true, nil
+		}
 	} else if x == nil && ref != nil && !w.x.scanText && w.shared == nil {
 		if len(p.tokens) > 0 && ref.HasWordRows() {
 			rows, err := w.b.FilterTokenRows(ref, p.tokens, s.list)
@@ -1855,8 +1903,34 @@ func (w *worker) matchSelected(p *pred, s *selection, share int) (bool, error) {
 				return true, err
 			}
 		}
-		if (ref.Paged() || ref.Blob()) && !ref.Dict() {
+		if ref.Paged() || ref.Blob() {
 			if slot := p.path*kindSlots + int(vec.KindString) - 1; w.state[slot] != slotDecoded {
+				if ref.Dict() {
+					c, err := w.entryCodes(p.path)
+					if err != nil {
+						return false, err
+					}
+					if c.Valid != nil {
+						s.list = vec.IndexesAndBitmap(s.list, c.Valid)
+						if len(s.list) == 0 {
+							return true, nil
+						}
+					}
+					w.cands = append(w.cands[:0], w.collectDictCodes(c, s.list)...)
+					w.decoded = true
+					w.wordsByText++
+					if err := w.testCandidates(p, ref, true); err != nil {
+						return false, err
+					}
+					if len(w.cands) == 0 {
+						s.list = s.list[:0]
+
+						return true, nil
+					}
+					w.keepRowsWithDictCodes(c, s, w.cands)
+
+					return true, nil
+				}
 				if ref.Count < w.rows {
 					valid, err := w.presence(p.path, vec.KindString)
 					if err != nil {
@@ -1898,6 +1972,125 @@ func (w *worker) matchSelected(p *pred, s *selection, share int) (bool, error) {
 	}
 	s.list = out
 	return true, nil
+}
+
+func (w *worker) wordEntriesRuleOut(p *pred, x *part.WordIndex) (bool, error) {
+	switch {
+	case p.exact:
+		if _, ok := x.Find(p.word); !ok && x.CanSettlePrefix(p.word) {
+			return true, nil
+		}
+	case p.prefixed:
+		if _, _, lo, hi, ok, err := w.listedPrefix(p); err != nil {
+			return false, err
+		} else if ok && lo == hi {
+			return true, nil
+		}
+	case p.wordPat:
+		if _, _, ids, ok, err := w.listedWordPat(p); err != nil {
+			return false, err
+		} else if ok && len(ids) == 0 {
+			return true, nil
+		}
+	default:
+		for _, tw := range p.tokenWords {
+			if _, ok := x.Find(tw); !ok && x.CanSettlePrefix(tw) {
+				return true, nil
+			}
+		}
+	}
+	if x.IsGrouped() && len(p.tokenWords) >= 2 {
+		var idsBuf [8]int
+		ids := idsBuf[:0]
+		for _, tw := range p.tokenWords {
+			if id, ok := x.Find(tw); ok {
+				ids = append(ids, id)
+			}
+		}
+		if len(ids) >= 2 {
+			nGroups := x.Groups()
+			words := vec.BitmapWords(nGroups)
+			member := w.entryBitBuf(0, words)
+			tmp := w.entryBitBuf(1, words)
+			clear(member)
+			var one [1]int
+			one[0] = ids[0]
+			if err := x.OrWordsToGroups(one[:], member); err != nil {
+				return false, err
+			}
+			for _, id := range ids[1:] {
+				clear(tmp)
+				one[0] = id
+				if err := x.OrWordsToGroups(one[:], tmp); err != nil {
+					return false, err
+				}
+				var anyBits uint64
+				for i, word := range tmp {
+					v := member[i] & word
+					member[i] = v
+					anyBits |= v
+				}
+				if anyBits == 0 {
+					return true, nil
+				}
+			}
+		}
+	}
+
+	return false, nil
+}
+
+func (w *worker) keepRowsWithDictCodes(c *vec.Column, s *selection, codes []uint32) {
+	list := s.list
+	if len(codes) == 1 {
+		want := codes[0]
+		n := 0
+		if codes8 := c.Codes8; len(codes8) > 0 {
+			if want <= 0xff {
+				w8 := uint8(want)
+				for _, r := range list {
+					if int(r) < len(codes8) && codes8[r] == w8 {
+						list[n] = r
+						n++
+					}
+				}
+			}
+		} else if codes16 := c.Codes16; len(codes16) > 0 {
+			w16 := uint16(want)
+			for _, r := range list {
+				if int(r) < len(codes16) && codes16[r] == w16 {
+					list[n] = r
+					n++
+				}
+			}
+		} else {
+			wantInt := int(want)
+			for _, r := range list {
+				if c.Code(int(r)) == wantInt {
+					list[n] = r
+					n++
+				}
+			}
+		}
+		s.list = list[:n]
+
+		return
+	}
+	maxCode := int(codes[len(codes)-1])
+	bits := vec.Bitmap(sized(w.entryBits, vec.BitmapWords(maxCode+1)))
+	w.entryBits = bits
+	clear(bits)
+	for _, code := range codes {
+		bits.Set(int(code))
+	}
+	n := 0
+	for _, r := range list {
+		if code := c.Code(int(r)); code <= maxCode && bits.Get(code) {
+			list[n] = r
+			n++
+		}
+	}
+	s.list = list[:n]
 }
 
 // matchNotSelected refines a sparse ascending selection s in place for a

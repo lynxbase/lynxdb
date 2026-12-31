@@ -9,6 +9,7 @@ import (
 	"math"
 	"math/bits"
 	"slices"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
@@ -3543,11 +3544,178 @@ func (x *WordIndex) buildSectionOffs() error {
 	return nil
 }
 
+const (
+	listSecCodesBit      = uint32(1) << maxListSections
+	listSecMonolithicBit = uint32(1) << (maxListSections + 1)
+	listSecsInspectedBit = uint32(1) << 31
+)
+
+// HasCodesSection reports whether x stores group codes that row-level posting
+// list queries decode alongside matching word lists.
+func (x *WordIndex) HasCodesSection() bool {
+	return x.groups != 0 && (x.secCount == 0 || x.hasCodesSec)
+}
+
+// WordNeedMask returns the mini-section bit for word i (or 1 when x uses a
+// monolithic single-section lists blob and word i is not an inline single-row
+// entry), and 0 when word i needs no list section read.
+func (x *WordIndex) WordNeedMask(i int) uint16 {
+	if i < 0 || i >= x.n {
+		return 0
+	}
+	if binary.LittleEndian.Uint16(x.meta[i*wordEntry+2:])>>14 == listSingle {
+		return 0
+	}
+	if x.secCount == 0 {
+		return 1
+	}
+	k := x.wordSection(i)
+	if k >= int(x.secCount) {
+		return 0
+	}
+
+	return uint16(1) << uint(k)
+}
+
+// RangeNeedMask returns the union of mini-section bits required to read all
+// non-singleton posting lists in [lo, hi).
+func (x *WordIndex) RangeNeedMask(lo, hi int) uint16 {
+	lo, hi = max(lo, 0), min(hi, x.n)
+	var mask uint16
+	for i := lo; i < hi; i++ {
+		mask |= x.WordNeedMask(i)
+	}
+
+	return mask
+}
+
+// IDsNeedMask returns the union of mini-section bits required to read all
+// non-singleton posting lists in ids.
+func (x *WordIndex) IDsNeedMask(ids []int) uint16 {
+	var mask uint16
+	for _, i := range ids {
+		mask |= x.WordNeedMask(i)
+	}
+
+	return mask
+}
+
+// MarkBatchInspected records that cold batch prefetch inspected x's directory
+// for the open block so subsequent hot passes skip redundant prefetch checks.
+func (x *WordIndex) MarkBatchInspected() {
+	if x.b != nil && x.b.data != nil && x.b.part != nil && x.b.part.advisedListSecs != nil {
+		x.b.part.advisedListSecs[x.slot].Or(listSecsInspectedBit)
+	}
+}
+
+// AppendAdvisedSectionSpans marks any not-yet-advised posting-list sections in
+// needMask (and the group-codes section when needCodes is true) as advised and
+// appends their part-absolute byte ranges to dst for cross-block coalescing.
+func (x *WordIndex) AppendAdvisedSectionSpans(dst [][2]uint64, ref *ColumnRef, needMask uint16, needCodes bool) [][2]uint64 {
+	b := x.b
+	if b == nil || b.noAhead || b.data == nil || b.part == nil || b.part.readAhead == nil {
+		return dst
+	}
+	p := b.part
+	var advWord *atomic.Uint32
+	var already uint32
+	if p.advisedListSecs != nil {
+		advWord = &p.advisedListSecs[x.slot]
+		already = advWord.Load()
+	}
+	if x.groupLists {
+		g := &p.groups[p.groupOf(b.index)]
+		if ref != nil {
+			if ci, col := g.findWordCol(ref.PathID, ref.Kind); col != nil {
+				if g.wordListsAdvised[ci>>6].Load()&(uint64(1)<<(uint(ci)&63)) != 0 {
+					if advWord != nil && already&listSecsInspectedBit == 0 {
+						advWord.Or(listSecsInspectedBit)
+					}
+
+					return dst
+				}
+			}
+		}
+	} else if p.advisedIndex[x.slot>>6].Load()&(uint64(1)<<(x.slot&63)) != 0 {
+		if advWord != nil && already&listSecsInspectedBit == 0 {
+			advWord.Or(listSecsInspectedBit)
+		}
+
+		return dst
+	}
+	if x.secCount == 0 {
+		if (needMask == 0 && !needCodes) || x.listsLen == 0 ||
+			(x.listsLen > 16<<10 && bits.OnesCount16(needMask) <= 1 && !needCodes) {
+			if advWord != nil && already&listSecsInspectedBit == 0 {
+				advWord.Or(listSecsInspectedBit)
+			}
+
+			return dst
+		}
+		if already&listSecMonolithicBit != 0 {
+			if advWord != nil && already&listSecsInspectedBit == 0 {
+				advWord.Or(listSecsInspectedBit)
+			}
+
+			return dst
+		}
+		if advWord != nil {
+			advWord.Or(listSecMonolithicBit | listSecsInspectedBit)
+		}
+		var off uint64
+		if x.groupLists {
+			off = x.groupListsOff + uint64(x.listsOff)
+		} else {
+			off = uint64(b.start) + uint64(x.listsOff)
+		}
+
+		return append(dst, [2]uint64{off, off + uint64(x.listsLen)})
+	}
+	wantCodes := needCodes && x.hasCodesSec && !x.codesLoaded
+	needMask &^= x.secLoaded | uint16(already&0xffff)
+	if already&listSecCodesBit != 0 {
+		wantCodes = false
+	}
+	newBits := listSecsInspectedBit | uint32(needMask)
+	if wantCodes {
+		newBits |= listSecCodesBit
+	}
+	if advWord != nil && (already&newBits) != newBits {
+		advWord.Or(newBits)
+	}
+	for m := needMask; m != 0; m &= m - 1 {
+		k := bits.TrailingZeros16(m)
+		off, end := x.listSectionAbsSpan(k)
+		if end > off {
+			dst = append(dst, [2]uint64{off, end})
+		}
+	}
+	if wantCodes {
+		off, end := x.listSectionAbsSpan(int(x.secCount))
+		if end > off {
+			dst = append(dst, [2]uint64{off, end})
+		}
+	}
+
+	return dst
+}
+
 // adviseSections coalesces and prefetches/pins all sections in needMask (plus
 // the group-codes section when needCodes is true) in a single batch.
 func (x *WordIndex) adviseSections(needMask uint16, needCodes bool) {
 	if x.b == nil {
 		return
+	}
+	b := x.b
+	if b.noAhead || (b.part.readAhead == nil && (b.data != nil || b.part.source == nil)) {
+		return
+	}
+	if b.data != nil && b.part.advisedListSecs != nil {
+		already := b.part.advisedListSecs[x.slot].Load()
+		needMask &^= uint16(already & 0xffff)
+		if already&listSecCodesBit != 0 {
+			needCodes = false
+		}
 	}
 	count := bits.OnesCount16(needMask)
 	if needCodes {
@@ -3556,9 +3724,12 @@ func (x *WordIndex) adviseSections(needMask uint16, needCodes bool) {
 	if count <= 1 {
 		return
 	}
-	b := x.b
-	if b.noAhead || (b.part.readAhead == nil && (b.data != nil || b.part.source == nil)) {
-		return
+	if b.data != nil && b.part.advisedListSecs != nil {
+		bitsToSet := uint32(needMask)
+		if needCodes {
+			bitsToSet |= listSecCodesBit
+		}
+		b.part.advisedListSecs[x.slot].Or(bitsToSet)
 	}
 	if x.groupLists {
 		var stack [maxListSections + 1][2]uint64

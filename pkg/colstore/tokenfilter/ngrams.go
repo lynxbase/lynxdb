@@ -1782,8 +1782,13 @@ func (p Pattern) CharHashes(dst []uint64) []uint64 {
 // of a regular expression with 2..maxRegexpBranches alternatives when every
 // branch requires at least one filter probe beyond the shared common probes.
 func (p Pattern) Branches() []ProbeBranch {
-	if p.token != nil && p.token.reInfo != nil {
-		return p.token.reInfo.branches
+	if p.token != nil {
+		if p.token.reInfo != nil {
+			return p.token.reInfo.branches
+		}
+		if p.token.fuzzy != nil {
+			return p.token.fuzzy.branches
+		}
 	}
 	if p.reInfo != nil {
 		return p.reInfo.branches

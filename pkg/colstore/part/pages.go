@@ -893,7 +893,11 @@ func (b *Block) scanFilteredPages(ref *ColumnRef, hashes []uint64, anyHash bool,
 	}
 	if b.data != nil {
 		if b.part.readAhead != nil {
-			b.spans = b.frontSpans(b.spans[:0], ref)
+			if ref.flags&flagPageFilter != 0 {
+				b.spans = b.pageFilterFrontSpans(b.spans[:0], ref)
+			} else {
+				b.spans = b.frontSpans(b.spans[:0], ref)
+			}
 			b.advise(b.spans)
 		}
 		chunk := b.data[ref.off : ref.off+ref.length]
@@ -968,13 +972,25 @@ func (b *Block) scanFilteredChunk(ref *ColumnRef, chunk []byte, hashes []uint64,
 		cachedMask = col.mask
 	}
 	if b.part.readAhead != nil && b.part.advised[ref.slot>>6].Load()&(1<<(ref.slot&63)) == 0 {
+		var already uint64
+		var advWord *atomic.Uint64
+		if b.part.advisedPages != nil {
+			advWord = &b.part.advisedPages[ref.slot]
+			already = advWord.Load()
+		}
 		spans := b.spans[:0]
+		var newly uint64
 		at := ref.off + frontBodyOff
 		for pg, sz := range t.sizes {
-			if keep&(uint64(1)<<uint(pg)) != 0 && !(pg < maxPages && cachedMask&(uint64(1)<<pg) != 0) {
+			bit := uint64(1) << uint(pg)
+			if keep&bit != 0 && already&bit == 0 && !(pg < maxPages && cachedMask&bit != 0) {
 				spans = append(spans, [2]uint32{at, at + sz})
+				newly |= bit
 			}
 			at += sz
+		}
+		if advWord != nil && newly != 0 {
+			advWord.Or(newly)
 		}
 		b.spans = spans
 		b.advise(spans)
@@ -1315,7 +1331,7 @@ func (b *Block) codesSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
 		if ref.flags&flagSparse != 0 || ref.index == 0 {
 			spans = b.frontSpans(spans, ref)
 		}
-	} else {
+	} else if ref.flags&flagSparse != 0 || ref.index == 0 || (!b.hasWords(ref) && !b.hasGroupWordDirsReady(ref)) {
 		spans = b.headSpans(spans, ref)
 	}
 	if ref.head >= ref.length {
@@ -1383,6 +1399,90 @@ func (b *Block) frontSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
 	}
 
 	return append(spans, [2]uint32{ref.off, ref.off + ref.front})
+}
+
+// pageFilterFrontSpans appends to spans, once, the front and pages-table prefix
+// of a paged column carrying an unlisted-token page filter, leaving text pages
+// to be advised selectively by ScanFilteredPages.
+func (b *Block) pageFilterFrontSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
+	if b.data != nil {
+		p := b.part
+		word, bit := soundBit(p.advisedFront, ref.slot)
+		if word.Load()&bit != 0 || p.advised[ref.slot>>6].Load()&bit != 0 {
+			return spans
+		}
+		word.Or(bit)
+	}
+	const tableProbe = 4096
+
+	return append(spans, [2]uint32{ref.off, ref.off + min(ref.length, ref.front+tableProbe)})
+}
+
+// AppendLocalPageFilterFrontSpans appends to dst the part-absolute front and
+// pages-table prefix (plus shared presence when separate) for a paged column
+// carrying an unlisted-token page filter on a local part.
+func (b *Block) AppendLocalPageFilterFrontSpans(dst [][2]uint64, ref *ColumnRef) [][2]uint64 {
+	if b.noAhead || b.data == nil || b.part == nil || b.part.readAhead == nil || ref == nil || ref.bad {
+		return dst
+	}
+	b.spans = b.spans[:0]
+	if ref.flags&flagSharedPresence != 0 {
+		b.spans = b.presenceSpans(b.spans, ref)
+	}
+	b.spans = b.pageFilterFrontSpans(b.spans, ref)
+	base := uint64(b.start)
+	for _, s := range b.spans {
+		if s[1] > s[0] {
+			dst = append(dst, [2]uint64{base + uint64(s[0]), base + uint64(s[1])})
+		}
+	}
+
+	return dst
+}
+
+// AppendLocalDictHeadSpans appends to dst the part-absolute dictionary head
+// span (plus shared presence when separate) for an unpaged dictionary column
+// on a local part when only distinct dictionary entries will be inspected.
+func (b *Block) AppendLocalDictHeadSpans(dst [][2]uint64, ref *ColumnRef) [][2]uint64 {
+	if b.noAhead || b.data == nil || b.part == nil || b.part.readAhead == nil || ref == nil || ref.bad {
+		return dst
+	}
+	b.spans = b.spans[:0]
+	if ref.flags&flagSharedPresence != 0 {
+		b.spans = b.presenceSpans(b.spans, ref)
+	}
+	b.spans = b.headSpans(b.spans, ref)
+	base := uint64(b.start)
+	for _, s := range b.spans {
+		if s[1] > s[0] {
+			dst = append(dst, [2]uint64{base + uint64(s[0]), base + uint64(s[1])})
+		}
+	}
+
+	return dst
+}
+
+// AppendLocalDictHeadAndCodesSpans appends to dst the part-absolute dictionary
+// head and codes spans (plus shared presence when separate) for an unpaged
+// dictionary column on a local part.
+func (b *Block) AppendLocalDictHeadAndCodesSpans(dst [][2]uint64, ref *ColumnRef) [][2]uint64 {
+	if b.noAhead || b.data == nil || b.part == nil || b.part.readAhead == nil || ref == nil || ref.bad {
+		return dst
+	}
+	b.spans = b.spans[:0]
+	if ref.flags&flagSharedPresence != 0 {
+		b.spans = b.presenceSpans(b.spans, ref)
+	}
+	b.spans = b.headSpans(b.spans, ref)
+	b.spans = b.codesSpans(b.spans, ref)
+	base := uint64(b.start)
+	for _, s := range b.spans {
+		if s[1] > s[0] {
+			dst = append(dst, [2]uint64{base + uint64(s[0]), base + uint64(s[1])})
+		}
+	}
+
+	return dst
 }
 
 // AheadSearch asks for the bytes that searching the columns in refs reads
@@ -1550,10 +1650,28 @@ func (p *Part) AheadWordDirs(group int, pathID uint32) {
 	if len(g.wordCols) == 0 {
 		return
 	}
-	remote := p.blocks == nil && p.source != nil
-	if p.readAhead == nil && !remote {
+	if p.readAhead != nil {
+		for ci := range g.wordCols {
+			col := &g.wordCols[ci]
+			if col.pathID != pathID {
+				continue
+			}
+			word, bit := &g.wordDirsAdvised[ci>>6], uint64(1)<<(uint(ci)&63)
+			if word.Load()&bit != 0 {
+				continue
+			}
+			word.Or(bit)
+			p.readAhead(int(g.wordDirsOff+col.dirsOff), int(col.dirsLen))
+		}
+
 		return
 	}
+	if p.blocks == nil && p.source != nil {
+		p.aheadWordDirsRemote(g, pathID)
+	}
+}
+
+func (p *Part) aheadWordDirsRemote(g *filterGroup, pathID uint32) {
 	var ranges [2]ByteRange
 	nRanges := 0
 	for ci := range g.wordCols {
@@ -1566,16 +1684,37 @@ func (p *Part) AheadWordDirs(group int, pathID uint32) {
 			continue
 		}
 		word.Or(bit)
-		if p.readAhead != nil {
-			p.readAhead(int(g.wordDirsOff+col.dirsOff), int(col.dirsLen))
-		} else if remote && nRanges < len(ranges) {
+		if nRanges < len(ranges) {
 			ranges[nRanges] = ByteRange{Off: int64(g.wordDirsOff + col.dirsOff), Len: int64(col.dirsLen)}
 			nRanges++
 		}
 	}
-	if remote && nRanges > 0 {
+	if nRanges > 0 {
 		p.source.PrefetchRanges(context.Background(), ranges[:nRanges])
 	}
+}
+
+// hasGroupWordDirsReady reports whether ref's co-located GroupWordDirs entry is
+// already in memory or advised/pinned, so DecodeCodes can take x.Universe()
+// without reading an unpaged dictionary's head strings.
+func (b *Block) hasGroupWordDirsReady(ref *ColumnRef) bool {
+	p := b.part
+	if !p.hasGroupWordIndex() {
+		return false
+	}
+	g := &p.groups[p.groupOf(b.index)]
+	if b.data != nil {
+		ci, col := g.findWordCol(ref.PathID, ref.Kind)
+		if col == nil {
+			return false
+		}
+
+		return g.wordDirsAdvised[ci>>6].Load()&(uint64(1)<<(uint(ci)&63)) != 0
+	}
+	dirOff := g.wordDirsOff + uint64(ref.wordDirOff)
+	_, ok := b.findGroupPinned(dirOff, dirOff+uint64(ref.indexDir))
+
+	return ok
 }
 
 // aheadGroupWordDirs advises (local mmap) or pins (remote PartSource) the

@@ -876,6 +876,9 @@ func (x *execution) runSeededLimit(ctx context.Context, snap *colstore.Snapshot,
 
 		return s.wasVisited(p, blk)
 	}
+	if phase2.ByTime == 0 && phase2.Bound == nil && x.snapNeedsLocalBatchPrefetch(snap) {
+		phase2.BatchFunc = x.execBatch
+	}
 	p2Stats, err := snap.Scan(ctx, phase2, x.seededPhase2Block)
 	addScanStats(&total, p2Stats)
 

@@ -183,11 +183,13 @@ type execution struct {
 	aggSpill     *aggSpillState
 	spilledBytes atomic.Int64
 	// scanText is Options.ScanText: no token filter rules text out.
-	scanText bool
-	q        *query
-	workers  []*worker
-	mergers  []merger
-	shared   *sharedGroups
+	scanText          bool
+	deferFilterValues bool
+	skipEmptyKey      bool
+	q                 *query
+	workers           []*worker
+	mergers           []merger
+	shared            *sharedGroups
 	// parts are the partitions that the groups of a hashed aggregation are
 	// merged into, 1<<partBits of them, made when a worker first has groups
 	// for one.
@@ -1085,6 +1087,9 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 					slices.ContainsFunc(snap.Parts(), func(h *colstore.Handle) bool { return h.MetaOrdered() }):
 					scan.Skip = x.skipKeyBoundary
 				}
+				if scan.ByTime == 0 && scan.Bound == nil && !scan.Ramp && x.snapNeedsLocalBatchPrefetch(snap) {
+					scan.BatchFunc = x.execBatch
+				}
 				var scanStats colstore.ScanStats
 				scanStats, err = snap.Scan(ctx, scan, x.block)
 				addScanStats(&stats, scanStats)
@@ -1332,6 +1337,14 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 	// What the filter reads of the paths it looks words up in is asked for
 	// before it first reads their index. The filter's other paths wait for
 	// aheadOpen, and the rest of the plan waits until a block matches rows.
+	if q.fusedDC != nil && x.skipFusedDCKeyBlock(w) {
+		if !w.decoded {
+			w.undecoded++
+		}
+		x.empty(w)
+
+		return nil
+	}
 	if w.early > 0 {
 		w.aheadEarly(constOK && !w.blockHasRest)
 		if err := w.faulted(nil); err != nil {
@@ -1416,7 +1429,7 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 		case singleGroup:
 			// A count of rows in one group needs their number alone.
 			return x.finishSingleGroup(w, w.count(s), constKey, constDrop, miss, cut || q.timeGranule != 0)
-		case s.kind == selBits && q.agg != nil && q.agg.rowsOnly && len(q.agg.keys) > 0 &&
+		case (s.kind == selBits || s.kind == selMask) && q.agg != nil && q.agg.rowsOnly && len(q.agg.keys) > 0 &&
 			q.dedup == nil && x.rowTop == nil && x.streamProject == nil && x.least == nil &&
 			x.seeded == nil && w.pageMisses == nil && w.ext == nil && w.agg.canHistogramSel():
 			count = w.count(s)

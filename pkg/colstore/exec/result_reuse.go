@@ -357,6 +357,10 @@ func (x *execution) runWithResultReuse(ctx context.Context, snap *colstore.Snaps
 	if sliced != nil {
 		totalStats.SkippedByTime += sliced.skippedByTime
 	}
+	canBatch := scan.ByTime == 0 && scan.Bound == nil && !scan.Ramp && x.snapNeedsLocalBatchPrefetch(snap)
+	if canBatch {
+		scan.BatchFunc = x.execBatch
+	}
 
 	// When both uncacheable blocks and few multi-block missed units exist, run
 	// them concurrently with proportional core allocation so cold misses match
@@ -520,6 +524,9 @@ func (x *execution) runConcurrentMissesAndUncacheable(ctx context.Context, snap 
 			unitScan := baseScan
 			unitScan.Workers = workers
 			unitScan.Skip = nil
+			if baseScan.BatchFunc != nil {
+				unitScan.BatchFunc = ux.execBatch
+			}
 			unitScan.OnBatchDone = func() error {
 				if ux.coded == nil {
 					return nil
@@ -741,6 +748,9 @@ func (x *execution) runMissedUnitsParallel(ctx context.Context, snap *colstore.S
 
 		u := missed[idx]
 		uScan := unitScan
+		if baseScan.BatchFunc != nil {
+			uScan.BatchFunc = sr.ux.execBatch
+		}
 		uScan.OnBatchDone = func() error {
 			if sr.ux.coded == nil {
 				return nil

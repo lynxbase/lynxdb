@@ -86,7 +86,22 @@ type ScanOptions struct {
 	// OnBatchDone, when set, runs at the end of each scan batch while that
 	// batch's parts are still pinned, before their leases are released.
 	OnBatchDone func() error
+	// BatchFunc, when set on an unbounded non-ramping local scan, receives
+	// admitted blocks in same-part batches of up to 16 per worker so callers can
+	// coalesce and pipeline read-ahead across adjacent blocks.
+	BatchFunc BatchBlockFunc
 }
+
+// BatchUnit identifies one admitted block within a scan batch.
+type BatchUnit struct {
+	Part  *part.Part
+	Block int
+}
+
+// BatchBlockFunc processes a same-part batch of admitted blocks on one worker,
+// returning how many blocks were opened, the failing index into units on error,
+// and the error.
+type BatchBlockFunc func(worker int, scratchBlk *part.Block, units []BatchUnit, fn BlockFunc) (opened, errIdx int, err error)
 
 // rampFrom is the most blocks that a scan takes all at once where it could
 // start with one: so few cost less to read than to wait for in turns.
@@ -660,9 +675,11 @@ type ScanStats struct {
 // worker-local block counts together in blockPool so neither FilterCursor nor
 // scanCounts allocate per worker.
 type scanWorker struct {
-	block  part.Block
-	fc     part.FilterCursor
-	counts scanCounts
+	block    part.Block
+	fc       part.FilterCursor
+	counts   scanCounts
+	batch    [prefetchBatchCap]BatchUnit
+	partIdxs [prefetchBatchCap]int32
 }
 
 // blockPool keeps the decode buffers and per-worker scan state across scans.
@@ -671,6 +688,7 @@ var blockPool = mem.Pool[scanWorker]{Reset: func(w *scanWorker) bool {
 	w.block.Release()
 	w.block.SetContext(context.Background())
 	w.counts = scanCounts{}
+	clear(w.batch[:])
 
 	return true
 }}
@@ -1439,6 +1457,8 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, prePinned *pa
 			}
 		}
 		r.each(workers, at, n, one)
+	case opts.BatchFunc != nil && opts.Bound == nil && !hasS3 && n >= 2 && (workers <= 1 || n >= 4*workers):
+		r.eachBatch(workers, 0, n)
 	default:
 		r.each(workers, 0, n, one)
 	}
@@ -1663,7 +1683,145 @@ func (r *scanRun) halt(i int) {
 // scanBatchStep is the number of consecutive scan units claimed per atomic
 // increment in the bulk prefix of an unbounded scan before switching to
 // single-unit claims in the tail.
-const scanBatchStep = 8
+const (
+	scanBatchStep     = 8
+	prefetchBatchCap  = 16
+	prefetchClaimStep = 32
+)
+
+func (r *scanRun) flushBatch(worker int, sw *scanWorker, m int) bool {
+	opened, errIdx, err := r.opts.BatchFunc(worker, &sw.block, sw.batch[:m], r.fn)
+	sw.counts.read += int64(opened)
+	sw.block.ReleaseBlock()
+	if err != nil {
+		if errIdx < 0 || errIdx >= m {
+			errIdx = 0
+		}
+
+		return r.handlePartErr(sw.partIdxs[errIdx], err)
+	}
+
+	return r.ctx.Err() == nil
+}
+
+func (r *scanRun) admitBatchRange(worker int, sw *scanWorker, start, end int, m *int) bool {
+	for i := start; i < end; i++ {
+		if i > start && r.ctx.Err() != nil {
+			return false
+		}
+		u := &r.units[i]
+		if !r.admit(&sw.fc, &sw.counts, u) {
+			if r.ctx.Err() != nil {
+				return false
+			}
+
+			continue
+		}
+		p := r.opened[u.part]
+		cur := *m
+		if cur > 0 && (p != sw.batch[0].Part || cur == prefetchBatchCap) {
+			if !r.flushBatch(worker, sw, cur) {
+				*m = 0
+
+				return false
+			}
+			cur = 0
+		}
+		sw.batch[cur] = BatchUnit{Part: p, Block: int(u.block)}
+		sw.partIdxs[cur] = u.part
+		*m = cur + 1
+	}
+
+	return true
+}
+
+func (r *scanRun) eachBatch(g, lo, hi int) {
+	if r.ctx.Err() != nil || lo >= hi {
+		return
+	}
+	n := hi - lo
+	if g > n {
+		g = n
+	}
+	claimStep := prefetchClaimStep
+	var bulkUnits int
+	var bulkTickets, totalTickets int64
+	if g > 1 {
+		claimStep = min(prefetchClaimStep, max(2, n/(2*g)))
+		tail := max(2*claimStep, 8) * g
+		if n > tail {
+			bulkUnits = ((n - tail) / claimStep) * claimStep
+			bulkTickets = int64(bulkUnits / claimStep)
+			totalTickets = bulkTickets + int64(n-bulkUnits)
+		} else {
+			totalTickets = int64(n)
+		}
+	}
+	r.next.Store(0)
+	if g <= 1 {
+		r.runBatchWorker(0, 1, lo, hi, claimStep, bulkUnits, bulkTickets, totalTickets)
+
+		return
+	}
+	var wg sync.WaitGroup
+	for w := range g {
+		wg.Go(func() {
+			r.runBatchWorker(w, g, lo, hi, claimStep, bulkUnits, bulkTickets, totalTickets)
+		})
+	}
+	wg.Wait()
+}
+
+func (r *scanRun) runBatchWorker(worker, g, lo, hi, claimStep, bulkUnits int, bulkTickets, totalTickets int64) {
+	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
+	defer func() {
+		if v := recover(); v != nil {
+			if pre, ok := recoverPartFault(v, r.parts); ok {
+				r.cancel(pre)
+
+				return
+			}
+			r.panics.Record(v, r.cancel)
+		}
+	}()
+	sw := blockPool.Get()
+	sw.block.SetContext(r.ctx)
+	defer func() {
+		r.flush(&sw.counts)
+		blockPool.Put(sw)
+	}()
+	m := 0
+	if g <= 1 {
+		if !r.admitBatchRange(0, sw, lo, hi, &m) {
+			return
+		}
+		if m > 0 && r.ctx.Err() == nil {
+			_ = r.flushBatch(0, sw, m)
+		}
+
+		return
+	}
+	for r.ctx.Err() == nil {
+		t := r.next.Add(1) - 1
+		if t >= totalTickets {
+			break
+		}
+		var start, end int
+		if t < bulkTickets {
+			start = lo + int(t)*claimStep
+			end = start + claimStep
+		} else {
+			start = lo + bulkUnits + int(t-bulkTickets)
+			end = start + 1
+		}
+		if !r.admitBatchRange(worker, sw, start, end, &m) {
+			return
+		}
+	}
+	if m > 0 && r.ctx.Err() == nil {
+		_ = r.flushBatch(worker, sw, m)
+	}
+}
 
 // each calls do for every number from lo up to hi, in no order, from g
 // goroutines that it numbers from zero, or from the caller's when g is one,

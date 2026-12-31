@@ -491,3 +491,112 @@ func TestSymmetricSemiJoinCTEAndDottedComputeExactness(t *testing.T) {
 		}
 	})
 }
+
+func TestSymmetricSemiJoinPhraseAllAndSparseEncodings(t *testing.T) {
+	rng := rand.New(rand.NewPCG(901, 909))
+	base := testNow.Add(-1e9).UnixMicro()
+	const numTraces = 180
+
+	for _, varLenTrace := range []bool{false, true} {
+		modeName := "packed_hex32"
+		if varLenTrace {
+			modeName = "varlen_text"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			traces := make([]string, numTraces)
+			for i := range traces {
+				if varLenTrace {
+					traces[i] = fmt.Sprintf("trace-key-%04d-%s", i, "abcdef"[:1+i%6])
+				} else {
+					traces[i] = fmt.Sprintf("%016x%016x", rng.Uint64(), rng.Uint64())
+				}
+			}
+			var docs []string
+			for i := range 2400 {
+				svc := "frontend"
+				tid := traces[rng.IntN(numTraces)]
+				switch {
+				case i < 500:
+					svc = "cart"
+					tid = traces[rng.IntN(120)]
+				case i >= 2000:
+					svc = "payment"
+					tid = traces[rng.IntN(90)]
+				}
+				var body string
+				switch i % 11 {
+				case 0:
+					body = "checkout failed to place order in upstream"
+				case 1:
+					// Out-of-order decoy containing all four phrase words so
+					// preNarrowFusedPost narrows word lists and postFilter rejects.
+					body = "order failed when trying to place reservation"
+				case 2:
+					body = "cart validation failed on order payload"
+				case 3:
+					body = "cart validation failed on item payload"
+				default:
+					body = "request completed ok"
+				}
+				if i%13 == 0 {
+					tid = ""
+				}
+				if i%31 == 0 {
+					docs = append(docs, fmt.Sprintf(`{"ts":%d,"ServiceName":%q,"TraceId":null,"Body":%q}`, base+int64(i), svc, body))
+					continue
+				}
+				docs = append(docs, fmt.Sprintf(`{"ts":%d,"ServiceName":%q,"TraceId":%q,"Body":%q}`, base+int64(i), svc, tid, body))
+			}
+			tables := testTables{"otel_logs": tableOfOpts(t, part.Options{
+				SortKey: []string{"ServiceName"},
+				Ordered: true,
+			}, docs...)}
+
+			queries := []struct {
+				name string
+				sql  string
+			}{
+				{
+					name: "q86_phrase_payment",
+					sql:  `SELECT count(*) AS c FROM (SELECT DISTINCT TraceId FROM otel_logs WHERE TraceId <> '' AND Body @@ ts_phrase('failed', 'to', 'place', 'order')) a WHERE EXISTS (SELECT 1 FROM otel_logs b WHERE b.TraceId = a.TraceId AND b.ServiceName = 'payment')`,
+				},
+				{
+					name: "q88_all_cart",
+					sql:  `SELECT count(*) AS c FROM (SELECT DISTINCT TraceId FROM otel_logs WHERE TraceId <> '' AND Body @@ ts_all(['failed', 'order'])) a WHERE EXISTS (SELECT 1 FROM otel_logs b WHERE b.TraceId = a.TraceId AND b.ServiceName = 'cart')`,
+				},
+				{
+					name: "phrase_allow_empty_trace",
+					sql:  `SELECT count(*) AS c FROM (SELECT DISTINCT TraceId FROM otel_logs WHERE Body @@ ts_phrase('failed', 'to', 'place', 'order')) a WHERE EXISTS (SELECT 1 FROM otel_logs b WHERE b.TraceId = a.TraceId AND b.ServiceName = 'payment')`,
+				},
+			}
+
+			oldThresh := valueSetCardinalityThreshold
+			t.Cleanup(func() { valueSetCardinalityThreshold = oldThresh })
+
+			for _, thresh := range []int{defaultValueSetCardinalityThreshold, 10} {
+				valueSetCardinalityThreshold = thresh
+				for _, q := range queries {
+					t.Run(fmt.Sprintf("thresh_%d/%s", thresh, q.name), func(t *testing.T) {
+						compiled, err := query.CompileWith(q.sql, query.Options{Dialect: query.DialectSQL})
+						if err != nil {
+							t.Fatalf("compile: %v", err)
+						}
+						got, err := Run(t.Context(), compiled.Plan, tables, Options{Now: testNow})
+						if err != nil {
+							t.Fatalf("columnar run: %v", err)
+						}
+						want, err := Run(t.Context(), compiled.Logical, tables, Options{Now: testNow, rows: true, noValueSet: true})
+						if err != nil {
+							t.Fatalf("row oracle run: %v", err)
+						}
+						gotVal := got.Maps()[0]["c"].AsInt()
+						wantVal := want.Maps()[0]["c"].AsInt()
+						if gotVal != wantVal {
+							t.Fatalf("got %d, want %d", gotVal, wantVal)
+						}
+					})
+				}
+			}
+		})
+	}
+}
