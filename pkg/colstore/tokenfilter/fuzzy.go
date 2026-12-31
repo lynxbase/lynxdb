@@ -33,7 +33,8 @@ type fuzzy struct {
 	wide []rune
 	high []uint64
 	// set marks the runes of the tail, by setOf.
-	set uint64
+	set      uint64
+	branches []ProbeBranch
 }
 
 // Fuzzy matches where a token of a text starts with the first prefix
@@ -74,6 +75,7 @@ func Fuzzy(word string, edits, prefix int, swaps bool) Pattern {
 		}
 		f.high[k] |= 1 << i
 	}
+	f.branches = buildFuzzyBranches(f)
 	flag := 0
 	if swaps {
 		flag = 1
@@ -89,6 +91,52 @@ func Fuzzy(word string, edits, prefix int, swaps bool) Pattern {
 	t.initWordPattern()
 
 	return Pattern{token: t}
+}
+
+// buildFuzzyBranches partitions an ASCII token tail into edits+1 disjoint
+// segments (separated by a 1-byte guard when adjacent transpositions are
+// enabled). By the pigeonhole principle, any token within edits edit operations
+// preserves at least one segment verbatim, so its 4-byte n-grams must appear.
+func buildFuzzyBranches(f *fuzzy) []ProbeBranch {
+	if f == nil || !f.ascii || f.edits <= 0 || !tokenRunes(string(f.word)) {
+		return nil
+	}
+	tail := f.word[len(f.head):]
+	parts := f.edits + 1
+	if parts < 2 || parts > maxRegexpBranches {
+		return nil
+	}
+	gap := 0
+	if f.swaps {
+		gap = 1
+	}
+	usable := len(tail) - f.edits*gap
+	if usable < parts*MinNgramLen {
+		return nil
+	}
+	baseLen := usable / parts
+	extra := usable % parts
+	branches := make([]ProbeBranch, 0, parts)
+	pos := 0
+	for i := range parts {
+		segLen := baseLen
+		if i < extra {
+			segLen++
+		}
+		seg := tail[pos : pos+segLen]
+		pos += segLen + gap
+		var mask ByteMask
+		ngrams := appendDistinctNgrams(nil, seg, &mask, 0)
+		if len(ngrams) == 0 {
+			return nil
+		}
+		branches = append(branches, ProbeBranch{
+			Ngrams: ngrams,
+			Chars:  mask.AppendHashes(nil),
+		})
+	}
+
+	return branches
 }
 
 // setOf returns the bit that marks r in a set of runes: one of its own for

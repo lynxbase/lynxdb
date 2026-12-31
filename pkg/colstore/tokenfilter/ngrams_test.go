@@ -157,6 +157,7 @@ func TestPatternNgramsAndBranchesNeverProduceFalseNegatives(t *testing.T) {
 		{"glob_sep", mustPat(Glob("*deadlock-detected*"))},
 		{"glob_unicode", mustPat(Glob("*caf\u00e9s*"))},
 		{"fuzzy", Fuzzy("deadlock", 1, 0, false)},
+		{"fuzzy_swap", Fuzzy("connection", 1, 0, true)},
 		{"token_re", mustPat(TokenRegexp(".*eadloc.*"))},
 		{"token_re_alt", mustPat(TokenRegexp("deadlock|exhausted"))},
 		{"re_plain", mustPat(Regexp("eadloc"))},
@@ -198,7 +199,7 @@ func TestPatternNgramsAndBranchesNeverProduceFalseNegatives(t *testing.T) {
 			}
 		}
 	}
-	for _, name := range []string{"token_re_alt", "re_alt", "re_charclass"} {
+	for _, name := range []string{"token_re_alt", "re_alt", "re_charclass", "fuzzy", "fuzzy_swap"} {
 		for _, tc := range patterns {
 			if tc.name == name && len(tc.pat.Branches()) < 2 {
 				t.Fatalf("%s: expected >=2 Branches(), got %d", name, len(tc.pat.Branches()))
@@ -207,8 +208,9 @@ func TestPatternNgramsAndBranchesNeverProduceFalseNegatives(t *testing.T) {
 	}
 
 	pieces := []string{
-		"deadlock", "DEADLOCK", "xeadlocy", "pool exhausted", "POOL_EXHAUSTED",
-		"connection", "action", "coXXnectYYon", "deadlock-detected",
+		"deadlock", "DEADLOCK", "xeadlocy", "deadlcok", "daedlock", "xdeadlock", "deadlockx",
+		"pool exhausted", "POOL_EXHAUSTED",
+		"connection", "conncetion", "conenction", "conection", "xconnection", "connectionx", "action", "coXXnectYYon", "deadlock-detected",
 		"Good morning", "good night", "TOKEN", "to\u212aen", "\u212aelvin CAF\u00c9",
 		"İSTANBUL\u00c9", "ma\u017fk-data", "MASK-DATA", "zabcd", "zabcabcd",
 		"aaaa", "aaaaaa", "CAF\u00c9S", "caf\u00e9s", "\xc3\xa9deadlock\xc3\xa9",
@@ -287,6 +289,88 @@ func TestPatternNgramsAndBranchesNeverProduceFalseNegatives(t *testing.T) {
 				if !anyBranch {
 					t.Fatalf("trial %d (%s): matched %q, but no regex branch passed probe check", trial, tc.name, text)
 				}
+			}
+		}
+	}
+}
+
+func TestFuzzyBranchesExhaustiveEdits(t *testing.T) {
+	t.Parallel()
+	applySingleEdits := func(w string) []string {
+		out := []string{w}
+		for i := 0; i <= len(w); i++ {
+			out = append(out, w[:i]+"X"+w[i:])
+			if i < len(w) {
+				out = append(out, w[:i]+w[i+1:])
+				out = append(out, w[:i]+"Z"+w[i+1:])
+			}
+			if i+1 < len(w) {
+				out = append(out, w[:i]+string(w[i+1])+string(w[i])+w[i+2:])
+			}
+		}
+		return out
+	}
+
+	cases := []struct {
+		word  string
+		edits int
+		swaps bool
+	}{
+		{"deadlock", 1, false},
+		{"connection", 1, false},
+		{"connection", 1, true},
+		{"synchronization", 2, false},
+		{"synchronization", 2, true},
+	}
+
+	var col NgramCollector
+	for _, tc := range cases {
+		pat := Fuzzy(tc.word, tc.edits, 0, tc.swaps)
+		branches := pat.Branches()
+		if len(branches) != tc.edits+1 {
+			t.Fatalf("%s edits=%d swaps=%v: branches=%d, want %d", tc.word, tc.edits, tc.swaps, len(branches), tc.edits+1)
+		}
+		cands := applySingleEdits(tc.word)
+		if tc.edits == 2 {
+			var two []string
+			for _, c1 := range cands {
+				two = append(two, applySingleEdits(c1)...)
+			}
+			cands = two
+		}
+		for _, cand := range cands {
+			text := []byte("prefix " + strings.ToUpper(cand[:len(cand)/2]) + cand[len(cand)/2:] + " suffix")
+			if !pat.Match(text) {
+				continue
+			}
+			col.Reset(0)
+			col.AddText(text)
+			docNgrams := col.Keys()
+			docChars := col.Chars().AppendHashes(nil)
+			anyOK := false
+			for _, br := range branches {
+				ok := true
+				for _, h := range br.Ngrams {
+					if !slices.Contains(docNgrams, h) {
+						ok = false
+						break
+					}
+				}
+				if ok {
+					for _, ch := range br.Chars {
+						if !slices.Contains(docChars, ch) {
+							ok = false
+							break
+						}
+					}
+				}
+				if ok {
+					anyOK = true
+					break
+				}
+			}
+			if !anyOK {
+				t.Fatalf("%s edits=%d swaps=%v: matched %q, but all %d branches rejected", tc.word, tc.edits, tc.swaps, text, len(branches))
 			}
 		}
 	}
