@@ -1651,10 +1651,28 @@ func (p *Part) AheadWordDirs(group int, pathID uint32) {
 	if len(g.wordCols) == 0 {
 		return
 	}
-	remote := p.blocks == nil && p.source != nil
-	if p.readAhead == nil && !remote {
+	if p.readAhead != nil {
+		for ci := range g.wordCols {
+			col := &g.wordCols[ci]
+			if col.pathID != pathID {
+				continue
+			}
+			word, bit := &g.wordDirsAdvised[ci>>6], uint64(1)<<(uint(ci)&63)
+			if word.Load()&bit != 0 {
+				continue
+			}
+			word.Or(bit)
+			p.readAhead(int(g.wordDirsOff+col.dirsOff), int(col.dirsLen))
+		}
+
 		return
 	}
+	if p.blocks == nil && p.source != nil {
+		p.aheadWordDirsRemote(g, pathID)
+	}
+}
+
+func (p *Part) aheadWordDirsRemote(g *filterGroup, pathID uint32) {
 	var ranges [2]ByteRange
 	nRanges := 0
 	for ci := range g.wordCols {
@@ -1667,14 +1685,12 @@ func (p *Part) AheadWordDirs(group int, pathID uint32) {
 			continue
 		}
 		word.Or(bit)
-		if p.readAhead != nil {
-			p.readAhead(int(g.wordDirsOff+col.dirsOff), int(col.dirsLen))
-		} else if remote && nRanges < len(ranges) {
+		if nRanges < len(ranges) {
 			ranges[nRanges] = ByteRange{Off: int64(g.wordDirsOff + col.dirsOff), Len: int64(col.dirsLen)}
 			nRanges++
 		}
 	}
-	if remote && nRanges > 0 {
+	if nRanges > 0 {
 		p.source.PrefetchRanges(context.Background(), ranges[:nRanges])
 	}
 }
