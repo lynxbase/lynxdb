@@ -87,9 +87,9 @@ func buildSearchBench10BMicroTables(b *testing.B) (testTables, []*part.Part) {
 					switch m := (rowID + r*3) % 100; {
 					case m == 0:
 						body = fmt.Sprintf("checkout failed to place order for item %s %s", w1, w2)
-					case m < 6:
+					case m < 6 && (sp.name == "checkout" || sp.name == "frontend"):
 						body = fmt.Sprintf("upstream connection reset while calling %s %s", w1, w2)
-					case m == 6:
+					case m == 6 && (sp.name == "checkout" || sp.name == "frontend"):
 						body = fmt.Sprintf("upstream conection timeout on %s %s", w1, w2)
 					case m < 16:
 						body = fmt.Sprintf("request failed during order validation %s %s", w1, w2)
