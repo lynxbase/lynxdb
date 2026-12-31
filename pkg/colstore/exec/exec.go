@@ -1417,7 +1417,7 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 		case singleGroup:
 			// A count of rows in one group needs their number alone.
 			return x.finishSingleGroup(w, w.count(s), constKey, constDrop, miss, cut || q.timeGranule != 0)
-		case s.kind == selBits && q.agg != nil && q.agg.rowsOnly && len(q.agg.keys) > 0 &&
+		case (s.kind == selBits || s.kind == selMask) && q.agg != nil && q.agg.rowsOnly && len(q.agg.keys) > 0 &&
 			q.dedup == nil && x.rowTop == nil && x.streamProject == nil && x.least == nil &&
 			x.seeded == nil && w.pageMisses == nil && w.ext == nil && w.agg.canHistogramSel():
 			count = w.count(s)

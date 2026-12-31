@@ -1449,11 +1449,279 @@ func (a *aggWorker) blockDictWords(n int, idx []uint32, domain int) error {
 	return nil
 }
 
+func accumBitsHist8Small(hist []uint32, domain int, words vec.Bitmap, codes []uint8) {
+	h0 := (*[64]uint32)(hist[:64])
+	var h1, h2, h3 [64]uint32
+	for wi, word := range words {
+		base := wi << 6
+		for word != 0 {
+			r0 := base + bits.TrailingZeros64(word)
+			w1 := word & (word - 1)
+			if w1 == 0 {
+				h0[codes[r0]&63]++
+				break
+			}
+			r1 := base + bits.TrailingZeros64(w1)
+			w2 := w1 & (w1 - 1)
+			if w2 == 0 {
+				h0[codes[r0]&63]++
+				h1[codes[r1]&63]++
+				break
+			}
+			r2 := base + bits.TrailingZeros64(w2)
+			w3 := w2 & (w2 - 1)
+			h0[codes[r0]&63]++
+			h1[codes[r1]&63]++
+			h2[codes[r2]&63]++
+			if w3 == 0 {
+				break
+			}
+			r3 := base + bits.TrailingZeros64(w3)
+			h3[codes[r3]&63]++
+			word = w3 & (w3 - 1)
+		}
+	}
+	for i := range domain {
+		h0[i] += h1[i] + h2[i] + h3[i]
+	}
+}
+
+func accumBitsHist8Wide(hist []uint32, domain int, words vec.Bitmap, codes []uint8) {
+	h0 := (*[256]uint32)(hist[:256])
+	var h1, h2, h3 [256]uint32
+	for wi, word := range words {
+		base := wi << 6
+		for word != 0 {
+			r0 := base + bits.TrailingZeros64(word)
+			w1 := word & (word - 1)
+			if w1 == 0 {
+				h0[codes[r0]]++
+				break
+			}
+			r1 := base + bits.TrailingZeros64(w1)
+			w2 := w1 & (w1 - 1)
+			if w2 == 0 {
+				h0[codes[r0]]++
+				h1[codes[r1]]++
+				break
+			}
+			r2 := base + bits.TrailingZeros64(w2)
+			w3 := w2 & (w2 - 1)
+			h0[codes[r0]]++
+			h1[codes[r1]]++
+			h2[codes[r2]]++
+			if w3 == 0 {
+				break
+			}
+			r3 := base + bits.TrailingZeros64(w3)
+			h3[codes[r3]]++
+			word = w3 & (w3 - 1)
+		}
+	}
+	for i := range domain {
+		h0[i] += h1[i] + h2[i] + h3[i]
+	}
+}
+
+func accumBitsHist8(hist []uint32, domain int, words vec.Bitmap, codes []uint8) {
+	if domain <= 64 {
+		accumBitsHist8Small(hist, domain, words, codes)
+
+		return
+	}
+	if len(words) >= 8 {
+		accumBitsHist8Wide(hist, domain, words, codes)
+
+		return
+	}
+	h0 := (*[256]uint32)(hist[:256])
+	for wi, word := range words {
+		base := wi << 6
+		for word != 0 {
+			r := base + bits.TrailingZeros64(word)
+			h0[codes[r]]++
+			word &= word - 1
+		}
+	}
+}
+
+func accumBitsHist2Key8Small(hist []uint32, domain int, words vec.Bitmap, c0, c1 []uint8, card1 uint32) {
+	h0 := (*[64]uint32)(hist[:64])
+	var h1, h2, h3 [64]uint32
+	for wi, word := range words {
+		base := wi << 6
+		for word != 0 {
+			r0 := base + bits.TrailingZeros64(word)
+			w1 := word & (word - 1)
+			if w1 == 0 {
+				h0[(uint32(c0[r0])*card1+uint32(c1[r0]))&63]++
+				break
+			}
+			r1 := base + bits.TrailingZeros64(w1)
+			w2 := w1 & (w1 - 1)
+			if w2 == 0 {
+				h0[(uint32(c0[r0])*card1+uint32(c1[r0]))&63]++
+				h1[(uint32(c0[r1])*card1+uint32(c1[r1]))&63]++
+				break
+			}
+			r2 := base + bits.TrailingZeros64(w2)
+			w3 := w2 & (w2 - 1)
+			h0[(uint32(c0[r0])*card1+uint32(c1[r0]))&63]++
+			h1[(uint32(c0[r1])*card1+uint32(c1[r1]))&63]++
+			h2[(uint32(c0[r2])*card1+uint32(c1[r2]))&63]++
+			if w3 == 0 {
+				break
+			}
+			r3 := base + bits.TrailingZeros64(w3)
+			h3[(uint32(c0[r3])*card1+uint32(c1[r3]))&63]++
+			word = w3 & (w3 - 1)
+		}
+	}
+	for i := range domain {
+		h0[i] += h1[i] + h2[i] + h3[i]
+	}
+}
+
+func accumBitsHist2Key8Med(hist []uint32, domain int, words vec.Bitmap, c0, c1 []uint8, card1 uint32) {
+	h0 := (*[128]uint32)(hist[:128])
+	var h1, h2, h3 [128]uint32
+	for wi, word := range words {
+		base := wi << 6
+		for word != 0 {
+			r0 := base + bits.TrailingZeros64(word)
+			w1 := word & (word - 1)
+			if w1 == 0 {
+				h0[(uint32(c0[r0])*card1+uint32(c1[r0]))&127]++
+				break
+			}
+			r1 := base + bits.TrailingZeros64(w1)
+			w2 := w1 & (w1 - 1)
+			if w2 == 0 {
+				h0[(uint32(c0[r0])*card1+uint32(c1[r0]))&127]++
+				h1[(uint32(c0[r1])*card1+uint32(c1[r1]))&127]++
+				break
+			}
+			r2 := base + bits.TrailingZeros64(w2)
+			w3 := w2 & (w2 - 1)
+			h0[(uint32(c0[r0])*card1+uint32(c1[r0]))&127]++
+			h1[(uint32(c0[r1])*card1+uint32(c1[r1]))&127]++
+			h2[(uint32(c0[r2])*card1+uint32(c1[r2]))&127]++
+			if w3 == 0 {
+				break
+			}
+			r3 := base + bits.TrailingZeros64(w3)
+			h3[(uint32(c0[r3])*card1+uint32(c1[r3]))&127]++
+			word = w3 & (w3 - 1)
+		}
+	}
+	for i := range domain {
+		h0[i] += h1[i] + h2[i] + h3[i]
+	}
+}
+
+func accumBitsHist2Key8Wide(hist []uint32, domain int, words vec.Bitmap, c0, c1 []uint8, card1 uint32) {
+	h0 := (*[256]uint32)(hist[:256])
+	var h1, h2, h3 [256]uint32
+	for wi, word := range words {
+		base := wi << 6
+		for word != 0 {
+			r0 := base + bits.TrailingZeros64(word)
+			w1 := word & (word - 1)
+			if w1 == 0 {
+				h0[(uint32(c0[r0])*card1+uint32(c1[r0]))&255]++
+				break
+			}
+			r1 := base + bits.TrailingZeros64(w1)
+			w2 := w1 & (w1 - 1)
+			if w2 == 0 {
+				h0[(uint32(c0[r0])*card1+uint32(c1[r0]))&255]++
+				h1[(uint32(c0[r1])*card1+uint32(c1[r1]))&255]++
+				break
+			}
+			r2 := base + bits.TrailingZeros64(w2)
+			w3 := w2 & (w2 - 1)
+			h0[(uint32(c0[r0])*card1+uint32(c1[r0]))&255]++
+			h1[(uint32(c0[r1])*card1+uint32(c1[r1]))&255]++
+			h2[(uint32(c0[r2])*card1+uint32(c1[r2]))&255]++
+			if w3 == 0 {
+				break
+			}
+			r3 := base + bits.TrailingZeros64(w3)
+			h3[(uint32(c0[r3])*card1+uint32(c1[r3]))&255]++
+			word = w3 & (w3 - 1)
+		}
+	}
+	for i := range domain {
+		h0[i] += h1[i] + h2[i] + h3[i]
+	}
+}
+
+func accumBitsHist2Key8(hist []uint32, domain int, words vec.Bitmap, c0, c1 []uint8, card1 uint32) {
+	if domain <= 64 {
+		accumBitsHist2Key8Small(hist, domain, words, c0, c1, card1)
+
+		return
+	}
+	if domain <= 128 && len(words) >= 4 {
+		accumBitsHist2Key8Med(hist, domain, words, c0, c1, card1)
+
+		return
+	}
+	if domain <= 256 && len(words) >= 8 {
+		accumBitsHist2Key8Wide(hist, domain, words, c0, c1, card1)
+
+		return
+	}
+	for wi, word := range words {
+		base := wi << 6
+		for word != 0 {
+			r := base + bits.TrailingZeros64(word)
+			hist[uint32(c0[r])*card1+uint32(c1[r])]++
+			word &= word - 1
+		}
+	}
+}
+
+func canHist2Part(p *keyPart) bool {
+	switch p.mode {
+	case partDict:
+		return p.col != nil && p.valid == nil && (len(p.col.Codes8) != 0 || len(p.col.Codes16) != 0)
+	case partShared:
+		return len(p.codes) != 0
+	default:
+		return false
+	}
+}
+
+func hist2CodeAt(p *keyPart, r int) uint32 {
+	if p.mode == partShared {
+		return p.codes[r]
+	}
+	if len(p.col.Codes8) != 0 {
+		return uint32(p.col.Codes8[r])
+	}
+
+	return uint32(p.col.Codes16[r])
+}
+
 // histogramSel accumulates row counts for 1-key or 2-key dictionary group keys
-// directly from s.bits without materializing an index slice or intermediate
-// code buffer.
+// directly from s.bits or s.mask without materializing an index slice or
+// intermediate code buffer.
 func (a *aggWorker) histogramSel(s *selection, domain int) bool {
-	if s.kind != selBits {
+	var words vec.Bitmap
+	switch s.kind {
+	case selBits:
+		words = s.bits
+	case selMask:
+		mask := s.mask
+		if a.w != nil && len(mask) > a.w.rows {
+			mask = mask[:a.w.rows]
+		}
+		bw := vec.BitmapWords(len(mask))
+		s.bits = sized(s.bits, bw)
+		words = s.bits[:bw]
+		vec.BitmapFromMask(words, mask)
+	default:
 		return false
 	}
 	var varParts [2]*keyPart
@@ -1470,7 +1738,6 @@ func (a *aggWorker) histogramSel(s *selection, domain int) bool {
 	if varCount == 0 {
 		return false
 	}
-	words := s.bits
 	hist := sized(a.s.hist, max(domain, 256))
 	a.s.hist = hist
 	clear(hist)
@@ -1487,18 +1754,14 @@ func (a *aggWorker) histogramSel(s *selection, domain int) bool {
 			if len(c.Codes8) != 0 {
 				codes := c.Codes8
 				if !p.nullable {
-					for wi, word := range words {
-						base := wi << 6
-						for word != 0 {
-							hist[codes[base+bits.TrailingZeros64(word)]]++
-							word &= word - 1
-						}
-					}
+					accumBitsHist8(hist, domain, words, codes)
 				} else {
 					valid := c.Valid
 					if len(words) > len(valid) {
 						return false
 					}
+					h0 := (*[256]uint32)(hist[:256])
+					var h1, h2, h3 [256]uint32
 					var missing uint32
 					for wi, word := range words {
 						if word == 0 {
@@ -1509,9 +1772,34 @@ func (a *aggWorker) histogramSel(s *selection, domain int) bool {
 						word &= vw
 						base := wi << 6
 						for word != 0 {
-							hist[codes[base+bits.TrailingZeros64(word)]]++
-							word &= word - 1
+							r0 := base + bits.TrailingZeros64(word)
+							w1 := word & (word - 1)
+							if w1 == 0 {
+								h0[codes[r0]]++
+								break
+							}
+							r1 := base + bits.TrailingZeros64(w1)
+							w2 := w1 & (w1 - 1)
+							if w2 == 0 {
+								h0[codes[r0]]++
+								h1[codes[r1]]++
+								break
+							}
+							r2 := base + bits.TrailingZeros64(w2)
+							w3 := w2 & (w2 - 1)
+							h0[codes[r0]]++
+							h1[codes[r1]]++
+							h2[codes[r2]]++
+							if w3 == 0 {
+								break
+							}
+							r3 := base + bits.TrailingZeros64(w3)
+							h3[codes[r3]]++
+							word = w3 & (w3 - 1)
 						}
+					}
+					for i := range domain {
+						h0[i] += h1[i] + h2[i] + h3[i]
 					}
 					hist[p.card-1] += missing
 				}
@@ -1554,11 +1842,48 @@ func (a *aggWorker) histogramSel(s *selection, domain int) bool {
 			if len(codes) == 0 {
 				return false
 			}
-			for wi, word := range words {
-				base := wi << 6
-				for word != 0 {
-					hist[codes[base+bits.TrailingZeros64(word)]]++
-					word &= word - 1
+			if domain <= 256 {
+				h0 := (*[256]uint32)(hist[:256])
+				var h1, h2, h3 [256]uint32
+				for wi, word := range words {
+					base := wi << 6
+					for word != 0 {
+						r0 := base + bits.TrailingZeros64(word)
+						w1 := word & (word - 1)
+						if w1 == 0 {
+							h0[codes[r0]&255]++
+							break
+						}
+						r1 := base + bits.TrailingZeros64(w1)
+						w2 := w1 & (w1 - 1)
+						if w2 == 0 {
+							h0[codes[r0]&255]++
+							h1[codes[r1]&255]++
+							break
+						}
+						r2 := base + bits.TrailingZeros64(w2)
+						w3 := w2 & (w2 - 1)
+						h0[codes[r0]&255]++
+						h1[codes[r1]&255]++
+						h2[codes[r2]&255]++
+						if w3 == 0 {
+							break
+						}
+						r3 := base + bits.TrailingZeros64(w3)
+						h3[codes[r3]&255]++
+						word = w3 & (w3 - 1)
+					}
+				}
+				for i := range domain {
+					h0[i] += h1[i] + h2[i] + h3[i]
+				}
+			} else {
+				for wi, word := range words {
+					base := wi << 6
+					for word != 0 {
+						hist[codes[base+bits.TrailingZeros64(word)]]++
+						word &= word - 1
+					}
 				}
 			}
 		default:
@@ -1566,27 +1891,116 @@ func (a *aggWorker) histogramSel(s *selection, domain int) bool {
 		}
 	case 2:
 		p0, p1 := varParts[0], varParts[1]
-		if p0.mode != partDict || p1.mode != partDict ||
-			p0.col == nil || p1.col == nil ||
-			p0.valid != nil || p1.valid != nil ||
-			len(p0.col.Codes8) == 0 || len(p1.col.Codes8) == 0 {
+		if !canHist2Part(p0) || !canHist2Part(p1) {
 			return false
 		}
-		c0, c1 := p0.col.Codes8, p1.col.Codes8
 		card1 := uint32(p1.card)
-		if !p0.nullable && !p1.nullable {
-			for wi, word := range words {
-				base := wi << 6
-				for word != 0 {
-					r := base + bits.TrailingZeros64(word)
-					hist[uint32(c0[r])*card1+uint32(c1[r])]++
-					word &= word - 1
+		if p0.mode == partDict && p1.mode == partDict && len(p0.col.Codes8) != 0 && len(p1.col.Codes8) != 0 {
+			c0, c1 := p0.col.Codes8, p1.col.Codes8
+			if !p0.nullable && !p1.nullable {
+				accumBitsHist2Key8(hist, domain, words, c0, c1, card1)
+			} else {
+				v0, v1 := p0.col.Valid, p1.col.Valid
+				if (v0 != nil && len(words) > len(v0)) || (v1 != nil && len(words) > len(v1)) {
+					return false
+				}
+				null0, null1 := uint32(p0.card-1), uint32(p1.card-1)
+				for wi, word := range words {
+					if word == 0 {
+						continue
+					}
+					vw0, vw1 := ^uint64(0), ^uint64(0)
+					if v0 != nil {
+						vw0 = v0[wi]
+					}
+					if v1 != nil {
+						vw1 = v1[wi]
+					}
+					base := wi << 6
+					if word&(vw0&vw1) == word {
+						for word != 0 {
+							r := base + bits.TrailingZeros64(word)
+							hist[uint32(c0[r])*card1+uint32(c1[r])]++
+							word &= word - 1
+						}
+						continue
+					}
+					for word != 0 {
+						bit := bits.TrailingZeros64(word)
+						r := base + bit
+						k0 := uint32(c0[r])
+						if (vw0>>uint(bit))&1 == 0 {
+							k0 = null0
+						}
+						k1 := uint32(c1[r])
+						if (vw1>>uint(bit))&1 == 0 {
+							k1 = null1
+						}
+						hist[k0*card1+k1]++
+						word &= word - 1
+					}
+				}
+			}
+		} else if p0.mode == partShared && p1.mode == partShared {
+			c0, c1 := p0.codes, p1.codes
+			if domain <= 256 {
+				h0 := (*[256]uint32)(hist[:256])
+				var h1, h2, h3 [256]uint32
+				for wi, word := range words {
+					base := wi << 6
+					for word != 0 {
+						r0 := base + bits.TrailingZeros64(word)
+						w1 := word & (word - 1)
+						if w1 == 0 {
+							h0[(c0[r0]*card1+c1[r0])&255]++
+							break
+						}
+						r1 := base + bits.TrailingZeros64(w1)
+						w2 := w1 & (w1 - 1)
+						if w2 == 0 {
+							h0[(c0[r0]*card1+c1[r0])&255]++
+							h1[(c0[r1]*card1+c1[r1])&255]++
+							break
+						}
+						r2 := base + bits.TrailingZeros64(w2)
+						w3 := w2 & (w2 - 1)
+						h0[(c0[r0]*card1+c1[r0])&255]++
+						h1[(c0[r1]*card1+c1[r1])&255]++
+						h2[(c0[r2]*card1+c1[r2])&255]++
+						if w3 == 0 {
+							break
+						}
+						r3 := base + bits.TrailingZeros64(w3)
+						h3[(c0[r3]*card1+c1[r3])&255]++
+						word = w3 & (w3 - 1)
+					}
+				}
+				for i := range domain {
+					h0[i] += h1[i] + h2[i] + h3[i]
+				}
+			} else {
+				for wi, word := range words {
+					base := wi << 6
+					for word != 0 {
+						r := base + bits.TrailingZeros64(word)
+						hist[c0[r]*card1+c1[r]]++
+						word &= word - 1
+					}
 				}
 			}
 		} else {
-			v0, v1 := p0.col.Valid, p1.col.Valid
-			if (v0 != nil && len(words) > len(v0)) || (v1 != nil && len(words) > len(v1)) {
-				return false
+			var v0, v1 vec.Bitmap
+			if p0.mode == partDict && p0.nullable {
+				v0 = p0.col.Valid
+				if v0 != nil && len(words) > len(v0) {
+					return false
+				}
+			}
+			if p1.mode == partDict && p1.nullable {
+				v1 = p1.col.Valid
+				if v1 != nil && len(words) > len(v1) {
+					return false
+				}
 			}
 			null0, null1 := uint32(p0.card-1), uint32(p1.card-1)
 			for wi, word := range words {
@@ -1604,7 +2018,7 @@ func (a *aggWorker) histogramSel(s *selection, domain int) bool {
 				if word&(vw0&vw1) == word {
 					for word != 0 {
 						r := base + bits.TrailingZeros64(word)
-						hist[uint32(c0[r])*card1+uint32(c1[r])]++
+						hist[hist2CodeAt(p0, r)*card1+hist2CodeAt(p1, r)]++
 						word &= word - 1
 					}
 					continue
@@ -1612,11 +2026,11 @@ func (a *aggWorker) histogramSel(s *selection, domain int) bool {
 				for word != 0 {
 					bit := bits.TrailingZeros64(word)
 					r := base + bit
-					k0 := uint32(c0[r])
+					k0 := hist2CodeAt(p0, r)
 					if (vw0>>uint(bit))&1 == 0 {
 						k0 = null0
 					}
-					k1 := uint32(c1[r])
+					k1 := hist2CodeAt(p1, r)
 					if (vw1>>uint(bit))&1 == 0 {
 						k1 = null1
 					}
@@ -1687,18 +2101,73 @@ func (a *aggWorker) histogram(n int, idx []uint32, domain int) {
 		}
 	case single != nil && single.mode == partDict && !single.nullable && !single.dense && len(single.col.Codes8) != 0 && idx != nil:
 		codes := single.col.Codes8
-		for _, r := range idx {
-			hist[codes[r]]++
+		h0 := (*[256]uint32)(hist[:256])
+		var h1, h2, h3 [256]uint32
+		i := 0
+		for ; i+4 <= len(idx); i += 4 {
+			h0[codes[idx[i]]]++
+			h1[codes[idx[i+1]]]++
+			h2[codes[idx[i+2]]]++
+			h3[codes[idx[i+3]]]++
 		}
-	case varCount == 2 && idx != nil &&
+		for ; i < len(idx); i++ {
+			h0[codes[idx[i]]]++
+		}
+		for j := range domain {
+			h0[j] += h1[j] + h2[j] + h3[j]
+		}
+	case varCount == 2 &&
 		varParts[0].mode == partDict && varParts[1].mode == partDict &&
 		!varParts[0].nullable && !varParts[1].nullable &&
-		!varParts[0].dense && !varParts[1].dense &&
-		len(varParts[0].col.Codes8) != 0 && len(varParts[1].col.Codes8) != 0:
+		len(varParts[0].col.Codes8) != 0 && len(varParts[1].col.Codes8) != 0 &&
+		(idx == nil || (!varParts[0].dense && !varParts[1].dense)):
 		c0, c1 := varParts[0].col.Codes8, varParts[1].col.Codes8
 		card1 := uint32(varParts[1].card)
-		for _, r := range idx {
-			hist[uint32(c0[r])*card1+uint32(c1[r])]++
+		if idx == nil {
+			m := min(n, len(c0), len(c1))
+			if domain <= 256 {
+				h0 := (*[256]uint32)(hist[:256])
+				var h1, h2, h3 [256]uint32
+				r := 0
+				for ; r+4 <= m; r += 4 {
+					h0[(uint32(c0[r])*card1+uint32(c1[r]))&255]++
+					h1[(uint32(c0[r+1])*card1+uint32(c1[r+1]))&255]++
+					h2[(uint32(c0[r+2])*card1+uint32(c1[r+2]))&255]++
+					h3[(uint32(c0[r+3])*card1+uint32(c1[r+3]))&255]++
+				}
+				for ; r < m; r++ {
+					h0[(uint32(c0[r])*card1+uint32(c1[r]))&255]++
+				}
+				for j := range domain {
+					h0[j] += h1[j] + h2[j] + h3[j]
+				}
+			} else {
+				for r := range m {
+					hist[uint32(c0[r])*card1+uint32(c1[r])]++
+				}
+			}
+		} else if domain <= 256 {
+			h0 := (*[256]uint32)(hist[:256])
+			var h1, h2, h3 [256]uint32
+			i := 0
+			for ; i+4 <= len(idx); i += 4 {
+				r0, r1, r2, r3 := idx[i], idx[i+1], idx[i+2], idx[i+3]
+				h0[(uint32(c0[r0])*card1+uint32(c1[r0]))&255]++
+				h1[(uint32(c0[r1])*card1+uint32(c1[r1]))&255]++
+				h2[(uint32(c0[r2])*card1+uint32(c1[r2]))&255]++
+				h3[(uint32(c0[r3])*card1+uint32(c1[r3]))&255]++
+			}
+			for ; i < len(idx); i++ {
+				r := idx[i]
+				h0[(uint32(c0[r])*card1+uint32(c1[r]))&255]++
+			}
+			for j := range domain {
+				h0[j] += h1[j] + h2[j] + h3[j]
+			}
+		} else {
+			for _, r := range idx {
+				hist[uint32(c0[r])*card1+uint32(c1[r])]++
+			}
 		}
 	default:
 		vec.Histogram16(hist, a.codes(n, idx))
