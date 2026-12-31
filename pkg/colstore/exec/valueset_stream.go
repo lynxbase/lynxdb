@@ -164,6 +164,7 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 		}
 	}
 	x.condition = scan.Condition
+	x.skipEmptyKey = opts.DropNulls && opts.SkipEmpty
 
 	addHex := func(wr *ValueSetWriter, lo, hi uint64, id int) error {
 		sawAny[id] = true
@@ -736,6 +737,9 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 		return nil
 	}
 
+	if opts.DropNulls && scan.ByTime == 0 && scan.Bound == nil && !scan.Ramp && x.snapNeedsLocalBatchPrefetch(snap) {
+		scan.BatchFunc = x.keyScanBatch
+	}
 	if _, err := snap.Scan(ctx, scan, blockFn); err != nil {
 		return nil, budget.Check(err)
 	}

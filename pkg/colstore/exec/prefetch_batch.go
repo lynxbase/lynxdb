@@ -18,7 +18,56 @@ const (
 	// post-filter group/projection columns on blocks whose unlisted/unindexed
 	// text predicate already passed the block token Bloom filter.
 	localLikelyPostMaxBytes = 64 << 10
+
+	// localSmallPagedDictMax is the chunk byte threshold (matching one 128 KiB
+	// Linux readahead window) up to which a paged dictionary column matched by a
+	// multi-word token predicate advises its whole chunk in one contiguous read
+	// instead of splitting front, codes, and synchronous TextOf page faults.
+	localSmallPagedDictMax = 128 << 10
 )
+
+func (x *execution) partNeedsLocalBatchPrefetch(w *worker, pb *part.Block, p *part.Part) bool {
+	nb := p.NumBlocks()
+	if nb == 0 {
+		return false
+	}
+	first, end := 0, nb
+	if kf := &x.q.opts.Key; p.Ordered() && len(kf.Paths) > 0 && len(kf.In) == 0 && !kf.InRange {
+		sk := p.SortKey()
+		if len(kf.Paths) <= len(sk) {
+			match := true
+			for i, kp := range kf.Paths {
+				if sk[i] != kp {
+					match = false
+
+					break
+				}
+			}
+			if match {
+				var keyPrefix [128]byte
+				prefix := keyPrefix[:0]
+				for _, v := range kf.Values {
+					prefix = part.AppendKeyString(prefix, v)
+				}
+				first, end = p.BlocksWithKeyPrefix(prefix)
+				if first >= end {
+					return false
+				}
+			}
+		}
+	}
+	if x.blockNeedsLocalPrefetch(w, pb, p, first) {
+		return true
+	}
+	if end-first > 2 && x.blockNeedsLocalPrefetch(w, pb, p, first+(end-first)/2) {
+		return true
+	}
+	if end-first > 1 && x.blockNeedsLocalPrefetch(w, pb, p, end-1) {
+		return true
+	}
+
+	return false
+}
 
 func (x *execution) snapNeedsLocalBatchPrefetch(snap *colstore.Snapshot) bool {
 	if snap.NeedsPin() {
@@ -57,14 +106,10 @@ func (x *execution) snapNeedsLocalBatchPrefetch(snap *colstore.Snapshot) bool {
 			continue
 		}
 		p := h.Part
-		nb := p.NumBlocks()
-		if nb == 0 {
+		if p.NumBlocks() == 0 {
 			continue
 		}
-		if x.blockNeedsLocalPrefetch(w, pb, p, 0) {
-			return true
-		}
-		if nb > 1 && x.blockNeedsLocalPrefetch(w, pb, p, nb-1) {
+		if x.partNeedsLocalBatchPrefetch(w, pb, p) {
 			return true
 		}
 		checked++
@@ -128,10 +173,8 @@ func (x *execution) pinnedSnapNeedsLocalBatchPrefetch(snap *colstore.Snapshot) b
 		}
 		need := false
 		if p != nil && p.HasLocalReadAhead() {
-			nb := p.NumBlocks()
-			if nb > 0 {
-				need = x.blockNeedsLocalPrefetch(w, pb, p, 0) ||
-					(nb > 1 && x.blockNeedsLocalPrefetch(w, pb, p, nb-1))
+			if p.NumBlocks() > 0 {
+				need = x.partNeedsLocalBatchPrefetch(w, pb, p)
 				checked++
 			}
 		}
@@ -202,11 +245,23 @@ func (x *execution) blockNeedsLocalPrefetch(w *worker, scratchBlk *part.Block, p
 	if q.fusedDC != nil && x.skipFusedDCKeyBlock(w) {
 		return false
 	}
-	if len(q.rowExprs) == 1 && q.agg == nil && len(q.order) == 0 && q.limit == 0 && !q.rest &&
-		skipStringKeyBlock(w, q.rowExprs[0], true, x.skipEmptyKey) {
+	isKeyScan := len(q.rowExprs) == 1 && q.agg == nil && len(q.order) == 0 && q.limit == 0 && !q.rest
+	if isKeyScan && skipStringKeyBlock(w, q.rowExprs[0], true, x.skipEmptyKey) {
 		return false
 	}
 	if w.early > 0 && !scratchBlk.HasLocalFilterAdvice(w.wants[:w.early]) {
+		return true
+	}
+	if isKeyScan && w.early == 0 && w.filtered < len(w.wants) {
+		if scratchBlk.HasLocalFilterAdvice(w.wants[w.filtered:]) {
+			return false
+		}
+		if q.filter != nil && w.decide(q.filter) == none {
+			w.fault = nil
+
+			return false
+		}
+
 		return true
 	}
 	if q.fusedDC != nil && w.early == 0 && w.pathOK[q.fusedDC.path] {
@@ -362,7 +417,7 @@ func (x *execution) prefetchLocalBatch(w *worker, scratchBlk *part.Block, p *par
 			}
 		}
 		if !isValueSet && q.fusedDC != nil {
-			headOnly := v == all || (q.fusedDC.preFilter == nil && q.fusedDC.postFilter == nil)
+			headOnly := v == all || ((q.fusedDC.preFilter == nil || w.decide(q.fusedDC.preFilter) == all) && q.fusedDC.postFilter == nil)
 			if headOnly || guaranteesMatch || likelyMatch {
 				w.appendKeyColumnSpans(scratchBlk, q.fusedDC.path, headOnly, &w.prefetchSpans)
 			}
@@ -592,9 +647,15 @@ func (w *worker) appendPredWordListSpans(p *pred, singleGroup bool, pfPath *int,
 					mask = allMask
 					likely = true
 					if ref.Paged() {
-						*dst = w.b.AppendLocalPageFilterFrontSpans(*dst, ref)
-						if pfPath != nil && *pfPath < 0 {
-							*pfPath = p.path
+						if ref.Dict() && ref.DataSize() <= localSmallPagedDictMax {
+							var want [1]part.Want
+							want[0] = part.Want{ID: w.pathID[p.path], Use: part.UseValues}
+							*dst = w.b.AppendLocalAheadSpans(*dst, want[:])
+						} else {
+							*dst = w.b.AppendLocalPageFilterFrontSpans(*dst, ref)
+							if pfPath != nil && *pfPath < 0 {
+								*pfPath = p.path
+							}
 						}
 					}
 				}
