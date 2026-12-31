@@ -33,8 +33,10 @@ type fuzzy struct {
 	wide []rune
 	high []uint64
 	// set marks the runes of the tail, by setOf.
-	set      uint64
-	branches []ProbeBranch
+	set       uint64
+	branches  []ProbeBranch
+	branchArr [MaxFuzzyEdits + 1]ProbeBranch
+	hashArr   [24]uint64
 }
 
 // Fuzzy matches where a token of a text starts with the first prefix
@@ -116,7 +118,14 @@ func buildFuzzyBranches(f *fuzzy) []ProbeBranch {
 	}
 	baseLen := usable / parts
 	extra := usable % parts
-	branches := make([]ProbeBranch, 0, parts)
+	var branches []ProbeBranch
+	if parts <= len(f.branchArr) {
+		branches = f.branchArr[:0]
+	} else {
+		branches = make([]ProbeBranch, 0, parts)
+	}
+	pool := f.hashArr[:]
+	used := 0
 	pos := 0
 	for i := range parts {
 		segLen := baseLen
@@ -126,13 +135,24 @@ func buildFuzzyBranches(f *fuzzy) []ProbeBranch {
 		seg := tail[pos : pos+segLen]
 		pos += segLen + gap
 		var mask ByteMask
-		ngrams := appendDistinctNgrams(nil, seg, &mask, 0)
+		ngBase := pool[used:used]
+		ngrams := appendDistinctNgrams(ngBase, seg, &mask, 0)
 		if len(ngrams) == 0 {
 			return nil
 		}
+		if len(ngrams) <= cap(ngBase) {
+			used += len(ngrams)
+			ngrams = ngrams[:len(ngrams):len(ngrams)]
+		}
+		chBase := pool[used:used]
+		chars := mask.AppendHashes(chBase)
+		if len(chars) <= cap(chBase) {
+			used += len(chars)
+			chars = chars[:len(chars):len(chars)]
+		}
 		branches = append(branches, ProbeBranch{
 			Ngrams: ngrams,
-			Chars:  mask.AppendHashes(nil),
+			Chars:  chars,
 		})
 	}
 

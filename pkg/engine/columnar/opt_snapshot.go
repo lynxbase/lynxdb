@@ -1,6 +1,7 @@
 package columnar
 
 import (
+	"context"
 	"math/bits"
 	"strings"
 
@@ -9,8 +10,16 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/ir/opt"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
+
+var optStatsBlockPool = mem.Pool[part.Block]{Reset: func(b *part.Block) bool {
+	b.Release()
+	b.SetContext(context.Background())
+
+	return true
+}}
 
 type scanColKey struct {
 	sources string
@@ -157,6 +166,11 @@ func (r *run) computeColumnStats(names []string, col string) (opt.ColumnStats, b
 		hasIntBounds  bool
 		b             *part.Block
 	)
+	defer func() {
+		if b != nil {
+			optStatsBlockPool.Put(b)
+		}
+	}()
 
 	const (
 		intBit  = uint8(1) << vec.KindInt
@@ -212,7 +226,7 @@ func (r *run) computeColumnStats(names []string, col string) (opt.ColumnStats, b
 					continue
 				}
 				if b == nil {
-					b = new(part.Block)
+					b = optStatsBlockPool.Get()
 					b.SetContext(r.ctx)
 				}
 				numBlocks := p.NumBlocks()
@@ -248,7 +262,7 @@ func (r *run) computeColumnStats(names []string, col string) (opt.ColumnStats, b
 			// Fallback when part-level CachedKinds is unavailable: inspect
 			// block directories directly without decoding chunks.
 			if b == nil {
-				b = new(part.Block)
+				b = optStatsBlockPool.Get()
 				b.SetContext(r.ctx)
 			}
 			numBlocks := p.NumBlocks()
