@@ -70,74 +70,44 @@ func (x *execution) partNeedsLocalBatchPrefetch(w *worker, pb *part.Block, p *pa
 }
 
 func (x *execution) snapNeedsLocalBatchPrefetch(snap *colstore.Snapshot) bool {
-	if snap.NeedsPin() {
-		return x.pinnedSnapNeedsLocalBatchPrefetch(snap)
-	}
-	totalBlocks := 0
-	hasAhead := false
-	for _, h := range snap.Parts() {
-		if h == nil || h.Part == nil {
-			continue
-		}
-		nb := h.Part.NumBlocks()
-		totalBlocks += nb
-		if nb > 0 && h.Part.HasLocalReadAhead() {
-			hasAhead = true
-		}
-		if hasAhead && totalBlocks >= 2 {
-			break
-		}
-	}
-	if !hasAhead || totalBlocks < 2 {
+	if snap == nil {
 		return false
 	}
-	w := x.workers[0]
-	if w == nil {
-		w = newWorker(x)
-		x.workers[0] = w
-	}
-	pb := probeBlockPool.Get()
-	pb.SetContext(x.ctx)
-	defer probeBlockPool.Put(pb)
-
-	checked := 0
-	for _, h := range snap.Parts() {
-		if h == nil || h.Part == nil || !h.Part.HasLocalReadAhead() {
-			continue
-		}
-		p := h.Part
-		if p.NumBlocks() == 0 {
-			continue
-		}
-		if x.partNeedsLocalBatchPrefetch(w, pb, p) {
-			return true
-		}
-		checked++
-		if checked >= 4 {
-			break
-		}
-	}
-
-	return false
-}
-
-func (x *execution) pinnedSnapNeedsLocalBatchPrefetch(snap *colstore.Snapshot) bool {
+	needsPin := snap.NeedsPin()
 	totalBlocks := 0
 	hasUnopenLocal := false
-	hasOpenLocal := false
+	hasOpenAhead := false
 	for _, h := range snap.Parts() {
 		if h == nil || h.Entry.Location == manifest.LocationS3 {
 			continue
 		}
-		nb := h.MetaNumBlocks()
-		totalBlocks += nb
 		if !h.IsOpen() {
+			if nb := h.MetaNumBlocks(); nb > 0 {
+				totalBlocks += nb
+				hasUnopenLocal = true
+			}
+		} else if needsPin {
+			if nb := h.MetaNumBlocks(); nb > 0 {
+				totalBlocks += nb
+				hasOpenAhead = true
+			}
+		} else if p, lease, ok := snap.TryPinPart(h); ok {
+			nb := p.NumBlocks()
+			ahead := nb > 0 && p.HasLocalReadAhead()
+			lease.Release()
+			totalBlocks += nb
+			if ahead {
+				hasOpenAhead = true
+			}
+		} else if nb := h.MetaNumBlocks(); nb > 0 {
+			totalBlocks += nb
 			hasUnopenLocal = true
-		} else {
-			hasOpenLocal = true
 		}
 		if hasUnopenLocal && totalBlocks >= 2 {
 			return true
+		}
+		if hasOpenAhead && !needsPin && totalBlocks >= 2 {
+			break
 		}
 	}
 	if totalBlocks < 2 {
@@ -146,7 +116,7 @@ func (x *execution) pinnedSnapNeedsLocalBatchPrefetch(snap *colstore.Snapshot) b
 	if hasUnopenLocal {
 		return true
 	}
-	if !hasOpenLocal {
+	if !hasOpenAhead {
 		return false
 	}
 	w := x.workers[0]
@@ -163,20 +133,18 @@ func (x *execution) pinnedSnapNeedsLocalBatchPrefetch(snap *colstore.Snapshot) b
 		if h == nil || h.Entry.Location == manifest.LocationS3 {
 			continue
 		}
-		p, lease, ok := h.TryPin()
+		p, lease, ok := snap.TryPinPart(h)
 		if !ok {
-			if !h.IsOpen() {
+			if !h.IsOpen() && h.MetaNumBlocks() > 0 {
 				return true
 			}
 
 			continue
 		}
 		need := false
-		if p != nil && p.HasLocalReadAhead() {
-			if p.NumBlocks() > 0 {
-				need = x.partNeedsLocalBatchPrefetch(w, pb, p)
-				checked++
-			}
+		if p != nil && p.HasLocalReadAhead() && p.NumBlocks() > 0 {
+			need = x.partNeedsLocalBatchPrefetch(w, pb, p)
+			checked++
 		}
 		lease.Release()
 		if need {
