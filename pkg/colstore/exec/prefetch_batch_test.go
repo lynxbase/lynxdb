@@ -318,3 +318,139 @@ func TestPrefetchBatchCoalescesWordListsAndSkipsEmptyBlocks(t *testing.T) {
 		}
 	}
 }
+
+func TestPrefetchBatchCoalescesIntraBlockGapAndUnlistedIndexedWords(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(91, 203))
+	vocab := make([]string, 900)
+	for i := range vocab {
+		vocab[i] = fmt.Sprintf("tok%03d_%06x", i, rng.Uint32()&0xffffff)
+	}
+
+	const (
+		numBlocks = 6
+		blockRows = 4096
+	)
+	var buf bytes.Buffer
+	pw := part.NewWriter(&buf, part.Options{})
+	batch := shred.NewBatch(shred.Options{TimeField: "ts"})
+	rowID := 0
+	for blk := range numBlocks {
+		hasUnlisted := blk%2 == 0
+		for r := range blockRows {
+			sev := fmt.Sprintf("SEV_%02d", (r+blk)%16)
+			w1 := vocab[(r*7+blk*13)%len(vocab)]
+			w2 := vocab[(r*19+blk*5)%len(vocab)]
+			body := fmt.Sprintf("normal %s %s", w1, w2)
+			if hasUnlisted && (r == 17 || r == 513) {
+				body = fmt.Sprintf("unlistedneedle %s %s", w1, w2)
+			}
+			// Intermediate unused attribute (~48 KiB compressed/packed across 4096 rows)
+			// sitting between Body and ScopeName (>32 KiB, <=64 KiB).
+			attr := fmt.Sprintf("attr-%08x-%08x", rng.Uint32(), rng.Uint32())
+			scope := fmt.Sprintf("scope-mod-%03d", (r*23+blk)%64)
+			doc := fmt.Appendf(nil, `{"ts":%d,"SeverityText":%q,"Body":%q,"ResourceAttr":%q,"ScopeName":%q}`,
+				1_700_000_000_000_000+int64(rowID)*1000, sev, body, attr, scope)
+			if err := batch.AddJSON(doc, 0); err != nil {
+				t.Fatal(err)
+			}
+			rowID++
+		}
+		if err := pw.WriteBatch(batch); err != nil {
+			t.Fatal(err)
+		}
+		batch.Reset()
+	}
+	if err := pw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p, err := part.Open(buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl := colstore.NewTable()
+	t.Cleanup(tbl.Close)
+	if err := tbl.Apply([]*colstore.Handle{colstore.NewHandle(p, nil)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	snap := tbl.Snapshot()
+	t.Cleanup(snap.Release)
+
+	filter := exec.Or(
+		exec.Match(exec.Col("Body", exec.KindAny), tokenfilter.Word("absentlisted").IgnoreCase()),
+		exec.Match(exec.Col("Body", exec.KindAny), tokenfilter.Word("unlistedneedle").IgnoreCase()),
+	)
+	plan := &exec.Aggregate{
+		Input: &exec.Scan{Filter: filter},
+		Keys: []exec.Named{
+			{Name: "SeverityText", Expr: exec.Col("SeverityText", exec.KindAny)},
+			{Name: "ScopeName", Expr: exec.Col("ScopeName", exec.KindAny)},
+		},
+		Aggs: []exec.Agg{{Name: "cnt", Func: exec.Count}},
+	}
+
+	p.SetReadAhead(nil)
+	wantRes, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: 1, Forgetful: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRows := namedRows(wantRes)
+	slices.Sort(wantRows)
+
+	var spans [][2]int
+	p.SetReadAhead(func(off, n int) {
+		spans = append(spans, [2]int{off, off + n})
+	})
+	p.ForgetReadAhead()
+	gotRes, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: 1, Forgetful: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotRows := namedRows(gotRes)
+	slices.Sort(gotRows)
+	if !slices.Equal(gotRows, wantRows) {
+		t.Fatalf("rows mismatch: got %v want %v", gotRows, wantRows)
+	}
+
+	sevID, _ := p.PathID("SeverityText")
+	scopeID, _ := p.PathID("ScopeName")
+	var b part.Block
+	for blk := range numBlocks {
+		if err := p.OpenBlock(blk, &b); err != nil {
+			t.Fatal(err)
+		}
+		var sevSpan, scopeSpan [][2]int
+		p.SetReadAhead(func(off, n int) { sevSpan = append(sevSpan, [2]int{off, off + n}) })
+		p.ForgetReadAhead()
+		b.Ahead([]part.Want{{ID: sevID, Use: part.UseValues}})
+		p.SetReadAhead(func(off, n int) { scopeSpan = append(scopeSpan, [2]int{off, off + n}) })
+		p.ForgetReadAhead()
+		b.Ahead([]part.Want{{ID: scopeID, Use: part.UseValues}})
+		if len(sevSpan) != 1 || len(scopeSpan) != 1 {
+			continue
+		}
+		if blk%2 == 0 {
+			// Matching unlisted-word block: SeverityText and ScopeName must be
+			// covered by a single coalesced intra-block readAhead span.
+			merged := false
+			for _, adv := range spans {
+				if adv[0] <= sevSpan[0][0] && scopeSpan[0][1] <= adv[1] {
+					merged = true
+
+					break
+				}
+			}
+			if !merged {
+				t.Fatalf("matching block %d SeverityText %v and ScopeName %v were not coalesced in %v",
+					blk, sevSpan[0], scopeSpan[0], spans)
+			}
+		} else {
+			// Skipped odd block: ScopeName must not be bridged across from neighbors.
+			for _, adv := range spans {
+				if adv[0] <= scopeSpan[0][0] && scopeSpan[0][1] <= adv[1] {
+					t.Fatalf("skipped block %d ScopeName %v was advised in %v", blk, scopeSpan[0], adv)
+				}
+			}
+		}
+	}
+}

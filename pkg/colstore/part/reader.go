@@ -3895,6 +3895,62 @@ func (b *Block) AppendLocalAheadSpans(dst [][2]uint64, wants []Want) [][2]uint64
 	return dst
 }
 
+// LocalWantsMaxBytes returns the upper-bound total byte length of the columns
+// matched by wants in b from the in-memory block directory.
+func (b *Block) LocalWantsMaxBytes(wants []Want) uint64 {
+	if b.data == nil || b.part == nil || len(wants) == 0 {
+		return 0
+	}
+	var total uint64
+	for _, want := range wants {
+		for i := b.seek(uint64(want.ID) << 8); i < len(b.cols) && b.dirKey(i)>>8 == uint64(want.ID); i++ {
+			ref := b.col(i)
+			if ref.bad {
+				continue
+			}
+			total += uint64(ref.length) + uint64(ref.presence)
+		}
+	}
+
+	return total
+}
+
+// CoalesceBlockSpans merges part-absolute byte ranges in spans[from:] that lie
+// inside b's own block payload across max(p.coalesceGap(), minGap), keeping any
+// group-level spans (such as GroupWordLists in SEC_FILTERS) intact without
+// bridging across neighboring skipped blocks.
+func (b *Block) CoalesceBlockSpans(spans [][2]uint64, from int, minGap uint64) [][2]uint64 {
+	if b.part == nil || from < 0 || len(spans)-from < 2 {
+		return spans
+	}
+	blkStart := uint64(b.start)
+	blkEnd := blkStart + uint64(b.length)
+	split := from
+	for i := from; i < len(spans); i++ {
+		if spans[i][0] < blkStart || spans[i][1] > blkEnd {
+			spans[split], spans[i] = spans[i], spans[split]
+			split++
+		}
+	}
+	intra := spans[split:]
+	if len(intra) < 2 {
+		return spans
+	}
+	slices.SortFunc(intra, func(x, y [2]uint64) int { return cmp.Compare(x[0], y[0]) })
+	gap := max(uint64(b.part.coalesceGap()), minGap)
+	out := split
+	for i := 0; i < len(intra); {
+		lo, hi := intra[i][0], intra[i][1]
+		for i++; i < len(intra) && intra[i][0] <= hi+gap; i++ {
+			hi = max(hi, intra[i][1])
+		}
+		spans[out] = [2]uint64{lo, hi}
+		out++
+	}
+
+	return spans[:out]
+}
+
 // WantsNeedLocalReadAhead reports whether any column matched by wants in b still
 // has unadvised bytes on a local part with read-ahead configured.
 func (b *Block) WantsNeedLocalReadAhead(wants []Want) bool {

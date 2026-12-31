@@ -738,7 +738,7 @@ func streamQueryIntoBuckets(ctx context.Context, snap *colstore.Snapshot, q *que
 		return nil
 	}
 
-	if slices.Contains(q.words, true) && !snap.NeedsPin() && scan.ByTime == 0 && scan.Bound == nil && !scan.Ramp && x.snapNeedsLocalBatchPrefetch(snap) {
+	if slices.Contains(q.words, true) && scan.ByTime == 0 && scan.Bound == nil && !scan.Ramp && x.snapNeedsLocalBatchPrefetch(snap) {
 		scan.BatchFunc = x.keyScanBatch
 	}
 	if _, err := snap.Scan(ctx, scan, blockFn); err != nil && !errors.Is(err, errEnough) {
@@ -2129,7 +2129,7 @@ func probeQueryAgainstPartitions(ctx context.Context, snap *colstore.Snapshot, q
 		return nil
 	}
 
-	if slices.Contains(q.words, true) && !snap.NeedsPin() && scan.ByTime == 0 && scan.Bound == nil && !scan.Ramp && x.snapNeedsLocalBatchPrefetch(snap) {
+	if slices.Contains(q.words, true) && scan.ByTime == 0 && scan.Bound == nil && !scan.Ramp && x.snapNeedsLocalBatchPrefetch(snap) {
 		scan.BatchFunc = x.keyScanBatch
 	}
 	if _, err := snap.Scan(ctx, scan, blockFn); err != nil && !errors.Is(err, errEnough) {

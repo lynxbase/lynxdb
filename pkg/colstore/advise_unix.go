@@ -27,10 +27,10 @@ func adviseSequential(data []byte) {
 	}
 }
 
-// adviseStep is the most one request for read-ahead asks for: the kernel
-// cuts a larger request down to its read-ahead window or the device's
-// largest transfer, whichever is more, and 128 KiB is under both defaults.
-const adviseStep = 128 << 10
+// adviseStep caps a single MADV_WILLNEED call at 1 MiB so large coalesced
+// batch spans (128-256 KiB+) submit inside one kernel readahead / blk_plug
+// window without holding mmap_lock over multi-megabyte ranges.
+const adviseStep = 1 << 20
 
 // adviseWillNeed asks for n bytes at off of a mapped part ahead of the
 // faults that reading them page by page would take.

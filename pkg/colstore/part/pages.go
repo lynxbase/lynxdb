@@ -893,7 +893,11 @@ func (b *Block) scanFilteredPages(ref *ColumnRef, hashes []uint64, anyHash bool,
 	}
 	if b.data != nil {
 		if b.part.readAhead != nil {
-			b.spans = b.frontSpans(b.spans[:0], ref)
+			if ref.flags&flagPageFilter != 0 {
+				b.spans = b.pageFilterFrontSpans(b.spans[:0], ref)
+			} else {
+				b.spans = b.frontSpans(b.spans[:0], ref)
+			}
 			b.advise(b.spans)
 		}
 		chunk := b.data[ref.off : ref.off+ref.length]
@@ -1412,6 +1416,51 @@ func (b *Block) pageFilterFrontSpans(spans [][2]uint32, ref *ColumnRef) [][2]uin
 	const tableProbe = 4096
 
 	return append(spans, [2]uint32{ref.off, ref.off + min(ref.length, ref.front+tableProbe)})
+}
+
+// AppendLocalPageFilterFrontSpans appends to dst the part-absolute front and
+// pages-table prefix (plus shared presence when separate) for a paged column
+// carrying an unlisted-token page filter on a local part.
+func (b *Block) AppendLocalPageFilterFrontSpans(dst [][2]uint64, ref *ColumnRef) [][2]uint64 {
+	if b.noAhead || b.data == nil || b.part == nil || b.part.readAhead == nil || ref == nil || ref.bad {
+		return dst
+	}
+	b.spans = b.spans[:0]
+	if ref.flags&flagSharedPresence != 0 {
+		b.spans = b.presenceSpans(b.spans, ref)
+	}
+	b.spans = b.pageFilterFrontSpans(b.spans, ref)
+	base := uint64(b.start)
+	for _, s := range b.spans {
+		if s[1] > s[0] {
+			dst = append(dst, [2]uint64{base + uint64(s[0]), base + uint64(s[1])})
+		}
+	}
+
+	return dst
+}
+
+// AppendLocalDictHeadAndCodesSpans appends to dst the part-absolute dictionary
+// head and codes spans (plus shared presence when separate) for an unpaged
+// dictionary column on a local part.
+func (b *Block) AppendLocalDictHeadAndCodesSpans(dst [][2]uint64, ref *ColumnRef) [][2]uint64 {
+	if b.noAhead || b.data == nil || b.part == nil || b.part.readAhead == nil || ref == nil || ref.bad {
+		return dst
+	}
+	b.spans = b.spans[:0]
+	if ref.flags&flagSharedPresence != 0 {
+		b.spans = b.presenceSpans(b.spans, ref)
+	}
+	b.spans = b.headSpans(b.spans, ref)
+	b.spans = b.codesSpans(b.spans, ref)
+	base := uint64(b.start)
+	for _, s := range b.spans {
+		if s[1] > s[0] {
+			dst = append(dst, [2]uint64{base + uint64(s[0]), base + uint64(s[1])})
+		}
+	}
+
+	return dst
 }
 
 // AppendFilteredPageSpans probes ref's unlisted-token page filter on a local
