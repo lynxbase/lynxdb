@@ -185,10 +185,10 @@ type execution struct {
 	// scanText is Options.ScanText: no token filter rules text out.
 	scanText          bool
 	deferFilterValues bool
-	q        *query
-	workers  []*worker
-	mergers  []merger
-	shared   *sharedGroups
+	q                 *query
+	workers           []*worker
+	mergers           []merger
+	shared            *sharedGroups
 	// parts are the partitions that the groups of a hashed aggregation are
 	// merged into, 1<<partBits of them, made when a worker first has groups
 	// for one.

@@ -74,7 +74,7 @@ func buildSearchBench10BMicroTables(b *testing.B) (testTables, []*part.Part) {
 					var traceID string
 					if r%7 != 0 {
 						// Cluster 4 adjacent logs on the same trace within a service.
-						traceID = traces[(rng.IntN(sp.pool/4)*4 + (r & 3))%sp.pool]
+						traceID = traces[(rng.IntN(sp.pool/4)*4+(r&3))%sp.pool]
 					}
 					scope := sp.scopes[0]
 					if len(sp.scopes) > 1 {

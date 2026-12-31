@@ -167,21 +167,21 @@ type scratch struct {
 	// predicates), anyRefs holds the candidate columns passed to read-ahead
 	// and decoded, anyRows holds the rows of the values of a column with gaps,
 	// and partExcluded / excludedIDs cache w.q.excluded for the open part.
-	anyCol       vec.Column
-	anyCode      vec.Column
-	hexCol       part.Hex16Column
-	hexRows      part.Hex16Rows
+	anyCol        vec.Column
+	anyCode       vec.Column
+	hexCol        part.Hex16Column
+	hexRows       part.Hex16Rows
 	hexVals       [][2]uint64
 	fusedRows     []uint32
 	fusedGids     []uint32
 	prefetchSpans [][2]uint64
-	idx2         []uint32
-	anyProbe     []part.SearchProbe
-	anyMayOK     []bool
-	anyRefs      []*part.ColumnRef
-	anyRows      []uint32
-	partExcluded vec.Bitmap
-	excludedIDs  []uint32
+	idx2          []uint32
+	anyProbe      []part.SearchProbe
+	anyMayOK      []bool
+	anyRefs       []*part.ColumnRef
+	anyRows       []uint32
+	partExcluded  vec.Bitmap
+	excludedIDs   []uint32
 	// anyString tests one string inside a variant against anyMatcher and
 	// notes a match in anyHit; it is made once, so a value costs no
 	// closure.

@@ -86,19 +86,19 @@ type Part struct {
 	soundListSecs   []atomic.Uint32
 	advisedPages    []atomic.Uint64
 	advisedListSecs []atomic.Uint32
-	dirMu         sync.Mutex
-	dirSlabs      atomic.Pointer[dirSlabTable]
-	dirCur        *dirSlab
-	dirCurIdx     uint32
-	dirCurOff     int
-	dirSlabCount  uint32
-	folds         []timeFold
-	footerKinds   []uint8 // union of column kinds per path from SEC_COLUMN_KINDS
-	kindsOnce     sync.Once
-	dirKinds      []uint8 // fallback union of column kinds from cached directories
-	dirHeld       []atomic.Uint64
-	dirOpens      atomic.Int32
-	dirAdvised    []atomic.Uint64
+	dirMu           sync.Mutex
+	dirSlabs        atomic.Pointer[dirSlabTable]
+	dirCur          *dirSlab
+	dirCurIdx       uint32
+	dirCurOff       int
+	dirSlabCount    uint32
+	folds           []timeFold
+	footerKinds     []uint8 // union of column kinds per path from SEC_COLUMN_KINDS
+	kindsOnce       sync.Once
+	dirKinds        []uint8 // fallback union of column kinds from cached directories
+	dirHeld         []atomic.Uint64
+	dirOpens        atomic.Int32
+	dirAdvised      []atomic.Uint64
 	// filters holds an entry for every token filter, block after block,
 	// and groups locates them; every block names its group and its first
 	// filter, and a part without filters has neither.

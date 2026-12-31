@@ -481,9 +481,9 @@ func (w *worker) fusedMarkStrings(path int, vs *ValueSet, havePre bool, sel *sel
 			}
 		}
 		if w.filtered < len(w.wants) {
-		w.b.Ahead(w.wants[w.filtered:])
-	}
-	c, err := w.column(path, vec.KindString)
+			w.b.Ahead(w.wants[w.filtered:])
+		}
+		c, err := w.column(path, vec.KindString)
 		if err != nil || c == nil {
 			return err
 		}
