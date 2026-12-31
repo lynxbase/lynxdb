@@ -167,21 +167,22 @@ type scratch struct {
 	// predicates), anyRefs holds the candidate columns passed to read-ahead
 	// and decoded, anyRows holds the rows of the values of a column with gaps,
 	// and partExcluded / excludedIDs cache w.q.excluded for the open part.
-	anyCol        vec.Column
-	anyCode       vec.Column
-	hexCol        part.Hex16Column
-	hexRows       part.Hex16Rows
-	hexVals       [][2]uint64
-	fusedRows     []uint32
-	fusedGids     []uint32
-	prefetchSpans [][2]uint64
-	idx2          []uint32
-	anyProbe      []part.SearchProbe
-	anyMayOK      []bool
-	anyRefs       []*part.ColumnRef
-	anyRows       []uint32
-	partExcluded  vec.Bitmap
-	excludedIDs   []uint32
+	anyCol            vec.Column
+	anyCode           vec.Column
+	hexCol            part.Hex16Column
+	hexRows           part.Hex16Rows
+	hexVals           [][2]uint64
+	fusedRows         []uint32
+	fusedGids         []uint32
+	prefetchSpans     [][2]uint64
+	prefetchBlockRuns [][2]uint64
+	idx2              []uint32
+	anyProbe          []part.SearchProbe
+	anyMayOK          []bool
+	anyRefs           []*part.ColumnRef
+	anyRows           []uint32
+	partExcluded      vec.Bitmap
+	excludedIDs       []uint32
 	// anyString tests one string inside a variant against anyMatcher and
 	// notes a match in anyHit; it is made once, so a value costs no
 	// closure.
@@ -378,6 +379,7 @@ func newWorker(x *execution) *worker {
 	}
 	s.hexVals, s.fusedRows, s.fusedGids = s.hexVals[:0], s.fusedRows[:0], s.fusedGids[:0]
 	s.prefetchSpans = s.prefetchSpans[:0]
+	s.prefetchBlockRuns = s.prefetchBlockRuns[:0]
 	s.agg.empty()
 	if x.q.dedup != nil {
 		s.dedup = dedupScratchPool.Get()
