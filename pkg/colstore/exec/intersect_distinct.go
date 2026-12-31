@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"math"
 	"math/bits"
 	"slices"
 	"sync"
@@ -97,10 +96,15 @@ func exprHasPageScan(e *Expr) bool {
 }
 
 type keyBuckets struct {
-	budget   *mem.Budget
-	op       string
-	hasEmpty atomic.Bool
-	parts    [partBucketCount]keyBucket
+	budget       *mem.Budget
+	op           string
+	shardStart   int
+	maxBytes     int64
+	activeEnd    atomic.Int32
+	totalCharged atomic.Int64
+	halveMu      sync.Mutex
+	hasEmpty     atomic.Bool
+	parts        [partBucketCount]keyBucket
 }
 
 type keyBucket struct {
@@ -113,12 +117,38 @@ type keyBucket struct {
 	charged  int64
 }
 
-func newKeyBuckets(budget *mem.Budget, op string) *keyBuckets {
+func newKeyBuckets(budget *mem.Budget, op string, shardStart, shardEnd int, maxBytes int64) *keyBuckets {
 	if op == "" {
 		op = "subquery"
 	}
+	kb := &keyBuckets{
+		budget:     budget,
+		op:         op,
+		shardStart: shardStart,
+		maxBytes:   maxBytes,
+	}
+	kb.activeEnd.Store(int32(shardEnd))
 
-	return &keyBuckets{budget: budget, op: op}
+	return kb
+}
+
+func (b *keyBuckets) halveIfOverCap(need int64) {
+	if b.maxBytes <= 0 || b.totalCharged.Load()+need <= b.maxBytes {
+		return
+	}
+	b.halveMu.Lock()
+	defer b.halveMu.Unlock()
+	for b.totalCharged.Load()+need > b.maxBytes {
+		curEnd := int(b.activeEnd.Load())
+		if curEnd-b.shardStart <= 1 {
+			return
+		}
+		newEnd := b.shardStart + (curEnd-b.shardStart)/2
+		b.activeEnd.Store(int32(newEnd))
+		for p := newEnd; p < curEnd; p++ {
+			b.parts[p].release(b)
+		}
+	}
 }
 
 func (kb *keyBucket) ensureArena() *mem.Arena {
@@ -129,19 +159,45 @@ func (kb *keyBucket) ensureArena() *mem.Arena {
 	return kb.arena
 }
 
-func (kb *keyBucket) appendHexBatch(b *keyBuckets, vals [][2]uint64) error {
-	kb.mu.Lock()
-	defer kb.mu.Unlock()
+func (kb *keyBucket) appendHexBatch(b *keyBuckets, si int, vals [][2]uint64) error {
 	const pageCap = 2 * partHexPageKeys
+	const pageBytes = int64(partHexPageKeys) * 16
+	b.halveIfOverCap(pageBytes)
+	if si >= int(b.activeEnd.Load()) {
+		kb.release(b)
+
+		return nil
+	}
+	kb.mu.Lock()
 	for len(vals) > 0 {
+		if si >= int(b.activeEnd.Load()) {
+			kb.mu.Unlock()
+			kb.release(b)
+
+			return nil
+		}
 		if len(kb.hexPages) == 0 || len(kb.hexPages[len(kb.hexPages)-1]) == pageCap {
-			need := int64(partHexPageKeys) * 16
+			if b.maxBytes > 0 && b.totalCharged.Load()+pageBytes > b.maxBytes && int(b.activeEnd.Load())-b.shardStart > 1 {
+				kb.mu.Unlock()
+				b.halveIfOverCap(pageBytes)
+				if si >= int(b.activeEnd.Load()) {
+					kb.release(b)
+
+					return nil
+				}
+				kb.mu.Lock()
+
+				continue
+			}
 			if b.budget != nil {
-				if err := b.budget.Reserve(need, b.op); err != nil {
+				if err := b.budget.Reserve(pageBytes, b.op); err != nil {
+					kb.mu.Unlock()
+
 					return err
 				}
-				kb.charged += need
+				kb.charged += pageBytes
 			}
+			b.totalCharged.Add(pageBytes)
 			kb.hexPages = append(kb.hexPages, mem.Raw[uint64](kb.ensureArena(), 0, pageCap))
 		}
 		last := len(kb.hexPages) - 1
@@ -158,26 +214,59 @@ func (kb *keyBucket) appendHexBatch(b *keyBuckets, vals [][2]uint64) error {
 		kb.hexCount += take
 		vals = vals[take:]
 	}
+	kb.mu.Unlock()
 
 	return nil
 }
 
-func (kb *keyBucket) appendGenBatch(b *keyBuckets, encoded []byte, count int) error {
+func (kb *keyBucket) appendGenBatch(b *keyBuckets, si int, encoded []byte, count int) error {
 	if len(encoded) == 0 {
 		return nil
 	}
+	pageSize := max(partGenPageSize, len(encoded))
+	need := int64((pageSize + 7) &^ 7)
+	b.halveIfOverCap(need)
+	if si >= int(b.activeEnd.Load()) {
+		kb.release(b)
+
+		return nil
+	}
 	kb.mu.Lock()
-	defer kb.mu.Unlock()
+	if si >= int(b.activeEnd.Load()) {
+		kb.mu.Unlock()
+		kb.release(b)
+
+		return nil
+	}
 	if len(kb.genPages) == 0 || len(kb.genPages[len(kb.genPages)-1])+len(encoded) > cap(kb.genPages[len(kb.genPages)-1]) {
-		pageSize := max(partGenPageSize, len(encoded))
-		need := int64((pageSize + 7) &^ 7)
-		if b.budget != nil {
-			if err := b.budget.Reserve(need, b.op); err != nil {
-				return err
+		if b.maxBytes > 0 && b.totalCharged.Load()+need > b.maxBytes && int(b.activeEnd.Load())-b.shardStart > 1 {
+			kb.mu.Unlock()
+			b.halveIfOverCap(need)
+			if si >= int(b.activeEnd.Load()) {
+				kb.release(b)
+
+				return nil
 			}
-			kb.charged += need
+			kb.mu.Lock()
+			if si >= int(b.activeEnd.Load()) {
+				kb.mu.Unlock()
+				kb.release(b)
+
+				return nil
+			}
 		}
-		kb.genPages = append(kb.genPages, mem.Raw[byte](kb.ensureArena(), 0, pageSize))
+		if len(kb.genPages) == 0 || len(kb.genPages[len(kb.genPages)-1])+len(encoded) > cap(kb.genPages[len(kb.genPages)-1]) {
+			if b.budget != nil {
+				if err := b.budget.Reserve(need, b.op); err != nil {
+					kb.mu.Unlock()
+
+					return err
+				}
+				kb.charged += need
+			}
+			b.totalCharged.Add(need)
+			kb.genPages = append(kb.genPages, mem.Raw[byte](kb.ensureArena(), 0, pageSize))
+		}
 	}
 	last := len(kb.genPages) - 1
 	page := kb.genPages[last]
@@ -186,6 +275,7 @@ func (kb *keyBucket) appendGenBatch(b *keyBuckets, encoded []byte, count int) er
 	copy(page[off:], encoded)
 	kb.genPages[last] = page
 	kb.genCount += count
+	kb.mu.Unlock()
 
 	return nil
 }
@@ -201,10 +291,13 @@ func (kb *keyBucket) release(b *keyBuckets) {
 		kb.arena.Free()
 		kb.arena = nil
 	}
-	if kb.charged > 0 && b.budget != nil {
-		b.budget.Release(kb.charged)
+	if kb.charged > 0 {
+		b.totalCharged.Add(-kb.charged)
+		if b.budget != nil {
+			b.budget.Release(kb.charged)
+		}
+		kb.charged = 0
 	}
-	kb.charged = 0
 }
 
 func (b *keyBuckets) releaseAll() {
@@ -219,10 +312,8 @@ func (b *keyBuckets) releaseAll() {
 type bucketWriter struct {
 	b           *keyBuckets
 	ctx         context.Context
-	sharded     bool
 	skipEmpty   bool
 	shardStart  int
-	shardEnd    int
 	seenZeroHex bool
 	seenHex     [partSeenHexSlots][2]uint64
 
@@ -239,9 +330,8 @@ type bucketWriter struct {
 var bucketWriterPool = mem.Pool[bucketWriter]{Reset: func(w *bucketWriter) bool {
 	w.b = nil
 	w.ctx = nil
-	w.sharded = false
 	w.skipEmpty = false
-	w.shardStart, w.shardEnd = 0, 0
+	w.shardStart = 0
 	w.seenZeroHex = false
 	clear(w.seenHex[:])
 	clear(w.hexCount[:])
@@ -255,14 +345,12 @@ var bucketWriterPool = mem.Pool[bucketWriter]{Reset: func(w *bucketWriter) bool 
 	return true
 }}
 
-func getBucketWriter(ctx context.Context, b *keyBuckets, shardStart, shardEnd int, skipEmpty bool) *bucketWriter {
+func getBucketWriter(ctx context.Context, b *keyBuckets, shardStart int, skipEmpty bool) *bucketWriter {
 	w := bucketWriterPool.Get()
 	w.b = b
 	w.ctx = ctx
 	w.skipEmpty = skipEmpty
-	w.sharded = shardEnd > 0 && (shardStart > 0 || shardEnd < partBucketCount)
 	w.shardStart = shardStart
-	w.shardEnd = shardEnd
 
 	return w
 }
@@ -291,7 +379,7 @@ func (w *bucketWriter) checkLimits() error {
 func (w *bucketWriter) addHex16(lo, hi uint64) error {
 	h := hashHex16(lo, hi)
 	si := int(h & partBucketMask)
-	if w.sharded && (si < w.shardStart || si >= w.shardEnd) {
+	if si < w.shardStart || si >= int(w.b.activeEnd.Load()) {
 		return nil
 	}
 	if lo|hi == 0 {
@@ -323,11 +411,14 @@ func (w *bucketWriter) flushHex(si int) error {
 		return nil
 	}
 	w.hexCount[si] = 0
+	if si >= int(w.b.activeEnd.Load()) {
+		return nil
+	}
 	if err := w.checkLimits(); err != nil {
 		return err
 	}
 
-	return w.b.parts[si].appendHexBatch(w.b, w.hexBuf[si][:n])
+	return w.b.parts[si].appendHexBatch(w.b, si, w.hexBuf[si][:n])
 }
 
 func (w *bucketWriter) addBytes(b []byte) error {
@@ -344,7 +435,7 @@ func (w *bucketWriter) addBytes(b []byte) error {
 		return nil
 	}
 	si := int(vec.Hash(b) & partBucketMask)
-	if w.sharded && (si < w.shardStart || si >= w.shardEnd) {
+	if si < w.shardStart || si >= int(w.b.activeEnd.Load()) {
 		return nil
 	}
 	var hdr [binary.MaxVarintLen64]byte
@@ -369,11 +460,14 @@ func (w *bucketWriter) flushGen(si int) error {
 	w.genBytes -= len(buf)
 	w.genBuf[si] = buf[:0]
 	w.genCount[si] = 0
+	if si >= int(w.b.activeEnd.Load()) {
+		return nil
+	}
 	if err := w.checkLimits(); err != nil {
 		return err
 	}
 
-	return w.b.parts[si].appendGenBatch(w.b, buf, cnt)
+	return w.b.parts[si].appendGenBatch(w.b, si, buf, cnt)
 }
 
 func (w *bucketWriter) flush() error {
@@ -405,7 +499,7 @@ func validateSingleKeyQuery(q *query) error {
 	return nil
 }
 
-func streamQueryIntoBuckets(ctx context.Context, snap *colstore.Snapshot, q *query, workers int, opts ValueSetOptions, buckets *keyBuckets, shardStart, shardEnd int) error {
+func streamQueryIntoBuckets(ctx context.Context, snap *colstore.Snapshot, q *query, workers int, opts ValueSetOptions, buckets *keyBuckets, shardStart int) error {
 	budget := opts.Budget
 	if budget == nil {
 		budget = mem.BudgetFrom(ctx)
@@ -455,12 +549,20 @@ func streamQueryIntoBuckets(ctx context.Context, snap *colstore.Snapshot, q *que
 		if w == nil {
 			w = newWorker(x)
 			x.workers[id] = w
-			writers[id] = getBucketWriter(ctx, buckets, shardStart, shardEnd, opts.SkipEmpty)
+		}
+		if writers[id] == nil {
+			writers[id] = getBucketWriter(ctx, buckets, shardStart, opts.SkipEmpty)
 		}
 		wr := writers[id]
 		w.open(p, b)
 		if skipStringKeyBlock(w, keyExpr, true, opts.SkipEmpty) {
 			return nil
+		}
+		if w.early > 0 {
+			w.aheadEarly(false)
+			if err := w.faulted(nil); err != nil {
+				return err
+			}
 		}
 
 		var idx []uint32
@@ -1787,12 +1889,20 @@ func probeQueryAgainstPartitions(ctx context.Context, snap *colstore.Snapshot, q
 		if w == nil {
 			w = newWorker(x)
 			x.workers[id] = w
+		}
+		if probers[id] == nil {
 			probers[id] = getPartProber(ts, shardStart, shardEnd, opts.SkipEmpty)
 		}
 		pr := probers[id]
 		w.open(p, b)
 		if skipStringKeyBlock(w, keyExpr, true, opts.SkipEmpty) {
 			return nil
+		}
+		if w.early > 0 {
+			w.aheadEarly(false)
+			if err := w.faulted(nil); err != nil {
+				return err
+			}
 		}
 
 		if postFilter != nil && onlyStringInBlock(w, keyExpr.path, keyExpr.kind) {
@@ -2201,58 +2311,69 @@ func IntersectDistinct(ctx context.Context, snapA *colstore.Snapshot, planA Node
 		buildA = true
 	}
 
-	buildSnap, buildQ, estBuild := snapA, qA, estRowsA
+	buildSnap, buildQ := snapA, qA
 	probeSnap, probeQ := snapB, qB
 	if !buildA {
-		buildSnap, buildQ, estBuild = snapB, qB, estRowsB
+		buildSnap, buildQ = snapB, qB
 		probeSnap, probeQ = snapA, qA
 	}
 
-	rounds := 1
-	if budget != nil && budget.Limit() > 0 {
-		avail := budget.Limit() - budget.Used()
-		estBytes := int64(estBuild) * 22
-		if estBytes < 0 || uint64(estBytes)/22 != estBuild {
-			estBytes = math.MaxInt64
-		}
-		for rounds < partBucketCount && avail > 0 && estBytes/int64(rounds) > avail/2 {
-			rounds *= 2
-		}
-	}
-
-	stride := partBucketCount / rounds
 	var total int64
 	emptyMatched := false
+	firstRound := true
 
-	for round := 0; round < rounds; round++ {
+	for start := 0; start < partBucketCount; {
 		if err := ctx.Err(); err != nil {
 			return 0, budget.Check(err)
 		}
-		start := round * stride
-		end := start + stride
+		stride := partBucketCount - start
+		var maxBuildBytes int64
+		if budget != nil && budget.Limit() > 0 {
+			avail := budget.Limit() - budget.Used()
+			if avail > 0 {
+				// Leave >=35% headroom for open-addressing hash slots and the
+				// probe Bloom filter; dynamic halving drops upper shards in
+				// place only if actual deduplicated build keys approach avail.
+				maxBuildBytes = avail * 65 / 100
+				if avail < 16<<20 {
+					capBuckets := max(1, int(avail/(256<<10)))
+					p2 := 1
+					for p2*2 <= capBuckets && p2*2 <= stride {
+						p2 *= 2
+					}
+					stride = min(stride, p2)
+				}
+			}
+		}
+		initEnd := start + stride
 
-		bucketsSmall := newKeyBuckets(budget, op)
+		bucketsSmall := newKeyBuckets(budget, op, start, initEnd, maxBuildBytes)
 		var ts partTableSet
+		var roundEnd int
 		err := func() error {
 			defer bucketsSmall.releaseAll()
 			defer ts.release(budget)
 
-			if err := streamQueryIntoBuckets(ctx, buildSnap, buildQ, workers, opts, bucketsSmall, start, end); err != nil {
+			if err := streamQueryIntoBuckets(ctx, buildSnap, buildQ, workers, opts, bucketsSmall, start); err != nil {
 				return err
+			}
+			roundEnd = int(bucketsSmall.activeEnd.Load())
+			for p := roundEnd; p < initEnd; p++ {
+				bucketsSmall.parts[p].release(bucketsSmall)
 			}
 			emptySmall := bucketsSmall.hasEmpty.Load() && !opts.SkipEmpty
 			var totalHex, totalGen int
-			for p := start; p < end; p++ {
+			for p := start; p < roundEnd; p++ {
 				totalHex += bucketsSmall.parts[p].hexCount
 				totalGen += bucketsSmall.parts[p].genCount
 			}
-			if totalHex == 0 && totalGen == 0 && (round > 0 || !emptySmall) {
+			if totalHex == 0 && totalGen == 0 && (!firstRound || !emptySmall) {
 				return nil
 			}
 			ts.hasGen = totalGen > 0
 			ts.initBloom(budget, op, totalHex)
 
-			if err := forEachChecked(ctx, budget, end-start, workers, func(_, offset int) error {
+			if err := forEachChecked(ctx, budget, roundEnd-start, workers, func(_, offset int) error {
 				p := start + offset
 				kb := &bucketsSmall.parts[p]
 				if kb.hexCount > 0 {
@@ -2272,12 +2393,12 @@ func IntersectDistinct(ctx context.Context, snapA *colstore.Snapshot, planA Node
 			}
 
 			allowPostSplit := totalGen == 0 && !emptySmall
-			m, sawEmptyLarge, err := probeQueryAgainstPartitions(ctx, probeSnap, probeQ, workers, opts, &ts, allowPostSplit, start, end)
+			m, sawEmptyLarge, err := probeQueryAgainstPartitions(ctx, probeSnap, probeQ, workers, opts, &ts, allowPostSplit, start, roundEnd)
 			if err != nil {
 				return err
 			}
 			total += m
-			if round == 0 && emptySmall && sawEmptyLarge {
+			if firstRound && emptySmall && sawEmptyLarge {
 				emptyMatched = true
 			}
 
@@ -2286,6 +2407,8 @@ func IntersectDistinct(ctx context.Context, snapA *colstore.Snapshot, planA Node
 		if err != nil {
 			return 0, budget.Check(err)
 		}
+		firstRound = false
+		start = roundEnd
 	}
 	if emptyMatched {
 		total++

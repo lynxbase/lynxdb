@@ -15,6 +15,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -452,5 +453,170 @@ func TestPrefetchBatchCoalescesIntraBlockGapAndUnlistedIndexedWords(t *testing.T
 				}
 			}
 		}
+	}
+}
+
+func TestIntersectDistinctWithLocalReadAheadAndHalving(t *testing.T) {
+	t.Parallel()
+	const (
+		numBlocks = 20
+		blockRows = 1024
+	)
+	var buf bytes.Buffer
+	pw := part.NewWriter(&buf, part.Options{
+		SortKey: []string{"ServiceName"},
+		Ordered: true,
+	})
+	batch := shred.NewBatch(shred.Options{TimeField: "ts"})
+	wantAll := make(map[string]struct{})
+	wantPhrase := make(map[string]struct{})
+	paymentTraces := make(map[string]struct{})
+	allSideTraces := make(map[string]struct{})
+	phraseSideTraces := make(map[string]struct{})
+
+	rowID := 0
+	for blk := range numBlocks {
+		svc := "frontend"
+		if blk >= 12 {
+			svc = "payment"
+		}
+		for r := range blockRows {
+			traceID := ""
+			if blk != 2 && blk != 14 {
+				tid := (blk%6)*900 + r%900
+				traceID = fmt.Sprintf("%016x%016x", uint64(tid+1), uint64(tid*7+3))
+			}
+			body := fmt.Sprintf("info request handled step=%d", r)
+			switch {
+			case r%19 == 0:
+				body = "error failed to place order in checkout"
+				if traceID != "" {
+					allSideTraces[traceID] = struct{}{}
+					phraseSideTraces[traceID] = struct{}{}
+				}
+			case r%11 == 0:
+				body = "warn order validation failed retry"
+				if traceID != "" {
+					allSideTraces[traceID] = struct{}{}
+				}
+			}
+			if svc == "payment" && traceID != "" {
+				paymentTraces[traceID] = struct{}{}
+			}
+			doc := fmt.Appendf(nil, `{"ts":%d,"ServiceName":%q,"TraceId":%q,"Body":%q}`,
+				1_700_000_000_000_000+int64(rowID)*1000, svc, traceID, body)
+			if err := batch.AddJSON(doc, 0); err != nil {
+				t.Fatal(err)
+			}
+			rowID++
+		}
+		if err := pw.WriteBatch(batch); err != nil {
+			t.Fatal(err)
+		}
+		batch.Reset()
+	}
+	for k := range allSideTraces {
+		if _, ok := paymentTraces[k]; ok {
+			wantAll[k] = struct{}{}
+		}
+	}
+	for k := range phraseSideTraces {
+		if _, ok := paymentTraces[k]; ok {
+			wantPhrase[k] = struct{}{}
+		}
+	}
+	if err := pw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p, err := part.Open(buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raCalls atomic.Int64
+	p.SetReadAhead(func(_, _ int) { raCalls.Add(1) })
+
+	tbl := colstore.NewTable()
+	t.Cleanup(tbl.Close)
+	if err := tbl.Apply([]*colstore.Handle{colstore.NewHandle(p, nil)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	snap := tbl.Snapshot()
+	t.Cleanup(snap.Release)
+
+	planAll := &exec.Project{
+		Input: &exec.Scan{
+			Filter: exec.And(
+				exec.Match(exec.Col("Body", exec.KindAny), tokenfilter.Word("failed").IgnoreCase()),
+				exec.Match(exec.Col("Body", exec.KindAny), tokenfilter.Word("order").IgnoreCase()),
+			),
+		},
+		Exprs: []exec.Named{{Name: "TraceId", Expr: exec.Col("TraceId", exec.KindAny)}},
+	}
+	planPhrase := &exec.Project{
+		Input: &exec.Scan{
+			Filter: exec.Match(exec.Col("Body", exec.KindAny), tokenfilter.Substring("failed to place order").IgnoreCase()),
+		},
+		Exprs: []exec.Named{{Name: "TraceId", Expr: exec.Col("TraceId", exec.KindAny)}},
+	}
+	planPayment := &exec.Project{
+		Input: &exec.Scan{
+			Filter: exec.Eq(exec.Col("ServiceName", exec.KindAny), exec.Str("payment")),
+		},
+		Exprs: []exec.Named{{Name: "TraceId", Expr: exec.Col("TraceId", exec.KindAny)}},
+	}
+
+	// 1. Both build-side and probe-side keyScanBatch with local read-ahead active.
+	p.ForgetReadAhead()
+	gotAll, err := exec.IntersectDistinct(
+		context.Background(),
+		snap, planAll,
+		snap, planPayment,
+		1_000, 100_000,
+		exec.ValueSetOptions{Workers: 4, DropNulls: true, SkipEmpty: true},
+	)
+	if err != nil {
+		t.Fatalf("IntersectDistinct (build filtered): %v", err)
+	}
+	if gotAll != int64(len(wantAll)) {
+		t.Fatalf("IntersectDistinct (build filtered) = %d, want %d", gotAll, len(wantAll))
+	}
+
+	// 2. Probe-side postFilter split (tryCollectUnmatchedHexRows) + probeHex16 with local read-ahead active.
+	p.ForgetReadAhead()
+	gotPhrase, err := exec.IntersectDistinct(
+		context.Background(),
+		snap, planPhrase,
+		snap, planPayment,
+		100_000, 1_000,
+		exec.ValueSetOptions{Workers: 4, DropNulls: true, SkipEmpty: true},
+	)
+	if err != nil {
+		t.Fatalf("IntersectDistinct (phrase postFilter probe): %v", err)
+	}
+	if gotPhrase != int64(len(wantPhrase)) {
+		t.Fatalf("IntersectDistinct (phrase postFilter probe) = %d, want %d", gotPhrase, len(wantPhrase))
+	}
+	if raCalls.Load() == 0 {
+		t.Fatal("expected local read-ahead callback to fire")
+	}
+
+	// 3. Tight memory budget forcing dynamic in-place shard halving across multiple rounds.
+	tightBudget := mem.NewBudget(768<<10, nil)
+	p.ForgetReadAhead()
+	gotTight, err := exec.IntersectDistinct(
+		context.Background(),
+		snap, planAll,
+		snap, planPayment,
+		100_000, 1_000,
+		exec.ValueSetOptions{Workers: 4, Budget: tightBudget, DropNulls: true, SkipEmpty: true},
+	)
+	if err != nil {
+		t.Fatalf("IntersectDistinct (tight budget): %v", err)
+	}
+	if gotTight != int64(len(wantAll)) {
+		t.Fatalf("IntersectDistinct (tight budget) = %d, want %d", gotTight, len(wantAll))
+	}
+	if tightBudget.Used() != 0 {
+		t.Fatalf("leaked budget bytes = %d", tightBudget.Used())
 	}
 }
