@@ -4049,7 +4049,8 @@ func (b *Block) WantsNeedLocalReadAhead(wants []Want) bool {
 }
 
 // HasLocalFilterAdvice reports whether any column matched by wants in b already
-// received read-ahead advice for posting lists, filtered text pages, or chunks.
+// received read-ahead advice or cold-batch inspection for posting lists,
+// filtered text pages, or chunks.
 func (b *Block) HasLocalFilterAdvice(wants []Want) bool {
 	p := b.part
 	if b.data == nil || p == nil {
@@ -4062,21 +4063,22 @@ func (b *Block) HasLocalFilterAdvice(wants []Want) bool {
 				continue
 			}
 			wordIdx, bit := ref.slot>>6, uint64(1)<<(ref.slot&63)
-			if p.advised[wordIdx].Load()&bit != 0 || p.advisedCodes[wordIdx].Load()&bit != 0 {
+			if p.advised[wordIdx].Load()&bit != 0 || p.advisedCodes[wordIdx].Load()&bit != 0 || p.advisedFront[wordIdx].Load()&bit != 0 {
 				return true
 			}
 			if ref.index > 0 {
 				if p.hasGroupWordIndex() {
 					g := &p.groups[p.groupOf(b.index)]
 					if ci, col := g.findWordCol(ref.PathID, ref.Kind); col != nil {
-						if g.wordListsAdvised[ci>>6].Load()&(uint64(1)<<(uint(ci)&63)) != 0 {
+						gBit := uint64(1) << (uint(ci) & 63)
+						if g.wordListsAdvised[ci>>6].Load()&gBit != 0 || (want.Use == UseCounts && g.wordDirsAdvised[ci>>6].Load()&gBit != 0) {
 							return true
 						}
 					}
-					if p.advisedListSecs != nil && p.advisedListSecs[ref.slot].Load()&^listSecsInspectedBit != 0 {
+					if p.advisedListSecs != nil && p.advisedListSecs[ref.slot].Load() != 0 {
 						return true
 					}
-				} else if p.advisedIndex[wordIdx].Load()&bit != 0 {
+				} else if p.advisedIndex[wordIdx].Load()&bit != 0 || (want.Use == UseCounts && p.advisedIndexDir[wordIdx].Load()&bit != 0) {
 					return true
 				}
 			} else if ref.flags&flagPageFilter != 0 && p.advisedPages != nil && p.advisedPages[ref.slot].Load() != 0 {

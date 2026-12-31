@@ -3644,7 +3644,8 @@ func (x *WordIndex) AppendAdvisedSectionSpans(dst [][2]uint64, ref *ColumnRef, n
 		return dst
 	}
 	if x.secCount == 0 {
-		if (needMask == 0 && !needCodes) || x.listsLen == 0 {
+		if (needMask == 0 && !needCodes) || x.listsLen == 0 ||
+			(x.listsLen > 16<<10 && bits.OnesCount16(needMask) <= 1 && !needCodes) {
 			if advWord != nil && already&listSecsInspectedBit == 0 {
 				advWord.Or(listSecsInspectedBit)
 			}

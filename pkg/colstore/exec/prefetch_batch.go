@@ -20,51 +20,6 @@ const (
 	localLikelyPostMaxBytes = 64 << 10
 )
 
-type pfBlockRef struct {
-	block   int
-	path    int
-	anyHash bool
-	nHashes uint8
-	hashes  [8]uint64
-}
-
-func (pf *pfBlockRef) addHash(path int, h uint64, anyH bool) {
-	if pf == nil {
-		return
-	}
-	if pf.nHashes == 0 {
-		pf.path = path
-		pf.anyHash = anyH
-	} else if pf.path != path {
-		return
-	} else if anyH {
-		pf.anyHash = true
-	}
-	for i := uint8(0); i < pf.nHashes; i++ {
-		if pf.hashes[i] == h {
-			return
-		}
-	}
-	if int(pf.nHashes) < len(pf.hashes) {
-		pf.hashes[pf.nHashes] = h
-		pf.nHashes++
-	}
-}
-
-func (pf *pfBlockRef) addTokens(path int, tokens []uint64, inOr bool) {
-	if pf == nil || len(tokens) == 0 {
-		return
-	}
-	if inOr {
-		pf.addHash(path, tokens[0], true)
-
-		return
-	}
-	for _, h := range tokens {
-		pf.addHash(path, h, false)
-	}
-}
-
 func (x *execution) snapNeedsLocalBatchPrefetch(snap *colstore.Snapshot) bool {
 	if snap.NeedsPin() {
 		return x.pinnedSnapNeedsLocalBatchPrefetch(snap)
@@ -246,15 +201,24 @@ func (x *execution) blockNeedsLocalPrefetch(w *worker, scratchBlk *part.Block, p
 	if scratchBlk.WantsNeedLocalReadAhead(w.wants[:w.filtered]) {
 		return true
 	}
-	if w.filtered >= len(w.wants) {
+	if w.early > 0 && !scratchBlk.HasLocalFilterAdvice(w.wants[:w.early]) {
+		return true
+	}
+	if w.filtered >= len(w.wants) || !scratchBlk.WantsNeedLocalReadAhead(w.wants[w.filtered:]) {
 		return false
 	}
-	if w.early == 0 {
-		return scratchBlk.WantsNeedLocalReadAhead(w.wants[w.filtered:])
+	if len(x.q.timeKeys) > 0 && w.shared == nil {
+		if _, constOK, _ := w.agg.constantGroup(); constOK {
+			return false
+		}
+	}
+	if x.q.filter != nil && w.decide(x.q.filter) == none {
+		w.fault = nil
+
+		return false
 	}
 
-	return !scratchBlk.HasLocalFilterAdvice(w.wants[:w.early]) ||
-		scratchBlk.WantsNeedLocalReadAhead(w.wants[w.filtered:])
+	return true
 }
 
 func (x *execution) batchNeedsLocalPrefetch(w *worker, scratchBlk *part.Block, p *part.Part, units []colstore.BatchUnit) bool {
@@ -306,8 +270,6 @@ func (x *execution) prefetchLocalBatch(w *worker, scratchBlk *part.Block, p *par
 		}
 	}
 
-	var pfBlocks [16]pfBlockRef
-	nPF := 0
 	crossBlockGap := uint64(p.IOPolicy().CoalesceGap)
 	lastSpanBlk := -2
 
@@ -325,6 +287,8 @@ func (x *execution) prefetchLocalBatch(w *worker, scratchBlk *part.Block, p *par
 			continue
 		}
 		if skip, err := x.skipByTopBound(w); err != nil || skip {
+			w.markEarlyBatchInspected()
+
 			continue
 		}
 		var constOK bool
@@ -357,19 +321,15 @@ func (x *execution) prefetchLocalBatch(w *worker, scratchBlk *part.Block, p *par
 		}
 
 		singleGroup := !isValueSet && q.agg != nil && q.agg.rowsOnly && (len(q.agg.keys) == 0 || constOK) && !w.blockHasRest
-		var pfCand pfBlockRef
-		pfCand.block = u.Block
-		guaranteesMatch, likelyMatch := w.appendPredWordListSpans(q.filter, singleGroup, false, &pfCand, &w.prefetchSpans)
+		if singleGroup || v == all {
+			w.markEarlyBatchInspected()
+		}
+		pfPath := -1
+		guaranteesMatch, likelyMatch := w.appendPredWordListSpans(q.filter, singleGroup, &pfPath, &w.prefetchSpans)
 		var noBridgeLo, noBridgeHi uint64
-		if pfCand.nHashes > 0 {
-			if nPF < len(pfBlocks) {
-				pfBlocks[nPF] = pfCand
-				nPF++
-			}
-			if w.pathOK[pfCand.path] {
-				if pfRef, ok := scratchBlk.Column(w.pathID[pfCand.path], vec.KindString); ok && pfRef.HasPageFilter() {
-					noBridgeLo, noBridgeHi = scratchBlk.BlockNoBridgeSpan(pfRef)
-				}
+		if pfPath >= 0 && w.pathOK[pfPath] {
+			if pfRef, ok := scratchBlk.Column(w.pathID[pfPath], vec.KindString); ok && pfRef.HasPageFilter() {
+				noBridgeLo, noBridgeHi = scratchBlk.BlockNoBridgeSpan(pfRef)
 			}
 		}
 		if allowEarlyPost && (v == all || (!singleGroup && (guaranteesMatch || (likelyMatch && scratchBlk.LocalWantsMaxBytes(w.wants[w.filtered:]) <= localLikelyPostMaxBytes)))) {
@@ -381,42 +341,6 @@ func (x *execution) prefetchLocalBatch(w *worker, scratchBlk *part.Block, p *par
 	p.AdvisePartSpans(w.prefetchSpans)
 	p.AdviseExactPartSpans(w.prefetchBlockRuns)
 	w.prefetchSpans = w.prefetchSpans[:0]
-	w.prefetchBlockRuns = w.prefetchBlockRuns[:0]
-
-	if nPF == 0 || q.filter == nil {
-		return
-	}
-	lastPFBlk := -2
-	for i := range nPF {
-		pfu := &pfBlocks[i]
-		if err := p.OpenBlock(pfu.block, scratchBlk); err != nil {
-			continue
-		}
-		if !w.pathOK[pfu.path] {
-			continue
-		}
-		if ref, ok := scratchBlk.Column(w.pathID[pfu.path], vec.KindString); ok && ref.HasPageFilter() {
-			w.prefetchSpans = w.prefetchSpans[:0]
-			w.prefetchSpans = scratchBlk.AppendFilteredPageSpans(w.prefetchSpans, ref, pfu.hashes[:pfu.nHashes], pfu.anyHash)
-			if len(w.prefetchSpans) == 0 {
-				continue
-			}
-			runs := w.prefetchBlockRuns
-			for j, s := range w.prefetchSpans {
-				if (j > 0 || (len(runs) > 0 && pfu.block == lastPFBlk+1)) && len(runs) > 0 && s[0] <= runs[len(runs)-1][1]+crossBlockGap {
-					if s[1] > runs[len(runs)-1][1] {
-						runs[len(runs)-1][1] = s[1]
-					}
-				} else {
-					runs = append(runs, s)
-				}
-			}
-			w.prefetchBlockRuns = runs
-			lastPFBlk = pfu.block
-		}
-	}
-	w.prefetchSpans = w.prefetchSpans[:0]
-	p.AdviseExactPartSpans(w.prefetchBlockRuns)
 	w.prefetchBlockRuns = w.prefetchBlockRuns[:0]
 }
 
@@ -507,10 +431,12 @@ func (w *worker) appendEarlyAheadSpans(constGroup bool, dst *[][2]uint64) {
 	}
 }
 
-func (w *worker) appendUnlistedIndexedBodySpans(p *pred, ref *part.ColumnRef, inOr bool, pf *pfBlockRef, dst *[][2]uint64) {
+func (w *worker) appendUnlistedIndexedBodySpans(p *pred, ref *part.ColumnRef, pfPath *int, dst *[][2]uint64) {
 	if ref.HasPageFilter() && len(p.tokens) > 0 {
 		*dst = w.b.AppendLocalPageFilterFrontSpans(*dst, ref)
-		pf.addTokens(p.path, p.tokens, inOr)
+		if pfPath != nil && *pfPath < 0 {
+			*pfPath = p.path
+		}
 
 		return
 	}
@@ -524,7 +450,7 @@ func (w *worker) appendUnlistedIndexedBodySpans(p *pred, ref *part.ColumnRef, in
 	*dst = w.b.AppendLocalAheadSpans(*dst, want[:])
 }
 
-func (w *worker) appendPredWordListSpans(p *pred, singleGroup, inOr bool, pf *pfBlockRef, dst *[][2]uint64) (guarantees, likely bool) {
+func (w *worker) appendPredWordListSpans(p *pred, singleGroup bool, pfPath *int, dst *[][2]uint64) (guarantees, likely bool) {
 	if p == nil {
 		return false, false
 	}
@@ -608,7 +534,7 @@ func (w *worker) appendPredWordListSpans(p *pred, singleGroup, inOr bool, pf *pf
 			}
 			if !settled && p.op == OpMatch {
 				likely = len(p.tokens) > 0 || len(p.ngrams) > 0 || len(p.prefixes) > 0
-				w.appendUnlistedIndexedBodySpans(p, ref, inOr, pf, dst)
+				w.appendUnlistedIndexedBodySpans(p, ref, pfPath, dst)
 			}
 			needCodes := mask != 0 && wx.HasCodesSection() && !(singleGroup && !wx.Entries())
 			*dst = wx.AppendAdvisedSectionSpans(*dst, ref, mask, needCodes)
@@ -617,8 +543,8 @@ func (w *worker) appendPredWordListSpans(p *pred, singleGroup, inOr bool, pf *pf
 		}
 		if !ref.Indexed() && !w.x.scanText && p.op == OpMatch {
 			likely = len(p.tokens) > 0 || len(p.ngrams) > 0 || len(p.prefixes) > 0
-			if ref.HasPageFilter() && len(p.tokens) > 0 {
-				pf.addTokens(p.path, p.tokens, inOr)
+			if ref.HasPageFilter() && len(p.tokens) > 0 && pfPath != nil && *pfPath < 0 {
+				*pfPath = p.path
 			}
 
 			return false, likely
@@ -641,11 +567,11 @@ func (w *worker) appendPredWordListSpans(p *pred, singleGroup, inOr bool, pf *pf
 				}
 			}
 			if !multi && onlyOpen != nil {
-				return w.appendPredWordListSpans(onlyOpen, true, inOr, pf, dst)
+				return w.appendPredWordListSpans(onlyOpen, true, pfPath, dst)
 			}
 		}
 		for _, a := range p.args {
-			g, lk := w.appendPredWordListSpans(a, false, true, pf, dst)
+			g, lk := w.appendPredWordListSpans(a, false, pfPath, dst)
 			if g {
 				guarantees = true
 			}
@@ -668,11 +594,7 @@ func (w *worker) appendPredWordListSpans(p *pred, singleGroup, inOr bool, pf *pf
 		}
 		allLikely := true
 		for _, a := range p.args {
-			childPF := pf
-			if pf != nil && pf.nHashes > 0 && !inOr {
-				childPF = nil
-			}
-			g, lk := w.appendPredWordListSpans(a, singleGroup && someCount == 1, inOr, childPF, dst)
+			g, lk := w.appendPredWordListSpans(a, singleGroup && someCount == 1, pfPath, dst)
 			if someCount == 1 && g {
 				guarantees = true
 			}
@@ -684,13 +606,13 @@ func (w *worker) appendPredWordListSpans(p *pred, singleGroup, inOr bool, pf *pf
 		return guarantees, allLikely
 
 	case predNot:
-		w.appendPredWordListSpans(p.args[0], singleGroup && !p.within, inOr, nil, dst)
+		w.appendPredWordListSpans(p.args[0], singleGroup && !p.within, nil, dst)
 
 		return false, false
 
 	case predAtLeast:
 		for _, a := range p.args {
-			w.appendPredWordListSpans(a, false, true, pf, dst)
+			w.appendPredWordListSpans(a, false, pfPath, dst)
 		}
 
 		return false, false

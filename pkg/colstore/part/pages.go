@@ -1403,7 +1403,7 @@ func (b *Block) frontSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
 
 // pageFilterFrontSpans appends to spans, once, the front and pages-table prefix
 // of a paged column carrying an unlisted-token page filter, leaving text pages
-// to be advised selectively by ScanFilteredPages or AppendFilteredPageSpans.
+// to be advised selectively by ScanFilteredPages.
 func (b *Block) pageFilterFrontSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
 	if b.data != nil {
 		p := b.part
@@ -1458,78 +1458,6 @@ func (b *Block) AppendLocalDictHeadAndCodesSpans(dst [][2]uint64, ref *ColumnRef
 		if s[1] > s[0] {
 			dst = append(dst, [2]uint64{base + uint64(s[0]), base + uint64(s[1])})
 		}
-	}
-
-	return dst
-}
-
-// AppendFilteredPageSpans probes ref's unlisted-token page filter on a local
-// part and appends any matching, not-yet-advised text page spans as
-// part-absolute byte ranges into dst.
-func (b *Block) AppendFilteredPageSpans(dst [][2]uint64, ref *ColumnRef, hashes []uint64, anyHash bool) [][2]uint64 {
-	p := b.part
-	if b.noAhead || b.data == nil || p == nil || p.readAhead == nil || ref == nil || ref.bad ||
-		ref.flags&flagPageFilter == 0 || len(hashes) == 0 || ref.front > ref.length ||
-		uint64(ref.off)+uint64(ref.length) > uint64(len(b.data)) {
-		return dst
-	}
-	if p.advised[ref.slot>>6].Load()&(uint64(1)<<(ref.slot&63)) != 0 {
-		return dst
-	}
-	chunk := b.data[ref.off : ref.off+ref.length]
-	pf, ok := parsePageFilterTail(chunk[:ref.front])
-	if !ok {
-		return dst
-	}
-	keep := pf.probe(hashes, anyHash)
-	if keep == 0 {
-		return dst
-	}
-	afterFront := chunk[ref.front:]
-	head, hn := binary.Uvarint(afterFront)
-	if hn <= 0 || head&3 != blobStored {
-		return dst
-	}
-	payloadLen := head >> 2
-	if uint64(ref.front)+uint64(hn)+payloadLen > uint64(ref.length) {
-		return dst
-	}
-	if b.d == nil {
-		b.d = &b.ownD
-	}
-	t := &b.d.pages
-	bodyOff, ok := parsePagesTable(afterFront[hn:], payloadLen, t)
-	if !ok || len(t.values) != int(pf.pages) {
-		return dst
-	}
-	allPages := ^uint64(0) >> (64 - uint(len(t.values)))
-	keep &= allPages
-	if keep == 0 {
-		return dst
-	}
-	var cachedMask uint64
-	if col := b.d.findCachedCol(p, b.index, ref.slot); col != nil {
-		cachedMask = col.mask
-	}
-	var already uint64
-	var advWord *atomic.Uint64
-	if p.advisedPages != nil {
-		advWord = &p.advisedPages[ref.slot]
-		already = advWord.Load()
-	}
-	var newly uint64
-	base := uint64(b.start)
-	at := ref.off + ref.front + uint32(hn) + bodyOff
-	for pg, sz := range t.sizes {
-		bit := uint64(1) << uint(pg)
-		if keep&bit != 0 && already&bit == 0 && !(pg < maxPages && cachedMask&bit != 0) && sz > 0 {
-			dst = append(dst, [2]uint64{base + uint64(at), base + uint64(at+sz)})
-			newly |= bit
-		}
-		at += sz
-	}
-	if advWord != nil && newly != 0 {
-		advWord.Or(newly)
 	}
 
 	return dst

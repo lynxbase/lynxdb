@@ -1019,8 +1019,20 @@ func (w *worker) aheadWordRows() bool {
 // coalesced request.
 func (w *worker) aheadEarly(constGroup bool) {
 	if !w.q.countsWords {
-		if w.q.filter != nil && w.decideCheap(w.q.filter) == none {
-			return
+		if w.q.filter != nil {
+			if w.decideCheap(w.q.filter) == none {
+				return
+			}
+			if w.p != nil && w.p.HasLocalReadAhead() && w.p.HasGroupWordIndex() {
+				if gi := w.p.GroupOf(w.b.Index()); gi >= 0 {
+					for k := range w.early {
+						w.p.AheadWordDirs(gi, w.wants[k].ID)
+					}
+				}
+				if w.decide(w.q.filter) == none {
+					return
+				}
+			}
 		}
 		wordRows := w.aheadWordRows()
 		deferPostValues := w.x.deferFilterValues || (w.q.fusedDC != nil && w.q.fusedDC.postFilter != nil)
@@ -1060,6 +1072,16 @@ func (w *worker) aheadEarly(constGroup bool) {
 	case earlyCounts:
 		w.b.Ahead(w.wants[:w.early])
 	default:
+		if w.p != nil && w.p.HasLocalReadAhead() && w.p.HasGroupWordIndex() && w.q.filter != nil {
+			if gi := w.p.GroupOf(w.b.Index()); gi >= 0 {
+				for k := range w.early {
+					w.p.AheadWordDirs(gi, w.wants[k].ID)
+				}
+			}
+			if w.decide(w.q.filter) != some {
+				return
+			}
+		}
 		var stack [8]part.Want
 		var buf []part.Want
 		if w.early <= len(stack) {
