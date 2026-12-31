@@ -185,6 +185,7 @@ type execution struct {
 	// scanText is Options.ScanText: no token filter rules text out.
 	scanText          bool
 	deferFilterValues bool
+	skipEmptyKey      bool
 	q                 *query
 	workers           []*worker
 	mergers           []merger
@@ -1336,6 +1337,14 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 	// What the filter reads of the paths it looks words up in is asked for
 	// before it first reads their index. The filter's other paths wait for
 	// aheadOpen, and the rest of the plan waits until a block matches rows.
+	if q.fusedDC != nil && x.skipFusedDCKeyBlock(w) {
+		if !w.decoded {
+			w.undecoded++
+		}
+		x.empty(w)
+
+		return nil
+	}
 	if w.early > 0 {
 		w.aheadEarly(constOK && !w.blockHasRest)
 		if err := w.faulted(nil); err != nil {

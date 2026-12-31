@@ -80,6 +80,22 @@ func onlyStringInBlock(w *worker, path int, kind vec.Kind) bool {
 		w.ref(path, vec.KindVariant) == nil
 }
 
+func skipStringKeyBlock(w *worker, keyExpr *sexpr, dropNulls, skipEmpty bool) bool {
+	if w.blockHasRest || w.shared != nil || keyExpr.op != OpColumn || !onlyStringInBlock(w, keyExpr.path, keyExpr.kind) {
+		return false
+	}
+	ref := w.ref(keyExpr.path, vec.KindString)
+	if ref == nil {
+		return dropNulls
+	}
+	if !skipEmpty || (!dropNulls && ref.Count < w.rows) {
+		return false
+	}
+
+	return (ref.Const() && len(ref.ConstBytes()) == 0) ||
+		(ref.HasStringBounds() && ref.MaxStrPrefix().Tag == 0)
+}
+
 // CollectValueSet streams the single column of plan (a 1-column Project over a
 // Scan) directly from scan workers into a frozen ValueSet.
 func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, opts ValueSetOptions) (out *ValueSet, retErr error) {
@@ -301,16 +317,13 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 		}
 		wr := writers[id]
 		w.open(p, b)
+		if skipStringKeyBlock(w, keyExpr, opts.DropNulls, opts.SkipEmpty) {
+			return nil
+		}
 
 		var idx []uint32
 		rows := w.rows
 		if q.filter != nil {
-			if w.early > 0 {
-				w.aheadEarly(false)
-				if err := w.faulted(nil); err != nil {
-					return err
-				}
-			}
 			v, _, err := w.evalBlock()
 			if err != nil {
 				return err
@@ -339,9 +352,6 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 				return nil
 			}
 			if idx == nil {
-				if w.filtered < len(w.wants) {
-					b.Ahead(w.wants[w.filtered:])
-				}
 				if !opts.DropNulls && ref.Count < w.rows {
 					sawAny[id] = true
 					wr.AddNull()
@@ -535,9 +545,6 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 						return nil
 					}
 				}
-				if w.filtered < len(w.wants) {
-					b.Ahead(w.wants[w.filtered:])
-				}
 				ok, err := b.DecodePackedHex16(ref, &w.hexCol)
 				if err != nil {
 					return err
@@ -729,9 +736,6 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 		return nil
 	}
 
-	if !snap.NeedsPin() && scan.ByTime == 0 && scan.Bound == nil && !scan.Ramp && x.snapNeedsLocalBatchPrefetch(snap) {
-		scan.BatchFunc = x.valueSetBatch
-	}
 	if _, err := snap.Scan(ctx, scan, blockFn); err != nil {
 		return nil, budget.Check(err)
 	}
@@ -898,16 +902,13 @@ func IntersectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 		}
 		wr := writers[id]
 		w.open(p, b)
+		if skipStringKeyBlock(w, keyExpr, true, opts.SkipEmpty || (probe != nil && !probe.ContainsEmpty() && !probe.HasNumber())) {
+			return nil
+		}
 
 		var idx []uint32
 		rows := w.rows
 		if q.filter != nil {
-			if w.early > 0 {
-				w.aheadEarly(false)
-				if err := w.faulted(nil); err != nil {
-					return err
-				}
-			}
 			v, _, err := w.evalBlock()
 			if err != nil {
 				return err
@@ -955,9 +956,6 @@ func IntersectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 
 					return nil
 				}
-			}
-			if w.filtered < len(w.wants) {
-				b.Ahead(w.wants[w.filtered:])
 			}
 			if idx == nil {
 				vals, hasEmpty, ok, err := b.DecodePackedHex16Values(ref, w.hexVals)
@@ -1115,9 +1113,6 @@ func IntersectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 		return nil
 	}
 
-	if !snap.NeedsPin() && scan.ByTime == 0 && scan.Bound == nil && !scan.Ramp && x.snapNeedsLocalBatchPrefetch(snap) {
-		scan.BatchFunc = x.valueSetBatch
-	}
 	if _, err := snap.Scan(ctx, scan, blockFn); err != nil && !errors.Is(err, errEnough) {
 		return budget.Check(err)
 	}
@@ -1469,16 +1464,13 @@ func CountValueSetMatches(ctx context.Context, snap *colstore.Snapshot, plan Nod
 			x.workers[id] = w
 		}
 		w.open(p, b)
+		if skipStringKeyBlock(w, keyExpr, false, !probe.ContainsEmpty()) {
+			return nil
+		}
 
 		var idx []uint32
 		rows := w.rows
 		if q.filter != nil {
-			if w.early > 0 {
-				w.aheadEarly(false)
-				if err := w.faulted(nil); err != nil {
-					return err
-				}
-			}
 			v, _, err := w.evalBlock()
 			if err != nil {
 				return err
@@ -1493,9 +1485,6 @@ func CountValueSetMatches(ctx context.Context, snap *colstore.Snapshot, plan Nod
 					return nil
 				}
 			}
-		}
-		if w.filtered < len(w.wants) {
-			b.Ahead(w.wants[w.filtered:])
 		}
 
 		if keyExpr.op == OpColumn && onlyStringInBlock(w, keyExpr.path, keyExpr.kind) {
@@ -1746,9 +1735,6 @@ func CountValueSetMatches(ctx context.Context, snap *colstore.Snapshot, plan Nod
 		return nil
 	}
 
-	if !snap.NeedsPin() && scan.ByTime == 0 && scan.Bound == nil && !scan.Ramp && x.snapNeedsLocalBatchPrefetch(snap) {
-		scan.BatchFunc = x.valueSetBatch
-	}
 	if _, err := snap.Scan(ctx, scan, blockFn); err != nil {
 		return ValueSetMatchStats{}, budget.Check(err)
 	}

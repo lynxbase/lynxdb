@@ -19,10 +19,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
-const (
-	defaultValueSetCardinalityThreshold = 40_000_000
-	maxAutoValueSetCardinality          = 250_000_000
-)
+const defaultValueSetCardinalityThreshold = 40_000_000
 
 // valueSetCardinalityThreshold is the distinct-key cap above which an IN,
 // EXISTS, or semi/anti join switches from a single in-memory ValueSet to a
@@ -530,7 +527,7 @@ func (r *run) semiJoinValueSetCap() (maxKeys int, explicit bool) {
 	if threshold != defaultValueSetCardinalityThreshold {
 		return threshold, true
 	}
-	maxKeys = maxAutoValueSetCardinality
+	maxKeys = threshold
 	if r.budget != nil && r.budget.Limit() > 0 {
 		avail := r.budget.Limit() - r.budget.Used()
 		// Reserve up to 40% of remaining budget (~32 B/key including hash slots).
@@ -906,14 +903,9 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 		return makeScalarNode(cnt)
 	}
 
-	// Row counts frequently exceed distinct-key cardinality by 10-30x (e.g.,
-	// multiple spans/logs per TraceId). Only bypass ValueSet upfront when an
-	// explicit cap is configured or both row estimates exceed 16x maxKeys.
-	rowSkipLimit := uint64(maxKeys)
-	if !explicitCap {
-		rowSkipLimit *= 16
-	}
-	if maxKeys > 0 && estOuter > rowSkipLimit && estInner > rowSkipLimit {
+	// When both sides exceed maxKeys, run 64-partitioned hash intersection
+	// directly without an aborted ValueSet build pass.
+	if maxKeys > 0 && estOuter > uint64(maxKeys) && estInner > uint64(maxKeys) {
 		return runPartitioned()
 	}
 
@@ -925,8 +917,17 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 		return errors.Is(err, exec.ErrValueSetTooLarge) || errors.Is(err, exec.ErrSpillRequired)
 	}
 
-	if estOuter < estInner {
-		// Outer is estimated smaller: build ValueSet on outer and probe inner.
+	outerPageScan := exec.PlanHasPageScanFilter(outerExecPlan)
+	innerPageScan := exec.PlanHasPageScanFilter(innerExecPlan)
+	buildOuterFirst := estOuter < estInner
+	if outerPageScan && !innerPageScan && (maxKeys <= 0 || estInner <= uint64(maxKeys)) && estInner <= 4*max(1, estOuter) {
+		buildOuterFirst = false
+	} else if innerPageScan && !outerPageScan && (maxKeys <= 0 || estOuter <= uint64(maxKeys)) && estOuter <= 4*max(1, estInner) {
+		buildOuterFirst = true
+	}
+
+	if buildOuterFirst {
+		// Outer is chosen as build side: build ValueSet on outer and probe inner.
 		vs, cerr := exec.CollectValueSet(r.ctx, outerSnap, outerExecPlan, buildOpts)
 		switch {
 		case errors.Is(cerr, exec.ErrUnsupported):
@@ -934,8 +935,8 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 
 			return nil, nil, false, nil
 		case isTooLarge(cerr):
-			// Outer had high distinct-key density; try inner if it may fit.
-			if !explicitCap && estInner <= rowSkipLimit {
+			// Outer exceeded threshold; try inner only if it may fit below maxKeys.
+			if maxKeys <= 0 || estInner <= uint64(maxKeys) {
 				innerVS, ierr := exec.CollectValueSet(r.ctx, innerSnap, innerExecPlan, buildOpts)
 				switch {
 				case ierr == nil:
@@ -970,7 +971,7 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 		return makeSwappedNode(vs)
 	}
 
-	// Inner is estimated smaller or equal: build ValueSet on inner and probe outer.
+	// Inner is chosen as build side: build ValueSet on inner and probe outer.
 	vs, cerr := exec.CollectValueSet(r.ctx, innerSnap, innerExecPlan, buildOpts)
 	switch {
 	case errors.Is(cerr, exec.ErrUnsupported):
@@ -978,27 +979,30 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 
 		return nil, nil, false, nil
 	case isTooLarge(cerr):
-		// Inner exceeded threshold; try building on outer if it fits, else
-		// fall back to 64-partitioned hash intersection.
-		outerVS, oerr := exec.CollectValueSet(r.ctx, outerSnap, outerExecPlan, buildOpts)
-		switch {
-		case oerr == nil:
-			if outerVS.IsEmpty() {
-				outerVS.Release()
+		// Inner exceeded threshold; try outer only if it may fit below maxKeys.
+		if maxKeys <= 0 || estOuter <= uint64(maxKeys) {
+			outerVS, oerr := exec.CollectValueSet(r.ctx, outerSnap, outerExecPlan, buildOpts)
+			switch {
+			case oerr == nil:
+				if outerVS.IsEmpty() {
+					outerVS.Release()
 
-				return makeScalarNode(0)
+					return makeScalarNode(0)
+				}
+
+				return makeSwappedNode(outerVS)
+			case isTooLarge(oerr):
+				return runPartitioned()
+			case errors.Is(oerr, exec.ErrUnsupported):
+				_ = r.acct.Set(before)
+
+				return nil, nil, false, nil
+			default:
+				return nil, nil, true, r.budget.Check(oerr)
 			}
-
-			return makeSwappedNode(outerVS)
-		case isTooLarge(oerr):
-			return runPartitioned()
-		case errors.Is(oerr, exec.ErrUnsupported):
-			_ = r.acct.Set(before)
-
-			return nil, nil, false, nil
-		default:
-			return nil, nil, true, r.budget.Check(oerr)
 		}
+
+		return runPartitioned()
 	case cerr != nil:
 		return nil, nil, true, wrapInnerErr(cerr)
 	}

@@ -258,6 +258,29 @@ func (q *query) planFusedDC() *fusedDCPlan {
 	}
 }
 
+// skipFusedDCKeyBlock reports whether a fusedDC block can be skipped before
+// early filter read-ahead because its key column is absent or holds only empty
+// strings absent from fd.vset.
+func (x *execution) skipFusedDCKeyBlock(w *worker) bool {
+	fd := x.q.fusedDC
+	if fd == nil || fd.numPred != nil || w.shared != nil || w.blockHasRest {
+		return false
+	}
+	if !onlyStringInBlock(w, fd.path, KindAny) {
+		return false
+	}
+	ref := w.ref(fd.path, vec.KindString)
+	if ref == nil {
+		return true
+	}
+	if fd.vset.ContainsEmpty() {
+		return false
+	}
+
+	return (ref.Const() && len(ref.ConstBytes()) == 0) ||
+		(ref.HasStringBounds() && ref.MaxStrPrefix().Tag == 0)
+}
+
 // fusedDCBlock evaluates one block for a fused ungrouped dc(X) + X IN ValueSet
 // query, marking matched dense ValueSet IDs directly in x.fusedDC.matched
 // without staging distinct keys through aggWorker.
@@ -305,9 +328,6 @@ func (x *execution) fusedDCBlock(w *worker) error {
 	}
 
 	if fd.postFilter == nil {
-		if w.filtered < len(w.wants) {
-			w.b.Ahead(w.wants[w.filtered:])
-		}
 		if fd.numPred != nil && (w.has(fd.path, vec.KindInt) || w.has(fd.path, vec.KindFloat)) {
 			var saved []uint32
 			if havePre {

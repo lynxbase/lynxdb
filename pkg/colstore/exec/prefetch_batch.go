@@ -68,7 +68,7 @@ func (x *execution) execBatch(worker int, scratchBlk *part.Block, units []colsto
 	return x.runBlockBatch(worker, scratchBlk, units, fn, false)
 }
 
-func (x *execution) valueSetBatch(worker int, scratchBlk *part.Block, units []colstore.BatchUnit, fn colstore.BlockFunc) (int, int, error) {
+func (x *execution) keyScanBatch(worker int, scratchBlk *part.Block, units []colstore.BatchUnit, fn colstore.BlockFunc) (int, int, error) {
 	return x.runBlockBatch(worker, scratchBlk, units, fn, true)
 }
 
@@ -187,6 +187,11 @@ func (x *execution) prefetchLocalBatch(w *worker, scratchBlk *part.Block, p *par
 			continue
 		}
 		w.open(p, scratchBlk)
+		if isValueSet && len(q.rowExprs) == 1 && skipStringKeyBlock(w, q.rowExprs[0], true, x.skipEmptyKey) {
+			w.markEarlyBatchInspected()
+
+			continue
+		}
 		if skip, err := x.skipByTopBound(w); err != nil || skip {
 			continue
 		}

@@ -1017,6 +1017,9 @@ func (w *worker) aheadWordRows() bool {
 // coalesced request.
 func (w *worker) aheadEarly(constGroup bool) {
 	if !w.q.countsWords {
+		if w.q.filter != nil && w.decideCheap(w.q.filter) == none {
+			return
+		}
 		wordRows := w.aheadWordRows()
 		deferPostValues := w.x.deferFilterValues || (w.q.fusedDC != nil && w.q.fusedDC.postFilter != nil)
 		if !wordRows && !deferPostValues {
