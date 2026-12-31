@@ -233,12 +233,13 @@ func (a *IngestAdmission) wait(ctx context.Context) (err error) {
 		ctx = context.Background()
 	}
 	var timer *time.Timer
+	var expiredBeforeTimer bool
 	defer func() {
 		if timer != nil {
 			timer.Stop()
 		}
 		if a.observer != nil {
-			if timer != nil {
+			if timer != nil || expiredBeforeTimer {
 				a.observer.ObserveIngestBackpressureWait(time.Since(start))
 			}
 			if e, ok := err.(*BackpressureError); ok {
@@ -275,6 +276,9 @@ func (a *IngestAdmission) wait(ctx context.Context) (err error) {
 			}
 		} else {
 			if budgetLeft <= 0 {
+				// Lock contention or scheduling can exhaust a positive budget
+				// before the first timer. A zero budget is a fail-fast rejection.
+				expiredBeforeTimer = timer == nil && c.WaitTimeout > 0
 				if a.parts.hard {
 					err = a.parts.rejection("max_parts", c.MaxParts)
 				} else {
