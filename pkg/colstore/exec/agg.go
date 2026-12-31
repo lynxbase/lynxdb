@@ -1452,33 +1452,47 @@ func (a *aggWorker) blockDictWords(n int, idx []uint32, domain int) error {
 func accumBitsHist8Small(hist []uint32, domain int, words vec.Bitmap, codes []uint8) {
 	h0 := (*[64]uint32)(hist[:64])
 	var h1, h2, h3 [64]uint32
-	for wi, word := range words {
-		base := wi << 6
-		for word != 0 {
-			r0 := base + bits.TrailingZeros64(word)
+	fullWords := min(len(words), len(codes)>>6)
+	for wi := range fullWords {
+		word := words[wi]
+		if word == 0 {
+			continue
+		}
+		blk := (*[64]uint8)(codes[wi<<6:])
+		for {
+			r0 := bits.TrailingZeros64(word) & 63
 			w1 := word & (word - 1)
 			if w1 == 0 {
-				h0[codes[r0]&63]++
+				h0[blk[r0]&63]++
 				break
 			}
-			r1 := base + bits.TrailingZeros64(w1)
+			r1 := bits.TrailingZeros64(w1) & 63
 			w2 := w1 & (w1 - 1)
 			if w2 == 0 {
-				h0[codes[r0]&63]++
-				h1[codes[r1]&63]++
+				h0[blk[r0]&63]++
+				h1[blk[r1]&63]++
 				break
 			}
-			r2 := base + bits.TrailingZeros64(w2)
+			r2 := bits.TrailingZeros64(w2) & 63
 			w3 := w2 & (w2 - 1)
-			h0[codes[r0]&63]++
-			h1[codes[r1]&63]++
-			h2[codes[r2]&63]++
+			h0[blk[r0]&63]++
+			h1[blk[r1]&63]++
+			h2[blk[r2]&63]++
 			if w3 == 0 {
 				break
 			}
-			r3 := base + bits.TrailingZeros64(w3)
-			h3[codes[r3]&63]++
+			r3 := bits.TrailingZeros64(w3) & 63
+			h3[blk[r3]&63]++
 			word = w3 & (w3 - 1)
+			if word == 0 {
+				break
+			}
+		}
+	}
+	for wi := fullWords; wi < len(words); wi++ {
+		base := wi << 6
+		for word := words[wi]; word != 0; word &= word - 1 {
+			h0[codes[base+bits.TrailingZeros64(word)]&63]++
 		}
 	}
 	for i := range domain {
@@ -1489,33 +1503,47 @@ func accumBitsHist8Small(hist []uint32, domain int, words vec.Bitmap, codes []ui
 func accumBitsHist8Wide(hist []uint32, domain int, words vec.Bitmap, codes []uint8) {
 	h0 := (*[256]uint32)(hist[:256])
 	var h1, h2, h3 [256]uint32
-	for wi, word := range words {
-		base := wi << 6
-		for word != 0 {
-			r0 := base + bits.TrailingZeros64(word)
+	fullWords := min(len(words), len(codes)>>6)
+	for wi := range fullWords {
+		word := words[wi]
+		if word == 0 {
+			continue
+		}
+		blk := (*[64]uint8)(codes[wi<<6:])
+		for {
+			r0 := bits.TrailingZeros64(word) & 63
 			w1 := word & (word - 1)
 			if w1 == 0 {
-				h0[codes[r0]]++
+				h0[blk[r0]]++
 				break
 			}
-			r1 := base + bits.TrailingZeros64(w1)
+			r1 := bits.TrailingZeros64(w1) & 63
 			w2 := w1 & (w1 - 1)
 			if w2 == 0 {
-				h0[codes[r0]]++
-				h1[codes[r1]]++
+				h0[blk[r0]]++
+				h1[blk[r1]]++
 				break
 			}
-			r2 := base + bits.TrailingZeros64(w2)
+			r2 := bits.TrailingZeros64(w2) & 63
 			w3 := w2 & (w2 - 1)
-			h0[codes[r0]]++
-			h1[codes[r1]]++
-			h2[codes[r2]]++
+			h0[blk[r0]]++
+			h1[blk[r1]]++
+			h2[blk[r2]]++
 			if w3 == 0 {
 				break
 			}
-			r3 := base + bits.TrailingZeros64(w3)
-			h3[codes[r3]]++
+			r3 := bits.TrailingZeros64(w3) & 63
+			h3[blk[r3]]++
 			word = w3 & (w3 - 1)
+			if word == 0 {
+				break
+			}
+		}
+	}
+	for wi := fullWords; wi < len(words); wi++ {
+		base := wi << 6
+		for word := words[wi]; word != 0; word &= word - 1 {
+			h0[codes[base+bits.TrailingZeros64(word)]]++
 		}
 	}
 	for i := range domain {
@@ -1548,33 +1576,49 @@ func accumBitsHist8(hist []uint32, domain int, words vec.Bitmap, codes []uint8) 
 func accumBitsHist2Key8Small(hist []uint32, domain int, words vec.Bitmap, c0, c1 []uint8, card1 uint32) {
 	h0 := (*[64]uint32)(hist[:64])
 	var h1, h2, h3 [64]uint32
-	for wi, word := range words {
-		base := wi << 6
-		for word != 0 {
-			r0 := base + bits.TrailingZeros64(word)
+	fullWords := min(len(words), min(len(c0), len(c1))>>6)
+	for wi := range fullWords {
+		word := words[wi]
+		if word == 0 {
+			continue
+		}
+		b0 := (*[64]uint8)(c0[wi<<6:])
+		b1 := (*[64]uint8)(c1[wi<<6:])
+		for {
+			r0 := bits.TrailingZeros64(word) & 63
 			w1 := word & (word - 1)
 			if w1 == 0 {
-				h0[(uint32(c0[r0])*card1+uint32(c1[r0]))&63]++
+				h0[(uint32(b0[r0])*card1+uint32(b1[r0]))&63]++
 				break
 			}
-			r1 := base + bits.TrailingZeros64(w1)
+			r1 := bits.TrailingZeros64(w1) & 63
 			w2 := w1 & (w1 - 1)
 			if w2 == 0 {
-				h0[(uint32(c0[r0])*card1+uint32(c1[r0]))&63]++
-				h1[(uint32(c0[r1])*card1+uint32(c1[r1]))&63]++
+				h0[(uint32(b0[r0])*card1+uint32(b1[r0]))&63]++
+				h1[(uint32(b0[r1])*card1+uint32(b1[r1]))&63]++
 				break
 			}
-			r2 := base + bits.TrailingZeros64(w2)
+			r2 := bits.TrailingZeros64(w2) & 63
 			w3 := w2 & (w2 - 1)
-			h0[(uint32(c0[r0])*card1+uint32(c1[r0]))&63]++
-			h1[(uint32(c0[r1])*card1+uint32(c1[r1]))&63]++
-			h2[(uint32(c0[r2])*card1+uint32(c1[r2]))&63]++
+			h0[(uint32(b0[r0])*card1+uint32(b1[r0]))&63]++
+			h1[(uint32(b0[r1])*card1+uint32(b1[r1]))&63]++
+			h2[(uint32(b0[r2])*card1+uint32(b1[r2]))&63]++
 			if w3 == 0 {
 				break
 			}
-			r3 := base + bits.TrailingZeros64(w3)
-			h3[(uint32(c0[r3])*card1+uint32(c1[r3]))&63]++
+			r3 := bits.TrailingZeros64(w3) & 63
+			h3[(uint32(b0[r3])*card1+uint32(b1[r3]))&63]++
 			word = w3 & (w3 - 1)
+			if word == 0 {
+				break
+			}
+		}
+	}
+	for wi := fullWords; wi < len(words); wi++ {
+		base := wi << 6
+		for word := words[wi]; word != 0; word &= word - 1 {
+			r := base + bits.TrailingZeros64(word)
+			h0[(uint32(c0[r])*card1+uint32(c1[r]))&63]++
 		}
 	}
 	for i := range domain {
@@ -1585,33 +1629,49 @@ func accumBitsHist2Key8Small(hist []uint32, domain int, words vec.Bitmap, c0, c1
 func accumBitsHist2Key8Med(hist []uint32, domain int, words vec.Bitmap, c0, c1 []uint8, card1 uint32) {
 	h0 := (*[128]uint32)(hist[:128])
 	var h1, h2, h3 [128]uint32
-	for wi, word := range words {
-		base := wi << 6
-		for word != 0 {
-			r0 := base + bits.TrailingZeros64(word)
+	fullWords := min(len(words), min(len(c0), len(c1))>>6)
+	for wi := range fullWords {
+		word := words[wi]
+		if word == 0 {
+			continue
+		}
+		b0 := (*[64]uint8)(c0[wi<<6:])
+		b1 := (*[64]uint8)(c1[wi<<6:])
+		for {
+			r0 := bits.TrailingZeros64(word) & 63
 			w1 := word & (word - 1)
 			if w1 == 0 {
-				h0[(uint32(c0[r0])*card1+uint32(c1[r0]))&127]++
+				h0[(uint32(b0[r0])*card1+uint32(b1[r0]))&127]++
 				break
 			}
-			r1 := base + bits.TrailingZeros64(w1)
+			r1 := bits.TrailingZeros64(w1) & 63
 			w2 := w1 & (w1 - 1)
 			if w2 == 0 {
-				h0[(uint32(c0[r0])*card1+uint32(c1[r0]))&127]++
-				h1[(uint32(c0[r1])*card1+uint32(c1[r1]))&127]++
+				h0[(uint32(b0[r0])*card1+uint32(b1[r0]))&127]++
+				h1[(uint32(b0[r1])*card1+uint32(b1[r1]))&127]++
 				break
 			}
-			r2 := base + bits.TrailingZeros64(w2)
+			r2 := bits.TrailingZeros64(w2) & 63
 			w3 := w2 & (w2 - 1)
-			h0[(uint32(c0[r0])*card1+uint32(c1[r0]))&127]++
-			h1[(uint32(c0[r1])*card1+uint32(c1[r1]))&127]++
-			h2[(uint32(c0[r2])*card1+uint32(c1[r2]))&127]++
+			h0[(uint32(b0[r0])*card1+uint32(b1[r0]))&127]++
+			h1[(uint32(b0[r1])*card1+uint32(b1[r1]))&127]++
+			h2[(uint32(b0[r2])*card1+uint32(b1[r2]))&127]++
 			if w3 == 0 {
 				break
 			}
-			r3 := base + bits.TrailingZeros64(w3)
-			h3[(uint32(c0[r3])*card1+uint32(c1[r3]))&127]++
+			r3 := bits.TrailingZeros64(w3) & 63
+			h3[(uint32(b0[r3])*card1+uint32(b1[r3]))&127]++
 			word = w3 & (w3 - 1)
+			if word == 0 {
+				break
+			}
+		}
+	}
+	for wi := fullWords; wi < len(words); wi++ {
+		base := wi << 6
+		for word := words[wi]; word != 0; word &= word - 1 {
+			r := base + bits.TrailingZeros64(word)
+			h0[(uint32(c0[r])*card1+uint32(c1[r]))&127]++
 		}
 	}
 	for i := range domain {
@@ -1622,33 +1682,49 @@ func accumBitsHist2Key8Med(hist []uint32, domain int, words vec.Bitmap, c0, c1 [
 func accumBitsHist2Key8Wide(hist []uint32, domain int, words vec.Bitmap, c0, c1 []uint8, card1 uint32) {
 	h0 := (*[256]uint32)(hist[:256])
 	var h1, h2, h3 [256]uint32
-	for wi, word := range words {
-		base := wi << 6
-		for word != 0 {
-			r0 := base + bits.TrailingZeros64(word)
+	fullWords := min(len(words), min(len(c0), len(c1))>>6)
+	for wi := range fullWords {
+		word := words[wi]
+		if word == 0 {
+			continue
+		}
+		b0 := (*[64]uint8)(c0[wi<<6:])
+		b1 := (*[64]uint8)(c1[wi<<6:])
+		for {
+			r0 := bits.TrailingZeros64(word) & 63
 			w1 := word & (word - 1)
 			if w1 == 0 {
-				h0[(uint32(c0[r0])*card1+uint32(c1[r0]))&255]++
+				h0[(uint32(b0[r0])*card1+uint32(b1[r0]))&255]++
 				break
 			}
-			r1 := base + bits.TrailingZeros64(w1)
+			r1 := bits.TrailingZeros64(w1) & 63
 			w2 := w1 & (w1 - 1)
 			if w2 == 0 {
-				h0[(uint32(c0[r0])*card1+uint32(c1[r0]))&255]++
-				h1[(uint32(c0[r1])*card1+uint32(c1[r1]))&255]++
+				h0[(uint32(b0[r0])*card1+uint32(b1[r0]))&255]++
+				h1[(uint32(b0[r1])*card1+uint32(b1[r1]))&255]++
 				break
 			}
-			r2 := base + bits.TrailingZeros64(w2)
+			r2 := bits.TrailingZeros64(w2) & 63
 			w3 := w2 & (w2 - 1)
-			h0[(uint32(c0[r0])*card1+uint32(c1[r0]))&255]++
-			h1[(uint32(c0[r1])*card1+uint32(c1[r1]))&255]++
-			h2[(uint32(c0[r2])*card1+uint32(c1[r2]))&255]++
+			h0[(uint32(b0[r0])*card1+uint32(b1[r0]))&255]++
+			h1[(uint32(b0[r1])*card1+uint32(b1[r1]))&255]++
+			h2[(uint32(b0[r2])*card1+uint32(b1[r2]))&255]++
 			if w3 == 0 {
 				break
 			}
-			r3 := base + bits.TrailingZeros64(w3)
-			h3[(uint32(c0[r3])*card1+uint32(c1[r3]))&255]++
+			r3 := bits.TrailingZeros64(w3) & 63
+			h3[(uint32(b0[r3])*card1+uint32(b1[r3]))&255]++
 			word = w3 & (w3 - 1)
+			if word == 0 {
+				break
+			}
+		}
+	}
+	for wi := fullWords; wi < len(words); wi++ {
+		base := wi << 6
+		for word := words[wi]; word != 0; word &= word - 1 {
+			r := base + bits.TrailingZeros64(word)
+			h0[(uint32(c0[r])*card1+uint32(c1[r]))&255]++
 		}
 	}
 	for i := range domain {
