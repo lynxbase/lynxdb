@@ -182,6 +182,8 @@ func (x *execution) countGroupWords(ctx context.Context, snap *colstore.Snapshot
 		startBlk int
 		endBlk   int
 		empty    *part.Misses
+		plan     *groupWordPlan
+		opts     *colstore.ScanOptions
 	}
 
 	var jobs []groupJob
@@ -259,6 +261,13 @@ func (x *execution) countGroupWords(ctx context.Context, snap *colstore.Snapshot
 			empty = p.Misses(cond)
 		}
 
+		jobPlan := plan
+		jobOpts := &q.opts
+		if nw := counted.narrowedFor(h.MetaCacheID()); nw != nil {
+			jobPlan = nw.plan
+			jobOpts = &nw.opts
+		}
+
 		nGroups := p.NumGroups()
 		groupCount := 0
 		coveredBlocks := 0
@@ -278,6 +287,8 @@ func (x *execution) countGroupWords(ctx context.Context, snap *colstore.Snapshot
 				startBlk: sBlk,
 				endBlk:   eBlk,
 				empty:    empty,
+				plan:     jobPlan,
+				opts:     jobOpts,
 			})
 			groupCount++
 			coveredBlocks += eBlk - sBlk
@@ -398,6 +409,8 @@ func (x *execution) countGroupWords(ctx context.Context, snap *colstore.Snapshot
 			}
 
 			bm := partSettledBM[job.partIdx]
+			ev.plan = job.plan
+			jobOpts := job.opts
 			unsettled := int32(0)
 			candBlks := gw.candBlks[:0]
 			aborted := false
@@ -438,7 +451,7 @@ func (x *execution) countGroupWords(ctx context.Context, snap *colstore.Snapshot
 
 				if candMask != 0 {
 					preFilterCand := candMask
-					filtered, ferr := fcMayHoldSinglePathMask(fb, fc, p, job.groupIdx, job.pathID, chunkStart, n, candMask, &q.opts)
+					filtered, ferr := fcMayHoldSinglePathMask(fb, fc, p, job.groupIdx, job.pathID, chunkStart, n, candMask, jobOpts)
 					if ferr != nil {
 						recordErr(ferr)
 						aborted = true

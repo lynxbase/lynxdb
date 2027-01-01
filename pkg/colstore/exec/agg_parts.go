@@ -1,8 +1,6 @@
 package exec
 
 import (
-	"math"
-
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -15,9 +13,18 @@ import (
 type countedParts struct {
 	parts         map[uint64]struct{}
 	blockBitmaps  map[uint64][]uint64
+	narrowed      map[uint64]*partWordNarrow
 	blocks        int64
 	skippedByTime int64
 	allDone       bool
+}
+
+func (c *countedParts) narrowedFor(id uint64) *partWordNarrow {
+	if c == nil || c.narrowed == nil {
+		return nil
+	}
+
+	return c.narrowed[id]
 }
 
 func (c *countedParts) skip(p *part.Part, blk int) bool {
@@ -185,44 +192,23 @@ func (a *aggWorker) addRows(key []byte, rows uint64) {
 }
 
 // countPartWords answers ungrouped COUNT(*) queries whose filter (after
-// stripping whole-part-satisfied time bounds) reduces to a single word,
-// prefix, or single-token pattern (optionally negated) directly from each
-// part's SEC_PART_WORD_COUNTS without opening blocks.
+// stripping whole-part-satisfied time bounds) is a single-path boolean word
+// tree directly from each part's SEC_PART_WORD_COUNTS without opening blocks.
+// Parts that cannot be settled in O(1) but have dead branches pruned receive
+// per-part narrowed plans and token pushdowns in countedParts.narrowed for
+// countGroupWords.
 func (x *execution) countPartWords(snap *colstore.Snapshot) (*countedParts, error) {
 	q := x.q
-	ap := q.agg
-	if ap == nil || !ap.rowsOnly || len(ap.keys) != 0 || x.shared != nil || x.scanText || snap.HasKeyFilter() {
+	if x.shared != nil || x.scanText || snap.HasKeyFilter() {
 		return nil, nil
 	}
-	lo, hi := int64(math.MinInt64), int64(math.MaxInt64)
-	filter := q.filter
-	if q.cut != nil {
-		lo, hi = q.cut.lo, q.cut.hi
-		filter = q.cut.untimed
-	}
-	if filter == nil {
+	plan, ok := planGroupWordCount(q)
+	if !ok {
 		return nil, nil
 	}
-	var leaf *pred
-	negated, within := false, false
-	switch filter.kind {
-	case predStr:
-		leaf = filter
-	case predNot:
-		if len(filter.args) == 1 && filter.args[0].kind == predStr {
-			leaf = filter.args[0]
-			negated = true
-			within = filter.within
-			if within && filter.path != leaf.path {
-				return nil, nil
-			}
-		}
-	}
-	if leaf == nil || (!leaf.exact && !leaf.prefixed && !leaf.wordPat) {
-		return nil, nil
-	}
+	lo, hi := plan.lo, plan.hi
+	pathName := plan.pathName
 
-	pathName := q.paths[leaf.path]
 	var c *countedParts
 	var a *aggWorker
 	allDone := true
@@ -265,6 +251,8 @@ func (x *execution) countPartWords(snap *colstore.Snapshot) (*countedParts, erro
 		}
 
 		var rows uint64
+		settled := false
+		var narrowedRes pwcRes
 		pathID, hasPath := p.PathID(pathName)
 		if !hasPath {
 			// Only bypass tiny parts when they carry SEC_PART_WORD_COUNTS so
@@ -275,9 +263,10 @@ func (x *execution) countPartWords(snap *colstore.Snapshot) (*countedParts, erro
 
 				continue
 			}
-			if negated && !within {
+			if evalNodeAbsent(plan.root) {
 				rows = p.Rows
 			}
+			settled = true
 		} else {
 			if p.NoWords(pathID) || !p.HasPartWordCounts() {
 				lease.Release()
@@ -285,7 +274,7 @@ func (x *execution) countPartWords(snap *colstore.Snapshot) (*countedParts, erro
 
 				continue
 			}
-			if leaf.lowerFallback != nil && leaf.lowerAnyKind {
+			if plan.hasAnyKind {
 				kinds, known := p.CachedKinds(pathID)
 				if !known || kinds&kindBit(vec.KindVariant) != 0 {
 					lease.Release()
@@ -305,45 +294,61 @@ func (x *execution) countPartWords(snap *colstore.Snapshot) (*countedParts, erro
 
 				continue
 			}
-			if leaf.lowerFallback != nil && !leaf.lowerASCIISafe && !pwc.AllASCII() {
+			res, err := evalPwcTree(plan.root, pwc, p.Rows)
+			if err != nil {
 				lease.Release()
-				allDone = false
-
-				continue
+				return nil, err
 			}
-			var matched uint64
-			var settled bool
-			switch {
-			case leaf.exact:
-				matched, settled = pwc.Find(leaf.word)
-			case leaf.prefixed:
-				matched, settled = pwc.SettlePrefix(leaf.prefix, leaf.prefixIK)
-			case leaf.wordPat:
-				matched, settled = pwc.SettlePattern(&leaf.pat, leaf.wordPatIK)
-			}
-			if !settled {
-				lease.Release()
-				allDone = false
-
-				continue
-			}
-			if negated {
-				base := p.Rows
-				if within {
-					base = pwc.ColRows()
-				}
-				if matched > base {
-					lease.Release()
-					return nil, part.ErrCorrupt
-				}
-				rows = base - matched
-			} else {
-				rows = matched
+			switch res.kind {
+			case pwcNone:
+				rows = 0
+				settled = true
+			case pwcAll:
+				rows = p.Rows
+				settled = true
+			case pwcExact:
+				rows = res.rows
+				settled = true
+			default:
+				narrowedRes = res
 			}
 		}
 
+		if !settled {
+			allDone = false
+			if narrowedRes.narrowed && !plan.hasNonASCII {
+				if c == nil {
+					c = &countedParts{}
+				}
+				if c.narrowed == nil {
+					c.narrowed = make(map[uint64]*partWordNarrow, len(snap.Parts()))
+				}
+				np := &groupWordPlan{
+					root:        narrowedRes.node,
+					pathIdx:     plan.pathIdx,
+					pathName:    plan.pathName,
+					lo:          plan.lo,
+					hi:          plan.hi,
+					hasAnyKind:  plan.hasAnyKind,
+					hasNonASCII: plan.hasNonASCII,
+				}
+				c.narrowed[p.CacheID()] = &partWordNarrow{
+					plan: np,
+					opts: narrowedScanOptions(narrowedRes.node, pathName),
+				}
+			}
+			lease.Release()
+
+			continue
+		}
+
 		if c == nil {
-			c = &countedParts{parts: make(map[uint64]struct{}, len(snap.Parts()))}
+			c = &countedParts{}
+		}
+		if c.parts == nil {
+			c.parts = make(map[uint64]struct{}, len(snap.Parts()))
+		}
+		if a == nil {
 			w := x.workers[0]
 			if w == nil {
 				w = newWorker(x)
