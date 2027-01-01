@@ -494,7 +494,33 @@ func (w *worker) appendEarlyAheadSpans(constGroup bool, dst *[][2]uint64) {
 	case earlySkip:
 		return
 	case earlyCounts:
-		*dst = w.b.AppendLocalAheadSpans(*dst, w.wants[:w.early])
+		anyWordRows := false
+		for i := range w.early {
+			if w.wantUseWordRows(w.wants[i]) {
+				anyWordRows = true
+
+				break
+			}
+		}
+		if !anyWordRows {
+			*dst = w.b.AppendLocalAheadSpans(*dst, w.wants[:w.early])
+
+			return
+		}
+		var stack [8]part.Want
+		var buf []part.Want
+		if w.early <= len(stack) {
+			buf = stack[:w.early]
+		} else {
+			buf = make([]part.Want, w.early)
+		}
+		copy(buf, w.wants[:w.early])
+		for i := range buf {
+			if w.wantUseWordRows(buf[i]) {
+				buf[i].Use = part.UseWordRows
+			}
+		}
+		*dst = w.b.AppendLocalAheadSpans(*dst, buf)
 	default:
 		var stack [8]part.Want
 		var buf []part.Want
@@ -505,7 +531,9 @@ func (w *worker) appendEarlyAheadSpans(constGroup bool, dst *[][2]uint64) {
 		}
 		copy(buf, w.wants[:w.early])
 		for i := range buf {
-			if buf[i].Use == part.UseCounts {
+			if w.wantUseWordRows(buf[i]) {
+				buf[i].Use = part.UseWordRows
+			} else if buf[i].Use == part.UseCounts {
 				buf[i].Use = part.UseLists
 			}
 		}
@@ -639,7 +667,7 @@ func (w *worker) appendPredWordListSpans(p *pred, singleGroup bool, pfPath *int,
 		}
 		if !ref.Indexed() && !w.x.scanText && p.op == OpMatch {
 			likely = len(p.tokens) > 0 || len(p.ngrams) > 0 || len(p.prefixes) > 0
-			if ref.HasPageFilter() && len(p.tokens) > 0 && pfPath != nil && *pfPath < 0 {
+			if (ref.HasPageFilter() || ref.HasWordRows()) && len(p.tokens) > 0 && pfPath != nil && *pfPath < 0 {
 				*pfPath = p.path
 			}
 

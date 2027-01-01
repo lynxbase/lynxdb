@@ -333,12 +333,11 @@ func (l *queryLowering) wildcard(w *querystring.Wildcard) (branch, error) {
 // globSearch returns the search of field for a token that matches a
 // wildcard pattern: a prefix search for one word and a star after it.
 func globSearch(field, pattern string) ir.Expr {
-	if prefix, star := strings.CutSuffix(pattern, "*"); star && !strings.ContainsAny(prefix, "*?") {
-		if tokens := tokenize(prefix); len(tokens) == 1 && tokens[0] == prefix {
-			return &ir.Search{Mode: ir.SearchPrefix, Field: field, Pattern: prefix}
-		}
+	s := &ir.Search{Mode: ir.SearchGlob, Field: field, Pattern: pattern}
+	if cs, ok := ir.CanonicalizeSearch(s); ok {
+		return cs
 	}
-	return &ir.Search{Mode: ir.SearchGlob, Field: field, Pattern: pattern}
+	return s
 }
 
 // regexp returns the search for a token that a regular expression of

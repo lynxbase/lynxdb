@@ -182,6 +182,8 @@ func (x *execution) countGroupWords(ctx context.Context, snap *colstore.Snapshot
 		startBlk int
 		endBlk   int
 		empty    *part.Misses
+		plan     *groupWordPlan
+		opts     *colstore.ScanOptions
 	}
 
 	var jobs []groupJob
@@ -259,6 +261,13 @@ func (x *execution) countGroupWords(ctx context.Context, snap *colstore.Snapshot
 			empty = p.Misses(cond)
 		}
 
+		jobPlan := plan
+		jobOpts := &q.opts
+		if nw := counted.narrowedFor(h.MetaCacheID()); nw != nil {
+			jobPlan = nw.plan
+			jobOpts = &nw.opts
+		}
+
 		nGroups := p.NumGroups()
 		groupCount := 0
 		coveredBlocks := 0
@@ -278,6 +287,8 @@ func (x *execution) countGroupWords(ctx context.Context, snap *colstore.Snapshot
 				startBlk: sBlk,
 				endBlk:   eBlk,
 				empty:    empty,
+				plan:     jobPlan,
+				opts:     jobOpts,
 			})
 			groupCount++
 			coveredBlocks += eBlk - sBlk
@@ -353,14 +364,18 @@ func (x *execution) countGroupWords(ctx context.Context, snap *colstore.Snapshot
 		defer putGroupWordWorker(gw)
 		cursor := &gw.cursor
 		fc := &gw.fc
+		fb := &gw.fb
 		wx := &gw.wx
 		ev := &gw.ev
 		ev.init(plan, q.probes+1)
 		var lastH *colstore.Handle
 		var lastPart *part.Part
 		var lastLease colstore.PartLease
-		defer func() { lastLease.Release() }()
-		lastGroup := -1
+		defer func() {
+			cursor.Close()
+			fc.Close()
+			lastLease.Release()
+		}()
 		var t workerTotals
 
 		for {
@@ -373,6 +388,7 @@ func (x *execution) countGroupWords(ctx context.Context, snap *colstore.Snapshot
 			}
 			job := &jobs[idx]
 			if job.h != lastH {
+				cursor.Close()
 				lastLease.Release()
 				p, lease, perr := snap.PinPart(ctx, job.h)
 				if perr != nil {
@@ -384,121 +400,163 @@ func (x *execution) countGroupWords(ctx context.Context, snap *colstore.Snapshot
 				lastPart = p
 				lastLease = lease
 				fc.Reset(p, ctx)
-				lastGroup = -1
 			}
 			p := lastPart
-			if job.groupIdx != lastGroup {
-				ok, err := cursor.Init(ctx, p, job.groupIdx, job.pathID)
-				if err != nil {
-					recordErr(err)
+			if !cursor.InitLazy(ctx, p, job.groupIdx, job.pathID) {
+				partUnsettled[job.partIdx].Add(int32(job.endBlk - job.startBlk))
 
-					break
-				}
-				if !ok {
-					partUnsettled[job.partIdx].Add(int32(job.endBlk - job.startBlk))
-
-					continue
-				}
-				lastGroup = job.groupIdx
+				continue
 			}
 
 			bm := partSettledBM[job.partIdx]
+			ev.plan = job.plan
+			jobOpts := job.opts
 			unsettled := int32(0)
-		blockLoop:
-			for blk := job.startBlk; blk < job.endBlk; blk++ {
-				if blk&63 == 0 {
-					if firstErr.Load() != nil || x.check() != nil {
-						break blockLoop
+			candBlks := gw.candBlks[:0]
+			aborted := false
+
+			for chunkStart := job.startBlk; chunkStart < job.endBlk; chunkStart += 64 {
+				if firstErr.Load() != nil || x.check() != nil {
+					aborted = true
+
+					break
+				}
+				chunkEnd := min(chunkStart+64, job.endBlk)
+				n := chunkEnd - chunkStart
+				var candMask, settledMask uint64
+
+				for i := range n {
+					blk := chunkStart + i
+					_, bMinT, bMaxT := p.BlockStats(blk)
+					bit := uint64(1) << i
+					if bMaxT < plan.lo || bMinT > plan.hi {
+						t.skippedByTime++
+						settledMask |= bit
+
+						continue
 					}
-				}
-				rows, bMinT, bMaxT := p.BlockStats(blk)
-				if bMaxT < plan.lo || bMinT > plan.hi {
-					t.skippedByTime++
-					setBitAtomic(bm, blk)
+					if bMinT < plan.lo || bMaxT > plan.hi {
+						unsettled++
 
-					continue
-				}
-				if bMinT < plan.lo || bMaxT > plan.hi {
-					unsettled++
-
-					continue
-				}
-				if job.empty != nil && job.empty.Has(blk) {
-					t.skippedAsEmpty++
-					setBitAtomic(bm, blk)
-
-					continue
-				}
-				may, ferr := fcMayHoldSinglePath(fc, p, blk, job.pathID, &q.opts)
-				if ferr != nil {
-					recordErr(ferr)
-
-					break blockLoop
-				}
-				if !may {
-					t.skippedByToken++
-					setBitAtomic(bm, blk)
-
-					continue
-				}
-
-				status, blkRows, ref, berr := cursor.BindBlock(blk, wx)
-				if berr != nil {
-					recordErr(berr)
-
-					break blockLoop
-				}
-				if status == part.GroupBlockFallback {
-					unsettled++
-
-					continue
-				}
-				if blkRows != rows {
-					rows = blkRows
-				}
-				gw.ref = ref
-
-				var matched int
-				var settled bool
-				var usedLists int64
-				var usedDir bool
-				switch status {
-				case part.GroupBlockAbsent:
-					matched, settled = ev.evalAbsent(rows), true
-				case part.GroupBlockConst:
-					matched, settled = ev.evalConst(gw.ref.ConstBytes(), gw.ref.Count, rows)
-				case part.GroupBlockIndexed:
-					matched, settled, usedDir, usedLists, berr = ev.evalIndexed(wx, &gw.ref, rows)
-					if berr != nil {
-						recordErr(berr)
-
-						break blockLoop
+						continue
 					}
-				}
-				if !settled {
-					unsettled++
+					if job.empty != nil && job.empty.Has(blk) {
+						t.skippedAsEmpty++
+						settledMask |= bit
 
-					continue
+						continue
+					}
+					candMask |= bit
 				}
 
-				t.blocks++
-				t.wordsByList += usedLists
-				if usedDir {
-					t.byDirectory++
-				}
-				if matched == 0 {
-					if !usedDir && usedLists == ev.emptyLists {
-						t.skippedByStats++
+				if candMask != 0 {
+					preFilterCand := candMask
+					filtered, ferr := fcMayHoldSinglePathMask(fb, fc, p, job.groupIdx, job.pathID, chunkStart, n, candMask, jobOpts)
+					if ferr != nil {
+						recordErr(ferr)
+						aborted = true
+
+						break
 					}
-					if job.empty != nil {
-						job.empty.Add(blk)
+					if dropped := preFilterCand &^ filtered; dropped != 0 {
+						t.skippedByToken += int64(bits.OnesCount64(dropped))
+						settledMask |= dropped
 					}
-				} else {
-					t.blocksMatched++
-					t.rowsMatched += int64(matched)
+					candMask = filtered
 				}
-				setBitAtomic(bm, blk)
+
+				setMaskAtomic(bm, chunkStart, settledMask)
+
+				for m := candMask; m != 0; m &= m - 1 {
+					candBlks = append(candBlks, chunkStart+bits.TrailingZeros64(m))
+				}
 			}
+			gw.candBlks = candBlks
+			if aborted {
+				break
+			}
+
+			if len(candBlks) > 0 {
+				entries, perr := cursor.PrepareBlocks(candBlks, gw.entries[:0])
+				if perr != nil {
+					recordErr(perr)
+
+					break
+				}
+				gw.entries = entries
+
+			evalLoop:
+				for ei := range entries {
+					if ei&63 == 0 {
+						if firstErr.Load() != nil || x.check() != nil {
+							aborted = true
+
+							break evalLoop
+						}
+					}
+					entry := entries[ei]
+					if entry.Status == part.GroupBlockFallback {
+						unsettled++
+
+						continue
+					}
+					rows := entry.Rows
+					gw.ref = entry.Ref
+
+					var matched int
+					var settled bool
+					var usedLists int64
+					var usedDir bool
+					var berr error
+					switch entry.Status {
+					case part.GroupBlockAbsent:
+						matched, settled = ev.evalAbsent(rows), true
+					case part.GroupBlockConst:
+						matched, settled = ev.evalConst(gw.ref.ConstBytes(), gw.ref.Count, rows)
+					case part.GroupBlockIndexed:
+						if berr = cursor.BindResolved(entry, wx); berr != nil {
+							recordErr(berr)
+							aborted = true
+
+							break evalLoop
+						}
+						matched, settled, usedDir, usedLists, berr = ev.evalIndexed(wx, &gw.ref, rows)
+						if berr != nil {
+							recordErr(berr)
+							aborted = true
+
+							break evalLoop
+						}
+					}
+					if !settled {
+						unsettled++
+
+						continue
+					}
+
+					t.blocks++
+					t.wordsByList += usedLists
+					if usedDir {
+						t.byDirectory++
+					}
+					if matched == 0 {
+						if !usedDir && usedLists == ev.emptyLists {
+							t.skippedByStats++
+						}
+						if job.empty != nil {
+							job.empty.Add(entry.Blk)
+						}
+					} else {
+						t.blocksMatched++
+						t.rowsMatched += int64(matched)
+					}
+					setBitAtomic(bm, entry.Blk)
+				}
+				if aborted {
+					break
+				}
+			}
+
 			if unsettled > 0 {
 				partUnsettled[job.partIdx].Add(unsettled)
 			}
@@ -605,42 +663,78 @@ func atomicOrUint64(addr *uint64, mask uint64) {
 	}
 }
 
-// fcMayHoldSinglePath evaluates ScanOptions token pushdown (Tokens,
-// ColumnTokens, and Either) against block blk for the single string column
-// pathID using fc.
-func fcMayHoldSinglePath(fc *part.FilterCursor, p *part.Part, blk int, pathID uint32, opts *colstore.ScanOptions) (bool, error) {
-	if p.FilterBytes() == 0 {
-		return true, nil
+// setMaskAtomic marks every set bit i in mask at block index startBlk+i in bm
+// using at most two atomic ORs (one when startBlk is 64-block aligned).
+func setMaskAtomic(bm []uint64, startBlk int, mask uint64) {
+	if mask == 0 {
+		return
 	}
-	if len(opts.Tokens) > 0 {
-		may, err := fc.MayContainTokens(blk, opts.Tokens)
-		if err != nil || !may {
-			return may, err
+	word := startBlk >> 6
+	shift := uint(startBlk) & 63
+	if lo := mask << shift; lo != 0 {
+		atomicOrUint64(&bm[word], lo)
+	}
+	if shift != 0 {
+		if hi := mask >> (64 - shift); hi != 0 {
+			atomicOrUint64(&bm[word+1], hi)
 		}
 	}
+}
+
+// fcMayHoldSinglePathMask evaluates ScanOptions token pushdown (Tokens,
+// ColumnTokens, and Either) stripe-first across up to 64 contiguous blocks
+// [baseBlk, baseBlk+count) in groupIdx for (pathID, vec.KindString).
+func fcMayHoldSinglePathMask(fb *part.GroupFilterBatch, fc *part.FilterCursor, p *part.Part, groupIdx int, pathID uint32, baseBlk, count int, mask uint64, opts *colstore.ScanOptions) (uint64, error) {
+	if mask == 0 || p.FilterBytes() == 0 {
+		return mask, nil
+	}
+	if len(opts.Tokens) > 0 {
+		for m := mask; m != 0; m &= m - 1 {
+			i := bits.TrailingZeros64(m)
+			may, err := fc.MayContainTokens(baseBlk+i, opts.Tokens)
+			if err != nil {
+				return 0, err
+			}
+			if !may {
+				mask &^= uint64(1) << i
+			}
+		}
+		if mask == 0 {
+			return 0, nil
+		}
+	}
+	if len(opts.ColumnTokens) == 0 && len(opts.Either) == 0 {
+		return mask, nil
+	}
+	fb.Reset(fc, groupIdx, pathID, vec.KindString, baseBlk, count)
 	for i := range opts.ColumnTokens {
-		may, err := fcMayHoldSet(fc, blk, pathID, &opts.ColumnTokens[i])
-		if err != nil || !may {
-			return may, err
+		var err error
+		mask, err = fcMayHoldSetMask(fb, mask, &opts.ColumnTokens[i])
+		if err != nil || mask == 0 {
+			return mask, err
 		}
 	}
 	for i := range opts.Either {
-		may, err := fcMayHoldTest(fc, blk, pathID, &opts.Either[i])
-		if err != nil || !may {
-			return may, err
+		var err error
+		mask, err = fcMayHoldTestMask(fb, mask, &opts.Either[i])
+		if err != nil || mask == 0 {
+			return mask, err
 		}
 	}
 
-	return true, nil
+	return mask, nil
 }
 
-func fcMayHoldSet(fc *part.FilterCursor, blk int, pathID uint32, set *colstore.ColumnTokens) (bool, error) {
+func fcMayHoldSetMask(fb *part.GroupFilterBatch, mask uint64, set *colstore.ColumnTokens) (uint64, error) {
+	if mask == 0 {
+		return 0, nil
+	}
 	if set.Any {
 		if len(set.Hashes) == 0 {
-			return true, nil
+			return mask, nil
 		}
 
-		return fc.MayContainAnyTokenIn(blk, pathID, vec.KindString, set.Hashes)
+		return fb.FilterAnyMask(mask, set.Hashes)
 	}
 	fp := part.FilterProbe{
 		Hashes:   set.Hashes,
@@ -649,48 +743,87 @@ func fcMayHoldSet(fc *part.FilterCursor, blk int, pathID uint32, set *colstore.C
 		Chars:    set.Chars,
 	}
 	if fp.Empty() {
-		return true, nil
+		return mask, nil
 	}
 
-	return fc.MayContainProbeIn(blk, pathID, vec.KindString, fp)
+	return fb.FilterProbeMask(mask, fp)
 }
 
-func fcMayHoldTest(fc *part.FilterCursor, blk int, pathID uint32, test *colstore.TokenTest) (bool, error) {
+func fcMayHoldTestMask(fb *part.GroupFilterBatch, mask uint64, test *colstore.TokenTest) (uint64, error) {
+	if mask == 0 {
+		return 0, nil
+	}
 	if len(test.Args) == 0 {
-		return fcMayHoldSet(fc, blk, pathID, &test.Set)
+		return fcMayHoldSetMask(fb, mask, &test.Set)
 	}
 	if !test.Or {
 		for i := range test.Args {
-			may, err := fcMayHoldTest(fc, blk, pathID, &test.Args[i])
-			if err != nil || !may {
-				return may, err
+			var err error
+			mask, err = fcMayHoldTestMask(fb, mask, &test.Args[i])
+			if err != nil || mask == 0 {
+				return mask, err
 			}
 		}
 
-		return true, nil
+		return mask, nil
 	}
 	need := max(test.Need, 1)
 	if len(test.Args) < need {
-		return false, nil
+		return 0, nil
 	}
-	hits := 0
-	for i := range test.Args {
-		may, err := fcMayHoldTest(fc, blk, pathID, &test.Args[i])
-		if err != nil {
-			return true, err
-		}
-		if may {
-			hits++
-			if hits >= need {
-				return true, nil
+	if need == 1 {
+		var matched uint64
+		rem := mask
+		for i := range test.Args {
+			hits, err := fcMayHoldTestMask(fb, rem, &test.Args[i])
+			if err != nil {
+				return 0, err
+			}
+			matched |= hits
+			rem &^= hits
+			if rem == 0 {
+				break
 			}
 		}
-		if hits+(len(test.Args)-i-1) < need {
-			return false, nil
+
+		return matched, nil
+	}
+	var hits [64]uint16
+	var matched uint64
+	rem := mask
+	nArgs := len(test.Args)
+	for ai := range test.Args {
+		childHits, err := fcMayHoldTestMask(fb, rem, &test.Args[ai])
+		if err != nil {
+			return 0, err
+		}
+		for m := childHits; m != 0; m &= m - 1 {
+			i := bits.TrailingZeros64(m)
+			hits[i]++
+			if int(hits[i]) >= need {
+				bit := uint64(1) << i
+				matched |= bit
+				rem &^= bit
+			}
+		}
+		if rem == 0 {
+			break
+		}
+		left := nArgs - ai - 1
+		if left < need {
+			for m := rem; m != 0; m &= m - 1 {
+				i := bits.TrailingZeros64(m)
+				if int(hits[i])+left < need {
+					rem &^= uint64(1) << i
+				}
+			}
+			if rem == 0 {
+				break
+			}
 		}
 	}
 
-	return false, nil
+	return matched, nil
 }
 
 // Leaf directory resolution states inside groupWordEval.
@@ -716,11 +849,14 @@ type gwVal struct {
 }
 
 type groupWordWorker struct {
-	cursor part.GroupWordCursor
-	fc     part.FilterCursor
-	wx     part.WordIndex
-	ref    part.ColumnRef
-	ev     groupWordEval
+	cursor   part.GroupWordCursor
+	fc       part.FilterCursor
+	fb       part.GroupFilterBatch
+	wx       part.WordIndex
+	ref      part.ColumnRef
+	candBlks []int
+	entries  []part.GroupBlockEntry
+	ev       groupWordEval
 }
 
 var groupWordWorkerPool = sync.Pool{
@@ -734,8 +870,12 @@ func getGroupWordWorker() *groupWordWorker {
 func putGroupWordWorker(gw *groupWordWorker) {
 	gw.cursor.Close()
 	gw.fc.Close()
+	gw.fb.Reset(nil, -1, 0, 0, 0, 0)
 	gw.wx.Release()
 	gw.ref = part.ColumnRef{}
+	gw.candBlks = gw.candBlks[:0]
+	clear(gw.entries)
+	gw.entries = gw.entries[:0]
 	gw.ev.plan = nil
 	groupWordWorkerPool.Put(gw)
 }

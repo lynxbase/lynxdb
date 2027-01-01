@@ -296,6 +296,7 @@ func (s *UnlistedSummary) Add(word []byte) {
 		b := summaryPrefix4Bit(word)
 		s.prefix4[b>>6] |= 1 << (b & 63)
 	}
+	prevLostV2 := !s.hasV2 && s.anyChar&^hexCharMask != 0
 	var wordChars uint64
 	for _, c := range word {
 		wordChars |= summaryCharMask[c]
@@ -310,7 +311,7 @@ func (s *UnlistedSummary) Add(word []byte) {
 			v >>= 8
 		}
 	}
-	if wordChars&^hexCharMask != 0 {
+	if !prevLostV2 && wordChars&^hexCharMask != 0 {
 		s.addNonHex(word, wordChars)
 	}
 }

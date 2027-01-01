@@ -227,6 +227,9 @@ type Writer struct {
 	// tests that weigh other parts of the format raise it. pageBytes is
 	// the least raw size of a page, which tests lower to see many pages.
 	pagedFrom, pageBytes int
+	// pwcMaxBytes overrides the compressed byte cap for SEC_PART_WORD_COUNTS
+	// when > 0; 0 uses max(pwcMaxFloorBytes, partBytes/1024).
+	pwcMaxBytes int
 	// blockRows is the number of rows of the block being written.
 	blockRows int
 	// verified marks the filter pages of group verifiedGroup, a group of
@@ -665,6 +668,7 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	}
 	w.stripes, w.fixedStripes = 0, 0
 	w.columnBytes, w.pagedFrom, w.pageBytes = filterColumnBytes, pagedFrom, pageBytes
+	w.pwcMaxBytes = 0
 	w.blobs.codec, w.blobs.level = CodecZstd, opts.Level
 	w.values.codec, w.values.level = opts.Codec, opts.Level
 	w.pathID(TimePath)
@@ -1327,7 +1331,7 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 		}
 		w.blockWordEntries[k].pathID = pathMap[srcID]
 	}
-	w.observeCopiedBlockWordCounts(src, ents, stats, true, true)
+	w.observeCopiedWordDirs(ents)
 	if !w.opts.NoTokenFilter && src.HasSharedWords(i) {
 		if err := w.copySharedWordIndex(src, i); err != nil {
 			return err
@@ -2182,6 +2186,8 @@ func (w *Writer) sumCopied(src *Part, i int, pathMap []uint32) error {
 		return err
 	}
 	defer b.Release()
+	pwcTrack := !w.opts.NoWordIndex && !w.opts.NoTokenFilter
+	pwcGen := uint32(len(w.index)/indexEntrySize) + 1
 	refs := b.Columns()
 	for j := range refs {
 		ref := &refs[j]
@@ -2193,6 +2199,8 @@ func (w *Writer) sumCopied(src *Part, i int, pathMap []uint32) error {
 			// source proof using its ID before collecting under the new ID.
 			sum.fold = sum.fold.Intersect(src.TimeFold(ref.PathID))
 		}
+		decodedCounts := false
+		decodedCol := false
 		switch {
 		case ref.Kind != vec.KindString:
 			w.noSum(id)
@@ -2204,6 +2212,7 @@ func (w *Writer) sumCopied(src *Part, i int, pathMap []uint32) error {
 				return err
 			}
 			w.copiedRows = rows
+			decodedCounts = true
 			for entry, n := range rows {
 				w.sum(id, w.copiedDict.DictValue(entry), uint64(n))
 			}
@@ -2214,6 +2223,7 @@ func (w *Writer) sumCopied(src *Part, i int, pathMap []uint32) error {
 			if err := b.Decode(ref, col); err != nil {
 				return err
 			}
+			decodedCol = true
 			for row := 0; row < col.Rows && !w.sums[id].off; row++ {
 				if col.IsValid(row) {
 					w.sum(id, col.Bytes(row), 1)
@@ -2221,6 +2231,9 @@ func (w *Writer) sumCopied(src *Part, i int, pathMap []uint32) error {
 			}
 		default:
 			w.noSum(id)
+		}
+		if pwcTrack && ref.Kind == vec.KindString && ref.Count > 0 && !w.noWords[id] && !w.pwcIsCovered(id, pwcGen) {
+			w.observeCopiedUnindexedRef(b, ref, id, decodedCounts, decodedCol)
 		}
 	}
 
@@ -2795,7 +2808,11 @@ func (w *Writer) Close() error {
 
 	// SEC_PART_WORD_COUNTS (optional; Zstd-compressed and lazily decoded on read)
 	if pwc := w.partWordCountsFooter(); len(pwc) > 0 {
-		fb.addCompressible(secPartWordCounts, 0, pwc, footerWordCountsZstdMin, w.opts.Level)
+		maxStored := w.pwcMaxBytes
+		if maxStored <= 0 {
+			maxStored = int(max(uint64(pwcMaxFloorBytes), w.off/1024))
+		}
+		fb.addCompressibleCapped(secPartWordCounts, 0, pwc, footerWordCountsZstdMin, w.opts.Level, maxStored)
 	}
 
 	// SEC_PART_INT_SUMS (optional; Zstd-compressed and lazily decoded on read)

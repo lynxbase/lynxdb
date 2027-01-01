@@ -169,11 +169,11 @@ d723e3ca104cf457	source=otellogs | rare showcount=false severityText by `resourc
 557782dc2b2da3d6	source=otellogs | rare showperc=true percentfield='pct' severityText
 2c4c0c89d9eb5257	source=otellogs | rare usenull=false instrumentationScope.name
 3f325539a193b5d9	source=otellogs | rare usenull=true instrumentationScope.name
-0aac36d0747b0330	source=otellogs | where severityText = 'ERROR' | regex body=".*timeout.*" | fields severityText, `resource.attributes.service.name`, body
-808dd97723c0813f	source=otellogs | where severityText = 'ERROR' | regex body!=".*timeout.*" | fields severityText, `resource.attributes.service.name`, body | head 3
+e44f3de5a2b1fa8c	source=otellogs | where severityText = 'ERROR' | regex body=".*timeout.*" | fields severityText, `resource.attributes.service.name`, body
+18dbde10fef6ba2f	source=otellogs | where severityText = 'ERROR' | regex body!=".*timeout.*" | fields severityText, `resource.attributes.service.name`, body | head 3
 8494938d08a2c965	source=otellogs | where severityText = 'WARN' | regex `resource.attributes.service.name`=".*catalog$" | fields severityText, `resource.attributes.service.name`, body
 5b32def5c68f8406	source=otellogs | where severityText = 'ERROR' | regex body="[A-Z][a-zA-Z]+\\.[a-zA-Z]+" | fields severityText, body | head 3
-dfe7f14016abe923	source=otellogs | regex severityText="error" | fields severityText
+c0f9056afdffc647	source=otellogs | regex severityText="error" | fields severityText
 770fe563ecca954e	source=otellogs | rename severityText as severity | fields severity | head 4
 f0f049e2027afad2	source=otellogs | rename severityText as severity, `resource.attributes.service.name` as service | fields severity, service | head 4
 727ecb98a294edfe	source=otellogs | rename severity* as sev* | fields sevText, sevNumber | head 4
@@ -205,7 +205,7 @@ f589311e4df47fb0	source=otellogs | where LIKE(body, '%authenticated%') OR LIKE(b
 0750b1840b4cdebf	search ERROR source=otellogs | sort `resource.attributes.service.name` | fields severityText, body | head 1
 394b516626f89744	search "Payment failed" source=otellogs | sort `resource.attributes.service.name` | fields body | head 1
 bcb0966952e38e2b	search connection timeout source=otellogs | fields body
-3c213918cef2dd1b	search "connection timeout" OR "heap space" source=otellogs | sort `resource.attributes.service.name` | fields body
+b48d693961967ebf	search "connection timeout" OR "heap space" source=otellogs | sort `resource.attributes.service.name` | fields body
 1ea6344002eca352	search severityText="ERROR" OR severityText="WARN" source=otellogs | sort severityNumber, `resource.attributes.service.name` | fields severityText, `resource.attributes.service.name`
 53c6c72ebcac6c04	search severityText="INFO" AND `resource.attributes.service.name`="cart" source=otellogs | fields body | head 1
 e87077ec7d564a05	search severityText="ERROR" OR severityText="WARN" AND severityNumber>15 source=otellogs | fields severityText, severityNumber | head 2
@@ -687,7 +687,7 @@ b8d70006bd45a016	source=books | where multi_match(['title'], 'Pooh House', opera
 e80c4181225de841	source=books | where simple_query_string(['title'], 'Pooh House') | fields id, title, author
 ea547ffe9ec907bd	source=books | where simple_query_string(['title'], 'Pooh House', flags='ALL', default_operator='AND') | fields id, title, author
 1163617d268ffb42	source=books | where simple_query_string('Pooh House') | fields id, title, author
-e7710155236dbfcd	source=accounts | where match_bool_prefix(address, 'Bristol Stre') | fields firstname, address
+4055f019bbe2e7d7	source=accounts | where match_bool_prefix(address, 'Bristol Stre') | fields firstname, address
 117ef3d33027da5d	source=accounts | where match_bool_prefix(address, 'Bristol Stre', minimum_should_match = 2) | fields firstname, address
 0d759147ecd38fab	source=books | where query_string(['title'], 'Pooh House') | fields id, title, author
 833324de0553d84b	source=books | where query_string(['title'], 'Pooh House', default_operator='AND') | fields id, title, author

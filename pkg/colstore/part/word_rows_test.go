@@ -556,3 +556,78 @@ func BenchmarkWriteBlueskyFlush(b *testing.B) {
 	}
 	b.ReportMetric(float64(out.n)/1e6, "part-MB")
 }
+
+func TestWordRowsRarePaymentTokenAndSizeBudget(t *testing.T) {
+	t.Parallel()
+	const blockRows = 16384
+	vocab := []string{"alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa",
+		"lambda", "mu", "nu", "xi", "omicron", "pi", "rho", "sigma", "tau", "upsilon"}
+	rng := rand.New(rand.NewSource(2027))
+	var data bytes.Buffer
+	var want []uint32
+	for row := range blockRows {
+		extra := ""
+		if row%575 == 0 { // ~0.174% (~29 rows in 16,384)
+			extra = " payment"
+			want = append(want, uint32(row))
+		}
+		fmt.Fprintf(&data, `{"stream":"svc-00","body":"service request handler %s %s status completed%s req=%016x trace=%016x"}`+"\n",
+			vocab[row%len(vocab)], vocab[(row/7)%len(vocab)], extra, rng.Uint64(), rng.Uint64())
+	}
+
+	opts := Options{Ordered: true, SortKey: []string{"stream"}, NoWordIndex: true}
+	raw := encodeNDJSON(t, data.Bytes(), blockRows, opts, "")
+	p, err := Open(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b Block
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	defer b.Release()
+
+	bodyID, ok := p.PathID("body")
+	if !ok {
+		t.Fatal("missing body path")
+	}
+	ref, ok := b.Column(bodyID, vec.KindString)
+	if !ok || !ref.HasWordRows() {
+		t.Fatalf("expected flat column with flagWordRows, got ok=%v ref=%+v", ok, ref)
+	}
+
+	allRows := make([]uint32, blockRows)
+	for i := range allRows {
+		allRows[i] = uint32(i)
+	}
+	pat := tokenfilter.Word("payment").IgnoreCase()
+	cands, err := b.FilterTokenRows(ref, pat.Tokens(nil), allRows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Must narrow 16,384 rows down to ~29-45 candidate rows (accounting for possible 16-bit hash collisions).
+	if len(cands) < len(want) || len(cands) > len(want)*3 {
+		t.Fatalf("FilterTokenRows(payment) narrowed %d -> %d candidates, want ~%d", blockRows, len(cands), len(want))
+	}
+	var full vec.Column
+	if err := b.Decode(ref, &full); err != nil {
+		t.Fatal(err)
+	}
+	var got []uint32
+	for _, r := range cands {
+		if full.IsValid(int(r)) && pat.Match(full.Bytes(int(r))) {
+			got = append(got, r)
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("FilterTokenRows lost matching rows: got %d want %d", len(got), len(want))
+	}
+
+	// Verify wordRows overhead stays well under 5% of total part size.
+	pct := 100 * float64(ref.wordRows) / float64(len(raw))
+	t.Logf("rare payment wordRows: cands=%d/%d want=%d wordRows=%dB part=%dB (%.3f%%)",
+		len(cands), blockRows, len(want), ref.wordRows, len(raw), pct)
+	if pct >= 5.0 {
+		t.Fatalf("wordRows overhead %.3f%% exceeds 5%% cap", pct)
+	}
+}

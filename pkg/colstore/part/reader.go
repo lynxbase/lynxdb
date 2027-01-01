@@ -4046,6 +4046,13 @@ func (b *Block) WantsNeedLocalReadAhead(wants []Want) bool {
 					continue
 				}
 			}
+			if ref.index == 0 && want.Use == UseWordRows && ref.extFlags&flagWordRows != 0 {
+				if p.advisedIndex[wordIdx].Load()&bit == 0 {
+					return true
+				}
+
+				continue
+			}
 			if ref.index == 0 && (want.Use == UseLists || want.Use == UseCounts || want.Use == UseWordRows) && ref.flags&flagPageFilter != 0 {
 				if p.advisedFront[wordIdx].Load()&bit == 0 {
 					return true
@@ -4095,6 +4102,8 @@ func (b *Block) HasLocalFilterAdvice(wants []Want) bool {
 				} else if p.advisedIndex[wordIdx].Load()&bit != 0 || (want.Use == UseCounts && p.advisedIndexDir[wordIdx].Load()&bit != 0) {
 					return true
 				}
+			} else if ref.extFlags&flagWordRows != 0 && p.advisedIndex[wordIdx].Load()&bit != 0 {
+				return true
 			} else if ref.flags&flagPageFilter != 0 && p.advisedPages != nil && p.advisedPages[ref.slot].Load() != 0 {
 				return true
 			}

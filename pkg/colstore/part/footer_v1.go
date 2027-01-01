@@ -557,6 +557,18 @@ func (b *tlvFooterBuilder) addCompressible(id, flags uint16, raw []byte, minByte
 	b.addRaw(id, flags, raw)
 }
 
+// addCompressibleCapped adds a compressible section only when its stored
+// payload does not exceed maxStored bytes.
+func (b *tlvFooterBuilder) addCompressibleCapped(id, flags uint16, raw []byte, minBytes int, level Level, maxStored int) {
+	before := len(b.sections)
+	prevZstd := b.anyZstd
+	b.addCompressible(id, flags, raw, minBytes, level)
+	if len(b.sections) > before && len(b.sections[before].payload) > maxStored {
+		b.sections = b.sections[:before]
+		b.anyZstd = prevZstd
+	}
+}
+
 func (b *tlvFooterBuilder) encodedLen() int {
 	total := footerTableHeaderSize + len(b.sections)*sectionDescSize
 	for _, s := range b.sections {

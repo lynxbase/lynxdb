@@ -4116,6 +4116,9 @@ func (w *worker) evalStr(p *pred, depth int) (verdict, error) {
 	if v, ok, err := w.evalPageFiltered(p, depth); ok || err != nil {
 		return v, err
 	}
+	if v, ok, err := w.evalWordRows(p, depth); ok || err != nil {
+		return v, err
+	}
 	if !w.x.scanText && p.op == OpMatch && p.exact && w.shared == nil && (p.lowerFallback == nil || p.lowerASCIISafe) {
 		s := p.path*kindSlots + int(vec.KindString) - 1
 		if w.state[s] != slotDecoded {

@@ -200,6 +200,257 @@ func TestPartWordCountsExecParityAndZeroBlockOpens(t *testing.T) {
 	})
 }
 
+func TestPartWordCountsBooleanPruningAndNarrowingParity(t *testing.T) {
+	t.Parallel()
+	const (
+		blocksPerPart = 4
+		blockRows     = 512
+	)
+	s, err := colstore.OpenStore(filepath.Join(t.TempDir(), "bool_pwc"), colstore.StoreOptions{
+		BlockRows:     blockRows,
+		BufferBytes:   64 << 10,
+		MergeFanIn:    64,
+		FlushInterval: -1,
+		SortKey:       []string{"ServiceName"},
+		Part:          part.Options{Ordered: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	rng := rand.New(rand.NewSource(8842))
+	ts := int64(1_700_000_000_000_000_000)
+	pads := []string{"", " ok", " handled request", " upstream worker latency check"}
+
+	partMinT := make([]int64, 9)
+	partMaxT := make([]int64, 9)
+
+	// Load 9 parts with distinct token/sparsity/overflow/tier characteristics:
+	// 0: 0 of q08 tokens (pruned to 0 in O(1))
+	// 1: 1 of q08 tokens ("error"), dense (settled in O(1))
+	// 2: 1 of q08 tokens ("timeout"), sparse NULL Body rows (settled in O(1))
+	// 3: 2 of q08 tokens ("error", "failed") -> narrowed to 2-way OR
+	// 4: 3 of q08 tokens ("denied", "refused", "invalid"), sparse NULLs -> narrowed to 3-way OR
+	// 5: Body path absent (!hasPath), OtherBody carries SEC_PART_WORD_COUNTS
+	// 6: overflowed UnlistedSummary (>18,000 unique tokens -> Complete()==false) + "error" + rare "evictedrare"
+	// 7: Tier-0 unindexed part (NoWordIndex=true) with "error" and "timeout"
+	// 8: every row contains "commonall", 0 of q08 tokens (pwcAll short-circuit)
+	for pi := range 9 {
+		if pi == 7 {
+			s.SetWordIndex(false)
+		} else {
+			s.SetWordIndex(true)
+		}
+		err := s.Load(context.Background(), 0, 0, func(l *colstore.Loader) error {
+			for bi := range blocksPerPart {
+				b := l.Batch()
+				nbytes := 0
+				for i := range blockRows {
+					if bi == 0 && i == 0 {
+						partMinT[pi] = ts
+					}
+					partMaxT[pi] = ts
+					svc := fmt.Sprintf("svc-%02d", pi)
+					var doc string
+					switch pi {
+					case 0:
+						body := fmt.Sprintf("nominal worker alpha beta gamma delta%s %016x %016x",
+							pads[i%len(pads)], rng.Uint64(), rng.Uint64())
+						doc = fmt.Sprintf(`{"ts":%d,"ServiceName":%q,"Body":%q}`, ts, svc, body)
+					case 1:
+						extra := ""
+						if i%7 == 0 {
+							extra = " error"
+						}
+						body := fmt.Sprintf("commonall worker alpha beta gamma delta%s%s %016x %016x",
+							extra, pads[i%len(pads)], rng.Uint64(), rng.Uint64())
+						doc = fmt.Sprintf(`{"ts":%d,"ServiceName":%q,"Body":%q}`, ts, svc, body)
+					case 2:
+						if i%11 == 0 {
+							doc = fmt.Sprintf(`{"ts":%d,"ServiceName":%q}`, ts, svc)
+						} else {
+							extra := ""
+							if i%13 == 0 {
+								extra = " timeout"
+							}
+							body := fmt.Sprintf("commonall worker alpha beta gamma delta%s%s %016x %016x",
+								extra, pads[i%len(pads)], rng.Uint64(), rng.Uint64())
+							doc = fmt.Sprintf(`{"ts":%d,"ServiceName":%q,"Body":%q}`, ts, svc, body)
+						}
+					case 3:
+						extra := ""
+						if i%5 == 0 {
+							extra += " error"
+						}
+						if i%9 == 0 {
+							extra += " failed"
+						}
+						body := fmt.Sprintf("commonall worker alpha beta gamma delta%s%s %016x %016x",
+							extra, pads[i%len(pads)], rng.Uint64(), rng.Uint64())
+						doc = fmt.Sprintf(`{"ts":%d,"ServiceName":%q,"Body":%q}`, ts, svc, body)
+					case 4:
+						if i%17 == 0 {
+							doc = fmt.Sprintf(`{"ts":%d,"ServiceName":%q}`, ts, svc)
+						} else {
+							extra := ""
+							if i%6 == 0 {
+								extra += " denied"
+							}
+							if i%10 == 0 {
+								extra += " refused"
+							}
+							if i%14 == 0 {
+								extra += " invalid"
+							}
+							body := fmt.Sprintf("commonall worker alpha beta gamma delta%s%s %016x %016x",
+								extra, pads[i%len(pads)], rng.Uint64(), rng.Uint64())
+							doc = fmt.Sprintf(`{"ts":%d,"ServiceName":%q,"Body":%q}`, ts, svc, body)
+						}
+					case 5:
+						other := fmt.Sprintf("other column payload alpha beta gamma delta%s %016x %016x",
+							pads[i%len(pads)], rng.Uint64(), rng.Uint64())
+						doc = fmt.Sprintf(`{"ts":%d,"ServiceName":%q,"OtherBody":%q}`, ts, svc, other)
+					case 6:
+						var sb strings.Builder
+						sb.WriteString("commonall worker alpha ")
+						if i%8 == 0 {
+							sb.WriteString("error ")
+						}
+						if bi == 2 && i == 7 {
+							// Single-row token with digits that gets evicted into UnlistedSummary.
+							sb.WriteString("evictedtok9942 ")
+						}
+						for range 10 {
+							fmt.Fprintf(&sb, "%016x ", rng.Uint64())
+						}
+						sb.WriteString(pads[i%len(pads)])
+						doc = fmt.Sprintf(`{"ts":%d,"ServiceName":%q,"Body":%q}`, ts, svc, sb.String())
+					case 7:
+						extra := ""
+						if i%11 == 0 {
+							extra += " error"
+						}
+						if i%15 == 0 {
+							extra += " timeout"
+						}
+						body := fmt.Sprintf("commonall tier0 worker alpha beta gamma delta%s%s %016x %016x",
+							extra, pads[i%len(pads)], rng.Uint64(), rng.Uint64())
+						doc = fmt.Sprintf(`{"ts":%d,"ServiceName":%q,"Body":%q}`, ts, svc, body)
+					case 8:
+						body := fmt.Sprintf("commonall worker alpha beta gamma delta%s %016x %016x",
+							pads[i%len(pads)], rng.Uint64(), rng.Uint64())
+						doc = fmt.Sprintf(`{"ts":%d,"ServiceName":%q,"Body":%q}`, ts, svc, body)
+					}
+					if err := b.AddJSON([]byte(doc), ts); err != nil {
+						return err
+					}
+					ts += 1_000_000
+					nbytes += len(doc) + 1
+				}
+				b.Bytes = nbytes
+				if err := l.Put(b); err != nil {
+					return err
+				}
+			}
+
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	snap, err := s.ReadSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Release()
+
+	countOf := func(f *exec.Expr) exec.Node {
+		return &exec.Aggregate{
+			Input: &exec.Scan{Filter: f},
+			Aggs:  []exec.Agg{{Name: "n", Func: exec.Count}},
+		}
+	}
+	mWord := func(w string) *exec.Expr { return exec.Match(anyOf("Body"), tokenfilter.Word(w).IgnoreCase()) }
+	mPfx := func(p string) *exec.Expr { return exec.Match(anyOf("Body"), tokenfilter.Prefix(p).IgnoreCase()) }
+	notWithin := func(w string) *exec.Expr { return exec.Eq(mWord(w), exec.Bool(false)) }
+	mustGlob := func(expr string) tokenfilter.Pattern {
+		p, err := tokenfilter.Glob(expr)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return p.IgnoreCase()
+	}
+
+	q08 := exec.Or(
+		mWord("error"), mWord("failed"), mWord("timeout"), mWord("exception"),
+		mWord("denied"), mWord("refused"), mWord("invalid"), mWord("unavailable"),
+	)
+
+	cases := []struct {
+		name   string
+		filter *exec.Expr
+	}{
+		{"q08_or8", q08},
+		{"or8_all_absent", exec.Or(mWord("zzz1"), mWord("zzz2"), mWord("zzz3"), mWord("zzz4"))},
+		{"or_duplicate_exact", exec.Or(mWord("error"), mWord("error"), mWord("unavailable"))},
+		{"or_with_commonall", exec.Or(mWord("commonall"), mWord("error"), mWord("timeout"))},
+		{"or_with_overflow_evicted", exec.Or(mWord("error"), mWord("evictedtok9942"), mWord("unavailable"))},
+		{"and_with_absent", exec.And(mWord("error"), mWord("unavailable"))},
+		{"and_with_commonall", exec.And(mWord("commonall"), mWord("error"))},
+		{"and_with_commonall_timeout_sparse", exec.And(mWord("commonall"), mWord("timeout"))},
+		{"and_two_present", exec.And(mWord("error"), mWord("failed"))},
+		{"and_not_mixed", exec.And(mWord("error"), exec.Not(mWord("failed")))},
+		{"and_not_absent", exec.And(mWord("error"), exec.Not(mWord("unavailable")))},
+		{"and_not_within_absent", exec.And(mWord("error"), notWithin("unavailable"))},
+		{"and_not_within_present", exec.And(mWord("error"), notWithin("failed"))},
+		{"not_within_single_error", notWithin("error")},
+		{"not_within_single_absent", notWithin("unavailable")},
+		{"not_within_or_mixed", exec.Eq(exec.Or(mWord("error"), mWord("unavailable")), exec.Bool(false))},
+		{"not_q08", exec.Not(q08)},
+		{"not_and_error_failed", exec.Not(exec.And(mWord("error"), mWord("failed")))},
+		{"not_not_error", exec.Not(exec.Not(mWord("error")))},
+		{"atleast_2of5", exec.AtLeast(2, mWord("error"), mWord("failed"), mWord("denied"), mWord("refused"), mWord("unavailable"))},
+		{"atleast_3of5_with_commonall", exec.AtLeast(3, mWord("commonall"), mWord("error"), mWord("failed"), mWord("denied"), mWord("refused"))},
+		{"atleast_1of2_pruned", exec.AtLeast(1, mWord("timeout"), mWord("unavailable"))},
+		{"or_prefix_and_glob", exec.Or(mPfx("timeo"), exec.Match(anyOf("Body"), mustGlob("fail?d")), mWord("unavailable"))},
+		{"q08_interior_window_parts0to2", exec.And(
+			q08,
+			exec.Ge(exec.Time(), exec.Int(partMinT[0])),
+			exec.Le(exec.Time(), exec.Int(partMaxT[2])),
+		)},
+		{"q08_straddling_window", exec.And(
+			q08,
+			exec.Ge(exec.Time(), exec.Int(partMinT[1]+10_000_000)),
+			exec.Le(exec.Time(), exec.Int(partMaxT[4]-10_000_000)),
+		)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := agreeCompare(t, snap, countOf(tc.filter), false, tc.name)
+			// Parts 0, 1, 2 each have <= 1 of q08's 8 tokens -> must settle with 0 blocks opened!
+			if tc.name == "q08_interior_window_parts0to2" {
+				wantIdx := int64(3 * blocksPerPart)
+				if st.Blocks != 0 || st.CountedByIndex != wantIdx {
+					t.Errorf("q08_interior_window_parts0to2: Blocks=%d CountedByIndex=%d, want 0 and %d",
+						st.Blocks, st.CountedByIndex, wantIdx)
+				}
+			}
+			// On full q08: parts 0, 1, 2, 5, 6 (only error + settled absent words), 8 must settle via SEC_PART_WORD_COUNTS.
+			if tc.name == "q08_or8" {
+				minIdx := int64(5 * blocksPerPart)
+				if st.CountedByIndex < minIdx {
+					t.Errorf("q08_or8: CountedByIndex=%d, want >= %d", st.CountedByIndex, minIdx)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkPartWordCounts(b *testing.B) {
 	// 4 parts x 32 blocks/part = 128 blocks (~2M rows scaled down to 1024 rows/block for fast setup).
 	s, midStart, midEnd := buildPartWordCountsStore(b, 4, 32, 1024, part.Options{})
