@@ -6,7 +6,15 @@ description: Follow a LynxDB event through time partitioning, sorted runs, immut
 
 # Storage
 
-Each LynxDB index is a local columnar store. Incoming rows stay in memory until a flush writes them to immutable part files. The manifest commits the new files as a group, then the store publishes them to readers. Compaction and retention use the same commit mechanism to replace or remove files.
+Each native LynxDB index is a columnar store. Incoming rows stay in memory until a flush writes them to immutable parts. The manifest commits the new parts as a group, then the store publishes them to readers. Compaction and retention use the same commit mechanism to replace or remove parts.
+
+The native store has three storage modes (`storage.mode`):
+
+- `local` (default): parts and manifests live on local storage.
+- `hybrid`: hot parts are local; closed partitions can be moved to S3.
+- `s3_primary`: durable parts and catalog state live on S3, while local storage can hold pending staged writes and cache data.
+
+The file layout and local filesystem operations below describe the local store. Do not treat the local directory of a hybrid or S3-primary deployment as a complete backup; use the [online backup guide](../operations/backup-restore.md). Reading existing external Parquet or Iceberg data via `--lake` is a separate path from these native storage modes.
 
 ## The data directory
 
@@ -45,7 +53,7 @@ The engine fills omitted settings from the server configuration and writes the r
 
 Repeating the creation request with compatible settings returns the existing index. A different setting returns `409 CONFLICT`. The age limit can change through [PATCH](../api/ingest.md#patch-indexesindex). The server writes and syncs a replacement settings file, renames it over `settings.json` and syncs the directory. An index without an explicit age limit follows the server default. See [Storage Settings](../configuration/storage.md) and the [index creation API](../api/ingest.md#put-indexesindex).
 
-A server with an empty `data_dir` uses a temporary directory for the stores. Local queries over files or stdin also use temporary stores. The database removes that directory when it closes normally.
+A server with an empty `data_dir` uses a temporary directory for its local store state. Local queries over files or stdin that require ingestion also use temporary stores, which are removed when the database closes normally. Direct queries over compatible local Parquet files bypass those temporary native parts; see [Local queries and the server](./overview.md#two-ways-to-run).
 
 ## From events to rows
 
