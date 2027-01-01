@@ -308,15 +308,19 @@ func (c *Client) parseAPIError(resp *http.Response) *APIError {
 	if json.Unmarshal(body, &env) == nil && len(env.Error) > 0 {
 		// Try object form.
 		var structured struct {
-			Code       ErrorCode `json:"code"`
-			Message    string    `json:"message"`
-			Suggestion string    `json:"suggestion"`
+			Code       ErrorCode      `json:"code"`
+			Message    string         `json:"message"`
+			Position   *ErrorPosition `json:"position"`
+			Expected   []string       `json:"expected"`
+			Suggestion string         `json:"suggestion"`
 		}
 		if json.Unmarshal(env.Error, &structured) == nil && structured.Message != "" {
 			return &APIError{
 				HTTPStatus: resp.StatusCode,
 				Code:       structured.Code,
 				Message:    structured.Message,
+				Position:   structured.Position,
+				Expected:   structured.Expected,
 				Suggestion: structured.Suggestion,
 			}
 		}

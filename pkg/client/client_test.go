@@ -112,6 +112,26 @@ func TestParseAPIError_Structured(t *testing.T) {
 	}
 }
 
+func TestParseAPIError_CompileError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"code":"SYNTAX_ERROR","message":"syntax error","position":{"offset":28,"end":28,"line":1,"column":29},"expected":["expression"]}}`))
+	}))
+	defer srv.Close()
+
+	_, err := NewClient(WithBaseURL(srv.URL)).Status(context.Background())
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("expected *APIError, got %T: %v", err, err)
+	}
+	if apiErr.Position == nil || *apiErr.Position != (ErrorPosition{Line: 1, Column: 29}) {
+		t.Errorf("Position = %+v, want line 1, column 29", apiErr.Position)
+	}
+	if len(apiErr.Expected) != 1 || apiErr.Expected[0] != "expression" {
+		t.Errorf("Expected = %q, want [expression]", apiErr.Expected)
+	}
+}
+
 func TestParseAPIError_StringError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

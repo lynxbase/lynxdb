@@ -123,6 +123,10 @@ func NewRootCmd(opts ...AppOption) *cobra.Command {
 	root.SetUsageTemplate(usageTemplate)
 
 	bindRootPersistentFlags(root)
+	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
+		readFormatFlag(cmd, os.Args[1:])
+		return err
+	})
 
 	root.AddCommand(
 		newAuthCmd(),
@@ -194,7 +198,12 @@ func HandleError(cmd *cobra.Command, err error) int {
 	case isAuthError(err):
 		code = exitAuth
 	}
-	if !globalQuiet {
+	if globalQuiet {
+		return code
+	}
+	if jsonErrors() {
+		writeJSONError(os.Stderr, err, code)
+	} else {
 		renderErrorFor(cmd, err)
 	}
 	return code

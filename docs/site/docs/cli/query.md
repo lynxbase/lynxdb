@@ -240,7 +240,7 @@ lynxdb query --file access.log 'source=main | where status >'
   ✖ ERROR: syntax error at line 1, column 29: expected an expression
 ```
 
-Unsupported commands and functions fail the same way, with a message that names what is missing. [PPL errors](../ppl/errors.md) lists every error code. [Exit codes](./overview.md#exit-codes) lists the other failures.
+Unsupported commands and functions fail the same way, with a message that names what is missing. [PPL errors](../ppl/errors.md) lists every error code. [Exit codes](./overview.md#exit-codes) lists the other failures. With `--format json` or `ndjson`, the error is [one JSON object](./output-formats.md#errors-as-json) instead.
 
 ## Output
 

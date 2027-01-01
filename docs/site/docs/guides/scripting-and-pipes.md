@@ -160,7 +160,9 @@ case $? in
 esac
 ```
 
-See [CLI overview](../cli/overview.md#exit-codes) for the complete list.
+See [CLI overview](../cli/overview.md#exit-codes) for the complete list. To
+read why a command failed, pass `--format json` and parse the
+[error object](../cli/output-formats.md#errors-as-json) it writes to stderr.
 
 ### Post-deployment smoke test
 

@@ -153,6 +153,32 @@ lynxdb query 'source=main level=ERROR | fields host, path' --since 1h | jq -r .p
 
 When stdout is not a terminal, a query also writes its statistics to stderr as one JSON line, `{"stats":{...}}`, with the total and execution times in milliseconds (`total_ms`, `exec_ms`) and the rows returned (`result_rows`). `--no-stats` drops it and `--quiet` drops everything except data.
 
+### Errors as JSON
+
+With `--format json` or `ndjson`, a command that fails writes its error to stderr as one JSON line without color codes. The other formats, `auto` included, print text.
+
+```bash
+lynxdb query --format json 'source=main | where status >' 2> err.json
+echo $?   # 4
+cat err.json
+```
+
+```json
+{"error":{"code":"SYNTAX_ERROR","message":"syntax error at line 1, column 29: expected an expression","position":{"line":1,"column":29},"expected":["expression"]}}
+```
+
+The members are those of the [API's `error` object](../api/query.md#errors): `code`, `message` and, when there are any, `position`, `expected` and `suggestion`. An error of the server keeps its code. The CLI adds these:
+
+| Code | Meaning |
+|---|---|
+| `CONNECTION` | The server cannot be reached |
+| `USAGE` | A failure with exit code 2, such as a refused time flag |
+| `INTERRUPTED` | Ctrl+C or, for queries, `SIGTERM` |
+| `HTTP_<status>` | A reply without an error code, for example from a proxy |
+| `ERROR` | Any other failure |
+
+[Exit codes](./overview.md#exit-codes) are the same in every format, and `--quiet` drops the error. Warnings stay text, on lines of their own. On `ingest`, where `--format` names the input format, errors stay text.
+
 ## Commands other than query
 
 `status`, `indexes`, `jobs`, `fields`, `auth list` and `config list-profiles` print a styled view on a terminal and JSON otherwise. In `json` and `ndjson`, `status` prints one object, and the lists print one object per item, keyed by lowercase snake_case names such as `first_event`; `csv`, `tsv`, `markdown` and `table` print the same data as rows under the table headers. They do not write `parquet`.
