@@ -815,30 +815,41 @@ func (m *Manager) runTextFile(ctx context.Context, job *loadJob, jf *jobFile) {
 	var rc *bufio.Reader
 	var closer func() error
 
-	switch jf.obj.Scheme {
+	// Stream openers discover size and ETag in place. Keep their writes private
+	// until the metadata pair is published to status readers.
+	jf.mu.RLock()
+	obj := jf.obj
+	jf.mu.RUnlock()
+	publishMeta := func() {
+		jf.mu.Lock()
+		jf.obj.Size, jf.obj.ETag = obj.Size, obj.ETag
+		jf.mu.Unlock()
+	}
+
+	switch obj.Scheme {
 	case SchemeLocal:
-		f, err := os.Open(jf.obj.LocalPath)
+		f, err := os.Open(obj.LocalPath)
 		if err != nil {
-			jf.setStatus(FileFailed, fmt.Sprintf("open %s: %v", jf.obj.LocalPath, err))
+			jf.setStatus(FileFailed, fmt.Sprintf("open %s: %v", obj.LocalPath, err))
 			return
 		}
 		rc = bufio.NewReaderSize(&countingReader{r: f, onBytes: onBytes}, localTextReadBufferSize)
 		closer = f.Close
 	case SchemeS3:
-		st := job.s3Clients[jf.obj.Bucket]
+		st := job.s3Clients[obj.Bucket]
 		if st == nil {
-			jf.setStatus(FileFailed, fmt.Sprintf("missing S3 client for bucket %s", jf.obj.Bucket))
+			jf.setStatus(FileFailed, fmt.Sprintf("missing S3 client for bucket %s", obj.Bucket))
 			return
 		}
-		stream, err := openS3Stream(ctx, st, &jf.obj, job.ioStats, onBytes)
+		stream, err := openS3Stream(ctx, st, &obj, job.ioStats, onBytes)
+		publishMeta()
 		if err != nil {
 			jf.setStatus(FileFailed, err.Error())
 			return
 		}
-		jf.updateMeta(jf.obj.Size, jf.obj.ETag, 0)
 		job.recalcBytesTotal()
-		if job.spec.ResumeEnabled() && !job.spec.Force && jf.obj.ETag != "" && jf.obj.Size >= 0 &&
-			job.ledger.isWholeFileCommitted(jf.obj.URI, jf.obj.ETag, jf.obj.Size) {
+		if job.spec.ResumeEnabled() && !job.spec.Force && obj.ETag != "" && obj.Size >= 0 &&
+			job.ledger.isWholeFileCommitted(obj.URI, obj.ETag, obj.Size) {
 			_ = stream.Close()
 			jf.setStatus(FileSkipped, "")
 			return
@@ -847,15 +858,15 @@ func (m *Manager) runTextFile(ctx context.Context, job *loadJob, jf *jobFile) {
 		closer = stream.Close
 	case SchemeHTTP, SchemeHTTPS:
 		httpClient := newSafeHTTPClient(job.guard, job.principal, m.allowLoopback)
-		stream, err := openHTTPStream(ctx, httpClient, &jf.obj, job.httpStats, onBytes)
+		stream, err := openHTTPStream(ctx, httpClient, &obj, job.httpStats, onBytes)
+		publishMeta()
 		if err != nil {
 			jf.setStatus(FileFailed, err.Error())
 			return
 		}
-		jf.updateMeta(jf.obj.Size, jf.obj.ETag, 0)
 		job.recalcBytesTotal()
-		if job.spec.ResumeEnabled() && !job.spec.Force && jf.obj.ETag != "" && jf.obj.Size >= 0 &&
-			job.ledger.isWholeFileCommitted(jf.obj.URI, jf.obj.ETag, jf.obj.Size) {
+		if job.spec.ResumeEnabled() && !job.spec.Force && obj.ETag != "" && obj.Size >= 0 &&
+			job.ledger.isWholeFileCommitted(obj.URI, obj.ETag, obj.Size) {
 			_ = stream.Close()
 			jf.setStatus(FileSkipped, "")
 			return
@@ -863,22 +874,22 @@ func (m *Manager) runTextFile(ctx context.Context, job *loadJob, jf *jobFile) {
 		rc = bufio.NewReaderSize(stream, 256<<10)
 		closer = stream.Close
 	default:
-		jf.setStatus(FileFailed, fmt.Sprintf("unsupported scheme %q", jf.obj.Scheme))
+		jf.setStatus(FileFailed, fmt.Sprintf("unsupported scheme %q", obj.Scheme))
 		return
 	}
 	defer func() { _ = closer() }()
 
 	entry := manifest.LoadLedgerEntry{
-		URI:     jf.obj.URI,
-		ETag:    jf.obj.ETag,
-		Size:    jf.obj.Size,
+		URI:     obj.URI,
+		ETag:    obj.ETag,
+		Size:    obj.Size,
 		RGStart: manifest.WholeFileRG,
 		RGEnd:   manifest.WholeFileRG,
 	}
 	var st textLoadStats
 	err := m.loadWithLedger(ctx, job.spec.Index, cores, &entry, func(l *colstore.Loader) (colstore.IngestTotals, error) {
 		var lerr error
-		st, lerr = loadTextStream(ctx, rc, jf.obj.URI, job.spec, l)
+		st, lerr = loadTextStream(ctx, rc, obj.URI, job.spec, l)
 		entry.Rows = uint64(st.Rows)
 		entry.Expired = uint64(st.Expired)
 		return colstore.IngestTotals{Events: st.Rows, Bytes: jf.bytesRead.Load(), Refused: st.Expired}, lerr
