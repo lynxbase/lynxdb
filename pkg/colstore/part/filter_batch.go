@@ -100,6 +100,7 @@ func (b *GroupFilterBatch) ensureWordDescs(mask uint64) uint64 {
 	if missing != 0 {
 		p := b.p
 		stripes := b.g.stripes
+		stripesLog2 := uint8(bits.TrailingZeros64(stripes))
 		for m := missing; m != 0; m &= m - 1 {
 			i := bits.TrailingZeros64(m)
 			_, first, end := p.blockFilters(b.baseBlk + i)
@@ -107,13 +108,12 @@ func (b *GroupFilterBatch) ensureWordDescs(mask uint64) uint64 {
 			if f >= 0 {
 				e := p.filters[f*filterEntrySize:]
 				cellsLog2 := e[5]
-				cells := uint64(1) << cellsLog2
-				perStripe := cells / stripes
-				pieces := uint64(binary.LittleEndian.Uint32(e[8:]))
+				pieces := binary.LittleEndian.Uint32(e[8:])
+				perStripeLog2 := cellsLog2 - stripesLog2
 				b.wordDescs[i] = blockFilterDesc{
 					before:    binary.LittleEndian.Uint32(e[12:]),
-					perStripe: uint32(perStripe),
-					size:      uint32(pieces / perStripe),
+					perStripe: uint32(1) << perStripeLog2,
+					size:      pieces >> perStripeLog2,
 					cellsLog2: cellsLog2,
 					flags:     e[6],
 				}
@@ -131,6 +131,7 @@ func (b *GroupFilterBatch) ensureNgramDescs(mask uint64) uint64 {
 	if missing != 0 {
 		p := b.p
 		stripes := b.g.stripes
+		stripesLog2 := uint8(bits.TrailingZeros64(stripes))
 		for m := missing; m != 0; m &= m - 1 {
 			i := bits.TrailingZeros64(m)
 			_, first, end := p.blockFilters(b.baseBlk + i)
@@ -138,13 +139,12 @@ func (b *GroupFilterBatch) ensureNgramDescs(mask uint64) uint64 {
 			if f >= 0 {
 				e := p.filters[f*filterEntrySize:]
 				cellsLog2 := e[5]
-				cells := uint64(1) << cellsLog2
-				perStripe := cells / stripes
-				pieces := uint64(binary.LittleEndian.Uint32(e[8:]))
+				pieces := binary.LittleEndian.Uint32(e[8:])
+				perStripeLog2 := cellsLog2 - stripesLog2
 				b.ngDescs[i] = blockFilterDesc{
 					before:    binary.LittleEndian.Uint32(e[12:]),
-					perStripe: uint32(perStripe),
-					size:      uint32(pieces / perStripe),
+					perStripe: uint32(1) << perStripeLog2,
+					size:      pieces >> perStripeLog2,
 					cellsLog2: cellsLog2,
 					flags:     e[6],
 				}
