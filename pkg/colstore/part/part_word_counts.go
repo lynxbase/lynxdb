@@ -26,6 +26,10 @@ const (
 	// footerWordCountsZstdMin is the raw byte threshold for Zstd-compressing
 	// SEC_PART_WORD_COUNTS in the TLV footer.
 	footerWordCountsZstdMin = 1024
+	// pwcMaxFloorBytes is the minimum compressed byte budget for
+	// SEC_PART_WORD_COUNTS so small parts keep the section while large parts
+	// (>= 128 MiB) cap it at 0.1% (1/1024) of part bytes.
+	pwcMaxFloorBytes = 128 << 10
 
 	pwcFlagComplete  byte = 1 << 0
 	pwcFlagAllASCII  byte = 1 << 1
@@ -104,6 +108,7 @@ type pwcColBuilder struct {
 	hasUnlisted    bool
 	hasPrior       bool
 	allASCII       bool
+	sawWordIndex   bool
 	colRows        uint64
 	copiedEpoch    uint32
 	disqualified   bool
@@ -132,7 +137,11 @@ type pwcBuffers struct {
 	snapEntries []pwcSnapEntry
 	snapCols    []pwcSnapCol
 	smallFold   []byte
+	smallHashes []uint64
+	smallSpans  []uint32
 	smallSeen   map[string]struct{}
+	valCounts   map[string]uint32
+	valOrder    []int
 }
 
 func (b *pwcBuffers) reset() {
@@ -148,6 +157,7 @@ func (b *pwcBuffers) reset() {
 		c.hasUnlisted = false
 		c.hasPrior = false
 		c.allASCII = false
+		c.sawWordIndex = false
 		c.colRows = 0
 		c.copiedEpoch = 0
 		c.disqualified = false
@@ -158,9 +168,15 @@ func (b *pwcBuffers) reset() {
 	b.coveredGen = b.coveredGen[:0]
 	b.resetSnap()
 	b.smallFold = b.smallFold[:0]
+	b.smallHashes = b.smallHashes[:0]
+	b.smallSpans = b.smallSpans[:0]
 	if b.smallSeen != nil {
 		clear(b.smallSeen)
 	}
+	if b.valCounts != nil {
+		clear(b.valCounts)
+	}
+	b.valOrder = b.valOrder[:0]
 }
 
 func (b *pwcBuffers) resetSnap() {
@@ -170,7 +186,8 @@ func (b *pwcBuffers) resetSnap() {
 }
 
 func (b *pwcBuffers) held() int {
-	n := cap(b.snapWords) + 12*cap(b.snapEntries) + 160*cap(b.snapCols) + 4*cap(b.coveredGen) + cap(b.smallFold)
+	n := cap(b.snapWords) + 12*cap(b.snapEntries) + 160*cap(b.snapCols) + 4*cap(b.coveredGen) +
+		cap(b.smallFold) + 8*cap(b.smallHashes) + 4*cap(b.smallSpans) + 8*cap(b.valOrder)
 	for i := range b.cols {
 		n += 32 * cap(b.cols[i].entries)
 	}
@@ -363,6 +380,7 @@ func (w *Writer) observeFreshWordCounts(pathID uint32, c *indexColumn) {
 		return
 	}
 	col.initIfNeeded()
+	col.sawWordIndex = true
 	col.colRows += uint64(c.col.Count)
 	if c.hasOverflow {
 		col.unlisted.Merge(&c.overflow)
@@ -391,6 +409,7 @@ func (w *Writer) mergeWordCountSnap(src *pwcBuffers, snapIdx int, gen uint32) {
 		return
 	}
 	col.initIfNeeded()
+	col.sawWordIndex = true
 	col.colRows += sc.colRows
 	if sc.hasOverflow {
 		col.unlisted.Merge(&sc.overflow)
@@ -407,9 +426,9 @@ func (w *Writer) mergeWordCountSnap(src *pwcBuffers, snapIdx int, gen uint32) {
 	}
 }
 
-// reconcileBatchWordCounts keeps already-tracked columns covered across small
-// tail or constant blocks in WriteBatch, and disqualifies any column whose
-// earlier blocks were not indexed.
+// reconcileBatchWordCounts keeps KindString columns covered across constant,
+// dictionary, or small unindexed blocks in WriteBatch so early or tail
+// unindexed blocks never disqualify an indexed text column.
 func (w *Writer) reconcileBatchWordCounts(cols []*shred.Column) {
 	if w.opts.NoWordIndex || w.opts.NoTokenFilter {
 		return
@@ -427,53 +446,103 @@ func (w *Writer) reconcileBatchWordCounts(cols []*shred.Column) {
 		if col.disqualified {
 			continue
 		}
-		if !col.initialized {
+		var ent *dirEntry
+		for i := range w.ents {
+			if w.ents[i].pathID == id && w.ents[i].kind == vec.KindString {
+				ent = &w.ents[i]
+
+				break
+			}
+		}
+		if ent == nil || ent.extFlags&flagBlob != 0 || ent.enc == encShared || ent.enc == encSharedResidual {
 			w.pwcDisqualify(id)
 
 			continue
 		}
-		w.observeSmallStringColumn(col, c)
+		if ent.enc == encConst {
+			col.initIfNeeded()
+			w.observeConstString(col, ent.constVal, c.Count)
+
+			continue
+		}
+		if len(c.Ends) < c.Count && len(c.Ends64) < c.Count {
+			w.pwcDisqualify(id)
+
+			continue
+		}
+		if !col.sawWordIndex && c.Count > 256 && ent.enc != encDict && ent.extFlags&flagSingleToken != 0 {
+			w.pwcDisqualify(id)
+
+			continue
+		}
+		col.initIfNeeded()
+		if ent.enc == encDict {
+			w.observeDictShredColumn(col, c)
+		} else {
+			w.observeSmallStringColumn(col, c)
+		}
+	}
+}
+
+func (w *Writer) observeDictShredColumn(col *pwcColBuilder, c *shred.Column) {
+	if w.pwc.valCounts == nil {
+		w.pwc.valCounts = make(map[string]uint32, 64)
+	}
+	counts := w.pwc.valCounts
+	clear(counts)
+	order := w.pwc.valOrder[:0]
+	for i := 0; i < c.Count; {
+		v := c.Bytes(i)
+		run := uint32(1)
+		for i+int(run) < c.Count && bytes.Equal(c.Bytes(i+int(run)), v) {
+			run++
+		}
+		if prev, ok := counts[string(v)]; ok {
+			counts[string(v)] = prev + run
+		} else {
+			counts[string(v)] = run
+			order = append(order, i)
+		}
+		i += int(run)
+	}
+	w.pwc.valOrder = order
+	for _, row := range order {
+		v := c.Bytes(row)
+		w.observeConstString(col, v, int(counts[string(v)]))
 	}
 }
 
 func (w *Writer) observeSmallStringColumn(col *pwcColBuilder, c *shred.Column) {
-	col.colRows += uint64(c.Count)
-	if w.pwc.smallSeen == nil {
-		w.pwc.smallSeen = make(map[string]struct{}, 32)
-	}
-	var hashes []uint64
-	var spans []uint32
-	for i := range c.Count {
+	for i := 0; i < c.Count; {
 		v := c.Bytes(i)
-		if len(v) == 0 {
+		run := 1
+		for i+run < c.Count && bytes.Equal(c.Bytes(i+run), v) {
+			run++
+		}
+		w.observeConstString(col, v, run)
+		i += run
+	}
+}
+
+func (w *Writer) observeDecodedStringColumn(col *pwcColBuilder, c *vec.Column) {
+	if c.Valid == nil {
+		for row := 0; row < c.Rows; {
+			v := c.Bytes(row)
+			run := 1
+			for row+run < c.Rows && bytes.Equal(c.Bytes(row+run), v) {
+				run++
+			}
+			w.observeConstString(col, v, run)
+			row += run
+		}
+
+		return
+	}
+	for row := 0; row < c.Rows; row++ {
+		if !c.Valid.Get(row) {
 			continue
 		}
-		clear(w.pwc.smallSeen)
-		hashes, spans = tokenfilter.AppendHashesSpans(hashes[:0], spans[:0], v)
-		for k := 0; k < len(spans); k += 2 {
-			tok := v[spans[k]:spans[k+1]]
-			folded := tokenfilter.AppendFolded(w.pwc.smallFold[:0], tok)
-			w.pwc.smallFold = folded
-			if len(folded) == 0 {
-				continue
-			}
-			if len(folded) > maxWordBytes {
-				col.unlisted.Add(folded)
-				col.hasUnlisted = true
-				col.priorUncertain.Add(folded)
-				col.hasPrior = true
-				if col.allASCII && hasNonASCII(folded) {
-					col.allASCII = false
-				}
-
-				continue
-			}
-			if _, dup := w.pwc.smallSeen[string(folded)]; dup {
-				continue
-			}
-			w.pwc.smallSeen[string(folded)] = struct{}{}
-			col.addWord(folded, 1, col.copiedEpoch)
-		}
+		w.observeConstString(col, c.Bytes(row), 1)
 	}
 }
 
@@ -486,7 +555,8 @@ func (w *Writer) observeConstString(col *pwcColBuilder, val []byte, count int) {
 		w.pwc.smallSeen = make(map[string]struct{}, 32)
 	}
 	clear(w.pwc.smallSeen)
-	_, spans := tokenfilter.AppendHashesSpans(nil, nil, val)
+	w.pwc.smallHashes, w.pwc.smallSpans = tokenfilter.AppendHashesSpans(w.pwc.smallHashes[:0], w.pwc.smallSpans[:0], val)
+	spans := w.pwc.smallSpans
 	for k := 0; k < len(spans); k += 2 {
 		tok := val[spans[k]:spans[k+1]]
 		folded := tokenfilter.AppendFolded(w.pwc.smallFold[:0], tok)
@@ -543,6 +613,7 @@ func (w *Writer) observeCopiedWordDir(pathID uint32, dirBytes []byte, colRows in
 	}
 
 	col.initIfNeeded()
+	col.sawWordIndex = true
 	col.colRows += uint64(colRows)
 	col.copiedEpoch++
 	ep := col.copiedEpoch
@@ -631,14 +702,14 @@ func (w *Writer) observeCopiedWordDir(pathID uint32, dirBytes []byte, colRows in
 	}
 }
 
-// observeCopiedBlockWordCounts updates part-wide word counts for every
-// KindString column of a copied block.
-func (w *Writer) observeCopiedBlockWordCounts(src *Part, ents, origStats []byte, srcHasDirLen, srcGroupWI bool) {
+// observeCopiedWordDirs folds staged WordIndex directories of a copied block
+// into part-wide exact word counts. Unindexed KindString columns in the same
+// block are reconciled in sumCopied via observeCopiedUnindexedRef.
+func (w *Writer) observeCopiedWordDirs(ents []byte) {
 	if w.opts.NoWordIndex || w.opts.NoTokenFilter {
 		return
 	}
 	gen := uint32(len(w.index)/indexEntrySize) + 1
-	// Observe staged WordIndexes for KindString columns first.
 	for k := range w.blockWordEntries {
 		e := &w.blockWordEntries[k]
 		if e.pathID == noPath || e.kind != vec.KindString || w.noWords[e.pathID] {
@@ -654,41 +725,112 @@ func (w *Writer) observeCopiedBlockWordCounts(src *Part, ents, origStats []byte,
 		}
 		w.observeCopiedWordDir(e.pathID, w.blockWordDirBuf[e.dirFrom:e.dirTo], colRows, gen)
 	}
-	// Reconcile any KindString column in this copied block that had no WordIndex.
-	for at := 0; at < len(ents); at += dirEntrySize {
-		if vec.Kind(ents[at+4]) != vec.KindString {
-			continue
-		}
-		id := binary.LittleEndian.Uint32(ents[at:])
-		count := int(binary.LittleEndian.Uint32(ents[at+8:]))
-		if count == 0 || w.noWords[id] || w.pwcIsCovered(id, gen) {
-			continue
-		}
-		col := w.pwcCol(id)
-		if col.disqualified {
-			continue
-		}
-		if col.initialized && ents[at+5] == encConst {
-			ref := ColumnRef{
-				Kind:     vec.KindString,
-				enc:      ents[at+5],
-				flags:    ents[at+6],
-				extFlags: ents[at+7],
-				Count:    count,
-			}
-			readStats(origStats, binary.LittleEndian.Uint32(ents[at+24:]), &ref, srcHasDirLen, srcGroupWI)
-			if !ref.bad {
-				w.observeConstString(col, ref.ConstBytes(), count)
+}
 
+// observeCopiedUnindexedRef reconciles one unindexed KindString column of a
+// copied block into part-wide word counts without disqualifying the column.
+// When decodedCounts or decodedCol is true, w.copiedDict (and w.copiedRows for
+// decodedCounts) already holds the decoded data from sumCopied.
+func (w *Writer) observeCopiedUnindexedRef(b *Block, ref *ColumnRef, id uint32, decodedCounts, decodedCol bool) {
+	col := w.pwcCol(id)
+	if col.disqualified {
+		return
+	}
+	if ref.bad || ref.Blob() {
+		w.pwcDisqualify(id)
+
+		return
+	}
+	switch ref.enc {
+	case encConst:
+		col.initIfNeeded()
+		w.observeConstString(col, ref.ConstBytes(), ref.Count)
+
+		return
+	case encDict:
+		if ref.Counted() {
+			if !decodedCounts {
+				rows, err := b.DecodeCounts(ref, &w.copiedDict, w.copiedRows[:0])
+				if err != nil {
+					w.pwcDisqualify(id)
+
+					return
+				}
+				w.copiedRows = rows
+			}
+			col.initIfNeeded()
+			for entry, n := range w.copiedRows {
+				if n == 0 {
+					continue
+				}
+				w.observeConstString(col, w.copiedDict.DictValue(entry), int(n))
+			}
+
+			return
+		}
+		if !decodedCol {
+			if err := b.Decode(ref, &w.copiedDict); err != nil {
+				w.pwcDisqualify(id)
+
+				return
+			}
+		}
+		dictLen := w.copiedDict.DictLen()
+		counts := grow(w.copiedRows, dictLen)
+		clear(counts)
+		if w.copiedDict.Valid == nil {
+			if len(w.copiedDict.Codes8) != 0 {
+				for _, code := range w.copiedDict.Codes8[:w.copiedDict.Rows] {
+					counts[code]++
+				}
+			} else {
+				for _, code := range w.copiedDict.Codes16[:w.copiedDict.Rows] {
+					counts[code]++
+				}
+			}
+		} else {
+			for row := range w.copiedDict.Rows {
+				if w.copiedDict.Valid.Get(row) {
+					counts[w.copiedDict.Code(row)]++
+				}
+			}
+		}
+		w.copiedRows = counts
+		col.initIfNeeded()
+		for entry, n := range counts {
+			if n == 0 {
 				continue
 			}
+			w.observeConstString(col, w.copiedDict.DictValue(entry), int(n))
 		}
+
+		return
+	case encFlat, encTimed, encShared, encSharedResidual:
+		if !col.sawWordIndex && ref.Count > 256 &&
+			(ref.SingleToken() || ref.enc == encShared || ref.enc == encSharedResidual) {
+			w.pwcDisqualify(id)
+
+			return
+		}
+		if !decodedCol {
+			if err := b.Decode(ref, &w.copiedDict); err != nil {
+				w.pwcDisqualify(id)
+
+				return
+			}
+		}
+		col.initIfNeeded()
+		w.observeDecodedStringColumn(col, &w.copiedDict)
+
+		return
+	default:
 		w.pwcDisqualify(id)
 	}
 }
 
 // partWordCountsFooter encodes SEC_PART_WORD_COUNTS for every covered
-// KindString column, or returns nil when no eligible column exists.
+// KindString column that had at least one WordIndex block, or returns nil when
+// no eligible column exists.
 func (w *Writer) partWordCountsFooter() []byte {
 	if w.opts.NoWordIndex || w.opts.NoTokenFilter || len(w.index)/indexEntrySize < minPartWordCountBlocks {
 		return nil
@@ -696,7 +838,7 @@ func (w *Writer) partWordCountsFooter() []byte {
 	colCount := 0
 	for id := range w.pwc.cols {
 		c := &w.pwc.cols[id]
-		if c.initialized && !c.disqualified && c.colRows > 0 && !w.noWords[id] {
+		if c.initialized && !c.disqualified && c.sawWordIndex && c.colRows > 0 && !w.noWords[id] {
 			colCount++
 		}
 	}
@@ -710,7 +852,7 @@ func (w *Writer) partWordCountsFooter() []byte {
 	var wordsBuf []byte
 	for id := range w.pwc.cols {
 		c := &w.pwc.cols[id]
-		if !c.initialized || c.disqualified || c.colRows == 0 || w.noWords[id] {
+		if !c.initialized || c.disqualified || !c.sawWordIndex || c.colRows == 0 || w.noWords[id] {
 			continue
 		}
 		unlisted := c.unlisted
