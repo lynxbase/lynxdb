@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"math/rand"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
@@ -424,6 +426,391 @@ func BenchmarkGroupBatchBooleanWordCounts(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
+		})
+	}
+}
+
+// buildSelectiveGroupWordStore creates a single-part multi-group store where
+// rare q02/q08/q18 tokens appear only in a small subset of blocks inside one
+// filter group, matching selective ServiceName-sorted 10B log workloads.
+func buildSelectiveGroupWordStore(tb testing.TB, blocks, blockRows, groupBlocks int) (*colstore.Store, int64, int64) {
+	tb.Helper()
+	s, err := colstore.OpenStore(filepath.Join(tb.TempDir(), "store"), colstore.StoreOptions{
+		BlockRows:     blockRows,
+		BufferBytes:   128 << 20,
+		MergeFanIn:    8,
+		FlushInterval: -1,
+		Part: part.Options{
+			FilterGroupBlocks: groupBlocks,
+			FilterGroupBytes:  part.CompactFilterGroupBytes,
+		},
+	})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(func() { _ = s.Close() })
+
+	rng := rand.New(rand.NewSource(10101))
+	ts := int64(1_700_000_000_000_000_000)
+	var midStart, midEnd int64
+	err = s.Load(context.Background(), 0, 1, func(l *colstore.Loader) error {
+		for bi := range blocks {
+			bch := l.Batch()
+			nbytes := 0
+			// Place selective hits ONLY inside blocks [130..184] (group 2 when groupBlocks=64).
+			hasQ02 := bi == 130 || bi == 131
+			hasQ08 := bi == 130 || bi == 135 || bi == 140 || bi == 145
+			hasQ18 := bi >= 132 && bi <= 184 && (bi-132)%8 == 0
+			for i := range blockRows {
+				if bi == 128 && i == 0 {
+					midStart = ts
+				}
+				if bi == 191 && i == blockRows-1 {
+					midEnd = ts
+				}
+				var sb strings.Builder
+				sb.WriteString("http request completed status ok service gateway worker")
+				if hasQ02 && i%32 == 0 {
+					sb.WriteString(" payment")
+				}
+				if hasQ08 && i%32 == 1 {
+					switch (bi + i) % 8 {
+					case 0:
+						sb.WriteString(" timeout")
+					case 1:
+						sb.WriteString(" exception")
+					case 2:
+						sb.WriteString(" refused")
+					case 3:
+						sb.WriteString(" send")
+					case 4:
+						sb.WriteString(" confirmation")
+					case 5:
+						sb.WriteString(" email")
+					case 6:
+						sb.WriteString(" expected")
+					default:
+						sb.WriteString(" deadline")
+					}
+				}
+				if hasQ18 && i%16 == 2 {
+					switch i % 3 {
+					case 0:
+						sb.WriteString(" connect")
+					case 1:
+						sb.WriteString(" connected")
+					default:
+						sb.WriteString(" connection")
+					}
+				}
+				if bi%5 == 0 && i%11 == 0 {
+					sb.WriteString(" error")
+				}
+				if bi%7 == 0 && i%13 == 0 {
+					sb.WriteString(" failed")
+				}
+				fmt.Fprintf(&sb, " req=%016x", rng.Uint64())
+				doc := fmt.Sprintf(`{"ts":%d,"ServiceName":"svc-%02d","Body":%q}`, ts, bi/64, sb.String())
+				if err := bch.AddJSON([]byte(doc), ts); err != nil {
+					return err
+				}
+				ts += 1_000_000
+				nbytes += len(doc) + 1
+			}
+			bch.Bytes = nbytes
+			if err := l.Put(bch); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		tb.Fatal(err)
+	}
+
+	return s, midStart, midEnd
+}
+
+func overlapBytes(a, b [2]int) int64 {
+	lo := max(a[0], b[0])
+	hi := min(a[1], b[1])
+	if hi <= lo {
+		return 0
+	}
+
+	return int64(hi - lo)
+}
+
+func TestCountGroupWordsSelectiveReadAheadAndParity(t *testing.T) {
+	t.Parallel()
+	// 256 blocks = 4 filter groups x 64 blocks.
+	s, midStart, midEnd := buildSelectiveGroupWordStore(t, 256, 1024, 64)
+	snap, err := s.ReadSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Release()
+
+	parts := snap.Parts()
+	if len(parts) != 1 {
+		t.Fatalf("expected 1 part, got %d", len(parts))
+	}
+	p, lease, err := snap.PinPart(context.Background(), parts[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	if p.NumGroups() != 4 {
+		t.Fatalf("NumGroups = %d, want 4", p.NumGroups())
+	}
+	bodyID, ok := p.PathID("Body")
+	if !ok {
+		t.Fatal("missing Body path")
+	}
+
+	// Discover exact GroupWordDirs byte ranges per group using AheadWordDirs.
+	groupDirSpans := make([][2]int, p.NumGroups())
+	var totalGroupWordDirs int64
+	for gi := range p.NumGroups() {
+		p.ForgetReadAhead()
+		var span [2]int
+		p.SetReadAhead(func(off, n int) { span = [2]int{off, off + n} })
+		p.AheadWordDirs(gi, bodyID)
+		p.SetReadAhead(nil)
+		if span[1] <= span[0] {
+			t.Fatalf("group %d missing GroupWordDirs for Body", gi)
+		}
+		groupDirSpans[gi] = span
+		totalGroupWordDirs += int64(span[1] - span[0])
+	}
+
+	countOf := func(f *exec.Expr) exec.Node {
+		return &exec.Aggregate{
+			Input: &exec.Scan{Filter: f},
+			Aggs:  []exec.Agg{{Name: "n", Func: exec.Count}},
+		}
+	}
+	mWord := func(w string) *exec.Expr { return exec.Match(anyOf("Body"), tokenfilter.Word(w).IgnoreCase()) }
+	mPfx := func(pfx string) *exec.Expr { return exec.Match(anyOf("Body"), tokenfilter.Prefix(pfx).IgnoreCase()) }
+	mustRe := func(expr string) tokenfilter.Pattern {
+		pat, err := tokenfilter.TokenRegexp(expr)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return pat.IgnoreCase()
+	}
+	or8 := exec.Or(
+		mWord("payment"), mWord("exception"), mWord("refused"), mWord("send"),
+		mWord("confirmation"), mWord("email"), mWord("expected"), mWord("deadline"),
+	)
+
+	selectiveCases := []struct {
+		name           string
+		filter         *exec.Expr
+		maxAdvisedFrac float64
+		zeroGroups     []int
+		activeGroup    int // >= 0 asserts this group actually advised > 0 GroupWordDirs bytes via countGroupWords
+	}{
+		{"q02_payment_and", exec.And(mWord("payment"), mWord("completed")), 0.05, []int{0, 1, 3}, 2},
+		{"q08_or8", or8, 0.20, []int{0, 1, 3}, 2},
+		{"q18_regexp_conn", exec.Match(anyOf("Body"), mustRe("conn.*")), 0.25, []int{0, 1, 3}, 2},
+		{"prefix_conn", mPfx("conn"), 0.25, []int{0, 1, 3}, 2},
+		{"zero_hit_word", exec.And(mWord("neverpresenttokenxyz"), mWord("completed")), 0.0001, []int{0, 1, 2, 3}, -1},
+	}
+
+	for _, tc := range selectiveCases {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := countOf(tc.filter)
+			// Verify bit-for-bit parity against standard scan.
+			agreeCompare(t, snap, plan, false, tc.name)
+
+			// Verify cold GroupWordDirs readAhead reduction with both Workers=4 and Workers=8 (sub-job split!).
+			for _, workers := range []int{4, 8} {
+				var mu sync.Mutex
+				var asked [][2]int
+				p.SetReadAhead(func(off, n int) {
+					mu.Lock()
+					asked = append(asked, [2]int{off, off + n})
+					mu.Unlock()
+				})
+				p.ForgetReadAhead()
+
+				if _, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: workers, Forgetful: true}); err != nil {
+					t.Fatal(err)
+				}
+				p.SetReadAhead(nil)
+
+				perGroup := make([]int64, len(groupDirSpans))
+				var totalAdvised int64
+				for _, sp := range asked {
+					for gi, gs := range groupDirSpans {
+						if ov := overlapBytes(sp, gs); ov > 0 {
+							perGroup[gi] += ov
+							totalAdvised += ov
+						}
+					}
+				}
+				for _, zgi := range tc.zeroGroups {
+					if perGroup[zgi] != 0 {
+						t.Fatalf("%s (workers=%d): non-matching group %d advised %d GroupWordDirs bytes, want 0",
+							tc.name, workers, zgi, perGroup[zgi])
+					}
+				}
+				if tc.activeGroup >= 0 && perGroup[tc.activeGroup] == 0 {
+					t.Fatalf("%s (workers=%d): expected matching group %d to advise >0 GroupWordDirs bytes",
+						tc.name, workers, tc.activeGroup)
+				}
+				frac := float64(totalAdvised) / float64(totalGroupWordDirs)
+				if frac > tc.maxAdvisedFrac {
+					t.Fatalf("%s (workers=%d): advised %d/%d GroupWordDirs bytes (%.2f%%), want <= %.2f%%",
+						tc.name, workers, totalAdvised, totalGroupWordDirs, 100*frac, 100*tc.maxAdvisedFrac)
+				}
+			}
+		})
+	}
+
+	// Verify >64-block groups (128 blocks/group), boundary time windows, AtLeast,
+	// NOT, and Misses cache repeat runs all match standard scan exactly.
+	sLarge, _, _ := buildSelectiveGroupWordStore(t, 256, 1024, 128)
+	snapLarge, err := sLarge.ReadSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapLarge.Release()
+	pLarge, leaseLarge, err := snapLarge.PinPart(context.Background(), snapLarge.Parts()[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer leaseLarge.Release()
+	if pLarge.NumGroups() != 2 {
+		t.Fatalf("large-group NumGroups = %d, want 2", pLarge.NumGroups())
+	}
+	extraCases := []struct {
+		name   string
+		filter *exec.Expr
+	}{
+		{"128blk_q02", mWord("payment")},
+		{"128blk_q08", or8},
+		{"128blk_q18", exec.Match(anyOf("Body"), mustRe("conn.*"))},
+		{"128blk_atleast_2of3", exec.AtLeast(2, mWord("error"), mWord("failed"), mWord("payment"))},
+		{"128blk_not_payment", exec.Not(mWord("payment"))},
+		{"128blk_straddling_window", exec.And(
+			or8,
+			exec.Ge(exec.Time(), exec.Int(midStart-500_000_000)),
+			exec.Le(exec.Time(), exec.Int(midEnd+500_000_000)),
+		)},
+	}
+	for _, tc := range extraCases {
+		t.Run(tc.name, func(t *testing.T) {
+			agreeCompare(t, snapLarge, countOf(tc.filter), false, tc.name)
+			// Repeat with Workers=8 (triggers sub-job split across 128-block groups)
+			// and Forgetful=false (populates and reuses Misses cache).
+			r1, err := exec.Run(context.Background(), snapLarge, countOf(tc.filter), exec.Options{Workers: 8, Forgetful: false})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r2, err := exec.Run(context.Background(), snapLarge, countOf(tc.filter), exec.Options{Workers: 8, Forgetful: false})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(resultRows(r1), resultRows(r2)) {
+				t.Fatalf("%s Misses repeat mismatch: %v vs %v", tc.name, resultRows(r1), resultRows(r2))
+			}
+		})
+	}
+}
+
+func BenchmarkCountGroupWordsSelectiveQ02Q08Q18(b *testing.B) {
+	s, _, _ := buildSelectiveGroupWordStore(b, 256, 1024, 64)
+	snap, err := s.ReadSnapshot(context.Background())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer snap.Release()
+
+	p, lease, err := snap.PinPart(context.Background(), snap.Parts()[0])
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer lease.Release()
+	bodyID, _ := p.PathID("Body")
+
+	groupDirSpans := make([][2]int, p.NumGroups())
+	var totalGroupWordDirs int64
+	for gi := range p.NumGroups() {
+		p.ForgetReadAhead()
+		var span [2]int
+		p.SetReadAhead(func(off, n int) { span = [2]int{off, off + n} })
+		p.AheadWordDirs(gi, bodyID)
+		p.SetReadAhead(nil)
+		groupDirSpans[gi] = span
+		totalGroupWordDirs += int64(span[1] - span[0])
+	}
+
+	countOf := func(f *exec.Expr) exec.Node {
+		return &exec.Aggregate{
+			Input: &exec.Scan{Filter: f},
+			Aggs:  []exec.Agg{{Name: "n", Func: exec.Count}},
+		}
+	}
+	mWord := func(w string) *exec.Expr { return exec.Match(anyOf("Body"), tokenfilter.Word(w).IgnoreCase()) }
+	mustRe := func(expr string) tokenfilter.Pattern {
+		pat, err := tokenfilter.TokenRegexp(expr)
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		return pat.IgnoreCase()
+	}
+	or8 := exec.Or(
+		mWord("payment"), mWord("exception"), mWord("refused"), mWord("send"),
+		mWord("confirmation"), mWord("email"), mWord("expected"), mWord("deadline"),
+	)
+
+	cases := []struct {
+		name string
+		plan exec.Node
+	}{
+		{"q02_payment_and", countOf(exec.And(mWord("payment"), mWord("completed")))},
+		{"q08_or8", countOf(or8)},
+		{"q18_regexp_conn", countOf(exec.Match(anyOf("Body"), mustRe("conn.*")))},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			// Measure exact cold GroupWordDirs readAhead bytes once.
+			var mu sync.Mutex
+			var dirAdvised int64
+			p.SetReadAhead(func(off, n int) {
+				sp := [2]int{off, off + n}
+				var ov int64
+				for _, gs := range groupDirSpans {
+					ov += overlapBytes(sp, gs)
+				}
+				if ov > 0 {
+					mu.Lock()
+					dirAdvised += ov
+					mu.Unlock()
+				}
+			})
+			p.ForgetReadAhead()
+			if _, err := exec.Run(context.Background(), snap, tc.plan, exec.Options{Workers: 4, Forgetful: true}); err != nil {
+				b.Fatal(err)
+			}
+			p.SetReadAhead(nil)
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if _, err := exec.Run(context.Background(), snap, tc.plan, exec.Options{Workers: 4, Forgetful: true}); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(dirAdvised), "dir_advised_B/op")
+			b.ReportMetric(100*float64(dirAdvised)/float64(totalGroupWordDirs), "dir_advised_%")
+			b.ReportMetric(float64(totalGroupWordDirs), "dir_total_B/op")
 		})
 	}
 }
