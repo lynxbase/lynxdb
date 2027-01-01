@@ -976,13 +976,75 @@ func (c *PartWordCounts) view(curBuf *[maxWordBytes]byte) WordIndex {
 // Find returns the exact part-wide row count for folded word when settled:
 // either word is listed, or complete / UnlistedSummary proves word is absent.
 func (c *PartWordCounts) Find(word []byte) (rows uint64, settled bool) {
-	var curBuf [maxWordBytes]byte
-	x := c.view(&curBuf)
-	if id, ok := x.Find(word); ok {
+	if id, ok := c.findID(word); ok {
 		return c.rows[id], true
 	}
 	if c.complete || !c.summary.MayMatchExact(word) {
 		return 0, true
+	}
+
+	return 0, false
+}
+
+func (c *PartWordCounts) bucket(k int) (at, end int) {
+	at = int(binary.LittleEndian.Uint32(c.buckets[4*k:]))
+	end = len(c.words)
+	if 4*k+4 < len(c.buckets) {
+		end = int(binary.LittleEndian.Uint32(c.buckets[4*k+4:]))
+	}
+
+	return at, end
+}
+
+func (c *PartWordCounts) findID(word []byte) (int, bool) {
+	nBuckets := len(c.buckets) / 4
+	lo, hi := 0, nBuckets
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		at, end := c.bucket(mid)
+		n := int(c.words[at])
+		if at+1+n <= end && bytes.Compare(c.words[at+1:at+1+n], word) <= 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo == 0 {
+		return 0, false
+	}
+	k := lo - 1
+	at, end := c.bucket(k)
+	n := int(c.words[at])
+	if at+1+n > end {
+		return 0, false
+	}
+	var curBuf [maxWordBytes]byte
+	if n > len(curBuf) {
+		return 0, false
+	}
+	copy(curBuf[:n], c.words[at+1:at+1+n])
+	curLen := n
+	at += 1 + n
+	limit := min((k+1)*wordBucket, len(c.rows))
+	for i := k * wordBucket; i < limit; i++ {
+		if i > k*wordBucket {
+			if at+2 > end {
+				return 0, false
+			}
+			shared, more := int(c.words[at]), int(c.words[at+1])
+			if shared > curLen || shared+more > len(curBuf) || at+2+more > end {
+				return 0, false
+			}
+			copy(curBuf[shared:shared+more], c.words[at+2:at+2+more])
+			curLen = shared + more
+			at += 2 + more
+		}
+		switch cmp := bytes.Compare(curBuf[:curLen], word); {
+		case cmp == 0:
+			return i, true
+		case cmp > 0:
+			return 0, false
+		}
 	}
 
 	return 0, false
