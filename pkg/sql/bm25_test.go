@@ -22,6 +22,10 @@ func TestBM25TopN(t *testing.T) {
 		{"SELECT id FROM logs WHERE MATCH(Body,'a') OR status=400 ORDER BY BM25(Body,'a') DESC LIMIT 10", "OR", false},
 		{"SELECT id FROM logs WHERE MATCH(Body,'a') ORDER BY BM25(Body,'b') DESC LIMIT 10", "Filter(SEARCH_WORD", false},
 		{"SELECT id FROM logs WHERE Body @@ ts_any(['a','b','c'],2) ORDER BY BM25(logs.tableoid) DESC LIMIT 10", "minimum_should_match=2", true},
+		{"SELECT id FROM logs WHERE Body @@ ts_regexp('conn.*') ORDER BY BM25(logs.tableoid) DESC LIMIT 10", `SEARCH_PREFIX(Body, "conn")`, true},
+		{"SELECT id FROM logs WHERE Body @@ ts_like('conn%') ORDER BY BM25(logs.tableoid) DESC LIMIT 10", `SEARCH_PREFIX(Body, "conn")`, true},
+		{"SELECT id FROM logs WHERE id @@@ paradedb.regex('Body', 'payment') ORDER BY pdb.score(id) DESC LIMIT 10", `SEARCH_WORD(Body, "payment")`, true},
+		{"SELECT id FROM logs WHERE Body @@ ts_regexp('conn.*|charg.*') ORDER BY BM25(logs.tableoid) DESC LIMIT 10", `SEARCH_TOKEN_REGEX(Body, "conn.*|charg.*")`, true},
 		{"SELECT BM25(Body,'a') AS relevance, count(*) FROM logs GROUP BY BM25(Body,'a')", "BM25(OR", false},
 	} {
 		r, err := sql.Compile(tc.q)

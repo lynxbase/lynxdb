@@ -259,6 +259,11 @@ func TestLoweringMatrixConstructs(t *testing.T) {
 			query:    `SELECT * FROM logs WHERE MATCH(body, 'timeout') AND MATCH_PHRASE(body, 'connection refused', 2)`,
 			contains: []string{`SEARCH_WORD(body, "timeout")`, `SEARCH_PHRASE(body, "connection refused", slop=2)`},
 		},
+		{
+			name:     "search_canonicalization_at_lowering",
+			query:    `SELECT * FROM logs WHERE body @@ ts_regexp('conn.*') AND body @@ ts_regexp('payment') AND body @@ ts_like('charg%') AND body @@ ts_like('timeout') AND MATCH_PHRASE(body, 'error', 2)`,
+			contains: []string{`SEARCH_PREFIX(body, "conn")`, `SEARCH_WORD(body, "payment")`, `SEARCH_PREFIX(body, "charg")`, `SEARCH_WORD(body, "timeout")`, `SEARCH_WORD(body, "error")`},
+		},
 	}
 
 	for _, tc := range cases {

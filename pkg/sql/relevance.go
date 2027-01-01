@@ -134,7 +134,11 @@ func (b *exprBinder) lowerParadeCall(m *ast.MatchExpr, lhs *ir.FieldRef, call *a
 		if err != nil || pat == "" {
 			return nil, semanticErr(call.Args[1], "paradedb.regex: pattern must be a non-empty string literal")
 		}
-		return &ir.Search{Mode: ir.SearchTokenRegex, Field: qualPrefix + field, Pattern: pat}, nil
+		s := &ir.Search{Mode: ir.SearchTokenRegex, Field: qualPrefix + field, Pattern: pat}
+		if cs, ok := ir.CanonicalizeSearch(s); ok {
+			return cs, nil
+		}
+		return s, nil
 
 	case "fuzzy_term":
 		if len(call.Args) < 2 {
@@ -303,7 +307,11 @@ func (b *exprBinder) lowerSereneRHS(field string, rhs ast.Expr) (ir.Expr, error)
 			if err != nil || pat == "" {
 				return nil, semanticErr(x.Args[0], "ts_regexp: pattern must be a non-empty string literal")
 			}
-			return &ir.Search{Mode: ir.SearchTokenRegex, Field: field, Pattern: pat}, nil
+			s := &ir.Search{Mode: ir.SearchTokenRegex, Field: field, Pattern: pat}
+			if cs, ok := ir.CanonicalizeSearch(s); ok {
+				return cs, nil
+			}
+			return s, nil
 
 		case "ts_starts_with":
 			if len(x.Args) != 1 {
@@ -337,8 +345,11 @@ func (b *exprBinder) lowerSereneRHS(field string, rhs ast.Expr) (ir.Expr, error)
 			if err != nil || pat == "" {
 				return nil, semanticErr(x.Args[0], "ts_like: pattern must be a non-empty string literal")
 			}
-			glob := sqlLikeToGlob(pat)
-			return &ir.Search{Mode: ir.SearchGlob, Field: field, Pattern: glob}, nil
+			s := &ir.Search{Mode: ir.SearchGlob, Field: field, Pattern: sqlLikeToGlob(pat)}
+			if cs, ok := ir.CanonicalizeSearch(s); ok {
+				return cs, nil
+			}
+			return s, nil
 
 		default:
 			return nil, unsupportedFunction(x, "unsupported text-search function %s", x.Name)
@@ -497,7 +508,11 @@ func makePhraseSearch(field string, tokens []string, slop int) ir.Expr {
 	if len(tokens) == 1 && slop == 0 {
 		return &ir.Search{Mode: ir.SearchWord, Field: field, Pattern: tokens[0]}
 	}
-	return &ir.Search{Mode: ir.SearchPhrase, Field: field, Pattern: strings.Join(tokens, " "), Slop: slop}
+	s := &ir.Search{Mode: ir.SearchPhrase, Field: field, Pattern: strings.Join(tokens, " "), Slop: slop}
+	if cs, ok := ir.CanonicalizeSearch(s); ok {
+		return cs
+	}
+	return s
 }
 
 func tokenizeSearch(s string) []string {

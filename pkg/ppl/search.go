@@ -198,16 +198,10 @@ func (c *compiler) searchPredicate(e ast.SearchExpr, s ir.Schema) (ir.Expr, erro
 func textSearch(n *ast.SearchText) ir.Expr {
 	text := n.Text
 	if !n.Quoted && strings.ContainsAny(text, "*?") {
-		if strings.HasSuffix(text, "*") && !strings.ContainsAny(text[:len(text)-1], "*?") {
-			prefix := text[:len(text)-1]
-			if len(tokenize(prefix)) == 1 && tokenize(prefix)[0] == prefix {
-				return &ir.Search{Mode: ir.SearchPrefix, Pattern: prefix}
-			}
-		}
 		if text == "*" {
 			return ir.BoolLit(true)
 		}
-		return &ir.Search{Mode: ir.SearchGlob, Pattern: text}
+		return globSearch("", text)
 	}
 	if tokens := tokenize(text); len(tokens) != 0 {
 		return phraseSearch("", tokens, 0, false)
