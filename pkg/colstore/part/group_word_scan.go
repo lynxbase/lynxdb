@@ -6,6 +6,7 @@ import (
 	"hash/crc32"
 	"math"
 	"math/bits"
+	"sync/atomic"
 
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -78,6 +79,15 @@ func (p *Part) GroupBlockRange(g int) (start, end int) {
 	return start, lo
 }
 
+// GroupBlockEntry holds block-directory metadata resolved for one block in a
+// GroupWordCursor batch before binding its WordIndex.
+type GroupBlockEntry struct {
+	Blk    int
+	Rows   int
+	Status GroupBlockStatus
+	Ref    ColumnRef
+}
+
 // GroupWordCursor binds WordIndex instances across blocks of a single filter
 // group for one (pathID, vec.KindString) column without calling OpenBlock or
 // allocating per-block column tables.
@@ -86,6 +96,7 @@ type GroupWordCursor struct {
 	p          *Part
 	g          *filterGroup
 	col        *groupWordCol
+	colIdx     int
 	pathID     uint32
 	hasDirLen  bool
 	colDirs    []byte
@@ -96,31 +107,51 @@ type GroupWordCursor struct {
 	blkPinned  bool
 }
 
-// Init binds c to filter group groupIdx of p for (pathID, vec.KindString),
-// advising or pinning the group's contiguous GroupWordDirs run once.
-// Returns (false, nil) if the group has no WordIndex run for pathID.
-func (c *GroupWordCursor) Init(ctx context.Context, p *Part, groupIdx int, pathID uint32) (bool, error) {
+// InitLazy binds c to filter group groupIdx of p for (pathID, vec.KindString)
+// without advising or pinning GroupWordDirs. Call PrepareBlocks with surviving
+// blocks to issue subrange read-ahead or pins, or call Init for full-group
+// eager setup. Returns false if the group has no WordIndex run for pathID.
+func (c *GroupWordCursor) InitLazy(ctx context.Context, p *Part, groupIdx int, pathID uint32) bool {
 	c.releaseBlkPin()
 	c.releaseGroupPin()
 	if !p.hasGroupWordIndex() || groupIdx < 0 || groupIdx >= len(p.groups) {
-		return false, nil
+		return false
 	}
 	g := &p.groups[groupIdx]
 	ci, col := g.findWordCol(pathID, vec.KindString)
 	if col == nil || col.dirsLen == 0 {
-		return false, nil
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	c.ctx = ctx
 	c.p = p
 	c.g = g
 	c.col = col
+	c.colIdx = ci
 	c.pathID = pathID
 	c.hasDirLen = p.compatFlags&CompatIndexDirLen != 0
+	c.colDirs = nil
+	c.colDirsOff = 0
+
+	return true
+}
+
+// Init binds c to filter group groupIdx of p for (pathID, vec.KindString),
+// advising or pinning the group's contiguous GroupWordDirs run once.
+// Returns (false, nil) if the group has no WordIndex run for pathID.
+func (c *GroupWordCursor) Init(ctx context.Context, p *Part, groupIdx int, pathID uint32) (bool, error) {
+	if !c.InitLazy(ctx, p, groupIdx, pathID) {
+		return false, nil
+	}
+	g := c.g
+	col := c.col
 	c.colDirsOff = col.dirsOff
 
 	absOff := g.wordDirsOff + col.dirsOff
 	if p.blocks != nil {
-		word, bit := &g.wordDirsAdvised[ci>>6], uint64(1)<<(uint(ci)&63)
+		word, bit := &g.wordDirsAdvised[c.colIdx>>6], uint64(1)<<(uint(c.colIdx)&63)
 		if p.readAhead != nil && word.Load()&bit == 0 {
 			word.Or(bit)
 			p.readAhead(int(absOff), int(col.dirsLen))
@@ -133,7 +164,7 @@ func (c *GroupWordCursor) Init(ctx context.Context, p *Part, groupIdx int, pathI
 		return false, ErrCorrupt
 	}
 	if col.dirsLen <= maxGroupWordDirsPin {
-		view, err := p.source.PinRange(ctx, int64(absOff), int64(col.dirsLen))
+		view, err := p.source.PinRange(c.ctx, int64(absOff), int64(col.dirsLen))
 		if err != nil {
 			return false, err
 		}
@@ -150,6 +181,171 @@ func (c *GroupWordCursor) Init(ctx context.Context, p *Part, groupIdx int, pathI
 	}
 
 	return true, nil
+}
+
+// PrepareBlocks resolves block directories for blks (ascending block indices
+// within c's filter group) into dst and issues GroupWordDirs read-ahead or a
+// single tight PinRange covering only the GroupBlockIndexed entries.
+func (c *GroupWordCursor) PrepareBlocks(blks []int, dst []GroupBlockEntry) ([]GroupBlockEntry, error) {
+	c.releaseBlkPin()
+	c.releaseGroupPin()
+	c.colDirs = nil
+	c.colDirsOff = 0
+	if len(blks) == 0 {
+		return dst, nil
+	}
+	startIdx := len(dst)
+	hasIndexed := false
+	for _, blk := range blks {
+		status, rows, ref, err := c.resolveBlockDir(blk)
+		if err != nil {
+			return nil, err
+		}
+		if status == GroupBlockIndexed {
+			hasIndexed = true
+		}
+		dst = append(dst, GroupBlockEntry{
+			Blk:    blk,
+			Rows:   rows,
+			Status: status,
+			Ref:    ref,
+		})
+	}
+	if !hasIndexed {
+		return dst, nil
+	}
+
+	p := c.p
+	g := c.g
+	col := c.col
+	batch := dst[startIdx:]
+	if p.blocks != nil {
+		absBase := g.wordDirsOff + col.dirsOff
+		c.colDirs = p.blocks[absBase : absBase+col.dirsLen]
+		c.colDirsOff = col.dirsOff
+		if p.readAhead != nil {
+			gWord, gBit := &g.wordDirsAdvised[c.colIdx>>6], uint64(1)<<(uint(c.colIdx)&63)
+			if gWord.Load()&gBit == 0 {
+				c.adviseIndexedDirsLocal(batch, gWord, gBit)
+			}
+		}
+
+		return dst, nil
+	}
+	if p.source == nil {
+		return nil, ErrCorrupt
+	}
+
+	colEnd := col.dirsOff + col.dirsLen
+	var subOff, subEnd uint64
+	validSpan := false
+	for i := range batch {
+		e := &batch[i]
+		if e.Status != GroupBlockIndexed {
+			continue
+		}
+		dirOff := uint64(e.Ref.wordDirOff)
+		dirEnd := dirOff + uint64(e.Ref.indexDir)
+		if dirOff < col.dirsOff || dirEnd > colEnd {
+			validSpan = false
+
+			break
+		}
+		if !validSpan {
+			subOff, subEnd = dirOff, dirEnd
+			validSpan = true
+		} else {
+			if dirOff < subOff {
+				subOff = dirOff
+			}
+			if dirEnd > subEnd {
+				subEnd = dirEnd
+			}
+		}
+	}
+	if validSpan && subEnd > subOff && subEnd-subOff <= maxGroupWordDirsPin {
+		absOff := g.wordDirsOff + subOff
+		pinLen := subEnd - subOff
+		view, err := p.source.PinRange(c.ctx, int64(absOff), int64(pinLen))
+		if err != nil {
+			return nil, err
+		}
+		if uint64(len(view.Data)) != pinLen {
+			view.Release()
+
+			return nil, ErrCorrupt
+		}
+		c.pinView = view
+		c.pinned = true
+		c.colDirs = view.Data
+		c.colDirsOff = subOff
+	}
+
+	return dst, nil
+}
+
+// adviseIndexedDirsLocal issues coalesced subrange readAhead calls for indexed
+// entries whose per-slot advisedIndexDir bit is unset. It sets g.wordDirsAdvised
+// only if a single advised span covers the entire col.dirsLen so partial group
+// advice never suppresses advice for other sub-jobs or fallback scans.
+func (c *GroupWordCursor) adviseIndexedDirsLocal(entries []GroupBlockEntry, gWord *atomic.Uint64, gBit uint64) {
+	p := c.p
+	g := c.g
+	col := c.col
+	colEnd := col.dirsOff + col.dirsLen
+	gap := uint64(p.coalesceGap())
+	fullFrom := g.wordDirsOff + col.dirsOff
+	fullTo := g.wordDirsOff + colEnd
+
+	haveSpan := false
+	var curFrom, curTo uint64
+	coveredFull := false
+
+	for i := range entries {
+		e := &entries[i]
+		if e.Status != GroupBlockIndexed || e.Ref.indexDir == 0 {
+			continue
+		}
+		dirOff := uint64(e.Ref.wordDirOff)
+		dirEnd := dirOff + uint64(e.Ref.indexDir)
+		if dirOff < col.dirsOff || dirEnd > colEnd {
+			continue
+		}
+		word, bit := soundBit(p.advisedIndexDir, e.Ref.slot)
+		if word.Load()&bit != 0 {
+			continue
+		}
+		word.Or(bit)
+		absFrom := g.wordDirsOff + dirOff
+		absTo := g.wordDirsOff + dirEnd
+		if !haveSpan {
+			curFrom, curTo = absFrom, absTo
+			haveSpan = true
+
+			continue
+		}
+		if absFrom >= curFrom && absFrom <= curTo+gap {
+			if absTo > curTo {
+				curTo = absTo
+			}
+
+			continue
+		}
+		p.readAhead(int(curFrom), int(curTo-curFrom))
+		if curFrom == fullFrom && curTo == fullTo {
+			coveredFull = true
+		}
+		curFrom, curTo = absFrom, absTo
+	}
+	if haveSpan {
+		p.readAhead(int(curFrom), int(curTo-curFrom))
+		if curFrom == fullFrom && curTo == fullTo {
+			coveredFull = true
+		}
+	}
+	if coveredFull {
+		gWord.Or(gBit)
+	}
 }
 
 // Close releases any remote range pins held by c.
@@ -178,10 +374,7 @@ func (c *GroupWordCursor) releaseBlkPin() {
 	}
 }
 
-// BindBlock resolves (c.pathID, vec.KindString) in block blk and, when indexed,
-// binds x directly to its GroupWordDirs entry without opening a full Block.
-func (c *GroupWordCursor) BindBlock(blk int, x *WordIndex) (GroupBlockStatus, int, ColumnRef, error) {
-	c.releaseBlkPin()
+func (c *GroupWordCursor) resolveBlockDir(blk int) (GroupBlockStatus, int, ColumnRef, error) {
 	p := c.p
 	e := p.index[blk*indexEntrySize:]
 	rows := int(binary.LittleEndian.Uint32(e[0:]))
@@ -243,24 +436,40 @@ func (c *GroupWordCursor) BindBlock(blk int, x *WordIndex) (GroupBlockStatus, in
 		return GroupBlockFallback, rows, ref, nil
 	}
 
+	return GroupBlockIndexed, rows, ref, nil
+}
+
+func (c *GroupWordCursor) bindIndexedRef(rows int, ref ColumnRef, x *WordIndex) error {
+	p := c.p
 	g := c.g
 	var dirBuf []byte
 	if c.colDirs != nil {
 		relOff := uint64(ref.wordDirOff) - c.colDirsOff
 		if uint64(ref.wordDirOff) < c.colDirsOff || relOff+uint64(ref.indexDir) > uint64(len(c.colDirs)) {
-			return GroupBlockFallback, 0, ColumnRef{}, ErrCorrupt
+			return ErrCorrupt
 		}
 		dirBuf = c.colDirs[relOff : relOff+uint64(ref.indexDir)]
+	} else if p.blocks != nil {
+		col := c.col
+		dirOff := uint64(ref.wordDirOff)
+		dirEnd := dirOff + uint64(ref.indexDir)
+		if dirOff < col.dirsOff || dirEnd > col.dirsOff+col.dirsLen {
+			return ErrCorrupt
+		}
+		dirBuf = p.blocks[g.wordDirsOff+dirOff : g.wordDirsOff+dirEnd]
 	} else {
+		if p.source == nil {
+			return ErrCorrupt
+		}
 		dirAbsOff := g.wordDirsOff + uint64(ref.wordDirOff)
 		view, perr := p.source.PinRange(c.ctx, int64(dirAbsOff), int64(ref.indexDir))
 		if perr != nil {
-			return GroupBlockFallback, 0, ColumnRef{}, perr
+			return perr
 		}
 		if len(view.Data) != int(ref.indexDir) {
 			view.Release()
 
-			return GroupBlockFallback, 0, ColumnRef{}, ErrCorrupt
+			return ErrCorrupt
 		}
 		c.blkView = view
 		c.blkPinned = true
@@ -279,12 +488,12 @@ func (c *GroupWordCursor) BindBlock(blk int, x *WordIndex) (GroupBlockStatus, in
 		var ok bool
 		words, lists, wordBytes, ok = ref.indexDirShape(dirBuf, true, g.wordListsLen)
 		if !ok {
-			return GroupBlockFallback, 0, ColumnRef{}, ErrCorrupt
+			return ErrCorrupt
 		}
 		tr := dirBuf[len(dirBuf)-indexTrailer:]
 		if soundWord.Load()&soundBitMask == 0 {
 			if crc32.Checksum(dirBuf[:len(dirBuf)-4], castagnoli) != binary.LittleEndian.Uint32(tr[24:]) {
-				return GroupBlockFallback, 0, ColumnRef{}, ErrCorrupt
+				return ErrCorrupt
 			}
 		}
 	}
@@ -294,7 +503,7 @@ func (c *GroupWordCursor) BindBlock(blk int, x *WordIndex) (GroupBlockStatus, in
 		universe = ref.Count
 	}
 	if err := bindWordDirChecked(dirBuf, words, lists, wordBytes, 12, universe, ref.enc == encDict, wasVerified, x); err != nil {
-		return GroupBlockFallback, 0, ColumnRef{}, err
+		return err
 	}
 	if !wasVerified {
 		soundWord.Or(soundBitMask)
@@ -309,6 +518,32 @@ func (c *GroupWordCursor) BindBlock(blk int, x *WordIndex) (GroupBlockStatus, in
 	x.lists = nil
 	if x.secCount == 0 && p.blocks != nil {
 		x.lists = p.blocks[g.wordListsOff+uint64(ref.wordListsOff) : g.wordListsOff+uint64(ref.wordListsOff)+uint64(lists)]
+	}
+
+	return nil
+}
+
+// BindResolved binds x to the WordIndex of an already-resolved GroupBlockIndexed
+// entry returned by PrepareBlocks without re-reading the block directory.
+func (c *GroupWordCursor) BindResolved(entry GroupBlockEntry, x *WordIndex) error {
+	c.releaseBlkPin()
+	if entry.Status != GroupBlockIndexed {
+		return ErrCorrupt
+	}
+
+	return c.bindIndexedRef(entry.Rows, entry.Ref, x)
+}
+
+// BindBlock resolves (c.pathID, vec.KindString) in block blk and, when indexed,
+// binds x directly to its GroupWordDirs entry without opening a full Block.
+func (c *GroupWordCursor) BindBlock(blk int, x *WordIndex) (GroupBlockStatus, int, ColumnRef, error) {
+	c.releaseBlkPin()
+	status, rows, ref, err := c.resolveBlockDir(blk)
+	if err != nil || status != GroupBlockIndexed {
+		return status, rows, ref, err
+	}
+	if err := c.bindIndexedRef(rows, ref, x); err != nil {
+		return GroupBlockFallback, 0, ColumnRef{}, err
 	}
 
 	return GroupBlockIndexed, rows, ref, nil
