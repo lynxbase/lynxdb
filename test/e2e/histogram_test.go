@@ -13,8 +13,12 @@ func TestE2E_Histogram_ReturnsBuckets(t *testing.T) {
 	h := NewHarness(t)
 	h.IngestFile("idx_ssh", "testdata/logs/OpenSSH_2k.log")
 
-	// The log lines carry no year; ingest dates them Dec 10 of the current year.
-	year := time.Now().UTC().Year()
+	// The log lines carry no year; ingest picks the most recent Dec 10 not after now.
+	now := time.Now().UTC()
+	year := now.Year()
+	if time.Date(year, time.December, 10, 12, 0, 0, 0, time.UTC).After(now) {
+		year--
+	}
 	from := fmt.Sprintf("%d-12-10T06:00:00Z", year)
 	to := fmt.Sprintf("%d-12-10T12:00:00Z", year)
 
