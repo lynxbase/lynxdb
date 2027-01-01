@@ -726,3 +726,38 @@ func TestPartWordCountsFooterSizeGuard(t *testing.T) {
 			wcBytes, wcBytes/2)
 	}
 }
+
+func TestUnlistedSummaryMergeV1ThenAddNonHexPreservesNoFalseNegatives(t *testing.T) {
+	t.Parallel()
+	// Simulate a 120-byte v1 summary containing non-hex word "w32" without v2 bitmaps.
+	var src UnlistedSummary
+	src.Add([]byte("w32"))
+	var v1Buf [unlistedSummaryFullSize]byte
+	src.put(v1Buf[:])
+
+	var v1Only UnlistedSummary
+	v1Only.readFrom(v1Buf[:])
+	if v1Only.hasV2 {
+		t.Fatal("expected 120B summary to decode with hasV2 == false")
+	}
+
+	// Merge v1Only into dst and then Add another non-hex word ("failed"):
+	// dst must keep hasV2 == false so "w32" is never rejected by partial nh* bitmaps.
+	var dst UnlistedSummary
+	dst.Add([]byte("deadbeef"))
+	dst.Merge(&v1Only)
+	dst.Add([]byte("failed"))
+
+	if dst.hasV2 {
+		t.Fatal("expected dst.hasV2 == false after merging v1 non-hex summary and adding non-hex word")
+	}
+	if !dst.MayMatchExact([]byte("w32")) {
+		t.Fatal("MayMatchExact(\"w32\") = false after Merge(v1) + Add(\"failed\"), want true")
+	}
+	if !dst.MayMatchExact([]byte("failed")) {
+		t.Fatal("MayMatchExact(\"failed\") = false, want true")
+	}
+	if !dst.MayMatchPrefix([]byte("w3")) {
+		t.Fatal("MayMatchPrefix(\"w3\") = false, want true")
+	}
+}
