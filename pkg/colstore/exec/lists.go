@@ -1824,6 +1824,67 @@ func (w *worker) evalPageFiltered(p *pred, depth int) (verdict, bool, error) {
 	return w.pageFilteredVerdict(p.path, ref, values, depth)
 }
 
+// evalWordRows evaluates an OpMatch string predicate on an unindexed paged
+// flat column carrying sampled word-row postings, decoding only the pages
+// holding candidate rows.
+func (w *worker) evalWordRows(p *pred, depth int) (verdict, bool, error) {
+	if p.op != OpMatch || len(p.tokens) == 0 || w.shared != nil || w.x.scanText {
+		return none, false, nil
+	}
+	if p.lowerFallback != nil && !p.lowerASCIISafe {
+		return none, false, nil
+	}
+	if slot := p.path*kindSlots + int(vec.KindString) - 1; w.state[slot] == slotDecoded {
+		return none, false, nil
+	}
+	ref := w.ref(p.path, vec.KindString)
+	if ref == nil || ref.Indexed() || !ref.HasWordRows() || (!ref.Paged() && !ref.Blob()) {
+		return none, false, nil
+	}
+	cands, hit, err := w.b.TokenRows(ref, p.tokens, w.cands[:0])
+	if err != nil {
+		return none, true, err
+	}
+	if !hit {
+		return none, false, nil
+	}
+	w.cands = cands
+	if len(cands) == 0 {
+		return none, true, nil
+	}
+	if len(cands) > w.rows/4 {
+		return none, false, nil
+	}
+	if ref.Count < w.rows {
+		valid, err := w.presence(p.path, vec.KindString)
+		if err != nil {
+			return none, true, err
+		}
+		if valid != nil {
+			w.cands = vec.IndexesAndBitmap(w.cands, valid)
+			if len(w.cands) == 0 {
+				return none, true, nil
+			}
+		}
+	}
+	w.decoded = true
+	w.wordsByText++
+	if err := w.testCandidates(p, ref, false); err != nil {
+		return none, true, err
+	}
+	if len(w.cands) == 0 {
+		return none, true, nil
+	}
+	if len(w.cands) == w.rows {
+		return all, true, nil
+	}
+	sel := &w.sels[depth]
+	sel.list = append(sel.list[:0], w.cands...)
+	sel.kind = selList
+
+	return some, true, nil
+}
+
 // pageFilteredVerdict converts matching value or dictionary entry IDs in
 // w.idx2 (produced by a streaming page-filtered scan of column path) into a
 // filter verdict and selection at depth.

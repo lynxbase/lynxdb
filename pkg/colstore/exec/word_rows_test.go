@@ -14,6 +14,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -291,6 +292,165 @@ func BenchmarkNewestFirstWordRows(b *testing.B) {
 			b.ReportMetric(float64(pagesRead)/float64(b.N), "pages-read/op")
 			b.ReportMetric(float64(pagesSkipped)/float64(b.N), "pages-skipped/op")
 			b.ReportMetric(float64(coldAhead)/1024, "cold-ahead-KiB")
+		})
+	}
+}
+
+func TestCountWordSearchUsesWordRowsAndAvoidsFullReadAhead(t *testing.T) {
+	t.Parallel()
+	const blocksCount, blockRows = 4, 16384
+	s, err := colstore.OpenStore(filepath.Join(t.TempDir(), "tier0_count"), colstore.StoreOptions{
+		SortKey:       []string{"ServiceName"},
+		BlockRows:     blockRows,
+		BufferBytes:   64 << 10,
+		FlushInterval: -1,
+		MergeFanIn:    -1,
+		Part:          part.Options{NoWordIndex: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	vocab := []string{"alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa",
+		"lambda", "mu", "nu", "xi", "omicron", "pi", "rho", "sigma", "tau", "upsilon"}
+	rng := rand.New(rand.NewSource(2028))
+	ts := int64(1_700_000_000_000_000_000)
+
+	err = s.Load(context.Background(), 0, 0, func(l *colstore.Loader) error {
+		for bi := range blocksCount {
+			b := l.Batch()
+			nbytes := 0
+			for i := range blockRows {
+				svc := fmt.Sprintf("svc-%02d", bi)
+				var doc string
+				if i%31 == 0 {
+					doc = fmt.Sprintf(`{"ts":%d,"ServiceName":%q}`, ts, svc)
+				} else {
+					extra := ""
+					// ~0.174% (~29 rows/block), clustered in first page so remaining pages can be skipped.
+					if i < 2000 && i%68 == 0 {
+						extra = " payment"
+					}
+					if i >= 14000 && i%73 == 0 {
+						extra += " timeout"
+					}
+					body := fmt.Sprintf("service request handler %s %s status completed%s req=%016x trace=%016x",
+						vocab[i%len(vocab)], vocab[(i/7)%len(vocab)], extra, rng.Uint64(), rng.Uint64())
+					doc = fmt.Sprintf(`{"ts":%d,"ServiceName":%q,"Body":%q}`, ts, svc, body)
+				}
+				if err := b.AddJSON([]byte(doc), ts); err != nil {
+					return err
+				}
+				ts += 1_000_000
+				nbytes += len(doc) + 1
+			}
+			b.Bytes = nbytes
+			if err := l.Put(b); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := s.ReadSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Release()
+
+	var totalTextBytes int64
+	for _, h := range snap.Parts() {
+		p, lease, err := snap.PinPart(context.Background(), h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var u part.Usage
+		if err := p.AddUsage(&u, nil); err != nil {
+			lease.Release()
+			t.Fatal(err)
+		}
+		if col := u.Columns[part.ColumnKey{Path: "Body", Kind: vec.KindString}]; col != nil {
+			totalTextBytes += col.ChunkBytes
+		}
+		lease.Release()
+	}
+
+	mWord := func(w string) *exec.Expr { return exec.Match(anyOf("Body"), tokenfilter.Word(w).IgnoreCase()) }
+	countOf := func(f *exec.Expr) exec.Node {
+		return &exec.Aggregate{
+			Input: &exec.Scan{Filter: f},
+			Aggs:  []exec.Agg{{Name: "n", Func: exec.Count}},
+		}
+	}
+	groupedCountOf := func(f *exec.Expr) exec.Node {
+		return &exec.Aggregate{
+			Input: &exec.Scan{Filter: f},
+			Keys:  []exec.Named{{Name: "svc", Expr: anyOf("ServiceName")}},
+			Aggs:  []exec.Agg{{Name: "n", Func: exec.Count}},
+		}
+	}
+
+	cases := []struct {
+		name           string
+		plan           exec.Node
+		checkColdAhead bool
+	}{
+		{"count_payment", countOf(mWord("payment")), true},
+		{"count_not_payment", countOf(exec.Not(mWord("payment"))), false},
+		{"count_payment_or_timeout", countOf(exec.Or(mWord("payment"), mWord("timeout"))), false},
+		{"count_payment_and_timeout", countOf(exec.And(mWord("payment"), mWord("timeout"))), false},
+		{"grouped_count_payment", groupedCountOf(mWord("payment")), true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var readAheadBytes int64
+			for _, h := range snap.Parts() {
+				p, lease, err := snap.PinPart(context.Background(), h)
+				if err != nil {
+					t.Fatal(err)
+				}
+				p.SetReadAhead(func(_, n int) {
+					mu.Lock()
+					readAheadBytes += int64(n)
+					mu.Unlock()
+				})
+				p.ForgetReadAhead()
+				lease.Release()
+			}
+
+			st := agreeCompare(t, snap, tc.plan, false, tc.name)
+			if tc.checkColdAhead {
+				readAheadBytes = 0
+				for _, h := range snap.Parts() {
+					p, lease, err := snap.PinPart(context.Background(), h)
+					if err != nil {
+						t.Fatal(err)
+					}
+					p.ForgetReadAhead()
+					lease.Release()
+				}
+				coldRes, err := exec.Run(context.Background(), snap, tc.plan, exec.Options{Workers: 1, Forgetful: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				st = coldRes.Stats
+				if st.TextPagesSkipped == 0 {
+					t.Errorf("%s: expected TextPagesSkipped > 0, got stats=%+v", tc.name, st)
+				}
+				if totalTextBytes > 0 && readAheadBytes*2 >= totalTextBytes {
+					t.Errorf("%s: cold read-ahead %d KiB was not well below full text %d KiB",
+						tc.name, readAheadBytes>>10, totalTextBytes>>10)
+				}
+				t.Logf("%s: pagesRead=%d pagesSkipped=%d readAhead=%d KiB (fullText=%d KiB)",
+					tc.name, st.TextPagesRead, st.TextPagesSkipped, readAheadBytes>>10, totalTextBytes>>10)
+			}
 		})
 	}
 }

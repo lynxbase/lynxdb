@@ -1009,6 +1009,44 @@ func (w *worker) aheadWordRows() bool {
 		w.x.first.bound.Load() > w.b.MinTime
 }
 
+// wantUseWordRows reports whether an unindexed column with sampled word rows
+// should advise only its word-rows suffix before FilterTokenRows narrows rows,
+// instead of falling through to advise 100% of compressed text pages.
+func (w *worker) wantUseWordRows(want part.Want) bool {
+	if w.x.scanText || w.shared != nil || w.q.filter == nil {
+		return false
+	}
+	if want.Use != part.UseCounts && want.Use != part.UseLists {
+		return false
+	}
+	ref, ok := w.b.Column(want.ID, vec.KindString)
+	if !ok || ref.Indexed() || !ref.HasWordRows() {
+		return false
+	}
+
+	return predHasTokensOnID(w.q.filter, w.pathID, want.ID)
+}
+
+func predHasTokensOnID(p *pred, pathID []uint32, id uint32) bool {
+	if p == nil {
+		return false
+	}
+	switch p.kind {
+	case predStr:
+		return p.path >= 0 && p.path < len(pathID) && pathID[p.path] == id && len(p.tokens) > 0
+	case predNot:
+		return len(p.args) == 1 && predHasTokensOnID(p.args[0], pathID, id)
+	case predAnd, predOr, predAtLeast:
+		for _, a := range p.args {
+			if predHasTokensOnID(a, pathID, id) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 // aheadEarly advises the filter's word-index paths when a block opens. For a
 // newest-first query whose time bound already cuts the block, unindexed
 // columns with sampled word rows ask only for those word rows rather than
@@ -1070,7 +1108,33 @@ func (w *worker) aheadEarly(constGroup bool) {
 	case earlySkip:
 		return
 	case earlyCounts:
-		w.b.Ahead(w.wants[:w.early])
+		anyWordRows := false
+		for i := range w.early {
+			if w.wantUseWordRows(w.wants[i]) {
+				anyWordRows = true
+
+				break
+			}
+		}
+		if !anyWordRows {
+			w.b.Ahead(w.wants[:w.early])
+
+			return
+		}
+		var stack [8]part.Want
+		var buf []part.Want
+		if w.early <= len(stack) {
+			buf = stack[:w.early]
+		} else {
+			buf = make([]part.Want, w.early)
+		}
+		copy(buf, w.wants[:w.early])
+		for i := range buf {
+			if w.wantUseWordRows(buf[i]) {
+				buf[i].Use = part.UseWordRows
+			}
+		}
+		w.b.Ahead(buf)
 	default:
 		if w.p != nil && w.p.HasLocalReadAhead() && w.p.HasGroupWordIndex() && w.q.filter != nil {
 			if gi := w.p.GroupOf(w.b.Index()); gi >= 0 {
@@ -1091,7 +1155,9 @@ func (w *worker) aheadEarly(constGroup bool) {
 		}
 		copy(buf, w.wants[:w.early])
 		for i := range buf {
-			if buf[i].Use == part.UseCounts {
+			if w.wantUseWordRows(buf[i]) {
+				buf[i].Use = part.UseWordRows
+			} else if buf[i].Use == part.UseCounts {
 				buf[i].Use = part.UseLists
 			}
 		}

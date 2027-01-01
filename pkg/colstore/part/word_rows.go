@@ -75,7 +75,7 @@ func (w *wordRowBuilder) retained() int {
 func (w *wordRowBuilder) sample(c *shred.Column) {
 	w.reset()
 	n := (c.Count + 7) / 8
-	minCount := max(2, n/256)
+	const minCount = 2
 	maxCount := n / 16
 	if maxCount < minCount {
 		return
@@ -377,4 +377,150 @@ func (b *Block) FilterTokenRows(ref *ColumnRef, tokens []uint64, rows []uint32) 
 	}
 
 	return rows, nil
+}
+
+func decodeWordRowDelta(list []byte, i int) (delta uint64, step int, ok bool) {
+	b0 := list[i]
+	if b0 < 0x80 {
+		if b0 == 0 {
+			return 0, 0, false
+		}
+
+		return uint64(b0), 1, true
+	}
+	if i+1 < len(list) && list[i+1] < 0x80 {
+		d := uint64(b0&0x7f) | uint64(list[i+1])<<7
+		if d == 0 {
+			return 0, 0, false
+		}
+
+		return d, 2, true
+	}
+	d, k := binary.Uvarint(list[i:])
+	if k <= 0 || d == 0 {
+		return 0, 0, false
+	}
+
+	return d, k, true
+}
+
+// TokenRows decodes into dst[:0] the sorted candidate row IDs for tokens using
+// any sampled postings stored in ref's word-rows suffix. It reports ok=false
+// when ref has no word rows or none of tokens is sampled.
+func (b *Block) TokenRows(ref *ColumnRef, tokens []uint64, dst []uint32) ([]uint32, bool, error) {
+	if ref.bad {
+		return dst[:0], false, ErrCorrupt
+	}
+	if ref.extFlags&flagWordRows == 0 || len(tokens) == 0 {
+		return dst[:0], false, nil
+	}
+	if ref.wordRows < wordRowsFooterSize || ref.wordRows > ref.length {
+		return dst[:0], false, ErrCorrupt
+	}
+	suffix, err := b.wordRowsSpan(ref)
+	if err != nil {
+		return dst[:0], false, err
+	}
+	size := len(suffix)
+	n := int(binary.LittleEndian.Uint16(suffix[size-wordRowsFooterSize:]))
+	if n == 0 || size < wordRowsFooterSize+n*wordRowsEntrySize {
+		return dst[:0], false, ErrCorrupt
+	}
+	end := size - wordRowsFooterSize - n*wordRowsEntrySize
+	dir := suffix[end : size-wordRowsFooterSize]
+	_ = dir[n*wordRowsEntrySize-1]
+
+	type span struct{ lo, hi int }
+	var stack [8]span
+	matched := stack[:0]
+	for _, hash := range tokens {
+		key := uint16(hash)
+		loIdx, hiIdx := 0, n
+		for loIdx < hiIdx {
+			mid := int(uint(loIdx+hiIdx) >> 1)
+			off := wordRowsEntrySize * mid
+			if uint16(dir[off])|uint16(dir[off+1])<<8 < key {
+				loIdx = mid + 1
+			} else {
+				hiIdx = mid
+			}
+		}
+		if loIdx == n {
+			continue
+		}
+		off := wordRowsEntrySize * loIdx
+		if uint16(dir[off])|uint16(dir[off+1])<<8 != key {
+			continue
+		}
+		lo := int(binary.LittleEndian.Uint32(dir[off+2:]))
+		hi := end
+		if loIdx+1 < n {
+			hi = int(binary.LittleEndian.Uint32(dir[off+wordRowsEntrySize+2:]))
+		}
+		if lo < 0 || lo > hi || hi > end {
+			return dst[:0], false, ErrCorrupt
+		}
+		matched = append(matched, span{lo: lo, hi: hi})
+	}
+	if len(matched) == 0 {
+		return dst[:0], false, nil
+	}
+	best := 0
+	for k := 1; k < len(matched); k++ {
+		if matched[k].hi-matched[k].lo < matched[best].hi-matched[best].lo {
+			best = k
+		}
+	}
+	matched[0], matched[best] = matched[best], matched[0]
+
+	maxRow := b.Rows - 1
+	list := suffix[matched[0].lo:matched[0].hi]
+	rows := dst[:0]
+	last := -1
+	for i := 0; i < len(list); {
+		delta, step, ok := decodeWordRowDelta(list, i)
+		if !ok || delta > uint64(maxRow-last) {
+			return dst[:0], false, ErrCorrupt
+		}
+		i += step
+		last += int(delta)
+		rows = append(rows, uint32(last))
+	}
+	for k := 1; k < len(matched) && len(rows) > 0; k++ {
+		list = suffix[matched[k].lo:matched[k].hi]
+		out, ri, last, nRows := 0, 0, -1, len(rows)
+		target := rows[0]
+		for j := 0; j < len(list); {
+			delta, step, ok := decodeWordRowDelta(list, j)
+			if !ok || delta > uint64(maxRow-last) {
+				return dst[:0], false, ErrCorrupt
+			}
+			j += step
+			last += int(delta)
+			u := uint32(last)
+			if u < target {
+				continue
+			}
+			for u > target {
+				ri++
+				if ri == nRows {
+					goto doneSpan
+				}
+				target = rows[ri]
+			}
+			if u == target {
+				rows[out] = u
+				out++
+				ri++
+				if ri == nRows {
+					goto doneSpan
+				}
+				target = rows[ri]
+			}
+		}
+	doneSpan:
+		rows = rows[:out]
+	}
+
+	return rows, true, nil
 }
