@@ -647,15 +647,24 @@ func runConfigInit(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+// printConfigError prints err with the setting or the line of the file it is
+// about. With JSON output, the error that the command returns is enough.
+func printConfigError(err error, path string) {
+	if jsonErrors() {
+		return
+	}
+	fmt.Fprintln(os.Stderr, config.FormatConfigError(err, path))
+}
+
 func runConfigValidate(app *App, cmd *cobra.Command, args []string) error {
 	cfg, path, _, warnings, err := config.LoadWithOverrides(flagConfigPath)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, config.FormatConfigError(err, path))
+		printConfigError(err, path)
 
 		return err
 	}
 	if err := app.runExtraConfigLoaders(path); err != nil {
-		fmt.Fprintln(os.Stderr, config.FormatConfigError(err, path))
+		printConfigError(err, path)
 
 		return err
 	}
@@ -674,7 +683,7 @@ func runConfigValidate(app *App, cmd *cobra.Command, args []string) error {
 	}
 
 	if err := cfg.Validate(); err != nil {
-		fmt.Fprintln(os.Stderr, config.FormatConfigError(err, path))
+		printConfigError(err, path)
 
 		return err
 	}

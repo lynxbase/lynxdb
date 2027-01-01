@@ -43,6 +43,10 @@ type APIError struct {
 	Code ErrorCode
 	// Message is the human-readable error message.
 	Message string
+	// Position is where a query does not compile; nil for other errors.
+	Position *ErrorPosition
+	// Expected lists the tokens a syntax error would have accepted.
+	Expected []string
 	// Suggestion is an optional hint for how to fix the error.
 	Suggestion string
 }

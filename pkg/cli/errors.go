@@ -292,12 +292,7 @@ func renderAuthError(err error) {
 
 // renderAPIError prints an API error with code, message, and optional suggestion.
 func renderAPIError(ae *client.APIError) {
-	code := string(ae.Code)
-	if code == "" {
-		code = fmt.Sprintf("HTTP_%d", ae.HTTPStatus)
-	}
-
-	ui.Stderr.RenderServerError(code, ae.Message, ae.Suggestion)
+	ui.Stderr.RenderServerError(apiErrorCode(ae), ae.Message, ae.Suggestion)
 }
 
 // renderQueryError prints a query parse error with caret positioning.

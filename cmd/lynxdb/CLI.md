@@ -502,7 +502,7 @@ Completes commands, flags, config keys, and field names and job IDs fetched from
 | `tsv` | TSV with header |
 | `raw` | `_raw` per row, or tab-separated `field=value` pairs |
 
-Data goes to stdout; statistics, hints and errors go to stderr. `NO_COLOR` disables color. Another `--format` name is an error.
+Data goes to stdout; statistics, hints and errors go to stderr. `NO_COLOR` disables color. Another `--format` name is an error. With `json` and `ndjson`, an error is one JSON line, `{"error":{...}}`, with the members of the API's `error` object.
 
 ## Exit codes
 
