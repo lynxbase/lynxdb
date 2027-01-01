@@ -1,3 +1,12 @@
 {
-  "signedContributors": []
+  "signedContributors": [
+    {
+      "name": "vivanpoddar",
+      "id": 33199529,
+      "comment_id": 8290869812,
+      "created_at": "2027-01-01T21:02:49Z",
+      "repoId": 1171631123,
+      "pullRequestNo": 591
+    }
+  ]
 }
