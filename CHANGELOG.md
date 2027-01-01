@@ -2,6 +2,22 @@
 
 Every release of LynxDB, newest first. A version reads year.month.patch.build.
 
+## 27.1.1.16 (2027-01-01)
+
+### Performance Improvement
+
+- Migrate iceberg delete bitmaps to lynxbase/goaring (#582) ([a7870f5](https://github.com/lynxbase/lynxdb/commit/a7870f5783fcb4ddec7d20c2b0d0023857aaa581))
+- Speed up searchbench 10b full-text group-by and semi-joins (#583) ([3b869b8](https://github.com/lynxbase/lynxdb/commit/3b869b82c8b9f4d127fa37d74beb0c5f01a48652))
+- Speed up selective searchbench text counts and regex queries (#588) ([e15ffb3](https://github.com/lynxbase/lynxdb/commit/e15ffb30b738580161c72d7048c9638ee45de616))
+
+### Bug Fix
+
+- Harden Iceberg partition tuple matching and DV spec validation (#573) ([29e996e](https://github.com/lynxbase/lynxdb/commit/29e996eff8e6346494c5202235499361ffb44b52))
+- Avoid overflow in sql rows frame offsets (#576) ([d4b2a48](https://github.com/lynxbase/lynxdb/commit/d4b2a48dda72315e8defe302e22ace4c90fccbee))
+- Bound S3 suffix response buffering (#574) ([8afa12f](https://github.com/lynxbase/lynxdb/commit/8afa12ff6b2d0139abcf3b7349f92d796eee5a2a))
+- Preserve exact sql range frame boundaries (#575) ([5b03fbf](https://github.com/lynxbase/lynxdb/commit/5b03fbf821018ed28d0f70cd1919723617d063cc))
+- Validate nth_value ordinals within window frames (#580) ([69b855d](https://github.com/lynxbase/lynxdb/commit/69b855df972074a86342dc161c4a715733b504bf))
+
 ## 26.12.7.24 (2026-12-28)
 
 ### New Feature
