@@ -57,6 +57,12 @@ func TestCanonicalizeSearchOpt(t *testing.T) {
 			wantPrune: []string{`SEARCH_WORD(Body, "error") OR SEARCH_WORD(Body, "failed")`},
 		},
 		{
+			name:      "non-ASCII Turkish dotted I and Kelvin sign do not collide with ASCII in OR",
+			cond:      joinOr([]ir.Expr{&ir.Search{Mode: ir.SearchWord, Field: "Body", Pattern: "İzmir"}, &ir.Search{Mode: ir.SearchWord, Field: "Body", Pattern: "izmir"}, &ir.Search{Mode: ir.SearchWord, Field: "Body", Pattern: "\u212aelvin"}, &ir.Search{Mode: ir.SearchWord, Field: "Body", Pattern: "kelvin"}}),
+			wantCond:  `((SEARCH_WORD(Body, "İzmir") OR SEARCH_WORD(Body, "izmir")) OR SEARCH_WORD(Body, "Kelvin")) OR SEARCH_WORD(Body, "kelvin")`,
+			wantPrune: []string{`((SEARCH_WORD(Body, "İzmir") OR SEARCH_WORD(Body, "izmir")) OR SEARCH_WORD(Body, "Kelvin")) OR SEARCH_WORD(Body, "kelvin")`},
+		},
+		{
 			name: "prefix absorbs word in OR",
 			cond: &ir.Binary{
 				Op: ir.OpOr,

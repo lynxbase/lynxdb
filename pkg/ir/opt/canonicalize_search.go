@@ -681,9 +681,7 @@ func makeSearchKey(s *ir.Search) searchKey {
 	pat := s.Pattern
 	switch s.Mode {
 	case ir.SearchWord, ir.SearchPrefix, ir.SearchGlob, ir.SearchPhrase, ir.SearchPhrasePrefix, ir.SearchSubstring, ir.SearchFuzzy:
-		if utf8.ValidString(pat) {
-			pat = strings.ToLower(pat)
-		}
+		pat = ir.ASCIILowerFolded(pat)
 	}
 	return searchKey{
 		mode:         s.Mode,

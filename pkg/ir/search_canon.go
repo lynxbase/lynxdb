@@ -140,6 +140,32 @@ func splitTokenRunes(s string) []string {
 	return out
 }
 
+// ASCIILowerFolded returns s with ASCII uppercase letters lowered when s is
+// pure ASCII, and leaves non-ASCII strings unchanged so tokens such as
+// U+0130 ('İ') or U+212A ('K') never collide with ASCII 'i' or 'k'.
+func ASCIILowerFolded(s string) string {
+	hasUpper := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			return s
+		}
+		if c >= 'A' && c <= 'Z' {
+			hasUpper = true
+		}
+	}
+	if !hasUpper {
+		return s
+	}
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
 func dedupTokenRunes(tokens []string) []string {
 	if len(tokens) <= 1 {
 		return tokens
@@ -147,7 +173,7 @@ func dedupTokenRunes(tokens []string) []string {
 	seen := make(map[string]struct{}, len(tokens))
 	out := make([]string, 0, len(tokens))
 	for _, tok := range tokens {
-		key := strings.ToLower(tok)
+		key := ASCIILowerFolded(tok)
 		if _, dup := seen[key]; dup {
 			continue
 		}
