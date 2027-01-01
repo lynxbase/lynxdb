@@ -43,11 +43,21 @@ func TestPruneScanFieldSearches(t *testing.T) {
 			},
 		},
 		{
-			name: "field fuzzy and token regex are not pruned",
+			name: "field fuzzy and non-canonicalizable token regex are not pruned",
 			cond: ir.And(
 				&ir.Search{Mode: ir.SearchFuzzy, Field: "Body", Pattern: "payment", Edits: 1},
-				&ir.Search{Mode: ir.SearchTokenRegex, Field: "Body", Pattern: "pay.*"},
+				&ir.Search{Mode: ir.SearchTokenRegex, Field: "Body", Pattern: "pay[0-9]+"},
 			),
+		},
+		{
+			name:      "canonicalized prefix token regex is pruned",
+			cond:      &ir.Search{Mode: ir.SearchTokenRegex, Field: "Body", Pattern: "pay.*"},
+			wantPrune: []string{`SEARCH_PREFIX(Body, "pay")`},
+		},
+		{
+			name:      "canonicalized token regex alternation is pruned",
+			cond:      &ir.Search{Mode: ir.SearchTokenRegex, Field: "Body", Pattern: "conn.*|charg.*"},
+			wantPrune: []string{`SEARCH_PREFIX(Body, "conn") OR SEARCH_PREFIX(Body, "charg")`},
 		},
 	}
 

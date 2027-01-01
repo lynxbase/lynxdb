@@ -66,8 +66,19 @@ func planNeedsSnapshotOpt(n ir.Node) bool {
 					if found {
 						return false
 					}
-					if sq, ok := ex.(*ir.Subquery); ok && sq.Plan != nil {
-						walk(sq.Plan)
+					switch v := ex.(type) {
+					case *ir.Subquery:
+						if v.Plan != nil {
+							walk(v.Plan)
+						}
+					case *ir.Call:
+						if v.Func != nil && v.Func.Name == "like" && len(v.Args) >= 2 {
+							if inner, ok := v.Args[0].(*ir.Call); ok && inner.Func != nil &&
+								(inner.Func.Name == "lower" || inner.Func.Name == "upper") {
+								found = true
+								return false
+							}
+						}
 					}
 					return !found
 				})

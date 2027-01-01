@@ -35,6 +35,7 @@ type rule struct {
 
 var rules = [...]rule{
 	{"fold-constants", foldConstants},
+	{"canonicalize-search", canonicalizeSearch},
 	{"push-filter-below-project", pushFilterBelowProject},
 	{"push-filter-below-rename", pushFilterBelowRename},
 	{"push-filter-below-compute", pushFilterBelowCompute},
@@ -48,6 +49,7 @@ var rules = [...]rule{
 	{"time-range-to-scan", timeRangeToScan},
 	{"sort-limit-to-topn", sortLimitToTopN},
 	{"bm25-filter-and-topn-fusion", fuseBM25TopN},
+	{"canonicalize-search-bool", canonicalizeSearchBool},
 	{"push-topn-below-union", pushTopNBelowUnion},
 	{"push-limit-below-union", pushLimitBelowUnion},
 	{"push-project-below-union", pushProjectBelowUnion},
@@ -560,24 +562,28 @@ func indexable(e ir.Expr) bool {
 				return isStr
 			}
 		case ir.OpOr:
-			_, ok := wordScope(x)
+			_, ok := searchScope(x)
 			return ok
 		}
 	}
 	return false
 }
 
-func wordScope(e ir.Expr) (string, bool) {
+func searchScope(e ir.Expr) (string, bool) {
 	if b, ok := e.(*ir.Binary); ok && b.Op == ir.OpOr {
-		lf, lok := wordScope(b.L)
-		rf, rok := wordScope(b.R)
+		lf, lok := searchScope(b.L)
+		rf, rok := searchScope(b.R)
 		return lf, lok && rok && lf == rf
 	}
 	s, ok := e.(*ir.Search)
-	if !ok || s.Mode != ir.SearchWord {
+	if !ok {
 		return "", false
 	}
-	return s.Field, true
+	switch s.Mode {
+	case ir.SearchWord, ir.SearchPhrase, ir.SearchPhrasePrefix, ir.SearchPrefix, ir.SearchGlob:
+		return s.Field, true
+	}
+	return "", false
 }
 
 // timeRangeToScan narrows a scan's time range by comparisons of the time
