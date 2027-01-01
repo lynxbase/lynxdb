@@ -613,7 +613,8 @@ func TestCountGroupWordsSelectiveReadAheadAndParity(t *testing.T) {
 		zeroGroups     []int
 		activeGroup    int // >= 0 asserts this group actually advised > 0 GroupWordDirs bytes via countGroupWords
 	}{
-		{"q02_payment_and", exec.And(mWord("payment"), mWord("completed")), 0.05, []int{0, 1, 3}, 2},
+		{"q02_payment_and", exec.And(mWord("payment"), mWord("error")), 0.05, []int{0, 1, 3}, 2},
+		{"q02_payment_and_tautology_pwc", exec.And(mWord("payment"), mWord("completed")), 0.0001, []int{0, 1, 2, 3}, -1},
 		{"q08_or8", or8, 0.20, []int{0, 1, 3}, 2},
 		{"q18_regexp_conn", exec.Match(anyOf("Body"), mustRe("conn.*")), 0.25, []int{0, 1, 3}, 2},
 		{"prefix_conn", mPfx("conn"), 0.25, []int{0, 1, 3}, 2},
@@ -773,7 +774,7 @@ func BenchmarkCountGroupWordsSelectiveQ02Q08Q18(b *testing.B) {
 		name string
 		plan exec.Node
 	}{
-		{"q02_payment_and", countOf(exec.And(mWord("payment"), mWord("completed")))},
+		{"q02_payment_and", countOf(exec.And(mWord("payment"), mWord("error")))},
 		{"q08_or8", countOf(or8)},
 		{"q18_regexp_conn", countOf(exec.Match(anyOf("Body"), mustRe("conn.*")))},
 	}
