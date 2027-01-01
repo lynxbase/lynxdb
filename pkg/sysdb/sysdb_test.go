@@ -53,7 +53,7 @@ func testLogSpec(version uint32, extraCols ...ColumnSpec) TableSpec {
 func TestBootstrapSchemaEvolutionAndDamagedRecovery(t *testing.T) {
 	ctx := context.Background()
 	dataDir := t.TempDir()
-	now := time.Now().UTC().Truncate(time.Hour).Add(-time.Hour)
+	now := time.Now().UTC().Truncate(24 * time.Hour).Add(-time.Hour)
 
 	// 1. First boot with SchemaVersion = 1 creates <data_dir>/system/manifest.json
 	// and persists flushed rows to LXPT v1.
@@ -248,7 +248,7 @@ func TestEphemeralRingFallbackAndDropOnFull(t *testing.T) {
 		t.Fatalf("mode = %s, want ring", sink.Mode())
 	}
 	// RingCapacity is 50; write 75 rows and confirm bounded wraparound retains latest 50.
-	base := time.Now().UTC().Truncate(time.Hour).Add(-time.Hour)
+	base := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 	for i := 0; i < 75; i++ {
 		idx := int64(i)
 		sink.Append(LogRowFunc(func(w *RowWriter) {
@@ -428,7 +428,7 @@ func TestPersistedStoreS3PrimaryFlushAndReopen(t *testing.T) {
 	}
 	defer l1.Close()
 
-	now := time.Now().UTC().Truncate(time.Hour).Add(-time.Hour)
+	now := time.Now().UTC().Truncate(24 * time.Hour).Add(-time.Hour)
 	spec := testLogSpec(1)
 
 	openMgr := func(dataDir string) *Manager {

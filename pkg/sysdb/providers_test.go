@@ -18,7 +18,7 @@ import (
 func TestBuiltinCatalogAll17TablesAndProviders(t *testing.T) {
 	ctx := context.Background()
 	dataDir := t.TempDir()
-	now := time.Now().UTC().Truncate(time.Hour).Add(-time.Hour)
+	now := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
 
 	rootPool := mem.NewRootPool(64 << 20)
 	_ = rootPool.Query.Reserve(1024)
