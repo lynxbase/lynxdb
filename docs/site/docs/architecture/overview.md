@@ -1,14 +1,14 @@
 ---
 sidebar_position: 1
 title: Architecture Overview
-description: How the LynxDB CLI, HTTP server, PPL compiler, query executors and per-index columnar stores fit together.
+description: How the LynxDB CLI, HTTP server, SQL and PPL compilers, query executors and storage paths fit together.
 ---
 
 # Architecture Overview
 
-LynxDB is a single-node log analytics database written in Go. The `lynxdb` binary runs queries locally over files or stdin, starts a persistent HTTP server, and acts as a client for that server. Both local and server queries use the same PPL compiler, query executors and disk-backed columnar store.
+LynxDB is a single-node log analytics database written in Go. The `lynxdb` binary runs queries locally over files or stdin, queries external Parquet and Iceberg data, starts a persistent HTTP server, and acts as a client for that server. SQL and PPL lower to a shared intermediate representation (IR) and use the same execution engine. The source determines whether the engine scans native columnar parts or external data.
 
-The database organizes events into named indexes such as `main` or `web`. Each index owns its files, storage settings, buffers and background merges. Queries name indexes with `source=`, and a scan can read more than one index. Within an index, the engine keeps events in immutable columnar parts. The [storage guide](./storage.md) follows a write to disk, and [Indexing and Pruning](./indexing.md) shows how a query skips work inside those files.
+The database organizes events into named indexes such as `main` or `web`. Each index owns its files, storage settings, buffers and background merges. PPL queries name indexes with `source=`, and SQL queries use `FROM`. A scan can read more than one index. Within an index, the engine keeps events in immutable columnar parts. The [storage guide](./storage.md) follows a write into native parts, and [Indexing and Pruning](./indexing.md) shows how a query skips work inside those parts.
 
 ## Process and package boundaries {#system-diagram}
 
@@ -20,7 +20,7 @@ flowchart TD
     Ingest --> DB["Database<br/>pkg/database"]
     HTTP --> DB
     Local --> DB
-    HTTP --> Compile["PPL compiler and IR optimizer<br/>pkg/query, pkg/ppl, pkg/ir/opt"]
+    HTTP --> Compile["SQL/PPL compiler and IR optimizer<br/>pkg/query, pkg/sql, pkg/ppl, pkg/ir/opt"]
     Local --> Compile
     Compile -->|"Compiled plan"| DB
     DB --> Core["Index settings, registry and plan execution<br/>pkg/engine/columnar"]
@@ -29,6 +29,7 @@ flowchart TD
     Blocks -->|"Rows when needed"| Rows
     Core -->|"Append and Sync"| Store["One pkg/colstore.Store per index"]
     Blocks -->|"Scan immutable parts"| Store
+    Blocks -->|"Scan external data"| External["Parquet scanner and Iceberg catalog<br/>pkg/lake"]
 ```
 
 | Package | Responsibility |
@@ -36,9 +37,10 @@ flowchart TD
 | `cmd/lynxdb`, `pkg/client` | CLI commands, local input and output, HTTP client, server startup |
 | `pkg/api/rest`, `pkg/ingest` | Request handling, protocol decoding, ingest conversion, query and job responses |
 | `pkg/database` | Default index, query slots and jobs, request time bounds, retention |
-| `pkg/ppl`, `pkg/query`, `pkg/ir/opt` | PPL parsing and lowering, optimized plan cache and IR rewrites |
+| `pkg/ppl`, `pkg/sql`, `pkg/query`, `pkg/ir/opt` | SQL and PPL parsing and lowering, optimized plan cache and IR rewrites |
 | `pkg/engine/columnar` | Store registry, source resolution, snapshots and selection of an executor for each subtree |
 | `pkg/colstore`, `pkg/colstore/exec`, `pkg/vec` | Column storage, block scans, vector operations and columnar aggregation |
+| `pkg/lake`, `pkg/lake/parquetscan` | External table sources and direct Parquet scanning |
 | `pkg/engine/physical`, `pkg/engine/pipeline` | Physical row plan and batched iterators that compute with the columnar executor's expressions and aggregate states |
 
 See [Project Structure](../contributing/project-structure.md) for the package and test layout.
@@ -49,10 +51,19 @@ See [Project Structure](../contributing/project-structure.md) for the package an
 
 ```bash
 printf '%s\n' '{"level":"ERROR"}' '{"level":"INFO"}' '{"level":"ERROR"}' |
-  lynxdb query 'source=main | stats count() as n by level | sort - n'
+  lynxdb query --file - 'source=main | stats count() as n by level | sort - n'
 ```
 
-The CLI compiles the query before reading input. It creates a temporary database, converts input to NDJSON, and appends it to `main`. JSON object lines pass through to the store. For text input, the CLI can detect a log format and extract fields before writing. It calls `Sync`, executes the plan in process, prints the result, and removes the temporary directory on close. This path uses part files on disk and requires no running server.
+For text, JSON and other inputs that require ingestion, the CLI compiles the query before reading input, creates a temporary database, and appends the converted events to `main`. JSON object lines pass through to the store. For text input, the CLI can detect a log format and extract fields before writing. It calls `Sync`, executes the plan in process, prints the result, and removes the temporary directory on close. This path uses native part files on disk and requires no running server.
+
+Local Parquet files have a separate direct-read path. When every matched file is a Parquet file (not wrapped in gzip or another compression format), Parquet detection is enabled, and neither `--source` nor `--sourcetype` is set, the CLI scans the files without ingesting them into temporary native parts. For example, given an existing `events.parquet` with a `level` column:
+
+```bash
+lynxdb sql --file events.parquet \
+  "SELECT level, count(*) AS n FROM main GROUP BY level ORDER BY n DESC"
+```
+
+For existing remote Parquet or Iceberg data, `--lake` also runs a direct query without a persistent LynxDB server. Optional sidecar indexes are separate from native parts and the source files. See [Query S3 Parquet and Iceberg lakes](../sql/getting-started.md#query-s3-parquet-and-iceberg-lakes). The lake read path is not a deployment mode for the native store.
 
 ### Server {#server-mode}
 
@@ -60,7 +71,7 @@ The CLI compiles the query before reading input. It creates a temporary database
 lynxdb server --data-dir /var/lib/lynxdb
 ```
 
-The server opens existing stores under `data_dir/indexes/` and recovers each store's live part set before serving requests. The default HTTP address is `localhost:3100`. The main listener serves the native API and configured protocol routes. The server also starts separate OTLP HTTP, OTLP gRPC and syslog listeners when configured.
+The server recovers each index's live part set before serving requests. In local mode, the stores are under `data_dir/indexes/`; hybrid and S3-primary storage have remote parts or remote manifests as well. See [Storage](./storage.md). The default HTTP address is `localhost:3100`. The main listener serves the native API and configured protocol routes. The server also starts separate OTLP HTTP, OTLP gRPC and syslog listeners when configured.
 
 The server process owns the stores, query jobs and retention passes. Run the CLI against the server to ingest and query the same indexes from a different process. Authentication, TLS and listener configuration live at this boundary. The [REST API](../api/overview.md) describes the public request and response formats.
 
@@ -80,7 +91,7 @@ These paths converge on the same per-index append buffers. A native request can 
 
 ```mermaid
 flowchart TD
-    Text["PPL text"] --> Plan["Parse, analyze, lower to IR, optimize"]
+    Text["SQL or PPL text"] --> Plan["Parse, analyze, lower to IR, optimize"]
     Plan --> Bounds["Resolve request time bounds and sources"]
     Bounds --> Choose["Find the subtrees the columnar executor can run"]
     Choose --> Scan["Acquire snapshots and scan candidate blocks"]
@@ -92,7 +103,7 @@ flowchart TD
 
 `query.Compile` is shared by the server, local queries and explain. The cache holds compiled plans by query text. Source resolution, the clock for relative times and the contents of stores belong to execution. The request's `from` and `to` bounds intersect the query's time range as a half-open interval `[from, to)`.
 
-Before it runs a plan, the engine pins the buffered rows and disk parts of each source index. Every scan of that index uses the same snapshot, including scans in subqueries. The synchronous, asynchronous and hybrid responses differ in how long the request waits for that job. A call to `/api/v1/query/stream` uses the request context directly and writes the completed result as NDJSON. The HTTP response format and the engine's internal block-by-block handoff are separate parts of the read path.
+Before it runs a native-index plan, the engine pins the buffered rows and parts of each source index. Every scan of that index uses the same snapshot, including scans in subqueries. The synchronous, asynchronous and hybrid responses differ in how long the request waits for that job. A call to `/api/v1/query/stream` uses the request context directly and can write rows as the query produces batches. Blocking operators still need to complete their work before producing the corresponding rows. The HTTP response format and the engine's internal block-by-block handoff are separate parts of the read path. See [Incremental results versus row-oriented exports](../sql/http-and-system-tables.md#incremental-results-versus-row-oriented-exports).
 
 At execution time, the engine takes a snapshot of each store a scan needs. It resolves literal and wildcard source names and can combine several snapshots for one scan. A snapshot pins a store's parts while they are read. Each store publishes its own versions, so the combination is assembled from per-store snapshots.
 
