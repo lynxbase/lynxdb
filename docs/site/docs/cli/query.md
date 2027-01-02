@@ -2,21 +2,23 @@
 sidebar_position: 2
 title: lynxdb query
 sidebar_label: query
-description: Run PPL queries against a LynxDB server, local files or standard input.
+description: Run PPL or SQL queries against a LynxDB server, local files, standard input, or S3 Parquet and Iceberg lakes.
 ---
 
 # query
 
-Run a [PPL](../ppl/overview.md) query against a server, or with `--file` against local files or standard input.
+Run a [PPL](../ppl/overview.md) query against a server, local files, standard input, or an external S3 Parquet or Iceberg lake. Use `--sql` or `--lang sql` to run a [SQL](../sql/overview.md) query instead.
 
 ```
 lynxdb query '<PPL query>' [flags]
 lynxdb query --file <path|glob|-> '<PPL query>' [flags]
+lynxdb query --lake <uri> '<PPL query>' [flags]
+lynxdb query --sql '<SQL query>' [flags]
 ```
 
 **Alias:** `q`
 
-A server query starts with a source, for example `source=main`, and continues with `| command` stages:
+A PPL server query starts with a source, for example `source=main`, and continues with `| command` stages:
 
 ```bash
 lynxdb query 'source=main level=ERROR | stats count() as errors by host | sort - errors'
@@ -42,10 +44,12 @@ Both modes use descending event time for a search. Use `sort` to select another 
 | `--to` | | | all | End of the time range, exclusive, in the forms of `--from` |
 | `--timeout` | | `6m` for remote queries, none locally | all | Client deadline for the whole query. An explicit value also requests a server execution limit. |
 | `--copy` | | `false` | server | Copy the result rows to the clipboard as TSV |
-| `--file` | `-f` | | local | Load a file or glob pattern, or standard input for `-`, and query it in process |
+| `--sql` | | `false` | all | Run SQL instead of PPL (shorthand for `--lang sql`) |
+| `--lang` | | `ppl` | all | Query dialect: `ppl`, `sql`, or `auto` |
+| `--file` | `-f` | | local | Query a file or glob pattern, or standard input for `-`, in process |
 | `--input-format` | | `auto` | local | Read `text`, `json`, `ndjson`, `csv`, `tsv` or `parquet`. Cannot be combined with `--raw` |
 | `--raw` | | `false` | local | Do not detect a log format while loading |
-| `--binary-as-string` | | `false` | local | Read binary Parquet columns without a string annotation as UTF-8 text instead of hex |
+| `--binary-as-string` | | `false` | local, lake | Read binary Parquet columns without a string annotation as UTF-8 text instead of hex |
 | `--source` | | file path or `stdin` | local | `source` field of the loaded text lines |
 | `--sourcetype` | | | local | `sourcetype` field of the loaded text lines |
 | `--lake` | | | lake | Query an external S3 Parquet prefix or Apache Iceberg table URI directly |
@@ -94,7 +98,7 @@ In server mode, relative times and snaps go to the server as text, so the server
 
 ## Server mode
 
-Without `--file`, `lynxdb query` sends the query to `POST /api/v1/query` on the server named by `--server` (see [Query API](../api/query.md)). It never reads standard input, so it behaves the same in a terminal, a pipeline, a CI step or a cron job.
+Without `--file` or `--lake`, `lynxdb query` normally sends PPL to `POST /api/v1/query` or SQL to `POST /api/v1/sql` on the server named by `--server` (see [Query API](../api/query.md) and [SQL HTTP](../sql/http-and-system-tables.md)). Streaming and native Parquet exports use separate API endpoints (see [Output Formats](./output-formats.md)). It never reads standard input in server mode, so it behaves the same in a terminal, a pipeline, a CI step or a cron job.
 
 ```bash
 lynxdb query 'source=main status>=500 | top 10 path' --since 24h
@@ -116,8 +120,8 @@ When the server cannot be reached and standard input is not a terminal, the conn
 With `--file`, the CLI runs the query without a server; `--file -` reads standard input:
 
 1. It compiles the query first, so a query that does not compile fails before any input is read.
-2. It opens a database of its own in a temporary directory and loads every line of the input into the index `main`.
-3. It runs the query in process with the same engine the server uses, prints the result, and removes the directory.
+2. For uncompressed local Parquet files, it can scan the files directly. Otherwise it opens a temporary database and loads the input into `main`.
+3. It runs the query in process, prints the result, and removes any temporary database directory.
 
 ```bash
 lynxdb query --file access.log 'stats count() by status'
@@ -157,7 +161,13 @@ For text input, the CLI extracts fields while loading each line.
 
 `--raw` turns format detection off; the timestamp and `key=value` extraction still apply. With detection on, the CLI also recognizes individual syslog messages in plain text. The same [line limit](./ingest.md#formats) applies to local queries and CLI ingest.
 
-A Parquet file, told by its first bytes whatever its name, loads as [`POST /api/v1/ingest`](../api/ingest.md#parquet-files) loads one, with the same types: each row becomes an event, its time comes from the first of the time fields that is a column, or else from the file's first timestamp column. Only the columns that the query uses are read, so `stats count() by ServiceName` over a wide file reads one column besides the time. `--binary-as-string` reads binary columns without a string annotation as text instead of hex. `--source` and `--sourcetype` do not apply to Parquet rows.
+When every matching file starts with the Parquet magic bytes (`PAR1`), input format is `auto` or `parquet`, and no `--source` or `--sourcetype` override is set, the CLI scans Parquet directly without writing temporary native index parts. This does not depend on the filename extension. Mixed inputs and metadata overrides use the temporary [Parquet load](../api/ingest.md#parquet-files) path instead. A Parquet file wrapped in another compression format (for example, `.parquet.gz`) must be decompressed before querying; Parquet's internal compression is supported. Both paths can read only the columns needed by the query. Parquet columns retain their supported types; `--binary-as-string` reads binary columns without a string annotation as text instead of hex. `--source` and `--sourcetype` do not add fields to Parquet rows.
+
+Use a file path or a glob for direct Parquet reads; standard input is handled by the temporary load path. Local gzip-compressed text or NDJSON is detected and decompressed automatically, for example:
+
+```bash
+lynxdb query --file access.ndjson.gz --sql 'SELECT service, count(*) AS n FROM main GROUP BY service'
+```
 
 ```bash
 lynxdb query --file 'otel/*.parquet' 'where SeverityNumber >= 17 | stats count() by ServiceName'
@@ -169,6 +179,12 @@ A local query prints statistics to stderr, so stdout carries only rows:
 ```bash
 lynxdb query --file access.log --format csv 'stats count() by level' > levels.csv
 ```
+
+## Lake mode
+
+With `--lake`, the CLI queries an external S3 Parquet prefix or Iceberg table directly, without a running LynxDB server or loading the data into its native storage. Do not combine `--lake` with `--file`. The external source is `main` (the default source for PPL, `FROM main` in SQL).
+
+See [SQL lake examples](../sql/getting-started.md#query-s3-parquet-and-iceberg-lakes) for URI and snapshot examples and [`index-lake`](./index-lake.md) for optional sidecar indexes. `--lake` is not a general-purpose reader for arbitrary remote gzip or NDJSON files.
 
 ## Plans: `--explain`
 
